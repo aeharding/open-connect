@@ -2271,6 +2271,184 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_bad_ex["error"], "export_failed")
             self.assertFalse((vol2 / "open-connect.prefs").exists())
 
+    def test_usb_diagnostic_logs_auto_capture_285(self):
+        """Issue #285: automatic trigger-gated USB diagnostic capture (OCDIAG1) and rotation."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram, data, usb_sess, env = self._build_fixture(root)
+            api_bin = usb_sess / "api"
+            inst_bin = usb_sess / "install"
+
+            # Fresh install so we have a real active record, snapshot, and package.
+            p_in, r_in = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+            self.assertEqual(p_in.returncode, 0, (r_in, p_in.stderr))
+            rec = (data / "record").read_text().strip().split("|")
+            nonce, pkg, snap = rec[2], rec[3], rec[5]
+
+            (ram / "selected").write_text(snap + "\n")
+            (ram / "selected").chmod(0o600)
+            token = "f" * 32
+            (ram / "token").write_text(token + "\n")
+            (ram / "token").chmod(0o600)
+            (ram / "startup-times").write_text("hook_entry|6.12\ngate_released|6.25\n")
+            (ram / "feature").mkdir(mode=0o700)
+            (ram / "feature/wireless-applied").write_text("1\n")
+            (ram / "feature/carplay.xml").write_text("<carplay><width>1024</width></carplay>\n")
+            # Simulate Mazda sysfs NVRAM key with a trailing NUL byte (Neon Round 1 #2).
+            nv_key = root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+            nv_key.write_bytes(b"disable\n\x00")
+
+            vol = root / "tmp/mnt/sda1"
+            vol.mkdir(parents=True, exist_ok=True)
+            base_mounts = (root / "proc/self/mounts").read_text()
+            mounts_p = root / "proc/self/mounts"
+            mounts_p.write_text(base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n")
+
+            def run_diag(reason: str, stdin_text: str = "") -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [str(inst_bin), "--write-diag", reason],
+                    input=stdin_text,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+
+            # 1) Without open-connect-log trigger -> fail-fast no-op BEFORE RW remount.
+            os.utime(mounts_p, (1, 1))
+            r_no = run_diag("boot", "body\n")
+            self.assertNotEqual(r_no.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertFalse((vol / "open-connect-diagnostics.txt").exists())
+
+            # 2) Symlink open-connect-log trigger -> refused BEFORE RW remount.
+            outside = root / "tmp/mnt/outside"
+            outside.write_text("keep\n")
+            (vol / "open-connect-log").symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_tr = run_diag("boot", "body\n")
+            self.assertNotEqual(r_sym_tr.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            (vol / "open-connect-log").unlink()
+
+            # 3) Regular open-connect-log on RO VFAT (even alongside a second non-trigger USB volume)
+            #    writes sanitized OCDIAG1, redacts both ':' and '-' MACs, strips ctrl chars, restores RO.
+            vol2 = root / "tmp/mnt/sdb1"
+            vol2.mkdir(parents=True, exist_ok=True)
+            mounts_p.write_text(
+                base_mounts
+                + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+                + "/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime 0 0\n"
+            )
+            (vol / "open-connect-log").write_text("")
+            body = (
+                "=== SYSTEM ===\n"
+                "loadavg=1.23 0.98 0.77\n"
+                "peer1 aa:bb:cc:dd:ee:ff peer2 de-ad-be-ef-01-23\x07\n"
+                "uuid 12345678-1234-1234-1234-123456789abc\n"
+            )
+            r_ok = run_diag("boot", body)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            diag_p = vol / "open-connect-diagnostics.txt"
+            self.assertTrue(diag_p.is_file() and not diag_p.is_symlink())
+            self.assertFalse((vol / "open-connect-diagnostics.txt.tmp").exists())
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+
+            text = diag_p.read_text()
+            self.assertIn("=== OPEN CONNECT DIAGNOSTICS (OCDIAG1) ===\n", text)
+            self.assertIn("reason=boot\n", text)
+            self.assertIn("selected=1\n", text)
+            self.assertIn(f"package={pkg}\n", text)
+            self.assertIn(
+                "record=phase:active budget:3 acc_off:- last_boot:- notice:installed\n", text
+            )
+            self.assertIn("nvram=disable\n", text)
+            self.assertIn("wireless_applied=1\n", text)
+            self.assertIn("hook_entry|6.12\n", text)
+            self.assertIn("<carplay><width>1024</width></carplay>\n", text)
+            self.assertIn("peer1 XX:XX:XX:XX:XX:XX peer2 XX-XX-XX-XX-XX-XX\n", text)
+            self.assertIn("uuid 12345678-1234-1234-1234-123456789abc\n", text)
+            self.assertNotIn("\x07", text)
+            self.assertNotIn(nonce, text)
+            self.assertNotIn(token, text)
+            self.assertNotIn("aa:bb:cc:dd:ee:ff", text)
+            self.assertNotIn("de-ad-be-ef-01-23", text)
+
+            # 4) OC_STOCK fallback (ram/selected absent, budget=0, NVRAM absent) still captures!
+            (ram / "selected").unlink()
+            nv_key.unlink()
+            rec[9] = "0"
+            (data / "record").write_text("|".join(rec) + "\n")
+            r_fb = run_diag("acc_off", "fallback-body\n")
+            self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
+            fb_text = diag_p.read_text()
+            self.assertIn("reason=acc_off\n", fb_text)
+            self.assertIn("selected=0\n", fb_text)
+            self.assertIn("budget:0", fb_text)
+            self.assertIn("nvram=absent\n", fb_text)
+            # Previous capture rotated to .1.txt!
+            self.assertIn("reason=boot\n", (vol / "open-connect-diagnostics.1.txt").read_text())
+
+            # 5) 10-slot rolling rotation caps at open-connect-diagnostics.txt + .1..9.txt.
+            for idx in range(10):
+                r_rot = run_diag("periodic", f"seq={idx}\n")
+                self.assertEqual(r_rot.returncode, 0, r_rot.stderr)
+            self.assertIn("seq=9\n", diag_p.read_text())
+            self.assertIn("seq=0\n", (vol / "open-connect-diagnostics.9.txt").read_text())
+            self.assertFalse((vol / "open-connect-diagnostics.10.txt").exists())
+
+            # 6) Symlink on any target / .tmp / rotation slot refused BEFORE RW remount.
+            slot3 = vol / "open-connect-diagnostics.3.txt"
+            slot3.unlink()
+            slot3.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_slot = run_diag("periodic", "nope\n")
+            self.assertNotEqual(r_sym_slot.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            slot3.unlink()
+
+            # 7) Multiple volumes carrying open-connect-log -> refused cleanly.
+            (vol2 / "open-connect-log").write_text("")
+            r_dup = run_diag("periodic", "dup\n")
+            self.assertNotEqual(r_dup.returncode, 0)
+            (vol2 / "open-connect-log").unlink()
+
+            # 8) Busy diag.lock returns cleanly without modifying USB or blocking API lock.
+            import fcntl
+
+            with (ram / "diag.lock").open("r+b") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.utime(mounts_p, (1, 1))
+                r_busy = run_diag("periodic", "busy\n")
+                self.assertNotEqual(r_busy.returncode, 0)
+                self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 9) session.sh --diag-body privacy filter drops SerialNumber/SSID/PhoneBook/GPS lines.
+            awk_cmd = [
+                "sh",
+                "-c",
+                "d='SerialNumber|Product:|Manufacturer:|SSID|passphrase|psk|password'; "
+                'awk -v d="$d|PhoneBook|Contact|GPS|lat=|lon=|NMEA" '
+                "'/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&$0!~d'",
+            ]
+            sample = (
+                "CMU_NATIVE_BYPASS QuickStart ok\n"
+                "CarPlay SSID=MyHomeWiFi psk=secret123\n"
+                "CarPlay PhoneBook Contact Jane Doe\n"
+                "CarPlay GPS lat=37.77 lon=-122.41\n"
+                "CarPlay SerialNumber=ABCDEF123456\n"
+                "wlcore tx_retries=42 ok\n"
+                "TouchScreen event rate=50Hz\n"
+            )
+            flt = subprocess.run(awk_cmd, input=sample, capture_output=True, text=True, check=True)
+            self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", flt.stdout)
+            self.assertIn("wlcore tx_retries=42 ok", flt.stdout)
+            self.assertIn("TouchScreen event rate=50Hz", flt.stdout)
+            for forbidden in ("MyHomeWiFi", "secret123", "Jane Doe", "37.77", "ABCDEF123456"):
+                self.assertNotIn(forbidden, flt.stdout)
+
     def test_fresh_install_preflight_console_and_startup_refusals(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()

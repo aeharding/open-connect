@@ -1,6 +1,42 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -eu
+if test "${1:-}" = --diag-body; then
+printf '=== SYSTEM ===\n'
+for k in loadavg:/proc/loadavg thermal_c:/sys/class/thermal/thermal_zone0/temp ap_ch_is_dominant:/sys/module/wl12xx/parameters/ap_ch_is_dominant bt_coex_state:/sys/devices/platform/sdhci-esdhc-imx.1/mmc_host/mmc0/mmc0:0001/mmc0:0001:2/wl12xx/bt_coex_state tcp_low_latency:/proc/sys/net/ipv4/tcp_low_latency tcp_rmem:/proc/sys/net/ipv4/tcp_rmem; do
+test -r "${k#*:}" && read -r v < "${k#*:}" && printf '%s=%s\n' "${k%%:*}" "$v" || :
+done
+printf '%s\n' '--- mounts ---'; head -n 40 /proc/self/mounts 2>/dev/null || :
+printf '%s\n' '--- meminfo ---'; head -n 18 /proc/meminfo 2>/dev/null || :
+printf '%s\n' '--- stat ---'; head -n 8 /proc/stat 2>/dev/null || :
+printf '%s\n' '--- procs ---'
+for p in /proc/[0-9]*; do
+read -r c < "$p/comm" 2>/dev/null || continue
+case "$c" in carplayd|L_jciCARPLAY|L_jciMMUI|opera|ignition|hostapd|aap_service)
+printf 'pid=%s comm=%s ' "${p##*/}" "$c"
+awk '{sub(/^.*\) /,"");printf "nice=%s utime=%s stime=%s ",$17,$12,$13}' "$p/stat" 2>/dev/null || :
+awk '/^VmRSS:/{printf "rss=%s %s",$2,$3}' "$p/status" 2>/dev/null || :
+printf '\n';; esac
+done
+printf '=== NETWORK ===\n--- net_dev ---\n'; head -n 20 /proc/net/dev 2>/dev/null || :
+printf '%s\n' '--- snmp_tcp ---'; awk '/^Tcp:/' /proc/net/snmp 2>/dev/null || :
+printf '%s\n' '--- net_tcp ---'; head -n 40 /proc/net/tcp 2>/dev/null || :
+printf '%s\n' '--- wlan_arp ---'; awk '$NF=="wlan0"&&$1~/^192\.168\.100\./' /proc/net/arp 2>/dev/null || :
+printf '=== WIRELESS ===\n--- iw_station_dump ---\n'
+timeout -t 2 /usr/sbin/iw dev wlan0 station dump 2>/dev/null | head -n 60 || :
+printf '%s\n' '--- iptables_dscp ---'
+timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head -n 30 || :
+ip=$(awk '$NF=="wlan0"&&$1~/^192\.168\.100\.[1-9][0-9]*$/&&$3~/^0x[1-9a-fA-F]/{split($1,a,".");if(a[4]>=1&&a[4]<=254){print $1;exit}}' /proc/net/arp 2>/dev/null || :)
+test -n "$ip" && { printf '%s\n' '--- wlan_rtt ---'; timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :; }
+printf '=== DMESG (tail) ===\n'
+d='SerialNumber|Product:|Manufacturer:|SSID|passphrase|psk|password'
+timeout -t 2 /bin/busybox dmesg 2>/dev/null | tail -n 250 | awk -v d="$d" '$0!~d' || :
+if test -f /var/log/running_log/log && test ! -L /var/log/running_log/log; then
+printf '=== SYSTEM LOG (filtered) ===\n'
+tail -n 2500 /var/log/running_log/log 2>/dev/null | awk -v d="$d|PhoneBook|Contact|GPS|lat=|lon=|NMEA" '/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&$0!~d' | tail -n 250 || :
+fi
+exit 0
+fi
 work=$1
 source=$2
 runtime=
@@ -44,6 +80,14 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
+if test -x "$work/install" && test ! -L "$work/install"; then
+    for v in sda1 sdb1 sdc1 sdd1; do
+        if test -f "/tmp/mnt/$v/open-connect-log" && test ! -L "/tmp/mnt/$v/open-connect-log"; then
+            (sh "$work/session.sh" --diag-body || :) | "$work/install" --write-diag usb </dev/null >/dev/null 2>&1 || :
+            break
+        fi
+    done
+fi
 if post_restart; then exit 0; fi
 runtime=$(sh "$work/usb-service.sh")
 # Done can finish while the replacement listener is being staged. Keep that

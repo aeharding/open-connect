@@ -16,6 +16,11 @@ static int run(int argc, char **argv) {
         (void)oc_close(root);
         return ok?0:1;
     }
+    if (argc==3 && oc_equal(argv[1],"--write-diag") && oc_key(argv[2])) {
+        ok=oc_usb_export_diag(root,argv[2]);
+        (void)oc_close(root);
+        return ok?0:1;
+    }
     if (argc==10 && oc_equal(argv[1],"--log-failure") && argv[2][0]=='/') {
         oc_diag_clear();
         if (!oc_equal(argv[5],"-"))

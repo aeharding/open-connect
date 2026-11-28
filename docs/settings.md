@@ -54,7 +54,7 @@ Open Connect sits just above **About** in Mazda’s System menu:
     - [Pandora](pandora.md): <span class="oc-default oc-default--on">On</span> by default.
     - [SiriusXM](siriusxm.md): <span class="oc-default oc-default--on">On</span> by default.
 6. [**Commander Dial**](commander-dial.md): <span class="oc-default oc-default--off">Both Off</span> (**Wrap-around menus &amp; lists** and **Faster hold-scroll**).
-7. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive.
+7. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive (also documents automatic USB diagnostic logging via `open-connect-log`).
 8. [**Developer options**](developer-options.md): <span class="oc-default oc-default--off">UART Off; SSH Off</span>; no public key imported.
 9. [**Apply changes**](apply-changes.md): restart to activate saved choices; disabled when nothing is pending.
 10. [**Uninstall**](uninstall.md)

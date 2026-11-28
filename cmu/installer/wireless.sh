@@ -21,7 +21,8 @@ case "${1:-}" in
         # No commands with children or XML writes before the supervisor has
         # confirmed this session. The inherited FIFO descriptors never open
         # a new endpoint here; both were opened read/write before launch.
-        test "$#" = 2 && test "$2" = "$$"
+        test "$#" = 2
+        test "$2" = "$$"
         printf '%s\n' "$$" >&3
         IFS= read -r -t 12 permission <&4
         test "$permission" = go
@@ -140,7 +141,8 @@ done
 test "$acknowledged" = "$worker"
 read -r process_stat 2>/dev/null < "/proc/$worker/stat"
 set -- ${process_stat##*) }
-test "$#" -ge 4 && test "$2:$3:$4" = "$$:$worker:$worker"
+test "$#" -ge 4
+test "$2:$3:$4" = "$$:$worker:$worker"
 # This assignment must precede GO: from here cancellation kills the group.
 group_ready=1
 printf 'go\n' >&4

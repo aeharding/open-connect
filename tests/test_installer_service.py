@@ -1509,7 +1509,8 @@ class Eth1DhcpRetry(unittest.TestCase):
             proc = root / "proc"
             proc.mkdir()
             (proc / "12345").mkdir()
-            (proc / "12345/stat").write_text("12345 (busybox) Z " + "0 " * 18 + "999 0\n")
+            # Include spaces and parentheses in comm to verify pstat() strips up to the final ') '.
+            (proc / "12345/stat").write_text("12345 (busy box (1)) Z " + "0 " * 18 + "999 0\n")
             svc = (ASSETS / "service.sh").read_text().replace("/proc/", str(proc) + "/")
             svc_path = root / "service.sh"
             svc_path.write_text(svc)

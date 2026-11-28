@@ -246,6 +246,18 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(actual.read_bytes(), XML)
         self.assert_released(0)
 
+    def test_prepare_rejects_wrong_arg_count_under_set_e(self):
+        for extra_args in (["--prepare"], ["--prepare", "1", "2"]):
+            with self.subTest(args=extra_args):
+                result = subprocess.run(
+                    [*self.shell, self.script, *extra_args],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.target.read_bytes(), XML)
+
     def replace_awk(self, after):
         script = self.tools / "awk"
         script.write_text(

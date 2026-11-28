@@ -151,6 +151,47 @@ return result;
 app._openConnectIntroCleanup=stop;
 fw._templateTransitionCompleteCallback=complete;
 }
+function skipApp(app,id,ctxs,cbName,ev){
+var tb=app&&app._contextTable,cb=app&&app[cbName],tm=null,ls,gn=0,i;
+if(!tb||typeof cb!=="function")return;
+function stop(){gn++;if(tm!==null){clearTimeout(tm);tm=null;}}
+function mark(){var c=app._currentContext;if(c&&c.contextSeq!==undefined)ls=c.contextSeq;}
+function hook(nm){
+var e=tb[nm],od,oh,dp,os;
+if(!e)return;
+od=e.displayedFunction;oh=e.noLongerDisplayedFunction;
+dp=e.controlProperties&&e.controlProperties.Dialog3Ctrl;
+os=dp&&dp.defaultSelectCallback;
+if(typeof os==="function"){
+dp.defaultSelectCallback=function(){stop();mark();return os.apply(this,arguments);};
+}
+e.displayedFunction=function(){
+var c,sq,g,r;
+if(typeof od==="function")r=od.apply(app,arguments);
+stop();
+c=app._currentContext;sq=c?c.contextSeq:undefined;
+if(!c||c.ctxtId!==nm||(sq!==undefined&&sq===ls))return r;
+g=++gn;
+tm=setTimeout(function(){
+var cur=app._currentContext,fs=fw._focusStack;tm=null;
+if(g!==gn||!cur||cur.ctxtId!==nm||cur.contextSeq!==sq)return;
+if(fw._appInstances&&fw._appInstances[id]!==app)return;
+if(typeof fw.getCurrentApp==="function"&&fw.getCurrentApp()!==id)return;
+if(typeof fw.getCurrCtxtId==="function"&&fw.getCurrCtxtId()!==nm)return;
+if(fs&&fs[0]&&fs[0].id!==id)return;
+if(fw._FWK_STATE_IDLE!==undefined&&fw._frameworkState!==fw._FWK_STATE_IDLE)return;
+if(sq!==undefined)ls=sq;
+cb.call(app,null,ev,null);
+},0);
+return r;
+};
+e.noLongerDisplayedFunction=function(){
+stop();
+if(typeof oh==="function")return oh.apply(app,arguments);
+};
+}
+for(i=0;i<ctxs.length;i++)hook(ctxs[i]);
+}
 if(applied[3]||applied[4])installNav();/* OPEN_CONNECT_NAV_CALL */
 fw._initApp=function(id){
 var result=initialize.apply(this,arguments),app;
@@ -161,6 +202,10 @@ conceal(app._masterEntertainmentDataList.items);
 conceal(app._masterApplicationDataList.items);
 if(applied[2])reorderSources(app);/* OPEN_CONNECT_SO_CALL */
 if(applied[0])app._contextTable.IntroAnimation.contextInFunction=introEntry.bind(app);
+}else if(applied[0]&&id==="carplay"){
+skipApp(this._appInstances[id],id,["NoteOnUseData","NoteOnUseDataWCP"],"_dialogSelectCallback","SelectAgree");
+}else if(applied[0]&&id==="androidauto"){
+skipApp(this._appInstances[id],id,["NoteOnUseData"],"_dialogDefaultSelectCallbackNoteOnUseData","SelectAndroidAuto");
 }
 return result;
 };

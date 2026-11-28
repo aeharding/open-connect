@@ -1,6 +1,6 @@
 # Startup disclaimer
 
-Skip Mazda’s startup warning and continue to your usual screen.
+Skip Mazda’s startup warning and CarPlay / Android Auto connection disclaimers, and continue straight to your usual screen.
 
 <dl class="oc-spec">
   <div>
@@ -28,7 +28,7 @@ Skip Mazda’s startup warning and continue to your usual screen.
 
 ## Notes
 
-<p>The startup warning is skipped; the screen may briefly go black during startup. Mazda’s normal resume behavior stays intact, including audio, display-off and Fuel Economy Monitor.</p>
+<p>The startup warning is skipped; the screen may briefly go black during startup. Mazda’s normal resume behavior stays intact, including audio, display-off and Fuel Economy Monitor. When <strong>Skip</strong> is active, Mazda’s first-time Apple CarPlay (wired and wireless) and Android Auto safety/data-transfer disclaimer prompts are also accepted automatically using Mazda’s stock dialog callbacks (the prompt may briefly flash before accepting; live bench and real-car verification of the CarPlay/Android Auto disclaimer auto-accept remain pending).</p>
 
 <p>In cold-boot bench tests (dev.20), the main screen appeared at <strong>35.6 s</strong> with Open Connect defaults (Skip) versus <strong>39.9 s</strong> on Stock (Show), a 4.3 s difference that reflects both skipping the disclaimer and the rest of the default install rather than an isolated disclaimer-only trial. See <a href="performance.md#published-dev20-cold-acc-off-comparison-2026-11-25">Performance evidence</a> for details.</p>
 
@@ -40,9 +40,9 @@ Skip Mazda’s startup warning and continue to your usual screen.
 
 | Choice | Behavior |
 | --- | --- |
-| **Skip** | Bypasses the startup warning. |
-| **Show** | Displays Mazda’s original warning. |
+| **Skip** | Bypasses the startup warning and auto-accepts Mazda’s CarPlay / Android Auto connection disclaimers. |
+| **Show** | Displays Mazda’s original warnings. |
 
-Select **Show** to bring the warning back after the next full startup.
+Select **Show** to bring the warnings back after the next full startup.
 
 [Back to Settings](settings.md)

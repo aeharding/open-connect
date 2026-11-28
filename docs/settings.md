@@ -41,7 +41,7 @@ Change your preferences in Mazda’s own menus. Choices save automatically; use 
 Open Connect sits just above **About** in Mazda’s System menu:
 
 1. [**Touchscreen**](touchscreen.md): <span class="oc-default oc-default--on">Always enabled</span> by default; choose **Factory behavior** or **Always disabled**.
-2. [**Startup disclaimer**](disclaimer.md): <span class="oc-default oc-default--on">Skip</span> by default; **Show** restores Mazda’s warning.
+2. [**Startup disclaimer**](disclaimer.md): <span class="oc-default oc-default--on">Skip</span> by default (also auto-accepts CarPlay and Android Auto connection disclaimers); **Show** restores Mazda’s warnings.
 3. [**Startup optimizations**](startup-optimizations.md): <span class="oc-default oc-default--off">Off</span> by default (includes turning off Mazda’s unused North American [DVD](dvd.md) service).
 4. **CarPlay & Android Auto**:
     - [Wireless CarPlay](wireless-carplay.md): <span class="oc-default oc-default--off">Off</span>, unless factory enabled.
@@ -68,7 +68,7 @@ Cold-boot bench measurements below compare **v0.3.0-dev.20** against Stock (**St
 | --- | --- | --- | --- | --- |
 | Open Connect defaults (`Base=0`, Skip, `n=3`) | ~4.3 s earlier (vs Stock Show) | +0.6 MiB | +0.7 pp | Uses 396 KiB own allocated tmpfs vs none on Stock; does not establish zero overhead. |
 | [Touchscreen](touchscreen.md) | Not measured separately | Not measured separately | Not measured separately | Separate PR #205 CI build (`touch=2` vs installed `touch=1`): +4 KiB feature tmpfs and +8 KiB `devices` PSS vs matched boot (+28 KiB vs post-install boot); physical panels remain unqualified. |
-| [Startup disclaimer Skip](disclaimer.md) | Included in defaults above | Not isolated | Not isolated | Restoring **Show** returns Mazda’s warning. |
+| [Startup disclaimer Skip](disclaimer.md) | Included in defaults above | Not isolated | Not isolated | Restoring **Show** returns Mazda’s warnings. |
 | [Startup optimizations on](startup-optimizations.md) (`n=3`) | ~7.7 s earlier (~3.4 s beyond defaults) | +21.2 MiB (−17.8 MiB AnonPages) | −4.8 pp | Stops unused services (500 KiB own allocated tmpfs); ~20 s Navigation delay only with Open Connect Wireless override on. |
 | [Wireless CarPlay on](wireless-carplay.md) (`n=1`) | ~5.1 s earlier (~0.8 s vs defaults) | ~0 MiB (+0.1 observed) | +2.2 pp (+3.4 pp settled) | Connected iPhone; compatible hardware and pairing required. |
 | [Show CarPlay on connection](carplay-on-connection.md) | Not measured separately | Not measured separately | Not measured separately | CarPlay may replace your current screen on connection. |

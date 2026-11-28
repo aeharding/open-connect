@@ -539,22 +539,89 @@ assert.equal(f.fw.common.handleControllerEvent('nav',false),'Mazda input');
 assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,0);
 f.advance(1000);assert.match(f.dialog.props.title,/Install/);
 
-// Preempting an unresolved USB error modal re-queues it so returning to HomeScreen re-displays it.
+// Preempting an unresolved USB error modal re-queues it so returning to HomeScreen re-displays it,
+// sends zero status|session probes while suspended, stays protected on USB removal, and allows replacement.
 f=fresh();metadata(f);f.pick('install');f.reply(f.operation('install')[0],null);f.advance(12000);
 assert.match(f.dialog.props.title,/Unable to confirm/);
 f.nativeSettings();
 assert.equal(f.dialog,undefined);
-f.advance(2000);assert.equal(f.dialog,undefined);
+assert.equal(f.ctx.OpenConnectMaintenance.protected(),true);
+assert.equal(f.ctx.OpenConnectMaintenance.busy(),false);
+const reqsBeforeSuspend=f.allRequests.length;
+f.closeUSB();f.advance(2000);
+assert.equal(f.allRequests.length,reqsBeforeSuspend,'unresolved suspended modal sends zero status|session probes');
+assert.equal(f.ctx.OpenConnectMaintenance.protected(),true,'USB removal while suspended keeps unresolved owner protected');
+assert.equal(f.dialog,undefined);
 f.homeScreen();f.advance(1000);
 assert.match(f.dialog.props.title,/Unable to confirm/);
 f.pick('done');assert.equal(f.timers.size,0);
 
-// Preempting the boot completion modal tears down cleanly without synchronous reopen and re-shows on HomeScreen.
+// A new USB generation cleanly replaces a suspended USB chooser.
+f=fresh();metadata(f);f.nativeSettings();
+assert.equal(f.dialog,undefined);
+const oldSuspended=f.ctx.OpenConnectMaintenance;
+f.usb(Infinity,'e'.repeat(32));metadata(f);
+assert.notEqual(f.ctx.OpenConnectMaintenance,oldSuspended);
+f.homeScreen();f.advance(1000);
+assert.match(f.dialog.props.title,/Install/);
+
+// defaultSelectCallback while ineligible suspends without dismissing USB or launching install.
+f=fresh();metadata(f);
+f.fw.common._cachedVuiState='Listening';
+f.pick('install');
+assert.equal(f.dialog,undefined);
+assert.equal(f.operation('install').length,0);
+assert.equal(f.operation('dismiss').length,0);
+assert.equal(f.ctx.OpenConnectMaintenance.autoshowState(),2);
+f.fw.common._cachedVuiState='Idle';f.advance(1000);
+assert.match(f.dialog.props.title,/Install/);
+
+// message() preemption for USB job=null ("Unable to finish") re-shows on HomeScreen and closes on USB removal.
+f=fresh();f.advance(65000);
+assert.match(f.dialog.props.title,/Unable to finish/);
+f.nativeSettings();
+assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,0);
+assert.equal(f.ctx.OpenConnectMaintenance.autoshowState(),2);
+f.homeScreen();f.advance(1000);
+assert.match(f.dialog.props.title,/Unable to finish/);
+f.nativeSettings();f.closeUSB();f.advance(1000);
+assert.equal(f.ctx.OpenConnectMaintenance,null);
+
+// message() preemption for hold=true ("Unable to confirm" on ACK failure) retains protected/autoshowState across Settings
+// and programmatic close() does not re-queue or leave timers.
+f=fixture(folder,{notice:'installed'});f.install();f.reply(f.requests[0],f.proof());
+f.pick('settings');f.reply(f.operation('dismiss')[0],{ok:false,error:'stale_state'});
+assert.match(f.dialog.props.title,/Unable to confirm/);
+f.nativeSettings();
+assert.equal(f.dialog,undefined);
+assert.equal(f.ctx.OpenConnectCompletion.protected(),true);
+assert.equal(f.ctx.OpenConnectCompletion.autoshowState(),2);
+f.advance(1000);
+assert.ok(f.ctx.OpenConnectCompletion,'held feedback survives Settings visit');
+assert.equal(f.dialog,undefined);
+f.homeScreen();f.advance(1000);
+assert.match(f.dialog.props.title,/Unable to confirm/);
+f.ctx.OpenConnectCompletion.close();
+assert.equal(f.ctx.OpenConnectCompletion,null);assert.equal(f.timers.size,0);
+
+// Preempting the boot completion modal tears down cleanly, preserves autoshowState()===2 continuously,
+// re-shows on HomeScreen, and suppresses locally without dismiss if user navigates into Settings.
 f=fixture(folder,{notice:'installed'});f.install();f.reply(f.requests[0],f.proof());
 assert.match(f.dialog.props.title,/installed/);
 f.fw._currTmpltInstance={divElt:f.dialog.divElt.parentNode};
 f.fw.common.getCommonTransitionData();
 assert.equal(f.dialog,undefined,'completion dialog does not synchronously reopen during transition');
+assert.equal(f.ctx.OpenConnectCompletion.autoshowState(),2,'completion keeps autoshowState===2 across suspension');
+f.advance(500);
+assert.equal(f.ctx.OpenConnectCompletion.autoshowState(),2,'completion keeps autoshowState===2 mid-deferral');
 f.homeScreen();f.advance(1000);
 assert.match(f.dialog.props.title,/installed/);
-console.log('Preemption recovery: USB chooser, unresolved modal and completion suspend/re-queue passed');
+f.fw.common.handleControllerEvent('goBack',false);
+assert.equal(f.dialog,undefined);
+assert.equal(f.ctx.OpenConnectCompletion.autoshowState(),2,'completion keeps autoshowState===2 after goBack');
+f.advance(1000);assert.match(f.dialog.props.title,/installed/);
+f.nativeSettings();assert.equal(f.dialog,undefined);
+f.advance(1000);
+assert.equal(f.ctx.OpenConnectCompletion,null,'visiting Settings suppresses completion locally');
+assert.equal(f.operation('dismiss').length,0);
+console.log('Preemption recovery: USB chooser, unresolved modal, feedback and completion suspend/re-queue passed');

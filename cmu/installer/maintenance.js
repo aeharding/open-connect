@@ -419,7 +419,7 @@ var client={token:token,close:close,cancel:cancel,busy:function(){
 },protected:function(){
  return!!(job&&job.sent||feedback||acking);
 },autoshowState:function(){
- return held()||dialog||queued?2:!ready?1:0;
+ return held()||dialog||queued||!shown&&complete()?2:!ready?1:0;
 }};
 function prepared(a){
  if(boot&&a&&a.error==="operation_pending"){

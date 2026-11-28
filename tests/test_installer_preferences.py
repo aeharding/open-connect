@@ -217,6 +217,7 @@ class InstallerPreferences(unittest.TestCase):
             "jciMMUI",
             "jciVUI",
             "jciUSBMGR",
+            "carplayd",
             "jciCARPLAY",
             "jciBCA",
             "blm_nms_svc",
@@ -380,6 +381,8 @@ class InstallerPreferences(unittest.TestCase):
                             expected.set("args", expected.get("args") + ", wcp")
                         if name in ("jciUSBMGR", "jciCARPLAY", "jciBCA", "blm_nms_svc"):
                             expected.set("args", "wcp")
+                        if name in ("jciCARPLAY", "carplayd"):
+                            expected.set("sched_priority", "-15")
                         if name == "bds":
                             expected.set("args", "-interface dbus -wcp")
                         if name == "start_network":
@@ -483,6 +486,7 @@ class InstallerPreferences(unittest.TestCase):
             "blm_ira_stitcher",
             "irsstitcher_server",
             "jciUSBMGR",
+            "carplayd",
             "jciCARPLAY",
             "jciBCA",
             "blm_nms_svc",
@@ -551,6 +555,12 @@ class InstallerPreferences(unittest.TestCase):
             with self.subTest(name=name):
                 source = self.profile().replace(
                     f'name="{name}"', f'name="{name}" affinity_mask="0x02"'
+                )
+                self.assertNotEqual(self.compose(source, config).returncode, 0)
+        for name in ("jciCARPLAY", "carplayd"):
+            with self.subTest(sched_priority=name):
+                source = self.profile().replace(
+                    f'name="{name}"', f'name="{name}" sched_priority="-5"'
                 )
                 self.assertNotEqual(self.compose(source, config).returncode, 0)
 

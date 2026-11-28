@@ -175,6 +175,36 @@ reconnection. Menu code alone does not prove either.
 and delayed inputs. Work is tracked in [#8](https://github.com/aeharding/open-connect/issues/8)
 and [#54](https://github.com/aeharding/open-connect/issues/54).
 
+## Wireless latency and stability tuning
+
+Live `wl12xx` debugfs and RTT measurements on `74.00.324A NA` identified four
+fixable wireless latency sources on the 2.4 GHz `wl1285q` (HT20, 1×1, 72.2 Mbps
+MCS 7) AP:
+
+1. **802.11 Power Save beacon wakeup ceiling:** Stock `ap_profiles.xml` uses
+   `beacon_int=100` (102.4 ms), producing variable 50–124 ms spikes when an idle
+   iPhone wakes for input. Lowering `beacon_int` to `40` (40.96 ms, with
+   `dtim_period=1`) cuts the idle wakeup ceiling roughly 2.5×. Removing
+   `[SMPS-STATIC][GF]` from `ht_capab`, enforcing `wpa_pairwise=4` (CCMP), and
+   raising `logger_*_level` to `4` avoid non-GF protection overhead and verbose
+   `-dd` `hostapd` logging.
+2. **Radio priority and WMM voice queue:** Loading `wl12xx.ko ap_ch_is_dominant=1`
+   and marking outgoing `wlan0` traffic `DSCP EF` (`0x2e`, WMM `AC_VO`) via
+   `iptable_mangle` + `xt_DSCP` prioritizes HID input and TCP ACKs over
+   background contention.
+3. **TCP buffering and service scheduling:** Setting `tcp_low_latency=1`,
+   bounding `tcp_rmem` to `4096 262144 1048576` (down from stock 17.8–40 MiB),
+   and setting `sched_priority="-15"` on `carplayd` and `jciCARPLAY` reduce
+   queuing jitter.
+4. **Hardware RX Block-Ack limit (observed):** TI `wl1285q` firmware supports
+   only 3 simultaneous RX Block-Ack (`BA_RX`) sessions across all associated
+   stations. Keeping a second idle iPhone associated to the CarPlay AP can
+   occupy 2 slots and starve the active phone's video `TID 04` session.
+
+All runtime config and script adjustments are RAM-only (`mount --bind` from
+`/tmp/open-connect/feature`) and strictly gated on exact stock v74 SHA-256
+hashes so unexpected files fall back cleanly to stock.
+
 ## Firmware source
 
 Analysis used Mazda's hosted

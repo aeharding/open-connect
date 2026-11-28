@@ -443,3 +443,86 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(result.stderr, "")
         self.assert_released(0)
         self.assertEqual(self.target.read_bytes(), XML)
+
+    def test_wireless_latency_tuning_applies_only_on_exact_stock_hashes(self):
+        ap_xml = (
+            "<AP_PROFILES><AP_SETTINGS_WPA>\n"
+            "<wpa_pairwise>2</wpa_pairwise>\n"
+            "<dtim_period>1</dtim_period>\n"
+            "<logger_syslog_level>2</logger_syslog_level>\n"
+            "<logger_stdout_level>2</logger_stdout_level>\n"
+            "<beacon_int>100</beacon_int>\n"
+            "<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+            "</AP_SETTINGS_WPA></AP_PROFILES>\n"
+        )
+        start_wifi = (
+            "#!/bin/sh\n"
+            "insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko\n"
+            "ifconfig wlan0 up\n"
+            "touch /var/run/start_wifi_ready\n"
+        )
+        ap_path = self.root / "ap_profiles.xml"
+        sw_path = self.root / "start_wifi.sh"
+        ap_path.write_text(ap_xml)
+        sw_path.write_text(start_wifi)
+        tcp_ll = self.root / "tcp_low_latency"
+        tcp_rm = self.root / "tcp_rmem"
+        mount_log = self.root / "mounts.log"
+        mount_stub = self.tools / "mount"
+        mount_stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(mount_log))}\n')
+        mount_stub.chmod(0o700)
+
+        src = self.script.read_text()
+        src = src.replace("/proc/sys/net/ipv4/tcp_low_latency", str(tcp_ll))
+        src = src.replace("/proc/sys/net/ipv4/tcp_rmem", str(tcp_rm))
+        src = src.replace("/jci/nms/ap_profiles.xml", str(ap_path))
+        src = src.replace(
+            "300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534",
+            hashlib.sha256(ap_xml.encode()).hexdigest(),
+        )
+        src = src.replace("/jci/scripts/start_wifi.sh", str(sw_path))
+        src = src.replace(
+            "6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce",
+            hashlib.sha256(start_wifi.encode()).hexdigest(),
+        )
+        src = src.replace("mount --bind ", shlex.quote(str(mount_stub)) + " --bind ")
+        self.script.write_text(src)
+
+        result = self.run_helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_released(1)
+        self.assertEqual(tcp_ll.read_text(), "1\n")
+        self.assertEqual(tcp_rm.read_text(), "4096 262144 1048576\n")
+        staged_ap = (self.feature / "ap_profiles.xml").read_text()
+        self.assertIn("<beacon_int>40</beacon_int>", staged_ap)
+        self.assertIn("<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>", staged_ap)
+        self.assertIn("<wpa_pairwise>4</wpa_pairwise>", staged_ap)
+        self.assertIn("<logger_syslog_level>4</logger_syslog_level>", staged_ap)
+        self.assertIn("<logger_stdout_level>4</logger_stdout_level>", staged_ap)
+        staged_sw = (self.feature / "start_wifi.sh").read_text()
+        self.assertIn("wl12xx.ko ap_ch_is_dominant=1", staged_sw)
+        self.assertIn("DSCP --set-dscp-class EF", staged_sw)
+        self.assertTrue(staged_sw.rstrip().endswith("touch /var/run/start_wifi_ready"))
+        self.assertIn(f"--bind {self.feature / 'ap_profiles.xml'} {ap_path}", mount_log.read_text())
+        self.assertIn(f"--bind {self.feature / 'start_wifi.sh'} {sw_path}", mount_log.read_text())
+
+        # Mismatched stock hashes must fail closed and skip bind-mounts cleanly.
+        self.target.write_bytes(XML)
+        for name in (
+            "wireless-ready",
+            "wireless-original.xml",
+            "wireless-ack",
+            "wireless-go",
+            "ap_profiles.xml",
+            "start_wifi.sh",
+        ):
+            (self.feature / name).unlink(missing_ok=True)
+        mount_log.unlink()
+        ap_path.write_text(ap_xml + "<!-- foreign -->\n")
+        sw_path.write_text(start_wifi + "# foreign\n")
+        result2 = self.run_helper()
+        self.assertEqual(result2.returncode, 0, result2.stderr)
+        self.assert_released(1)
+        self.assertFalse((self.feature / "ap_profiles.xml").exists())
+        self.assertFalse((self.feature / "start_wifi.sh").exists())
+        self.assertFalse(mount_log.exists())

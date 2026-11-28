@@ -129,9 +129,14 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
         name=sm_name
         wireless_hits[name]++
         if(prefs["base"]=="1" && name=="jciCARPLAY") append_attribute("affinity_mask","0x03")
+        if(name=="jciCARPLAY") append_attribute("sched_priority","-15")
         if(attribute_count("args")) {
             if(attribute("args")!="wcp") refuse()
         } else append_attribute("args","wcp")
+    }
+    if(sm_name=="carplayd") {
+        carplayd++
+        append_attribute("sched_priority","-15")
     }
 }
 prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="bds" {
@@ -207,7 +212,7 @@ END {
         if(prefs["service.pandora"]=="0" && irs!=1) exit 1
     }
     if(prefs["wireless"]=="1") {
-        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1) exit 1
+        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || carplayd!=1) exit 1
         for(name in wireless_hits) if(wireless_hits[name]!=1) exit 1
     }
 }

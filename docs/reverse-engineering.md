@@ -1446,7 +1446,7 @@ before the shim, `boot.sh` stayed within four pages (16,261 bytes), and all 14
 per-file page budgets were enforced. (After native consolidation and
 `preferences.awk` pruning on current `main`, `boot.sh` is retired, the Settings
 boot session stages 8 package files + `files.sha256`, USB staging uses 119
-pages / 476 KiB, and `tooling/package-usb.sh` enforces 15 per-file budgets; see
+pages / 476 KiB, and `tooling/package-usb.sh` enforces 23 per-file budgets; see
 [installer-development.md](installer-development.md).)
 
 **Live v74 CI-bundle qualification (2026-11-26, PR #205 `ba4e6ee6` / CI `45881169287` / artifact `15147692204`, merged `8094911b`; package reported `VERSION=0.3.0-dev.23`):**

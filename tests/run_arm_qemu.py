@@ -417,7 +417,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         usb_kb = int(run(["du", "-sk", str(staged_usb)]).stdout.split()[0])
         usb_pages = (usb_kb + 3) // 4
         print(f"  [tmpfs] USB staged bundle: {usb_kb} KiB ({usb_pages} 4KiB pages)")
-        assert usb_kb <= 512, f"USB staged bundle exceeded 512 KiB budget: {usb_kb} KiB"
+        assert usb_kb <= 480, f"USB staged bundle exceeded 480 KiB budget: {usb_kb} KiB"
 
         # 1b. Exact 8-file (+ files.sha256) Settings boot session (service.sh:234) on real tmpfs.
         settings_files = (
@@ -1409,9 +1409,6 @@ def part_b_full_lifecycle(
         #       `wireless-device.awk`, and `defer-gap2.sh`/`defer-nav.sh` fail-closed guards.
         clean_ram_for_boot("2d345678-1234-1234-1234-123456789abc")
         (chroot / "proc/uptime").write_text("120.00 60.00\n")
-        (chroot / "proc/sys/kernel/random/uuid").write_text(
-            "11111111-2222-3333-4444-555555555555\n"
-        )
         # Provide minimal openssl shim backed by BusyBox sha256sum and unmodified ARMv7 `flush H`.
         shutil.copyfile(release_dir / "flush", chroot / "usr/bin/oc-flush")
         (chroot / "usr/bin/oc-flush").chmod(0o755)
@@ -1526,7 +1523,10 @@ def part_b_full_lifecycle(
                 "/etc/devmgr_config_master.xml",
             ],
         )
-        assert r_wa_bad.returncode != 0, "wireless-device.awk did not fail closed on stub XML"
+        assert r_wa_bad.returncode == 1 and r_wa_bad.stderr == "", (
+            r_wa_bad.returncode,
+            r_wa_bad.stderr,
+        )
         for defer_nm, flag_nm in (("defer-gap2.sh", "gap2-ready"), ("defer-nav.sh", "nav-ready")):
             flag_p = ram / "feature" / flag_nm
             flag_p.write_text("ready\n")
@@ -1535,7 +1535,11 @@ def part_b_full_lifecycle(
                 ["/bin/sh", f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/{defer_nm}"],
             )
             flag_p.unlink()
-            assert r_df.returncode != 0, f"{defer_nm} did not fail closed when {flag_nm} exists"
+            assert r_df.returncode == 1 and r_df.stderr == "", (
+                defer_nm,
+                r_df.returncode,
+                r_df.stderr,
+            )
         openssl_shim.unlink()
         (chroot / "usr/bin/oc-flush").unlink()
         print(

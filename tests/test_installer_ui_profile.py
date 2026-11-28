@@ -158,21 +158,26 @@ class UIProfile(unittest.TestCase):
             # 2) Missing ui-modules.tsv
             self.assertNotEqual(run_awk(tsv_path=tdir / "missing.tsv").returncode, 0)
 
-            # 3) Duplicate numeric uiaid across distinct UIA rows
+            # 3) Duplicate numeric uiaid (exact and leading-zero) across distinct UIA rows
             lines = original_tsv.splitlines()
-            dup_id_tsv = tdir / "dup-id.tsv"
-            replaced = False
-            out_lines = []
-            for ln in lines:
-                if not replaced and ln.startswith("uia\t") and not ln.startswith("uia\tsystem\t"):
-                    parts = ln.split("\t")
-                    parts[3] = "1"
-                    out_lines.append("\t".join(parts))
-                    replaced = True
-                else:
-                    out_lines.append(ln)
-            dup_id_tsv.write_text("\n".join(out_lines) + "\n")
-            self.assertNotEqual(run_awk(tsv_path=dup_id_tsv).returncode, 0)
+            for tag, bad_id in (("exact", "1"), ("leading_zero", "01")):
+                dup_id_tsv = tdir / f"dup-id-{tag}.tsv"
+                replaced = False
+                out_lines = []
+                for ln in lines:
+                    if (
+                        not replaced
+                        and ln.startswith("uia\t")
+                        and not ln.startswith("uia\tsystem\t")
+                    ):
+                        parts = ln.split("\t")
+                        parts[3] = bad_id
+                        out_lines.append("\t".join(parts))
+                        replaced = True
+                    else:
+                        out_lines.append(ln)
+                dup_id_tsv.write_text("\n".join(out_lines) + "\n")
+                self.assertNotEqual(run_awk(tsv_path=dup_id_tsv).returncode, 0, tag)
 
             # 4) Wrong UIA count (dropped one uia row)
             short_tsv = tdir / "short.tsv"
@@ -224,7 +229,9 @@ class UIProfile(unittest.TestCase):
             one_lines = list(xml_lines)
             one_lines[target_idx] = raw_line.rstrip()[:-2] + "></Config>"
             one_line_xml.write_text("\n".join(one_lines) + "\n")
-            self.assertEqual(run_awk(xml_path=one_line_xml).returncode, 0)
+            r_one = run_awk(xml_path=one_line_xml)
+            self.assertEqual(r_one.returncode, 0, r_one.stderr)
+            self.assertNotIn(f'name="{omitted_name}"', r_one.stdout)
             unclosed_xml = tdir / "unclosed.xml"
             unclosed_lines = list(xml_lines)
             unclosed_lines[target_idx] = raw_line.rstrip()[:-2] + ">"

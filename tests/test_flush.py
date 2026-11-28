@@ -1,13 +1,12 @@
 """Real filesystem checks for the selector's checked-flush helper (no device access)."""
 
 import os
-import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 
-from open_connect.paths import ROOT
+from tests.host_bins import host_flush
 
 
 class FlushTests(unittest.TestCase):
@@ -15,21 +14,7 @@ class FlushTests(unittest.TestCase):
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory(prefix="oc-flush-host-")
         cls.root = Path(cls.temp.name)
-        cls.binary = cls.root / "flush"
-        subprocess.run(
-            [
-                shutil.which("clang") or "cc",
-                "-DOC_HOST",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                str(ROOT / "cmu/startup/flush.c"),
-                str(ROOT / "cmu/installer/core/oc-hash.c"),
-                "-o",
-                str(cls.binary),
-            ],
-            check=True,
-        )
+        cls.binary = host_flush()
 
     @classmethod
     def tearDownClass(cls):

@@ -260,10 +260,13 @@ Animation ownership is local to the elements; framework context, focus and nativ
 transition ownership stay intact. Offline fixtures cover interrupted transitions
 and missing/late animation events; they do not establish native timing or RAM.
 
-Packaging refuses page-budget overflow (enforced in `tooling/package-usb.sh`):
+Packaging refuses page-budget overflow (23 per-file caps enforced in `tooling/package-usb.sh`):
 `dialog.js` 8,192 B, `runtime.js` 16,384 B, `maintenance.js` 20,480 B,
 `settings.js` 28,672 B, `carplay.js` 4,096 B, `loader.js` 4,096 B,
-`service.sh` 16,384 B, `wireless.sh` 8,192 B, `preferences.awk` 4,096 B, `touch-disable.so` 4,096 B,
+`system-hook.js` 8,192 B, `service.sh` 16,384 B, `wireless.sh` 8,192 B,
+`usb-service.sh` 4,096 B, `run.sh` 4,096 B, `session.sh` 8,192 B,
+`startup-hook.sh` 8,192 B, `preferences.awk` 4,096 B, `ui-profile.awk` 4,096 B,
+`sm-profile.awk` 12,288 B, `ui-modules.tsv` 8,192 B, `touch-disable.so` 4,096 B,
 `flush` 4,096 B, `ignition` 4,096 B, `boot-select` 36,864 B, `api` 81,920 B,
 and `install` 81,920 B. These are per-file bounds,
 not proof of unchanged Opera memory or timings. The

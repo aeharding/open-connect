@@ -82,7 +82,7 @@ class TouchDisable(unittest.TestCase):
         packaged = folder / f"usb/open-connect-{version}-usb/open-connect"
         self.assertEqual((packaged / "touch-disable.so").read_bytes(), shim.read_bytes())
         self.assertLessEqual(
-            sum((p.stat().st_size + 4095) // 4096 for p in packaged.iterdir()), 123
+            sum((p.stat().st_size + 4095) // 4096 for p in packaged.iterdir()), 120
         )
         self.assertFalse((packaged / "svc-com-jci-cpp-devices.so").exists())
         self.assertFalse((packaged / "libdl.so.2").exists())

@@ -536,6 +536,52 @@ class UsbBuild(unittest.TestCase):
                 (output / "SHA256SUMS").read_text(),
                 (output2 / "SHA256SUMS").read_text(),
             )
+            # Explicit VERSION override (both Make VERSION= and OC_VERSION env) sets archive
+            # name, packaged VERSION and files.sha256 without mutating cmu/installer/VERSION.
+            override_version = "0.3.0-dev.99"
+            output3 = Path(temp) / "build3"
+            shutil.copytree(
+                output, output3, ignore=shutil.ignore_patterns("usb", "*.zip", "SHA256SUMS")
+            )
+            res3 = subprocess.run(
+                ["make", "release", "OUT=" + str(output3), "VERSION=" + override_version],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+            self.assertEqual((ASSETS / "VERSION").read_text().strip(), version)
+            zip3 = output3 / f"open-connect-{override_version}-usb.zip"
+            self.assertTrue(zip3.is_file())
+            with zipfile.ZipFile(zip3) as z3:
+                prefix3 = f"open-connect-{override_version}-usb/"
+                self.assertEqual(
+                    z3.read(prefix3 + "open-connect/VERSION").decode(),
+                    override_version + "\n",
+                )
+                rows3 = dict(
+                    line.split()[::-1]
+                    for line in z3.read(prefix3 + "open-connect/files.sha256").decode().splitlines()
+                )
+                self.assertEqual(
+                    rows3["VERSION"],
+                    hashlib.sha256((override_version + "\n").encode()).hexdigest(),
+                )
+            for bad_version in ("-bad", ".bad", "bad/ver", "a" * 64):
+                bad_out = Path(temp) / f"bad-{abs(hash(bad_version))}"
+                shutil.copytree(
+                    output, bad_out, ignore=shutil.ignore_patterns("usb", "*.zip", "SHA256SUMS")
+                )
+                bad_res = subprocess.run(
+                    ["sh", str(ROOT / "tooling/package-usb.sh"), str(bad_out)],
+                    cwd=ROOT,
+                    env={**os.environ, "OC_VERSION": bad_version},
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertNotEqual(bad_res.returncode, 0, bad_version)
 
     def test_staging_checks_manifest_before_executing_payload(self):
         # Rewrite physical paths only; exercise the actual staging/hash loop with

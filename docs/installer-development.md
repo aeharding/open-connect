@@ -12,10 +12,14 @@ Build with Clang, LLD, llvm-objcopy, OpenSSL and zip:
 make release OUT=runs/my-release
 ```
 
-The output is `open-connect-<version>-usb.zip` plus `SHA256SUMS`. CI uploads the
-same files as `usb-installer`. A `v<version>` development tag matching
-`cmu/installer/VERSION` on reviewed main history prepares a draft prerelease after
-host checks. Qualify that CI artifact on the bench before publishing.
+The output is `open-connect-<version>-usb.zip` plus `SHA256SUMS` (pass
+`VERSION=<version>` to override `cmu/installer/VERSION` for local builds). CI
+uploads the same files as `usb-installer`. Pushing a `v<version>` tag on
+reviewed `main` history injects `<version>` into the packaged `VERSION` file,
+runs all checks, and automatically publishes a GitHub release (marked prerelease
+when `<version>` contains a `-` suffix such as `v0.3.0-dev.31`) with
+auto-generated changelog notes. Qualify the CI artifact on the bench before
+recommending it broadly.
 
 Dev.21 reproduced the post-install Settings failure in [#157](https://github.com/aeharding/open-connect/issues/157).
 The published dev.22 bundle passed the affected bench checks for USB teardown,

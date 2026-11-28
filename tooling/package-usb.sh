@@ -22,8 +22,9 @@ for limit in touch-disable.so:4096 flush:4096 api:81920 install:81920 boot-selec
         echo "$name exceeds its RAM page budget ($bytes bytes)." >&2; exit 1;
     }
 done
-version=$(cat cmu/installer/VERSION)
-case "$version" in ''|*[!a-zA-Z0-9.-]*) exit 1;; esac
+version=${OC_VERSION:-$(cat cmu/installer/VERSION)}
+case "$version" in ''|.*|-*|*[!a-zA-Z0-9.-]*) exit 1;; esac
+test "${#version}" -le 63 || exit 1
 root_dir=open-connect-$version-usb
 test ! -e "$out/usb" && test ! -L "$out/usb" || { echo 'Choose a fresh OUT directory.' >&2; exit 1; }
 mkdir "$out/usb"
@@ -37,9 +38,10 @@ package=$out/usb/$root_dir/open-connect
 mkdir "$package"
 for file in run.sh session.sh service.sh usb-service.sh loader.js runtime.js maintenance.js dialog.js settings.js carplay.js \
     console.sh startup-hook.sh startup-join.sh \
-    system-hook.js base-logging.js defer-gap2.sh defer-nav.sh ui-profile.awk ui-modules.tsv wireless.sh wireless-device.awk preferences.awk services.tsv sm-profile.awk VERSION KENATIA-LICENSE; do
+    system-hook.js base-logging.js defer-gap2.sh defer-nav.sh ui-profile.awk ui-modules.tsv wireless.sh wireless-device.awk preferences.awk services.tsv sm-profile.awk KENATIA-LICENSE; do
     cp "cmu/installer/$file" "$package/$file"
 done
+printf '%s\n' "$version" > "$package/VERSION"
 cp cmu/features/disclaimer/layout.txt "$package/layout.txt"
 for file in api install flush boot-select ignition touch-disable.so native.bin branch.bin sizes.bin layout.bin vui-path.bin mmui-path.bin mmui-sizes.bin mmui-length.bin mmui-pointer.bin mmui-count-pointer.bin; do
     cp "$out/$file" "$package/$file"

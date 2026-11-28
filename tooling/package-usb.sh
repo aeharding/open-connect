@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: AGPL-3.0-or-later
-# Copy authored files verbatim. The only generated text is checksum data.
+# Copy authored files verbatim. Generated text is limited to checksum data and VERSION metadata.
 set -eu
 umask 022
 LC_ALL=C
@@ -22,9 +22,13 @@ for limit in touch-disable.so:4096 flush:4096 api:81920 install:81920 boot-selec
         echo "$name exceeds its RAM page budget ($bytes bytes)." >&2; exit 1;
     }
 done
-version=${OC_VERSION:-$(cat cmu/installer/VERSION)}
+if [ "${OC_VERSION+set}" = set ]; then
+    version=$OC_VERSION
+else
+    version=$(cat cmu/installer/VERSION)
+fi
 case "$version" in ''|.*|-*|*[!a-zA-Z0-9.-]*) exit 1;; esac
-test "${#version}" -le 63 || exit 1
+test "${#version}" -le 62 || exit 1
 root_dir=open-connect-$version-usb
 test ! -e "$out/usb" && test ! -L "$out/usb" || { echo 'Choose a fresh OUT directory.' >&2; exit 1; }
 mkdir "$out/usb"

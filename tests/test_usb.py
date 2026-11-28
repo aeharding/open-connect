@@ -444,9 +444,12 @@ class UsbBuild(unittest.TestCase):
 
     def test_release_is_static_files_and_standard_native_outputs(self):
         with tempfile.TemporaryDirectory() as temp:
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("OC_VERSION", "VERSION")}
             output = Path(temp) / "build"
             command = ["make", "release", "OUT=" + str(output)]
-            result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(
+                command, cwd=ROOT, env=clean_env, capture_output=True, text=True, timeout=60
+            )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertNotIn("python", result.stdout.lower())
             version = (ASSETS / "VERSION").read_text().strip()
@@ -495,7 +498,9 @@ class UsbBuild(unittest.TestCase):
             self.assertLessEqual(0x6F79C + len((output / "native.bin").read_bytes()), 0x70000)
             self.assertEqual(len((output / "layout.bin").read_bytes()), 68)
             self.assertEqual(len((output / "branch.bin").read_bytes()), 4)
-            again = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=60)
+            again = subprocess.run(
+                command, cwd=ROOT, env=clean_env, capture_output=True, text=True, timeout=60
+            )
             self.assertNotEqual(again.returncode, 0)
             self.assertIn("fresh OUT", again.stderr)
             # Re-packaging across distinct host TZ, umask, perturbed mtimes and source modes
@@ -517,7 +522,7 @@ class UsbBuild(unittest.TestCase):
                     str(output2),
                 ],
                 cwd=ROOT,
-                env={**os.environ, "TZ": "UTC+5"},
+                env={**clean_env, "TZ": "UTC+5"},
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -536,52 +541,114 @@ class UsbBuild(unittest.TestCase):
                 (output / "SHA256SUMS").read_text(),
                 (output2 / "SHA256SUMS").read_text(),
             )
-            # Explicit VERSION override (both Make VERSION= and OC_VERSION env) sets archive
-            # name, packaged VERSION and files.sha256 without mutating cmu/installer/VERSION.
-            override_version = "0.3.0-dev.99"
-            output3 = Path(temp) / "build3"
-            shutil.copytree(
-                output, output3, ignore=shutil.ignore_patterns("usb", "*.zip", "SHA256SUMS")
-            )
-            res3 = subprocess.run(
-                ["make", "release", "OUT=" + str(output3), "VERSION=" + override_version],
+
+            def copy_built(name):
+                dest = Path(temp) / name
+                shutil.copytree(
+                    output, dest, ignore=shutil.ignore_patterns("usb", "*.zip", "SHA256SUMS")
+                )
+                return dest
+
+            def assert_packaged(dest, expected_ver):
+                zpath = dest / f"open-connect-{expected_ver}-usb.zip"
+                self.assertTrue(zpath.is_file(), expected_ver)
+                expected_sha = hashlib.sha256(zpath.read_bytes()).hexdigest()
+                self.assertEqual(
+                    (dest / "SHA256SUMS").read_text(),
+                    f"{expected_sha}  open-connect-{expected_ver}-usb.zip\n",
+                )
+                with zipfile.ZipFile(zpath) as zp:
+                    pfx = f"open-connect-{expected_ver}-usb/"
+                    self.assertEqual(
+                        zp.read(pfx + "open-connect/VERSION").decode(),
+                        expected_ver + "\n",
+                    )
+                    rows_p = dict(
+                        line.split()[::-1]
+                        for line in zp.read(pfx + "open-connect/files.sha256").decode().splitlines()
+                    )
+                    self.assertEqual(
+                        rows_p["VERSION"],
+                        hashlib.sha256((expected_ver + "\n").encode()).hexdigest(),
+                    )
+
+            # (a) CLI Make VERSION= override updates ZIP, SHA256SUMS, VERSION and files.sha256
+            # without mutating cmu/installer/VERSION on disk.
+            out_cli = copy_built("build-cli")
+            r_cli = subprocess.run(
+                ["make", "release", "OUT=" + str(out_cli), "VERSION=0.3.0-dev.99"],
                 cwd=ROOT,
+                env=clean_env,
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            self.assertEqual(res3.returncode, 0, res3.stdout + res3.stderr)
+            self.assertEqual(r_cli.returncode, 0, r_cli.stdout + r_cli.stderr)
             self.assertEqual((ASSETS / "VERSION").read_text().strip(), version)
-            zip3 = output3 / f"open-connect-{override_version}-usb.zip"
-            self.assertTrue(zip3.is_file())
-            with zipfile.ZipFile(zip3) as z3:
-                prefix3 = f"open-connect-{override_version}-usb/"
-                self.assertEqual(
-                    z3.read(prefix3 + "open-connect/VERSION").decode(),
-                    override_version + "\n",
-                )
-                rows3 = dict(
-                    line.split()[::-1]
-                    for line in z3.read(prefix3 + "open-connect/files.sha256").decode().splitlines()
-                )
-                self.assertEqual(
-                    rows3["VERSION"],
-                    hashlib.sha256((override_version + "\n").encode()).hexdigest(),
-                )
-            for bad_version in ("-bad", ".bad", "bad/ver", "a" * 64):
-                bad_out = Path(temp) / f"bad-{abs(hash(bad_version))}"
-                shutil.copytree(
-                    output, bad_out, ignore=shutil.ignore_patterns("usb", "*.zip", "SHA256SUMS")
-                )
+            assert_packaged(out_cli, "0.3.0-dev.99")
+
+            # (b) OC_VERSION env override (actual CI tag path) works through Make.
+            out_env = copy_built("build-env")
+            r_env = subprocess.run(
+                ["make", "release", "OUT=" + str(out_env)],
+                cwd=ROOT,
+                env={**clean_env, "OC_VERSION": "0.3.0-dev.98"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_env.returncode, 0, r_env.stdout + r_env.stderr)
+            assert_packaged(out_env, "0.3.0-dev.98")
+
+            # (c) Ambient VERSION env var is ignored by Make's command-line origin guard.
+            out_ambient = copy_built("build-ambient")
+            r_ambient = subprocess.run(
+                ["make", "release", "OUT=" + str(out_ambient)],
+                cwd=ROOT,
+                env={**clean_env, "VERSION": "9.9.9-ambient"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_ambient.returncode, 0, r_ambient.stdout + r_ambient.stderr)
+            assert_packaged(out_ambient, version)
+
+            # (d) CLI VERSION= overrides ambient OC_VERSION, and 62-char max version succeeds.
+            max_ver = "a" * 62
+            out_max = copy_built("build-max")
+            r_max = subprocess.run(
+                ["make", "release", "OUT=" + str(out_max), "VERSION=" + max_ver],
+                cwd=ROOT,
+                env={**clean_env, "OC_VERSION": "0.3.0-dev.98"},
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_max.returncode, 0, r_max.stdout + r_max.stderr)
+            assert_packaged(out_max, max_ver)
+
+            # (e) Explicit empty overrides and invalid/overlong (>=63 chars) versions fail closed.
+            for idx, (cmd_extra, env_extra) in enumerate(
+                [
+                    (["VERSION="], {}),
+                    ([], {"OC_VERSION": ""}),
+                    (["VERSION=`id`"], {}),
+                    ([], {"OC_VERSION": "-bad"}),
+                    ([], {"OC_VERSION": ".bad"}),
+                    ([], {"OC_VERSION": "bad/ver"}),
+                    ([], {"OC_VERSION": "a" * 63}),
+                ]
+            ):
+                bad_out = copy_built(f"bad-{idx}")
                 bad_res = subprocess.run(
-                    ["sh", str(ROOT / "tooling/package-usb.sh"), str(bad_out)],
+                    ["make", "release", "OUT=" + str(bad_out), *cmd_extra],
                     cwd=ROOT,
-                    env={**os.environ, "OC_VERSION": bad_version},
+                    env={**clean_env, **env_extra},
                     capture_output=True,
                     text=True,
-                    timeout=30,
+                    timeout=60,
                 )
-                self.assertNotEqual(bad_res.returncode, 0, bad_version)
+                self.assertNotEqual(bad_res.returncode, 0, (cmd_extra, env_extra))
 
     def test_staging_checks_manifest_before_executing_payload(self):
         # Rewrite physical paths only; exercise the actual staging/hash loop with

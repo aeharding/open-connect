@@ -12,17 +12,22 @@ Build with Clang, LLD, llvm-objcopy, OpenSSL and zip:
 make release OUT=runs/my-release
 ```
 
-The output is `open-connect-<version>-usb.zip` plus `SHA256SUMS`. CI uploads the
-same files as `usb-installer`. A `v<version>` development tag matching
-`cmu/installer/VERSION` on reviewed main history prepares a draft prerelease after
-host checks. Qualify that CI artifact on the bench before publishing.
+The output is `open-connect-<version>-usb.zip` plus `SHA256SUMS` (pass
+`VERSION=<version>` to override the local default in `cmu/installer/VERSION`,
+max 62 characters). CI uploads the same files as `usb-installer`. Pushing a
+semver tag (`vX.Y.Z` or `vX.Y.Z-prerelease`, e.g. `v0.3.0-dev.31`, max 62
+characters after `v`) on reviewed `main` history injects `<version>` into the
+packaged `VERSION` file, runs all checks, and automatically publishes a GitHub
+release (marked prerelease when `<version>` contains a `-` suffix) with
+auto-generated changelog notes. Qualify the CI artifact on the bench before
+recommending it broadly.
 
 Dev.21 reproduced the post-install Settings failure in [#157](https://github.com/aeharding/open-connect/issues/157).
 The published dev.22 bundle passed the affected bench checks for USB teardown,
 retained first taps and native Back initialization. Dev.23 separated installed
-Settings from the transient maintenance popup; current `cmu/installer/VERSION`
-is `0.3.0-dev.27` (bench-qualified development prerelease, with real-car checks
-still pending). Earlier evidence does not qualify newer builds.
+Settings from the transient maintenance popup; `cmu/installer/VERSION` provides
+the default version for local non-tag builds (`0.3.0-dev.30`, with real-car
+checks still pending). Earlier evidence does not qualify newer builds.
 
 Build scripts copy authored files and compile native assets; OEM files are read
 and composed privately on the CMU. The installer and its backend run on the CMU;

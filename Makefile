@@ -38,6 +38,9 @@ NATIVE_FLAGS = --target=armv7-none-eabi -march=armv7-a -marm -mfloat-abi=hard \
     -Wall -Wextra -Werror
 
 .PHONY: release native check-ui
+ifeq ($(origin VERSION),command line)
+release: export OC_VERSION := $(VERSION)
+endif
 release: native $(OUT)/touch-disable.so $(OUT)/api $(OUT)/install $(OUT)/flush $(OUT)/boot-select $(OUT)/ignition $(OUT)/vui-path.bin $(addprefix $(OUT)/mmui-,path.bin sizes.bin length.bin pointer.bin count-pointer.bin)
 	sh tooling/package-usb.sh "$(OUT)"
 

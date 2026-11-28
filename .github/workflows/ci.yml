@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ["v*-dev.*"]
+    tags: ["v[0-9]*.[0-9]*.[0-9]*"]
   workflow_dispatch:
 
 permissions:
@@ -26,11 +26,14 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: Check development release tag
+      - name: Check release tag
         if: startsWith(github.ref, 'refs/tags/')
         run: |
-          test "$GITHUB_REF_NAME" = "v$(cat cmu/installer/VERSION)"
+          printf '%s\n' "$GITHUB_REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+(\.[a-zA-Z0-9]+)*)?$'
+          version="${GITHUB_REF_NAME#v}"
+          test "${#version}" -le 62
           git merge-base --is-ancestor HEAD origin/main
+          echo "OC_VERSION=$version" >> "$GITHUB_ENV"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -183,23 +186,99 @@ jobs:
       - name: Run ARMv7 ELF + BusyBox + tmpfs harness
         run: sudo OC_TEST_BUSYBOX="$OC_TEST_BUSYBOX" OC_LLD="$OC_LLD" "$(command -v python3)" -B tests/run_arm_qemu.py
 
-  prerelease:
-    name: Prepare development prerelease
-    needs: [host, host-tests, arm-qemu]
-    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'aeharding/open-connect'
+  changelog:
+    name: Build release changelog
+    needs: [host]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'aeharding/open-connect'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Prepare changelog output
+        run: mkdir -p release && touch release/CHANGELOG.md
+      - name: Build changelog
+        id: build_changelog
+        uses: mikepenz/release-changelog-builder-action@aa013739bbc8e7067dbbecd4525ff11aeb51a84b # v6.4.0
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          ignorePreReleases: ${{ !contains(github.ref_name, '-') }}
+          failOnError: true
+          outputFile: release/CHANGELOG.md
+          configurationJson: |
+            {
+              "template": "#{{CHANGELOG}}",
+              "empty_template": "NO_CHANGES",
+              "categories": [
+                {
+                  "title": "## 🚀 Features",
+                  "labels": ["feat"]
+                },
+                {
+                  "title": "## 🐛 Fixes",
+                  "labels": ["fix"]
+                },
+                {
+                  "title": "## 📝 Other Changes",
+                  "labels": []
+                }
+              ],
+              "label_extractor": [
+                {
+                  "pattern": "^(feat|fix|build|chore|ci|docs|perf|refactor|revert|style|test)(\\([^)]+\\))?!?:\\s+",
+                  "on_property": "title",
+                  "method": "regexr",
+                  "target": "$1"
+                }
+              ]
+            }
+      - name: Save release changelog
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-changelog
+          path: release/CHANGELOG.md
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: [host, host-tests, arm-qemu, changelog]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && github.repository == 'aeharding/open-connect'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
       contents: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      GH_REPO: ${{ github.repository }}
     steps:
-      - name: Download checked USB bundle and create draft
+      - name: Download checked USB bundle and publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           gh run download "$GITHUB_RUN_ID" --name usb-installer --dir release
+          gh run download "$GITHUB_RUN_ID" --name release-changelog --dir release
           (cd release && sha256sum -c SHA256SUMS)
-          gh release create "$GITHUB_REF_NAME" release/*-usb.zip release/SHA256SUMS \
-            --verify-tag --draft --prerelease --title "Open Connect $GITHUB_REF_NAME" \
-            --notes "Development prerelease for exactly **74.00.324A NA/cmu150_NA**. See the [USB installer guide](https://aeharding.github.io/open-connect/usb-installer/) for installation, recovery and qualification limits."
+          read -r sha archive < release/SHA256SUMS
+          test "$archive" = "open-connect-${GITHUB_REF_NAME#v}-usb.zip"
+          args=(--verify-tag --title "$GITHUB_REF_NAME" --notes-file release/NOTES.md)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            args+=(--prerelease)
+            banner='Development prerelease for North American Mazda Connect `74.00.324 NA N` (`74.00.324A NA`). Real-car qualification is still pending.'
+          else
+            banner='Release for North American Mazda Connect `74.00.324 NA N` (`74.00.324A NA`).'
+          fi
+          changelog="$(cat release/CHANGELOG.md)"
+          {
+            printf '%s See the [USB installer guide](https://aeharding.github.io/open-connect/usb-installer/) for installation and recovery.\n' "$banner"
+            if [[ -n "$changelog" && "$changelog" != "NO_CHANGES" ]]; then
+              printf '\n%s\n' "$changelog"
+            fi
+            printf '\n---\n\n'
+            printf -- '- **Tag commit:** `%s`\n' "${GITHUB_SHA:0:7}"
+            printf -- '- **CI run:** [%s](https://github.com/%s/actions/runs/%s)\n' "$GITHUB_RUN_ID" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID"
+            printf -- '- **Archive SHA-256:** `%s` (`%s`)\n' "$sha" "$archive"
+          } > release/NOTES.md
+          gh release create "$GITHUB_REF_NAME" "release/$archive" release/SHA256SUMS "${args[@]}"

@@ -662,6 +662,25 @@ class NativeMaintenance(unittest.TestCase):
         )
         self.assertEqual(list(f.data.glob(".access-*")), [])
 
+        # 4c) Live v74 uses /etc/passwd -> /config-mfg/passwd; reject any other or chained symlink.
+        pw_path = f.root / "etc/passwd"
+        pw_bytes = pw_path.read_bytes()
+        cfg_mfg = f.root / "config-mfg"
+        cfg_mfg.mkdir(parents=True, exist_ok=True)
+        evil_pw = f.root / "tmp/evil-passwd"
+        evil_pw.write_bytes(pw_bytes)
+        pw_path.unlink()
+        pw_path.symlink_to("/tmp/evil-passwd")
+        _, r_bad_pw = call(imp_id, "set", "ssh", "0", "1")
+        self.assertEqual(r_bad_pw, {"ok": False, "error": "access_plan_failed"})
+        pw_path.unlink()
+        (cfg_mfg / "passwd").symlink_to("/tmp/evil-passwd")
+        pw_path.symlink_to("/config-mfg/passwd")
+        _, r_chain_pw = call(imp_id, "set", "ssh", "0", "1")
+        self.assertEqual(r_chain_pw, {"ok": False, "error": "access_plan_failed"})
+        (cfg_mfg / "passwd").unlink()
+        (cfg_mfg / "passwd").write_bytes(pw_bytes)
+
         proc, r_s1 = call(imp_id, "set", "ssh", "0", "1")
         self.assertEqual(proc.returncode, 0, (r_s1, proc.stderr))
         self.assertTrue(r_s1["ok"] and r_s1["ssh"] == 1)

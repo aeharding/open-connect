@@ -924,8 +924,10 @@ def part_b_full_lifecycle(
             p.write_bytes(content)
             p.chmod(mode)
             pin_lines.append(f"{pin_key}={sha(content)}\n")
-        (chroot / "etc/passwd").write_text("cmu:x:0:0:CMU:/home/cmu:/bin/sh\n")
-        (chroot / "etc/passwd").chmod(0o644)
+        (chroot / "config-mfg").mkdir(parents=True, exist_ok=True)
+        (chroot / "config-mfg/passwd").write_text("cmu:x:0:0:CMU:/home/cmu:/bin/sh\n")
+        (chroot / "config-mfg/passwd").chmod(0o644)
+        (chroot / "etc/passwd").symlink_to("/config-mfg/passwd")
         (chroot / "etc/ssh/sshd_config").write_text(
             "Port 36000\n"
             "AuthorizedKeysFile /config-mfg/authorized_keys /owner/keys.%u\n"

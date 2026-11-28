@@ -125,7 +125,18 @@ static int oc_lower_eq(const char *a, const char *b) {
 }
 
 static int oc_passwd_uid0_is_cmu(int root) {
-    if (oc_text(root,"etc/passwd",oc_mscratch,sizeof oc_mscratch,0)<=0) return 0;
+    int n=oc_text(root,"etc/passwd",oc_mscratch,sizeof oc_mscratch,0);
+    if (n<0) {
+        char target[64];
+        long efd=oc_beneath(root,"etc",OC_DIRECTORY,0);
+        if (efd<0) return 0;
+        long rl=oc_readlink((int)efd,"passwd",target,sizeof target-1);
+        if (oc_close((int)efd)<0 || rl<=0 || (unsigned)rl>=sizeof target) return 0;
+        target[rl]=0;
+        if (!oc_equal(target,"/config-mfg/passwd")) return 0;
+        n=oc_text(root,"config-mfg/passwd",oc_mscratch,sizeof oc_mscratch,0);
+    }
+    if (n<=0) return 0;
     unsigned hits=0; char *p=oc_mscratch;
     while (*p) {
         char *ln=p;

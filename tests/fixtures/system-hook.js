@@ -269,4 +269,172 @@ for (const skip of [0, 1]) {
     lBoth.dataList = {itemCountKnown: true, itemCount: 2, items: [{disabled: false}, {disabled: false}]};
     lBoth._focused = 1; lBoth._handleMCCW(); assert.equal(lBoth._focused, 0);
 }
-console.log("System hook preserves source indices, applied policy, late visibility, source order, nav conveniences, reload and factory Intro");
+{
+    // Issue #276: CarPlay (NoteOnUseData / NoteOnUseDataWCP) and Android Auto (NoteOnUseData)
+    // connection disclaimers auto-accept through stock callbacks only when Startup disclaimer=Skip.
+    function appFixture(skip) {
+        const sent = [], timers = new Map(), logCalls = [];
+        let nextTimer = 1, currApp = "carplay", fwState = 0;
+        const fw = {
+            _appInstances: {},
+            _FWK_STATE_TMPLT_CHANGE: 1,
+            get _frameworkState() { return fwState; },
+            set _frameworkState(v) { fwState = v; },
+            getCurrentApp() { return currApp; },
+            sendEventToMmui(uiaId, evt) { sent.push([uiaId, evt]); },
+            instantiateControl() { return null; },
+            _initApp(id) {
+                if (id === "carplay") {
+                    const app = {
+                        uiaId: "carplay",
+                        _cachedFirstDialogDeviceName: "Alex's iPhone",
+                        _connectingDeviceInfo: {btMacAddress: "aa:bb:cc:dd:ee:ff", friendlyName: ""},
+                        _currentContext: null,
+                        _dialogSelectCallback(btn, appData) {
+                            if (appData === "SelectAgree") {
+                                this._connectingDeviceInfo.friendlyName = this._cachedFirstDialogDeviceName;
+                                this._connectingDeviceInfo.btMacAddress = null;
+                            }
+                            fw.sendEventToMmui(this.uiaId, appData);
+                        }
+                    };
+                    const boundSel = app._dialogSelectCallback.bind(app);
+                    app._contextTable = {
+                        NoteOnUseData: {
+                            controlProperties: {Dialog3Ctrl: {defaultSelectCallback: boundSel}}
+                        },
+                        NoteOnUseDataWCP: {
+                            controlProperties: {Dialog3Ctrl: {defaultSelectCallback: boundSel}},
+                            displayedFunction() { logCalls.push("origWcpDisp"); return "wcp-ok"; },
+                            noLongerDisplayedFunction() { logCalls.push("origWcpHide"); }
+                        },
+                        StopForSetup: {
+                            controlProperties: {Dialog3Ctrl: {defaultSelectCallback: boundSel}}
+                        }
+                    };
+                    this._appInstances[id] = app;
+                    return "cp-init";
+                }
+                if (id === "androidauto") {
+                    const app = {
+                        uiaId: "androidauto",
+                        _currentContext: null,
+                        _dialogDefaultSelectCallbackNoteOnUseData(btn, appData) {
+                            fw.sendEventToMmui(this.uiaId, appData);
+                        }
+                    };
+                    const boundSel = app._dialogDefaultSelectCallbackNoteOnUseData.bind(app);
+                    app._contextTable = {
+                        NoteOnUseData: {
+                            controlProperties: {Dialog3Ctrl: {defaultSelectCallback: boundSel}},
+                            displayedFunction: null
+                        }
+                    };
+                    this._appInstances[id] = app;
+                    return "aa-init";
+                }
+                return "other";
+            }
+        };
+        const box = {
+            framework: fw,
+            setTimeout(fn, ms) {
+                const tid = nextTimer++;
+                timers.set(tid, {fn, ms});
+                return tid;
+            },
+            clearTimeout(tid) { timers.delete(tid); }
+        };
+        vm.createContext(box);
+        vm.runInContext(source.replace("/*OPEN_CONNECT_APPLIED*/", `${skip},""`), box);
+        function flushTimers() {
+            const pending = Array.from(timers.entries());
+            timers.clear();
+            for (const [, entry] of pending) entry.fn();
+        }
+        return {fw, sent, timers, logCalls, flushTimers, setApp: v => { currApp = v; }, setState: v => { fwState = v; }};
+    }
+
+    // Factory (skip=0): CarPlay and Android Auto dialogs are untouched.
+    const tOff = appFixture(0);
+    assert.equal(tOff.fw._initApp("carplay"), "cp-init");
+    assert.equal(tOff.fw._initApp("androidauto"), "aa-init");
+    assert.equal(tOff.fw._appInstances.carplay._contextTable.NoteOnUseData.displayedFunction, undefined);
+    assert.equal(tOff.fw._appInstances.androidauto._contextTable.NoteOnUseData.displayedFunction, null);
+
+    // Skip (skip=1): CarPlay wired NoteOnUseData auto-accepts once per contextSeq (including seq=0).
+    const tOn = appFixture(1);
+    assert.equal(tOn.fw._initApp("carplay"), "cp-init");
+    const cp = tOn.fw._appInstances.carplay;
+    assert.equal(cp._contextTable.StopForSetup.displayedFunction, undefined);
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 0};
+    cp._contextTable.NoteOnUseData.displayedFunction();
+    assert.equal(tOn.sent.length, 0); // deferred until next macrotask
+    assert.equal(tOn.timers.size, 1);
+    tOn.flushTimers();
+    assert.deepEqual(tOn.sent, [["carplay", "SelectAgree"]]);
+    assert.equal(cp._connectingDeviceInfo.friendlyName, "Alex's iPhone");
+    assert.equal(cp._connectingDeviceInfo.btMacAddress, null);
+    // Repeated displayedFunction for same contextSeq=0 does not re-fire.
+    cp._contextTable.NoteOnUseData.displayedFunction();
+    assert.equal(tOn.timers.size, 0);
+
+    // CarPlay wireless NoteOnUseDataWCP preserves original displayed/noLonger callbacks and fires on new seq.
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseDataWCP", contextSeq: 1};
+    assert.equal(cp._contextTable.NoteOnUseDataWCP.displayedFunction(), "wcp-ok");
+    assert.deepEqual(tOn.logCalls, ["origWcpDisp"]);
+    tOn.flushTimers();
+    assert.deepEqual(tOn.sent, [["carplay", "SelectAgree"], ["carplay", "SelectAgree"]]);
+
+    // noLongerDisplayedFunction cancels pending auto-accept before timer fires.
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseDataWCP", contextSeq: 2};
+    cp._contextTable.NoteOnUseDataWCP.displayedFunction();
+    assert.equal(tOn.timers.size, 1);
+    cp._contextTable.NoteOnUseDataWCP.noLongerDisplayedFunction();
+    assert.deepEqual(tOn.logCalls, ["origWcpDisp", "origWcpDisp", "origWcpHide"]);
+    assert.equal(tOn.timers.size, 0);
+    tOn.flushTimers();
+    assert.equal(tOn.sent.length, 2);
+
+    // User tapping Disagree via pre-bound Dialog3Ctrl.defaultSelectCallback cancels timer & prevents Agree.
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 3};
+    cp._contextTable.NoteOnUseData.displayedFunction();
+    assert.equal(tOn.timers.size, 1);
+    cp._contextTable.NoteOnUseData.controlProperties.Dialog3Ctrl.defaultSelectCallback(null, "SelectDisagree");
+    assert.equal(tOn.timers.size, 0);
+    tOn.flushTimers();
+    assert.deepEqual(tOn.sent[2], ["carplay", "SelectDisagree"]);
+    assert.equal(tOn.sent.length, 3);
+
+    // Covered by another app (e.g. backupparking) or mid-transition or stale app instance: timer stays inert.
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 4};
+    cp._contextTable.NoteOnUseData.displayedFunction();
+    tOn.setApp("backupparking");
+    tOn.flushTimers();
+    assert.equal(tOn.sent.length, 3);
+    tOn.setApp("carplay");
+
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 5};
+    cp._contextTable.NoteOnUseData.displayedFunction();
+    tOn.setState(1);
+    tOn.flushTimers();
+    assert.equal(tOn.sent.length, 3);
+    tOn.setState(0);
+
+    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 6};
+    cp._contextTable.NoteOnUseData.displayedFunction();
+    tOn.fw._initApp("carplay"); // reload replaces instance
+    tOn.flushTimers();
+    assert.equal(tOn.sent.length, 3);
+
+    // Android Auto NoteOnUseData auto-accepts via stock _dialogDefaultSelectCallbackNoteOnUseData.
+    tOn.setApp("androidauto");
+    assert.equal(tOn.fw._initApp("androidauto"), "aa-init");
+    const aa = tOn.fw._appInstances.androidauto;
+    aa._currentContext = {uiaId: "androidauto", ctxtId: "NoteOnUseData", contextSeq: 10};
+    aa._contextTable.NoteOnUseData.displayedFunction();
+    tOn.flushTimers();
+    assert.deepEqual(tOn.sent[3], ["androidauto", "SelectAndroidAuto"]);
+    assert.equal(tOn.sent.length, 4);
+}
+console.log("System hook preserves source indices, applied policy, late visibility, source order, nav conveniences, reload, app disclaimers and factory Intro");

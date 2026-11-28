@@ -13,8 +13,8 @@ static Event event;
 static EventData event_data;
 static Cell cells[CELLS], saved_cells[CELLS];
 static Column columns[COLUMNS], saved_columns[COLUMNS];
-static volatile u32 logo;
-static int process_calls, system_calls, stop_calls, warning_calls, used_clone;
+static volatile u32 logo, disclaimer_displayed;
+static int process_calls, system_calls, stop_calls, warning_calls, quickstart_calls, used_clone;
 static int focus_app, granted, selected, intro_rc, quick_rc, last_log_rc, error_logs;
 static int granted_actions, denied_actions;
 static word helper_return;
@@ -27,9 +27,15 @@ static void original_warning(word old_context) {
     warning_calls++;
 }
 
+static void original_quickstart(word old_context) {
+    assert(old_context==QUICKSTART_CONTEXT);
+    quickstart_calls++;
+}
+
 Binding cmu_binding(void) {
     Binding b={&machine,&context,cells,columns,(void *)disclaimer_rule,(void *)continuation_rules,
-               &rows_marker,&lookup_marker,&logo,original_warning,quick};
+               &rows_marker,&lookup_marker,&logo,&disclaimer_displayed,
+               original_warning,original_quickstart,quick};
     return b;
 }
 void *cmu_copy(void *d,const void *s,word n) { return memcpy(d,s,n); }
@@ -40,7 +46,7 @@ int cmu_system(const char *s) {
     system_calls++;return intro_rc;
 }
 int cmu_stop_service(const char *s) {
-    assert(s==quick);assert(warning_calls==1);assert(process_calls==1);
+    assert(s==quick);assert(warning_calls+quickstart_calls==1);assert(process_calls==1);
     stop_calls++;return quick_rc;
 }
 int cmu_log_allowed(int level) { return level==5 || level==2; }
@@ -55,6 +61,8 @@ void cmu_log_write(int level,u32 mask,const char *module,const char *file,
 word cmu_stock_process(word handle,Machine *m,Event *ev,Context *current,
                         void *a4,void *a5) {
     const u32 *rule=disclaimer_rule;
+    u32 old_ctx=current->context;
+    int col=old_ctx==QUICKSTART_CONTEXT ? QUICKSTART_COLUMN : INTRO_COLUMN;
     process_calls++;
     assert(handle==0x1234 && ev==&event && current==&context && a4==p4 && a5==p5);
     if(m!=&machine) {
@@ -68,7 +76,7 @@ word cmu_stock_process(word handle,Machine *m,Event *ev,Context *current,
         }
         for(int i=0;i<COLUMNS;i++) {
             Column expected=columns[i];
-            if(i==INTRO_COLUMN)expected.exit=cmu_intro_exit;
+            if(i==col)expected.exit=col==QUICKSTART_COLUMN ? cmu_quickstart_exit : cmu_intro_exit;
             assert(!memcmp(&m->columns[i],&expected,sizeof(Column)));
         }
         assert(m->cells[DISCLAIMER_CELL].count==CONTINUATION_RULES && m->cells[DISCLAIMER_CELL].rules==(void *)continuation_rules);
@@ -81,10 +89,10 @@ word cmu_stock_process(word handle,Machine *m,Event *ev,Context *current,
         if(rule[1])granted_actions++;
         /* NULL callback still reaches the model's stock default transition dispatch. */
         current->context=rule[5];
-        m->columns[INTRO_COLUMN].exit(INTRO_CONTEXT);
+        m->columns[col].exit(old_ctx);
     } else {
         if(rule[2])denied_actions++;
-        assert(current->context==INTRO_CONTEXT || !used_clone);
+        assert(current->context==old_ctx || !used_clone);
     }
     return helper_return;
 }
@@ -96,11 +104,12 @@ static void reset(void) {
     cells[DISCLAIMER_CELL]=(Cell){0,1,(void *)disclaimer_rule};
     cells[CONTINUATION_CELL]=(Cell){0,CONTINUATION_RULES,(void *)continuation_rules};
     columns[INTRO_COLUMN].context=INTRO_CONTEXT;columns[INTRO_COLUMN].exit=original_warning;
+    columns[QUICKSTART_COLUMN].context=QUICKSTART_CONTEXT;columns[QUICKSTART_COLUMN].exit=original_quickstart;
     context.context=INTRO_CONTEXT;
     event_data=(EventData){1,SHOW_DISCLAIMER};
     event=(Event){7,1,1,&event_data,0}; /* Actual caller: app at +8, pointer at +12. */
-    logo=2;focus_app=1;granted=1;selected=CONTINUATION_RULES-1;intro_rc=0;quick_rc=100;
-    process_calls=system_calls=stop_calls=warning_calls=used_clone=0;
+    logo=2;disclaimer_displayed=0;focus_app=1;granted=1;selected=CONTINUATION_RULES-1;intro_rc=0;quick_rc=100;
+    process_calls=system_calls=stop_calls=warning_calls=quickstart_calls=used_clone=0;
     granted_actions=denied_actions=error_logs=0;last_log_rc=-999;
     helper_return=(word)0x13572468;
     memcpy(saved_cells,cells,sizeof cells);memcpy(saved_columns,columns,sizeof columns);
@@ -115,19 +124,28 @@ static void invoke(void) {
 int main(void) {
     for(int i=0;i<CONTINUATION_RULES;i++) {
         reset();selected=i;invoke();
-        assert(used_clone==1 && system_calls==0 && stop_calls==1 && warning_calls==1);
-        assert(logo==2 && context.context==continuation_rules[i][5] && last_log_rc==100);
+        assert(used_clone==1 && system_calls==0 && stop_calls==1 && warning_calls==1 && quickstart_calls==0);
+        assert(logo==2 && disclaimer_displayed==1 && context.context==continuation_rules[i][5] && last_log_rc==100);
         assert(granted_actions==(continuation_rules[i][1]!=0) && denied_actions==0);
     }
-    puts("PASS all actual OEM rule successors/flags, NULL default, one exit, exact args/return");
     for(int i=0;i<CONTINUATION_RULES;i++) {
-        reset();selected=i;granted=0;invoke();
-        assert(used_clone==1 && system_calls==0 && logo==2);
-        assert(stop_calls==0 && warning_calls==0 && context.context==INTRO_CONTEXT);
-        assert(granted_actions==0 && denied_actions==(continuation_rules[i][2]!=0));
+        reset();context.context=QUICKSTART_CONTEXT;logo=0;selected=i;invoke();
+        assert(used_clone==1 && system_calls==0 && stop_calls==1 && warning_calls==0 && quickstart_calls==1);
+        assert(logo==0 && disclaimer_displayed==1 && context.context==continuation_rules[i][5] && last_log_rc==100);
+        assert(granted_actions==(continuation_rules[i][1]!=0) && denied_actions==0);
     }
-    puts("PASS denial preserves callback alternatives/state/return; intro retained until renderer completion, no quick/exit");
-    for(int i=0;i<6;i++) {
+    puts("PASS all actual OEM rule successors/flags for Intro and QuickStart, NULL default, one exit, exact args/return");
+    for(int mode=0;mode<2;mode++) {
+        for(int i=0;i<CONTINUATION_RULES;i++) {
+            reset();if(mode){context.context=QUICKSTART_CONTEXT;logo=0;}selected=i;granted=0;invoke();
+            assert(used_clone==1 && system_calls==0 && disclaimer_displayed==0);
+            assert(stop_calls==0 && warning_calls==0 && quickstart_calls==0);
+            assert(context.context==(mode ? QUICKSTART_CONTEXT : INTRO_CONTEXT));
+            assert(granted_actions==0 && denied_actions==(continuation_rules[i][2]!=0));
+        }
+    }
+    puts("PASS denial preserves callback alternatives/state/return; intro/quickstart retained, no quick/exit");
+    for(int i=0;i<8;i++) {
         reset();granted=0;
         if(i==0)focus_app=2;
         if(i==1)logo=1;
@@ -135,11 +153,13 @@ int main(void) {
         if(i==3)context.context=1017;
         if(i==4)machine.cells_count=CELLS-1;
         if(i==5)event.payload=0;
-        invoke();assert(!used_clone && !system_calls && !stop_calls && !warning_calls);
+        if(i==6){context.context=QUICKSTART_CONTEXT;focus_app=2;}
+        if(i==7){columns[QUICKSTART_COLUMN].exit=original_warning;memcpy(saved_columns,columns,sizeof columns);}
+        invoke();assert(!used_clone && !system_calls && !stop_calls && !warning_calls && !quickstart_calls && !disclaimer_displayed);
     }
     puts("PASS nofocus, unsupported mode/event/context/table remains stock before mutation");
     reset();quick_rc=77;invoke();
-    assert(used_clone && warning_calls==1 && stop_calls==1 && error_logs==1 && last_log_rc==77);
+    assert(used_clone && warning_calls==1 && stop_calls==1 && disclaimer_displayed==1 && error_logs==1 && last_log_rc==77);
     puts("PASS quick cleanup failure reported; normal manager result not fabricated");
     puts("HOST MODEL ONLY: no ARM execution, real manager retention/focus, startup or CMU cleanup proof");
     return 0;

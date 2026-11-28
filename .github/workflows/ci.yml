@@ -196,6 +196,8 @@ jobs:
       contents: read
       pull-requests: read
     steps:
+      - name: Prepare changelog output
+        run: mkdir -p release && touch release/CHANGELOG.md
       - name: Build changelog
         id: build_changelog
         uses: mikepenz/release-changelog-builder-action@aa013739bbc8e7067dbbecd4525ff11aeb51a84b # v6.4.0

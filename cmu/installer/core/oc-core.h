@@ -363,6 +363,7 @@ int oc_compose_pkg(int root, int data_fd, const char *root_path, const char *pkg
 int oc_install_run(int root, const char *root_path, const char *session_dir,
                    long owner, long group, const char **err_out);
 void oc_usb_log_failure(int root, const char *session_dir, const char *op, const char *err);
+int oc_usb_export_diag(int root, const char *reason);
 
 /* oc-api.c */
 enum { OC_API_DONE=0, OC_API_ERR=1, OC_API_FALLBACK=2 };

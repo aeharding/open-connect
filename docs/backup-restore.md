@@ -35,6 +35,24 @@ Export your Open Connect preferences to a plain-text file on a USB drive, restor
 
 Open Connect writes `open-connect.prefs` at the root of the USB drive (replacing any existing `open-connect.prefs`).
 
+## Automatic USB diagnostic logs
+
+To capture real-car diagnostic snapshots without enabling SSH or navigating Settings before turning off the car:
+
+1. Create an empty plain file named **`open-connect-log`** at the root of any **FAT32** USB drive.
+2. Plug that USB drive into the car (you can leave it connected across drives).
+
+While a single FAT32 USB drive carrying `open-connect-log` is mounted, Open Connect automatically captures bounded, sanitized snapshots (`OCDIAG1`, up to 96 KiB each) and rotates the 10 most recent files (`open-connect-diagnostics.txt` is always the latest, followed by `open-connect-diagnostics.1.txt` through `.9.txt`):
+
+- **On boot or USB plug-in** (`reason=boot`) — runs on both normal boots and stock fallback boots (`budget=0`), so fallback causes are still captured even when Open Connect Settings is not loaded.
+- **Every ~60 seconds while driving** (`reason=periodic`, `ACC_Sense=1`) — captures live CarPlay, Wi-Fi, TCP, CPU, and log state during a drive.
+- **On ignition off** (`reason=acc_off`, `ACC_Sense: 1 → 0`) — captures one final snapshot before power-down.
+- **From an installer USB drive** (`reason=usb`) — captures once when inserting an installer drive that also contains `open-connect-log`.
+
+Each snapshot remounts a read-only USB drive `rw` only for the brief atomic write and `fsync`, then immediately restores `ro`. Without `open-connect-log`, no diagnostic probes or USB writes run.
+
+Snapshots include Open Connect version/config/sanitized boot-budget status (`phase`, `budget`, `acc_off`, `last_boot`, `notice`), `ACC_Sense`, NVRAM state, startup timings, staged `carplay.xml`, load/thermal/memory/mount/process counters, network & `wlan0` station/DSCP/RTT stats, and filtered tails of `dmesg` and `/var/log/running_log/log`. Session tokens, transaction nonces, and SSH keys are never read; colon- and hyphen-separated MAC addresses are redacted; and syslog/`dmesg` lines matching common serial/credential/PII patterns are dropped. Because kernel and Mazda logs can still contain unexpected device strings, inspect `open-connect-diagnostics.txt` before sharing it publicly.
+
 ## Import preferences
 
 1. Place `open-connect.prefs` at the root of a single **FAT32** USB drive and insert it.

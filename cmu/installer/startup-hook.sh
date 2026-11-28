@@ -46,25 +46,40 @@
             esac
             return 0
         }
-        oc_finish_selection() {
-            if test "$oc_result" = 0; then
-                SMCFG_NORMALMODE=/tmp/open-connect/feature/sm.conf
-                SMCFG_WCPMODE=/tmp/open-connect/feature/sm_WCP.conf
-            fi
-            case "$oc_result" in 0|2)
-                if test -d /tmp/open-connect/ignition && test ! -L /tmp/open-connect/ignition; then
-                    (
-                        unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV
-                        PATH=/usr/bin:/bin:/usr/sbin:/sbin
-                        export PATH
-                        exec 7>&- 8>&- 9>&-
-                        if test -f /tmp/open-connect/ignition/ignition && test ! -L /tmp/open-connect/ignition/ignition && test -x /tmp/open-connect/ignition/ignition; then
-                            exec /tmp/open-connect/ignition/ignition
-                        fi
-                    ) </dev/null >/dev/null 2>&1 &
-                fi;;
-            esac
-        }
+oc_diag_run(){
+sh -c 'set -eu;umask 077;D=/tmp/mnt/data_persist/open-connect;R=/tmp/open-connect;F=$R/ignition/flush
+[ "$(readlink -f "$D")" = "$D" ];[ "$(stat -c %a:%u:%g "$D")" = 700:0:0 ];[ -f "$D/record" ];[ ! -L "$D/record" ]
+IFS="|" read -r _ _ _ k _ < "$D/record";[ "${#k}" -eq 64 ];case "$k" in *[!a-f0-9]*)exit 1;;esac
+P=$D/packages/$k;[ "$(readlink -f "$P")" = "$P" ];[ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
+[ -f "$P/files.sha256" ];[ ! -L "$P/files.sha256" ];[ -x "$F" ];[ ! -L "$F" ];[ "$("$F" h "$P/files.sha256")" = "$k" ]
+t=$(mktemp -d "$R/.diag-XXXXXX");trap '\''rm -rf "$t"'\'' EXIT;trap '\''exit 1'\'' HUP INT TERM
+for f in install session.sh;do
+[ -f "$P/$f" ];[ ! -L "$P/$f" ];e=$(awk -v k="$f" '\''$2==k{n++;print $1}END{exit n!=1}'\'' "$P/files.sha256")
+cp "$P/$f" "$t/$f";chmod 700 "$t/$f";[ "$("$F" h "$t/$f")" = "$e" ]
+done
+(sh "$t/session.sh" --diag-body||:)|timeout -t 20 "$t/install" --write-diag "$1"' _ "$1" </dev/null >/dev/null 2>&1||:
+}
+oc_finish_selection(){
+if [ "$oc_result" = 0 ];then SMCFG_NORMALMODE=/tmp/open-connect/feature/sm.conf;SMCFG_WCPMODE=/tmp/open-connect/feature/sm_WCP.conf;fi
+case "$oc_result" in 0|2)
+if [ -d /tmp/open-connect/ignition ]&&[ ! -L /tmp/open-connect/ignition ];then
+(unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV;PATH=/usr/bin:/bin:/usr/sbin:/sbin;export PATH;exec 7>&- 8>&- 9>&-
+[ -f /tmp/open-connect/ignition/ignition ]&&[ ! -L /tmp/open-connect/ignition/ignition ]&&[ -x /tmp/open-connect/ignition/ignition ]&&exec /tmp/open-connect/ignition/ignition)</dev/null >/dev/null 2>&1 &
+(unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV;PATH=/usr/bin:/bin:/usr/sbin:/sbin;export PATH;exec 7>&- 8>&- 9>&-
+u=0;on=0;off=0;tk=0
+while [ -L /tmp/open-connect/boot-id ];do
+h=0;for v in sda1 sdb1 sdc1 sdd1;do [ -f "/tmp/mnt/$v/open-connect-log" ]&&[ ! -L "/tmp/mnt/$v/open-connect-log" ]&&h=1&&break;done
+a=;read -r a < /sys/class/gpio/ACC_Sense/value 2>/dev/null||:
+if [ "$h" = 1 ];then
+[ "$u" = 0 ]&&u=1&&tk=0&&oc_diag_run boot
+if [ "$a" = 1 ];then on=1;off=0;tk=$((tk+1));[ "$tk" -ge 12 ]&&tk=0&&oc_diag_run periodic
+elif [ "$a" = 0 ]&&[ "$on" = 1 ]&&[ "$off" = 0 ];then off=1;tk=0;oc_diag_run acc_off;fi
+else u=0;tk=0;[ "$a" = 1 ]&&on=1&&off=0;fi
+sleep 5
+done)</dev/null >/dev/null 2>&1 &
+fi;;
+esac
+}
         if test "$oc_result" = 95 && test -f /usr/bin/open-connect-boot-select && test ! -L /usr/bin/open-connect-boot-select && test -x /usr/bin/open-connect-boot-select; then
             oc_directory=$(mktemp -d /tmp/.open-connect-gate-XXXXXX) || oc_directory=
             if test -n "$oc_directory" && test -d "$oc_directory" && test ! -L "$oc_directory"; then

@@ -99,12 +99,21 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 pkg_dir.chmod(0o700)
                 (pkg_dir / "install").write_bytes(inst_bytes)
                 (pkg_dir / "install").chmod(0o700)
+                if real_recover.get("symlink_install"):
+                    real_inst = root / "real-install"
+                    (pkg_dir / "install").rename(real_inst)
+                    (pkg_dir / "install").symlink_to(real_inst)
                 (pkg_dir / "files.sha256").write_text(mf_text)
                 (pkg_dir / "files.sha256").chmod(0o600)
+                rec_fmt = real_recover.get("record_format", "OC1")
                 (data / "record").write_text(
-                    f"OC1|active|{'a' * 32}|{pkg_id}|{'b' * 64}|{'c' * 64}|-|-|-|3|-|-|-\n"
+                    f"{rec_fmt}|active|{'a' * 32}|{pkg_id}|{'b' * 64}|{'c' * 64}|-|-|-|3|-|-|-\n"
                 )
                 (data / "record").chmod(0o600)
+                if real_recover.get("symlink_data"):
+                    real_data = root / "real-data"
+                    data.rename(real_data)
+                    data.symlink_to(real_data)
                 (tools / "id").write_text("#!/bin/sh\necho 0\n")
                 (tools / "id").chmod(0o700)
                 (tools / "stat").write_text(
@@ -294,6 +303,9 @@ class StartupHookAndJoinTests(unittest.TestCase):
     def test_real_boot_recover_bootstrap_fails_closed_on_tampered_digest_or_bad_mount(self):
         for label, cfg in (
             ("tampered_install_digest", {"tamper_install_digest": True}),
+            ("symlink_data", {"symlink_data": True}),
+            ("symlink_install", {"symlink_install": True}),
+            ("bad_record_format", {"record_format": "OC9"}),
             (
                 "unexpected_data_mount",
                 {

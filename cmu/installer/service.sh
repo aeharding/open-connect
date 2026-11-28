@@ -109,7 +109,8 @@ service_port=15557; service_runtime=$R/usb-runtime; service_listener=$R/usb-list
 fi
 }
 
-proc_gone() { local s; s=$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null) || return 0; [ -z "$s" ] || [ "$s" = Z ]; }
+pstat() { awk -v f="$2" '{if(!sub(/^.*\) /,""))exit 1;split($0,a," ");if(f=="s")print a[1];else if(f=="t")print a[20];else if(f=="st")print a[1]":"a[20];else print a[2]":"a[20]}' "/proc/$1/stat" 2>/dev/null; }
+proc_gone() { local s; s=$(pstat "$1" s) || return 0; [ -z "$s" ] || [ "$s" = Z ]; }
 stop_listener() {
 local pid start old extra c=0 st
 if ! absent "$service_listener"; then
@@ -119,14 +120,14 @@ case "$pid:$start" in *[!0-9:]*|:*) fail invalid_listener;; esac
 case "$old" in "$R"/sessions/session-*) ;; *) fail invalid_listener;; esac
 [ -z "$extra" ] || fail invalid_listener
 if [ -d "/proc/$pid" ]; then
-st=$(awk '{print $3":"$22}' "/proc/$pid/stat" 2>/dev/null) || return 0
+st=$(pstat "$pid" st) || return 0
 case "$st" in ""|:|Z:"$start") return 0;; *:"$start") ;; *) fail listener_replaced;; esac
 if [ "$(readlink "/proc/$pid/exe" 2>/dev/null)" = /bin/busybox ] &&
 tr '\0' '\n' 2>/dev/null < "/proc/$pid/cmdline" | grep -Fq "$old/api"; then :
 elif proc_gone "$pid"; then return 0
 else fail listener_replaced; fi
 kill -TERM "$pid" 2>/dev/null || proc_gone "$pid" || fail listener_stop_failed
-while ! proc_gone "$pid" && [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$start" ]; do
+while ! proc_gone "$pid" && [ "$(pstat "$pid" t)" = "$start" ]; do
 c=$((c+1)); [ "$c" -lt 4 ] || fail listener_stop_failed
 sleep 1
 done
@@ -135,7 +136,7 @@ fi
 }
 
 service_child_matches() {
-[ "$(awk '{print $22}' "/proc/$1/stat" 2>/dev/null)" = "$2" ] &&
+[ "$(pstat "$1" t)" = "$2" ] &&
 [ "$(readlink "/proc/$1/exe")" = /bin/busybox ] &&
 tr '\0' '\n' < "/proc/$1/cmdline" | awk -v api="$3/api" '$0==api{n++}END{exit n!=1}'
 }
@@ -183,9 +184,9 @@ fi
 )
 
 service_discard_child() {
-if [ -n "$2" ] && [ "$(awk '{print $4 ":" $22}' "/proc/$1/stat" 2>/dev/null)" = "$$:$2" ]; then
+if [ -n "$2" ] && [ "$(pstat "$1" pt)" = "$$:$2" ]; then
 kill -TERM "$1" || :; /bin/busybox usleep 10000
-if [ "$(awk '{print $4 ":" $22}' "/proc/$1/stat" 2>/dev/null)" = "$$:$2" ]; then kill -KILL "$1" || :; fi
+if [ "$(pstat "$1" pt)" = "$$:$2" ]; then kill -KILL "$1" || :; fi
 wait "$1" 2>/dev/null || :
 fi
 if [ "$(readlink "$service_runtime" 2>/dev/null || :)" = "$3" ]; then rm "$service_runtime"; fi
@@ -294,7 +295,7 @@ trap 'p_can=true' HUP INT TERM
 ( exec 8>&- 9>&-; exec /bin/busybox tcpsvd -E -c 4 127.0.0.1 "$service_port" \
 /bin/busybox timeout -t 180 "$work/api" "$work/token" ) </dev/null >"$work/service.log" 2>&1 &
 pid=$!
-start=$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null) || start=
+start=$(pstat "$pid" t) || start=
 p_pid=$pid; p_st=$start
 if [ "$p_can" = true ]; then fail listener_start_cancelled; fi
 service_tick; deadline=$((service_now+100))

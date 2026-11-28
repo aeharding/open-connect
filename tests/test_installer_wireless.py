@@ -102,9 +102,10 @@ class InstallerWireless(unittest.TestCase):
             timed = self.root / "read-timed.py"
             timed.write_text(
                 "import os,select,sys,time\n"
-                "fd=int(sys.argv[1]); end=time.monotonic()+int(sys.argv[2]); data=b''\n"
+                "fd=int(sys.argv[1]); end=time.monotonic()+int(sys.argv[2]); ppid=os.getppid(); data=b''\n"
                 "while time.monotonic()<end:\n"
-                " if not select.select([fd],[],[],max(0,end-time.monotonic()))[0]: break\n"
+                " if os.getppid()!=ppid: sys.exit(1)\n"
+                " if not select.select([fd],[],[],min(0.1,max(0,end-time.monotonic())))[0]: continue\n"
                 " data+=os.read(fd,1)\n"
                 " if data.endswith(b'\\n'): print(data.decode().rstrip('\\n')); sys.exit(0)\n"
                 "sys.exit(1)\n"
@@ -244,6 +245,37 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(self.target.is_symlink())
         self.assertEqual(actual.read_bytes(), XML)
+        self.assert_released(0)
+
+    def test_prepare_rejects_wrong_arg_count_under_set_e(self):
+        for idx, extra_args in enumerate((["--prepare"], ["--prepare", "1", "2"])):
+            with self.subTest(args=extra_args):
+                ack = self.root / f"prepare-ack-{idx}"
+                go = self.root / f"prepare-go-{idx}"
+                go.write_text("go\n")
+                cmd = (
+                    shlex.join([*self.shell, str(self.script), *extra_args])
+                    + f" 3>{shlex.quote(str(ack))} 4<{shlex.quote(str(go))}"
+                )
+                result = subprocess.run(
+                    [*self.shell, "-c", cmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stderr, "")
+                self.assertEqual(ack.read_text(), "")
+                self.assertEqual(self.target.read_bytes(), XML)
+
+    def test_truncated_process_stat_does_not_bypass_set_e(self):
+        lines = self.script.read_text().splitlines(keepends=True)
+        idx = next(i for i, line in enumerate(lines) if 'test "$acknowledged" = "$worker"' in line)
+        lines[idx + 1] = 'process_stat="$worker (worker) S $$"\n'
+        self.script.write_text("".join(lines))
+        result = self.run_helper()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.target.read_bytes(), XML)
         self.assert_released(0)
 
     def replace_awk(self, after):

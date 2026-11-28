@@ -212,6 +212,62 @@ class IgnitionObserverTests(unittest.TestCase):
                         if stream is not None:
                             stream.close()
 
+    def test_door_open_acc_zero_requires_acc_on_before_off_and_bad_gpio_exits(self):
+        ig = host_ignition()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram, data, acc, env = self._setup_env(root)
+            rec = data / "record"
+            # Door-open boot: ACC_Sense starts at 0 and stays 0 across >=5 poll intervals.
+            _write_atomic(acc, "0\n", 0o644)
+            proc = subprocess.Popen(
+                [str(ig), BOOT_ID], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env
+            )
+            try:
+                self._wait_locked(ram / "ignition.lock", proc)
+                time.sleep(SLEEP_MS / 1000 * 5.5)
+                self.assertIsNone(proc.poll(), "observer exited during ACC=0 door-open idle")
+                fields = rec.read_text().strip().split("|")
+                self.assertEqual(fields[10], "-", "ACC=0 without prior ACC=1 must never set R_OFF")
+                self.assertEqual(fields[2], REV, "ACC=0 idle must not rewrite record")
+                # Once ignition turns ON (0 -> 1) and then sustains OFF (1 -> 0), R_OFF is persisted.
+                _write_atomic(acc, "1\n", 0o644)
+                time.sleep(SLEEP_MS / 1000 * 2.5)
+                self.assertEqual(rec.read_text().strip().split("|")[10], "-")
+                _write_atomic(acc, "0\n", 0o644)
+                off_fields = self._wait_off(rec, BOOT_ID)
+                self.assertNotEqual(off_fields[2], REV)
+                (ram / "boot-id").unlink()
+                _, err = proc.communicate(timeout=3)
+                self.assertEqual(proc.returncode, 0, err.decode("utf-8", "replace"))
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                finally:
+                    for stream in (proc.stdout, proc.stderr):
+                        if stream is not None:
+                            stream.close()
+
+        # Missing or corrupt ACC_Sense GPIO exits 1 cleanly without touching record[10].
+        for case in ("missing", "corrupt"):
+            with self.subTest(gpio=case), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                _ram, data, acc, env = self._setup_env(root)
+                rec = data / "record"
+                if case == "missing":
+                    acc.unlink()
+                else:
+                    _write_atomic(acc, "2\n", 0o644)
+                res = subprocess.run(
+                    [str(ig), BOOT_ID], capture_output=True, text=True, timeout=3, env=env
+                )
+                self.assertEqual(res.returncode, 1, res.stderr)
+                fields = rec.read_text().strip().split("|")
+                self.assertEqual(fields[10], "-")
+                self.assertEqual(fields[2], REV)
+
 
 if __name__ == "__main__":
     unittest.main()

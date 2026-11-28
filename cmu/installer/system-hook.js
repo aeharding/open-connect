@@ -6,24 +6,24 @@ function invisible(){return false;}
 function keepHidden(){}
 /* OPEN_CONNECT_AA_BEGIN */
 function disableAndroidAuto(app){
-var rows=app._masterEntertainmentDataList.items,stale=false,wiredCarPlay=false,i;
-function guard(method,event){
-var original=app[method];
-if(typeof original!=="function")return;
-function appliedAndroidAuto(msg){
-var payload=msg&&msg.params&&msg.params.payload;
-if(payload&&(payload.appName==="androidauto"||(payload.statusMenu&&payload.statusMenu.appName==="androidauto")))return;
-return original.apply(this,arguments);
+var rows=app._masterEntertainmentDataList.items,stale=false,wcp=false,i;
+function guard(m,ev){
+var orig=app[m];
+if(typeof orig!=="function")return;
+function fn(msg){
+var p=msg&&msg.params&&msg.params.payload;
+if(p&&(p.appName==="androidauto"||(p.statusMenu&&p.statusMenu.appName==="androidauto")))return;
+return orig.apply(this,arguments);
 }
-app[method]=appliedAndroidAuto;
-app._messageTable[event]=appliedAndroidAuto.bind(app);
+app[m]=fn;
+app._messageTable[ev]=fn.bind(app);
 }
 if(hidden.indexOf(",androidauto,")===-1)return;
 for(i=0;i<rows.length;i++){
 if(rows[i].appData.appName==="androidauto"){stale=rows[i].appData.isVisible;rows[i].disabled=true;}
-if(rows[i].text1Id==="USB1CarPlay")wiredCarPlay=rows[i].appData.isVisible;
+if(rows[i].text1Id==="USB1CarPlay")wcp=rows[i].appData.isVisible;
 }
-if(stale&&!wiredCarPlay&&rows[app._USB1EntIndex])rows[app._USB1EntIndex].appData.isVisible=true;
+if(stale&&!wcp&&rows[app._USB1EntIndex])rows[app._USB1EntIndex].appData.isVisible=true;
 guard("_StatusMenuVisibleAndroidAutoMsgHandler","StatusMenuVisibleAndroidAuto");
 guard("_StatusMenuVisibleMsgHandler","StatusMenuVisible");
 guard("_StatusMenuMsgHandler","StatusMenu");
@@ -124,29 +124,29 @@ Object.defineProperty(data,"isVisible",{enumerable:true,get:invisible,set:keepHi
 function introEntry(){
 var app=this;
 if(app._openConnectIntroCleanup)app._openConnectIntroCleanup();
-var original=fw._templateTransitionCompleteCallback,active=true;
-var local=Object.prototype.hasOwnProperty.call(fw,"_templateTransitionCompleteCallback");
+var orig=fw._templateTransitionCompleteCallback,on=true;
+var own=Object.prototype.hasOwnProperty.call(fw,"_templateTransitionCompleteCallback");
 function stop(){
-active=false;
+on=false;
 if(fw._templateTransitionCompleteCallback===complete){
-if(local)fw._templateTransitionCompleteCallback=original;
+if(own)fw._templateTransitionCompleteCallback=orig;
 else delete fw._templateTransitionCompleteCallback;
 }
 if(app._openConnectIntroCleanup===stop)delete app._openConnectIntroCleanup;
 }
 function complete(){
-var incoming=fw._currTmpltInstance;
-var changing=fw._frameworkState===fw._FWK_STATE_TMPLT_CHANGE;
-var result=original.apply(this,arguments);
-if(!active||!changing||!incoming||!incoming.contextInfo)return result;
-var info=incoming.contextInfo;
-if(info.uiaId==="system"&&(info.ctxtId==="IntroAnimation"||info.ctxtId==="QuickStartLoop"))return result;
+var inc=fw._currTmpltInstance;
+var chg=fw._frameworkState===fw._FWK_STATE_TMPLT_CHANGE;
+var res=orig.apply(this,arguments);
+if(!on||!chg||!inc||!inc.contextInfo)return res;
+var info=inc.contextInfo;
+if(info.uiaId==="system"&&(info.ctxtId==="IntroAnimation"||info.ctxtId==="QuickStartLoop"))return res;
 stop();
 if(info.uiaId!=="system"||info.ctxtId!=="Disclaimer"){
 fw.sendEventToMmui("system","DisposeIntroVideo");
 fw.sendEventToMmui("system","NotifyDisclaimerEnd");
 }
-return result;
+return res;
 }
 app._openConnectIntroCleanup=stop;
 fw._templateTransitionCompleteCallback=complete;
@@ -201,7 +201,10 @@ disableAndroidAuto(app);/* OPEN_CONNECT_AA_CALL */
 conceal(app._masterEntertainmentDataList.items);
 conceal(app._masterApplicationDataList.items);
 if(applied[2])reorderSources(app);/* OPEN_CONNECT_SO_CALL */
-if(applied[0])app._contextTable.IntroAnimation.contextInFunction=introEntry.bind(app);
+if(applied[0]){
+app._contextTable.IntroAnimation.contextInFunction=introEntry.bind(app);
+skipApp(app,id,["Disclaimer"],"_selectCallbackDisclaimer","Global.Yes");
+}
 }else if(applied[0]&&id==="carplay"){
 skipApp(this._appInstances[id],id,["NoteOnUseData","NoteOnUseDataWCP"],"_dialogSelectCallback","SelectAgree");
 }else if(applied[0]&&id==="androidauto"){

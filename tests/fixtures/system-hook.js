@@ -347,6 +347,33 @@ for (const skip of [0, 1]) {
                     this._appInstances[id] = app;
                     return "aa-init";
                 }
+                if (id === "system") {
+                    const app = {
+                        uiaId: "system",
+                        _currentContext: null,
+                        _masterEntertainmentDataList: {items: []},
+                        _masterApplicationDataList: {items: []},
+                        _disclaimerTime: {timeoutId: null, reset: true},
+                        _selectCallbackDisclaimer(btn, appData) {
+                            if (appData === "Global.Yes") {
+                                this._disclaimerTime.timeoutId = null;
+                                this._disclaimerTime.reset = true;
+                                fw.sendEventToMmui("common", appData);
+                            }
+                        }
+                    };
+                    const boundSel = app._selectCallbackDisclaimer.bind(app);
+                    app._contextTable = {
+                        IntroAnimation: {},
+                        Disclaimer: {
+                            controlProperties: {Dialog3Ctrl: {defaultSelectCallback: boundSel}},
+                            displayedFunction() { logCalls.push("origDiscDisp"); return "disc-ok"; },
+                            noLongerDisplayedFunction() { logCalls.push("origDiscHide"); }
+                        }
+                    };
+                    this._appInstances[id] = app;
+                    return "sys-init";
+                }
                 return "other";
             }
         };
@@ -375,12 +402,20 @@ for (const skip of [0, 1]) {
         };
     }
 
-    // Factory (skip=0): CarPlay and Android Auto dialogs are untouched.
+    // Factory (skip=0): CarPlay, Android Auto, and system Disclaimer dialogs are untouched.
     const tOff = appFixture(0);
     assert.equal(tOff.fw._initApp("carplay"), "cp-init");
     assert.equal(tOff.fw._initApp("androidauto"), "aa-init");
+    assert.equal(tOff.fw._initApp("system"), "sys-init");
     assert.equal(tOff.fw._appInstances.carplay._contextTable.NoteOnUseData.displayedFunction, undefined);
     assert.equal(tOff.fw._appInstances.androidauto._contextTable.NoteOnUseData.displayedFunction, null);
+    tOff.setApp("system");
+    tOff.setCtxt("Disclaimer");
+    tOff.fw._appInstances.system._currentContext = {uiaId: "system", ctxtId: "Disclaimer", contextSeq: 0};
+    assert.equal(tOff.fw._appInstances.system._contextTable.Disclaimer.displayedFunction(), "disc-ok");
+    assert.equal(tOff.timers.size, 0);
+    tOff.flushTimers();
+    assert.equal(tOff.sent.length, 0);
 
     // Skip (skip=1): CarPlay wired NoteOnUseData auto-accepts once per contextSeq (including seq=0)
     // and leaves shared _dialogSelectCallback & StopForSetup untouched.
@@ -523,5 +558,33 @@ for (const skip of [0, 1]) {
     assert.equal(tOn.sent.length, 7);
     aa._contextTable.NoteOnUseData.displayedFunction();
     assert.equal(tOn.timers.size, 0);
+
+    // Real-car fallback (#282): system/Disclaimer reached via Reverse-at-boot or warm ACC cycle
+    // holds off while backupparking owns focus, then auto-accepts once system/Disclaimer is focused + idle.
+    tOn.setApp("system");
+    tOn.setCtxt("Disclaimer");
+    assert.equal(tOn.fw._initApp("system"), "sys-init");
+    const sys = tOn.fw._appInstances.system;
+    sys._currentContext = {uiaId: "system", ctxtId: "Disclaimer", contextSeq: 20};
+    tOn.setFocus([{id: "backupparking"}, {id: "system"}]);
+    assert.equal(sys._contextTable.Disclaimer.displayedFunction(), "disc-ok");
+    tOn.flushTimers();
+    assert.equal(tOn.sent.length, 7, "backupparking focus blocks Disclaimer auto-accept");
+    tOn.setFocus([{id: "system"}]);
+    sys._contextTable.Disclaimer.displayedFunction();
+    tOn.flushTimers();
+    assert.deepEqual(tOn.sent[7], ["common", "Global.Yes"]);
+    assert.equal(tOn.sent.length, 8);
+    // Repeated displayedFunction for same contextSeq does not re-fire.
+    sys._contextTable.Disclaimer.displayedFunction();
+    assert.equal(tOn.timers.size, 0);
+    // Manual Agree click cancels timer cleanly.
+    sys._currentContext = {uiaId: "system", ctxtId: "Disclaimer", contextSeq: 21};
+    sys._contextTable.Disclaimer.displayedFunction();
+    sys._contextTable.Disclaimer.controlProperties.Dialog3Ctrl.defaultSelectCallback(null, "Global.Yes");
+    assert.equal(tOn.timers.size, 0);
+    tOn.flushTimers();
+    assert.deepEqual(tOn.sent[8], ["common", "Global.Yes"]);
+    assert.equal(tOn.sent.length, 9);
 }
 console.log("System hook preserves source indices, applied policy, late visibility, source order, nav conveniences, reload, app disclaimers and factory Intro");

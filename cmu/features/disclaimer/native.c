@@ -1,8 +1,10 @@
-/* Independent Intro-only native feature. No OEM source bytes. */
+/* Independent Intro and QuickStart native feature. No OEM source bytes. */
 typedef __UINT32_TYPE__ u32;
 typedef __UINTPTR_TYPE__ word;
 enum { COLUMNS = 24, ROWS = 166, CELLS = 249,
-       INTRO_COLUMN = 10, INTRO_CONTEXT = 1023, SHOW_DISCLAIMER = 1491,
+       INTRO_COLUMN = 10, INTRO_CONTEXT = 1023,
+       QUICKSTART_COLUMN = 19, QUICKSTART_CONTEXT = 1019,
+       SHOW_DISCLAIMER = 1491,
        DISCLAIMER_CELL = 88, CONTINUATION_CELL = 238, CONTINUATION_RULES = 13 };
 typedef void (*Hook)(word);
 typedef struct { word label; u32 count; void *rules; } Cell;
@@ -22,7 +24,8 @@ typedef struct { u32 handle, source, app; EventData *payload; u32 f4; } Event;
 typedef struct {
     Machine *machine; Context *context; Cell *cells; Column *columns;
     void *disclaimer_rules, *continuation_rules, *rows, *lookup;
-    volatile u32 *logo_state; Hook intro_exit;
+    volatile u32 *logo_state, *disclaimer_displayed;
+    Hook intro_exit, quickstart_exit;
     const char *quick_name;
 } Binding;
 
@@ -40,7 +43,9 @@ static Binding cmu_binding(void) {
     b.continuation_rules=(void *)(base+0x88f5c);
     b.rows=(void *)(base+0x8387c); b.lookup=(void *)(base+0x77dbc);
     b.logo_state=(volatile u32 *)(base+0x8b2b0);
+    b.disclaimer_displayed=(volatile u32 *)(base+0x8b2bc);
     b.intro_exit=(Hook)(base+0x1db88);
+    b.quickstart_exit=(Hook)(base+0x1b980);
     b.quick_name=(const char *)(base+0x5cfe0);
     return b;
 }
@@ -65,19 +70,28 @@ static void record(int level, const char *format, int result) {
                       "cmu_intro_bypass",1,format,result);
 }
 
-/* Only installed in the cloned Intro header. Original warning hook stays once. */
-static void cmu_intro_exit(word context) {
+/* Only installed in the cloned Intro or QuickStart header. Original exit hook stays once. */
+static void cmu_finish_bypass(Hook stock_exit, word context) {
     Binding b=cmu_binding();
     int result;
-    b.intro_exit(context);
+    stock_exit(context);
     result=cmu_stop_service(b.quick_name);
+    *b.disclaimer_displayed=1;
     record(result==100 ? 5 : 2,"CMU_NATIVE_BYPASS quick rc=%d",result);
+}
+
+static void cmu_intro_exit(word context) {
+    cmu_finish_bypass(cmu_binding().intro_exit,context);
+}
+
+static void cmu_quickstart_exit(word context) {
+    cmu_finish_bypass(cmu_binding().quickstart_exit,context);
 }
 
 static int supported(Machine *m, Event *event, Context *current, Binding *b) {
     return m==b->machine && current==b->context && event &&
-        current->context==INTRO_CONTEXT && event->payload &&
-        event->payload->event==SHOW_DISCLAIMER &&
+        (current->context==INTRO_CONTEXT || current->context==QUICKSTART_CONTEXT) &&
+        event->payload && event->payload->event==SHOW_DISCLAIMER &&
         m->columns_count==COLUMNS && m->rows_count==ROWS && m->cells_count==CELLS &&
         m->columns==b->columns && m->rows==b->rows &&
         m->cells==b->cells && m->lookup==b->lookup &&
@@ -86,7 +100,9 @@ static int supported(Machine *m, Event *event, Context *current, Binding *b) {
         m->cells[CONTINUATION_CELL].count==CONTINUATION_RULES &&
         m->cells[CONTINUATION_CELL].rules==b->continuation_rules &&
         m->columns[INTRO_COLUMN].context==INTRO_CONTEXT &&
-        m->columns[INTRO_COLUMN].exit==b->intro_exit;
+        m->columns[INTRO_COLUMN].exit==b->intro_exit &&
+        m->columns[QUICKSTART_COLUMN].context==QUICKSTART_CONTEXT &&
+        m->columns[QUICKSTART_COLUMN].exit==b->quickstart_exit;
 }
 
 __attribute__((visibility("hidden")))
@@ -96,19 +112,25 @@ word cmu_native_process(word handle, Machine *machine, Event *event,
     Machine local;
     Cell cells[CELLS];
     Column columns[COLUMNS];
+    int quick;
     /* No waits, synthetic events, direct context assignment or table writes. */
-    if (!supported(machine,event,current,&b) || *b.logo_state!=2 ||
+    if (!supported(machine,event,current,&b) ||
+        (current->context==INTRO_CONTEXT && *b.logo_state!=2) ||
         cmu_focused_app(cmu_uia_handle())!=1)
         return cmu_stock_process(handle,machine,event,current,a4,a5);
     /* The renderer disposes intro through stock DisposeIntroVideo only after
      * the incoming screen has completed its transition. Keep its native surface
      * alive here, including the denied-focus path. */
-    record(5,"CMU_NATIVE_BYPASS deferred intro rc=%d",0);
+    quick=current->context==QUICKSTART_CONTEXT;
+    record(5,"CMU_NATIVE_BYPASS deferred intro rc=%d",quick);
     cmu_copy(&local,machine,sizeof local);
     cmu_copy(cells,machine->cells,sizeof cells);
     cmu_copy(columns,machine->columns,sizeof columns);
     cells[DISCLAIMER_CELL]=cells[CONTINUATION_CELL];
-    columns[INTRO_COLUMN].exit=cmu_intro_exit;
+    if (quick)
+        columns[QUICKSTART_COLUMN].exit=cmu_quickstart_exit;
+    else
+        columns[INTRO_COLUMN].exit=cmu_intro_exit;
     local.cells=cells;
     local.columns=columns;
     return cmu_stock_process(handle,&local,event,current,a4,a5);

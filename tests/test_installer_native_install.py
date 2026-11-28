@@ -439,13 +439,27 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_hs["holdScroll"], 1)
             self.assertEqual(r_hs["holdScrollCurrent"], 0)
             self.assertTrue(r_hs["restart"])
+            # Fresh install defaults Enhanced CarPlay On (1) and High-resolution CarPlay Off (0).
+            self.assertEqual(r_hs["carplayEnhanced"], 1)
+            self.assertEqual(r_hs["carplayEnhancedCurrent"], 1)
+            self.assertEqual(r_hs["carplayHd"], 0)
+            self.assertEqual(r_hs["carplayHdCurrent"], 0)
+            comp_dir = data / "composed" / pkg1
+            self.assertIn('lowFidelity="FALSE"', (comp_dir / "carplay-e.xml").read_text())
+            self.assertIn('multiTouch="TRUE"', (comp_dir / "carplay-e.xml").read_text())
+            self.assertIn('widthPixel="1024"', (comp_dir / "carplay-h.xml").read_text())
+            self.assertIn('heightPixel="608"', (comp_dir / "carplay-h.xml").read_text())
+            self.assertIn('lowFidelity="FALSE"', (comp_dir / "carplay-eh.xml").read_text())
+            self.assertIn('widthPixel="1024"', (comp_dir / "carplay-eh.xml").read_text())
+            init_sm = (data / "snapshots" / snap1 / "sm-normal.conf").read_text()
+            self.assertIn('path="/tmp/open-connect/feature/blmjcicarplay.so"', init_sm)
+            self.assertIn('path="/tmp/open-connect/feature/carplayd"', init_sm)
             p_ce, r_ce = self._call_api(
-                api_bin, set_sess, r_hs["revision"], "set", "carplay-enhanced", "0", "1", env=env
+                api_bin, set_sess, r_hs["revision"], "set", "carplay-enhanced", "1", "0", env=env
             )
             self.assertEqual(p_ce.returncode, 0, (r_ce, p_ce.stderr))
-            self.assertEqual(r_ce["carplayEnhanced"], 1)
-            self.assertEqual(r_ce["carplayEnhancedCurrent"], 0)
-            self.assertEqual(r_ce["carplayHd"], 0)
+            self.assertEqual(r_ce["carplayEnhanced"], 0)
+            self.assertEqual(r_ce["carplayEnhancedCurrent"], 1)
             p_ch, r_ch = self._call_api(
                 api_bin, set_sess, r_ce["revision"], "set", "carplay-hd", "0", "1", env=env
             )
@@ -455,7 +469,7 @@ class NativeInstall(unittest.TestCase):
             snap_mod = r_ch["revision"]
             snap_sm = (data / "snapshots" / snap_mod / "sm-normal.conf").read_text()
             self.assertIn('path="/tmp/open-connect/feature/blmjcicarplay.so"', snap_sm)
-            self.assertIn('path="/tmp/open-connect/feature/carplayd"', snap_sm)
+            self.assertIn('path="/usr/bin/carplayd"', snap_sm)
             snap_idx = (data / "snapshots" / snap_mod / "index.html").read_text()
             self.assertIn("reorderSources", snap_idx)
             self.assertIn("installNav", snap_idx)
@@ -483,7 +497,7 @@ class NativeInstall(unittest.TestCase):
             self.assertTrue(r_up["ok"], r_up)
             self.assertEqual(r_up["touch"], 0)
             self.assertEqual(r_up["carplayAutoshow"], 1)
-            self.assertEqual(r_up["carplayEnhanced"], 1)
+            self.assertEqual(r_up["carplayEnhanced"], 0)
             self.assertEqual(r_up["carplayHd"], 1)
             self.assertEqual(r_up["sourceOrder"], 1)
             self.assertEqual(r_up["menuLoop"], 1)
@@ -1518,14 +1532,19 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r5["error"], "vui_inputs_changed")
             vui_so.write_bytes(orig_vui)
 
-            # 6b) Tampered live /usr/bin/carplayd MUST refuse with carplay_inputs_changed BEFORE mutating packages/!
-            cpd_bin = root / "usr/bin/carplayd"
-            orig_cpd = cpd_bin.read_bytes()
-            cpd_bin.write_bytes(b"tampered carplayd\n")
-            p5b, r5b = self._call_api(usb_hook / "api", usb_hook, snap4, "install", env=env)
-            self.assertNotEqual(p5b.returncode, 0)
-            self.assertEqual(r5b["error"], "carplay_inputs_changed")
-            cpd_bin.write_bytes(orig_cpd)
+            # 6b) Tampered live CarPlay inputs MUST refuse with carplay_inputs_changed BEFORE mutating packages/!
+            for rel in (
+                "jci/carplay/blmjcicarplay.so",
+                "usr/bin/carplayd",
+                "jci/carplay/carplay_config_create.xml",
+            ):
+                p_cp = root / rel
+                orig_cp = p_cp.read_bytes()
+                p_cp.write_bytes(b"tampered carplay input\n")
+                p5b, r5b = self._call_api(usb_hook / "api", usb_hook, snap4, "install", env=env)
+                self.assertNotEqual(p5b.returncode, 0)
+                self.assertEqual(r5b["error"], "carplay_inputs_changed")
+                p_cp.write_bytes(orig_cp)
             self.assertEqual(
                 sorted(p.name for p in (data / "packages").iterdir()), pkgs_before_fail
             )
@@ -1886,6 +1905,8 @@ class NativeInstall(unittest.TestCase):
                 b"\r\n"
                 b"base=1\r\n"
                 b"carplay-autoshow=1\r\n"
+                b"carplay-enhanced=0\r\n"
+                b"carplay-hd=1\r\n"
                 b"hold-scroll=1\r\n"
                 b"menu-loop=1\r\n"
                 b"source-order=1\r\n"
@@ -1971,7 +1992,7 @@ class NativeInstall(unittest.TestCase):
                 "base=1\n"
                 "carplay-autoshow=1\n"
                 "carplay-enhanced=0\n"
-                "carplay-hd=0\n"
+                "carplay-hd=1\n"
                 "hold-scroll=1\n"
                 "menu-loop=1\n"
                 "service.android-auto=0\n"

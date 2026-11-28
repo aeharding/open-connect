@@ -63,7 +63,7 @@ OCPREFS1
 # Optional comments start with #
 base=0
 carplay-autoshow=0
-carplay-enhanced=0
+carplay-enhanced=1
 carplay-hd=0
 hold-scroll=0
 menu-loop=0

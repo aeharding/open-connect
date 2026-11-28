@@ -46,8 +46,8 @@ Open Connect sits just above **About** in Mazda’s System menu:
 4. **CarPlay & Android Auto**:
     - [Wireless CarPlay](wireless-carplay.md): <span class="oc-default oc-default--off">Off</span>, unless factory enabled.
     - [Show CarPlay on connection](carplay-on-connection.md): <span class="oc-default oc-default--off">Factory behavior</span> by default (**Factory** in the list); choose **Automatically show** (**Auto**).
-    - **Enhanced CarPlay**: <span class="oc-default oc-default--off">Off</span> by default. Enables direct touch drag, 2-finger pinch-to-zoom, lower CarPlay CPU use, and higher CarPlay service scheduling priority on both wired and wireless CarPlay.
-    - **High-resolution CarPlay**: <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` (hardware-scaled to the `800×480` display) for sharper text and maps on both wired and wireless CarPlay. Newer iOS (Smart Display Zoom) keeps UI sizing comfortable; older iOS versions may render smaller UI elements.
+    - **Enhanced CarPlay**: <span class="oc-default oc-default--on">On</span> by default. Enables direct touch drag, 2-finger pinch-to-zoom, lower CarPlay CPU use, and higher CarPlay service scheduling priority on both wired and wireless CarPlay.
+    - **High-resolution CarPlay**: <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` (hardware-scaled to the `800×480` display) for sharper text and maps on both wired and wireless CarPlay. Newer iOS (Smart Display Zoom) keeps UI sizing comfortable; older iOS versions may render smaller UI elements. *(Note: enabling High-resolution CarPlay with Enhanced CarPlay off still loads the patched `blmjcicarplay.so` service binary to redirect `carplay.xml`.)*
     - [Android Auto](android-auto.md): <span class="oc-default oc-default--on">On</span> by default.
 5. **Audio sources**:
     - [Source order](source-order.md): <span class="oc-default oc-default--off">Factory order</span> by default (**Factory** in the list); choose **Phone &amp; media first** (**Phone first**).

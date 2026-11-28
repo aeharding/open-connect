@@ -196,7 +196,8 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
 3. **TCP buffering and service scheduling:** Setting `tcp_low_latency=1`,
    bounding `tcp_rmem` to `4096 262144 1048576` (down from stock 17–40 MiB),
    and setting `sched_priority="-15"` on `carplayd` and `jciCARPLAY` reduce
-   queuing jitter.
+   queuing jitter. (`sched_priority="-15"` also applies when **Enhanced
+   CarPlay** is enabled, including on wired CarPlay.)
 
 **Observed hardware limit:** TI `wl1285q` firmware supports only 3 simultaneous
 RX Block-Ack (`BA_RX`) sessions across all associated stations. Keeping a

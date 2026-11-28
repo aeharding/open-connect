@@ -151,6 +151,7 @@ int oc_write_all(int fd, const void *input, unsigned n);
 int oc_hash_copy(int input, int output, oc_u64 limit, char digest[65], OcMeta *metadata);
 int oc_private(int fd);
 int oc_open_private(int parent, const char *path);
+int oc_open_owned_lock(int dir, const char *name, unsigned opts, long owner, long group);
 int oc_absent_at(int root, const char *path);
 int oc_text_fd(int fd, char *out, unsigned capacity);
 int oc_text(int root, const char *path, char *out, unsigned capacity, int virtual_file);

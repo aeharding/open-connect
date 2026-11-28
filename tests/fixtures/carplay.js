@@ -728,6 +728,18 @@ assert.throws(()=>f.send({msgType:'msg',uiaId:'system',msgId:'Test'}),/boom/);
 f.fw.routeMmuiMsg=realRoute;
 f.connect();assert.equal(f.count(),1,'recovery after throwing _doRouteMmuiMsg');
 
+// Stale ocCarPlay.holding clears automatically if Disclaimer exits without mouseup/select.
+f=fixture();
+const discBtn={_isEnabled:true,_hasFocus:true,divElt:{contains:()=>true}};
+f.fw._currTmpltInstance={contextInfo:{uiaId:'system',ctxtId:'Disclaimer',contextSeq:1},dialog3Ctrl:{buttonCtrl_0:discBtn}};
+assert.equal(f.ctx.ocCarPlay.agree({type:'mousedown',target:{}}),true);
+assert.equal(f.ctx.ocCarPlay.holding,true);
+// Simulate Disclaimer auto-dismissal (transition to HomeScreen) with no mouseup/select event.
+f.fw._currTmpltInstance={contextInfo:{uiaId:'system',ctxtId:'HomeScreen',contextSeq:2}};
+f.connect();
+assert.equal(f.ctx.ocCarPlay.holding,false,'stale holding cleared when Disclaimer button is gone');
+assert.equal(f.count(),1,'CarPlay autoshow not permanently suppressed after missed mouseup');
+
 }
 backgroundReplay();
 if(process.argv[3]) {

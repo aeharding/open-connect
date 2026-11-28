@@ -119,14 +119,10 @@ int oc_nvram_change(int root, const char *expected, const char *desired) {
     }
     long tmp=oc_beneath(root,"tmp",OC_DIRECTORY,0);
     if (tmp<0) return 0;
-    long lfd=oc_openat((int)tmp,"oc-lvds-setting.lock",OC_RW|OC_CREATE,0600);
+    int lfd=oc_open_owned_lock((int)tmp,"oc-lvds-setting.lock",OC_RW|OC_CREATE,oc_owner(),oc_group());
     (void)oc_close((int)tmp);
-    OcMeta lm={0};
-    long owner=oc_owner(), group=oc_group();
-    if (lfd<0 || oc_stat((int)lfd,&lm)<0 || (lm.mode&OC_TYPE)!=OC_REGULAR ||
-        (lm.mode&0077) || lm.uid!=(unsigned)owner || lm.gid!=(unsigned)group ||
-        oc_lock((int)lfd)<0) {
-        if (lfd>=0) (void)oc_close((int)lfd);
+    if (lfd<0 || oc_lock(lfd)<0) {
+        if (lfd>=0) (void)oc_close(lfd);
         return 0;
     }
     int ok=0;
@@ -305,11 +301,17 @@ int oc_root_publish(int root, const char *root_path, int data_fd, const char *re
                     oc_link((int)parent,held_leaf,(int)parent,work_leaf)<0) { ok=0; goto done; }
             } else {
                 long cfd=oc_openat((int)parent,work_leaf,OC_WRITE|OC_CREATE|OC_EXCLUSIVE,0600);
-                if (cfd<0 || oc_close((int)cfd)<0) { ok=0; goto done; }
+                OcMeta wm={0};
+                int sok=cfd>=0 && oc_stat((int)cfd,&wm)>=0;
+                if (sok) { has_id=1; stage_dev=wm.device; stage_ino=wm.inode; }
+                if (cfd>=0 && oc_close((int)cfd)<0) sok=0;
+                if (!sok) { ok=0; goto done; }
             }
-            OcMeta wm={0};
-            if (oc_metadata((int)parent,work_leaf,&wm)<0) { ok=0; goto done; }
-            has_id=1; stage_dev=wm.device; stage_ino=wm.inode;
+            if (!has_id) {
+                OcMeta wm={0};
+                if (oc_metadata((int)parent,work_leaf,&wm)<0) { ok=0; goto done; }
+                has_id=1; stage_dev=wm.device; stage_ino=wm.inode;
+            }
         }
         if (!h_restore) {
             long sfd=oc_openat((int)src_dir,src_leaf,OC_READ,0);
@@ -638,7 +640,7 @@ int oc_factory_wireless(int root, const char *root_path) {
     if (!oc_join(spath,sizeof spath,oc_equal(root_path,"/")?"":root_path,"/jci/scripts/get_board_type.sh")) return 2;
     char *argv[]={"sh",spath,0};
     int wrc=oc_run_cmd("/bin/sh",argv,-1,0,0,-1);
-    return wrc<0 ? 2 : (wrc==2 ? 0 : 1);
+    return (wrc<0 || wrc>=126) ? 2 : (wrc==2 ? 0 : 1);
 }
 
 static char *oc_static_val(const char *v, int allow_two) {

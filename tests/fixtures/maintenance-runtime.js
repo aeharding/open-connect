@@ -466,3 +466,24 @@ for(const key of ['selectHold','leftHold','rightHold','upHold','downHold','goBac
 assert.equal(f.dialog.props.contentStyle,'style27');
 assert.equal(f.fw.common.handleControllerEvent('home',false),'Mazda input');
 assert.equal(f.dialog,undefined);
+
+// USB unresolved state stops both status|session polling and the 1s wake timer once dismissed.
+f=fresh();metadata(f);f.pick('install');
+f.reply(f.operation('install')[0],null);f.advance(65000);
+assert.match(f.dialog.props.title,/Unable to confirm/);
+f.pick('done');
+const sentAfterUnresolved=f.requests.length;
+assert.equal(f.timers.size,0,'USB unresolved dismiss leaves zero idle timers');
+f.advance(5000);
+assert.equal(f.requests.length,sentAfterUnresolved,'USB unresolved dismiss sends no further status|session XHRs');
+
+// Completion dismiss() busy-retry caps delay to stay within the 6s write budget (leaving 6s for readback).
+f=fixture(folder,{notice:'installed'});f.install();
+f.reply(f.requests[0],f.proof());
+f.pick('done');
+assert.equal(f.operation('dismiss').length,1);
+f.advance(5900);
+f.reply(f.operation('dismiss')[0],{ok:false,error:'busy'});
+f.advance(100);
+assert.equal(f.operation('dismiss').length,1,'capped retry fires at 6000ms and stops without extra send');
+assert.equal(f.dialog.props.title,'Open Connect installed','capped retry finishes at 6000ms without overshooting into readback window');

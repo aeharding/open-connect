@@ -590,7 +590,7 @@ var g=a.check(focus,next);
 if(g===2)a.cancel();
 if(g!==0||a.edge()!==e||!trust||!e.menu||!e.menu._cp.delivered||
 !e.delivered||!e.ready||!e.ready._cp.delivered||
-f.websockets._waitMsgArray.length||a.holding)return;
+f.websockets._waitMsgArray.length||(a.held?a.held():a.holding))return;
 a.cancel();f.sendEventToMmui("system","SelectCarPlay");
 };
 a.wrap(f,"_processNewFwkState",null,a.pump);

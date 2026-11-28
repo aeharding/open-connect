@@ -980,11 +980,18 @@ class InstallerApiNative(unittest.TestCase):
                 '    if (oc_access_compose(rfd, argv[3], dfd2, argv[6], argv[7], 0, wfd, "work",\n'
                 '                          "0", "1", argv[8], oc_owner(), oc_group()) != 0) return 22;\n'
                 "    close(wfd); close(dfd2); close(rfd);\n"
-                "    /* oc_version_text_ok must require a trailing newline consistently. */\n"
+                "    /* oc_version_text_ok must require a trailing newline and reject conflicting keys. */\n"
                 '    char vok[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"\\n";\n'
                 '    char vno_nl[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"";\n'
+                '    char vextra[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER=\\"OTHER\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"\\n";\n'
                 "    if (!oc_version_text_ok(vok)) return 23;\n"
                 "    if (oc_version_text_ok(vno_nl)) return 24;\n"
+                "    if (oc_version_text_ok(vextra)) return 25;\n"
+                "    /* oc_factory_wireless must classify shell exec/signal failures (>=126) as unavailable (2). */\n"
+                "    int wroot = open(argv[9], O_RDONLY | O_DIRECTORY);\n"
+                "    if (wroot < 0) return 26;\n"
+                "    if (oc_factory_wireless(wroot, argv[9]) != 2) return 27;\n"
+                "    close(wroot);\n"
                 "    return 0;\n"
                 "}\n"
             )
@@ -1056,6 +1063,13 @@ class InstallerApiNative(unittest.TestCase):
                 check=True,
                 timeout=20,
             )
+            wroot = d / "wroot"
+            (wroot / "jci/scripts").mkdir(parents=True, mode=0o700)
+            bsh = wroot / "jci/scripts/get_board_type.sh"
+            bsh.write_bytes(b"#!/bin/sh\nexit 127\n")
+            bsh.chmod(0o700)
+            wpins = d / "wpins.txt"
+            wpins.write_text(f"root/board.sh={hashlib.sha256(bsh.read_bytes()).hexdigest()}\n")
             r = subprocess.run(
                 [
                     str(exe),
@@ -1067,8 +1081,14 @@ class InstallerApiNative(unittest.TestCase):
                     str(sdir),
                     base_id,
                     kid,
+                    str(wroot),
                 ],
-                env={**os.environ, "OC_HOST_NONROOT": "1", "OC_HOST_SSHD": "/usr/bin/true"},
+                env={
+                    **os.environ,
+                    "OC_HOST_NONROOT": "1",
+                    "OC_HOST_SSHD": "/usr/bin/true",
+                    "OC_HOST_PINS": str(wpins),
+                },
                 capture_output=True,
                 timeout=10,
             )

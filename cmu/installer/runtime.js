@@ -306,17 +306,22 @@ bind();if(!generation)start(false);
 if(!a||a.loaded&1){return;}
 var f=framework;
 a.voice=function(s,c){return c&&(c._vuiHelpDialog||c._vuiExamplesDialog)||VUI.test(s);};
-var gesture,confirmed;
+var gesture,confirmed,releasing;
 function button(){
 var h=f._currTmpltInstance;
 return h&&h.contextInfo&&h.contextInfo.uiaId==="system"&&h.contextInfo.ctxtId==="Disclaimer"&&
 h.dialog3Ctrl&&h.dialog3Ctrl.buttonCtrl_0;
 }
 function releaseAgree(){
+releasing=true;
 setTimeout(function(){
-a.holding=false;gesture=null;if(!confirmed){a.user("cancelAgree");}else{a.pump();}
+releasing=false;a.holding=false;gesture=null;if(!confirmed){a.user("cancelAgree");}else{a.pump();}
 },0);
 }
+a.held=function(){
+if(a.holding&&!releasing&&!button()){a.holding=false;gesture=null;}
+return!!a.holding;
+};
 a.agree=function(event){
 var b=button(),type=typeof event==="string"?event:event.type;
 if(!b||!b._isEnabled){a.holding=false;gesture=null;return false;}

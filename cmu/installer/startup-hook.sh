@@ -47,17 +47,17 @@
             return 0
         }
 oc_diag_run(){
-(set -eu;umask 077;D=/tmp/mnt/data_persist/open-connect;R=/tmp/open-connect;F=$R/ignition/flush
-[ "$(readlink -f "$D")" = "$D" ]&&[ "$(stat -c %a:%u:%g "$D")" = 700:0:0 ]&&[ -f "$D/record" ]&&[ ! -L "$D/record" ]
-IFS='|' read -r _ _ _ k _ < "$D/record";[ "${#k}" -eq 64 ];case "$k" in *[!a-f0-9]*)exit 1;;esac
-P=$D/packages/$k;[ "$(readlink -f "$P")" = "$P" ]&&[ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
-[ -f "$P/files.sha256" ]&&[ ! -L "$P/files.sha256" ]&&[ -x "$F" ]&&[ ! -L "$F" ]&&[ "$("$F" h "$P/files.sha256")" = "$k" ]
-t=$(mktemp -d "$R/.diag-XXXXXX");trap 'rm -rf "$t"' EXIT;trap 'exit 1' HUP INT TERM
+sh -c 'set -eu;umask 077;D=/tmp/mnt/data_persist/open-connect;R=/tmp/open-connect;F=$R/ignition/flush
+[ "$(readlink -f "$D")" = "$D" ];[ "$(stat -c %a:%u:%g "$D")" = 700:0:0 ];[ -f "$D/record" ];[ ! -L "$D/record" ]
+IFS="|" read -r _ _ _ k _ < "$D/record";[ "${#k}" -eq 64 ];case "$k" in *[!a-f0-9]*)exit 1;;esac
+P=$D/packages/$k;[ "$(readlink -f "$P")" = "$P" ];[ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
+[ -f "$P/files.sha256" ];[ ! -L "$P/files.sha256" ];[ -x "$F" ];[ ! -L "$F" ];[ "$("$F" h "$P/files.sha256")" = "$k" ]
+t=$(mktemp -d "$R/.diag-XXXXXX");trap '\''rm -rf "$t"'\'' EXIT;trap '\''exit 1'\'' HUP INT TERM
 for f in install session.sh;do
-[ -f "$P/$f" ]&&[ ! -L "$P/$f" ];e=$(awk -v k="$f" '$2==k{n++;print $1}END{exit n!=1}' "$P/files.sha256")
+[ -f "$P/$f" ];[ ! -L "$P/$f" ];e=$(awk -v k="$f" '\''$2==k{n++;print $1}END{exit n!=1}'\'' "$P/files.sha256")
 cp "$P/$f" "$t/$f";chmod 700 "$t/$f";[ "$("$F" h "$t/$f")" = "$e" ]
 done
-(sh "$t/session.sh" --diag-body||:)|timeout -t 20 "$t/install" --write-diag "$1")</dev/null >/dev/null 2>&1||:
+(sh "$t/session.sh" --diag-body||:)|timeout -t 20 "$t/install" --write-diag "$1"' _ "$1" </dev/null >/dev/null 2>&1||:
 }
 oc_finish_selection(){
 if [ "$oc_result" = 0 ];then SMCFG_NORMALMODE=/tmp/open-connect/feature/sm.conf;SMCFG_WCPMODE=/tmp/open-connect/feature/sm_WCP.conf;fi

@@ -29,11 +29,11 @@ timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head 
 ip=$(awk '$NF=="wlan0"&&$1~/^192\.168\.100\.[1-9][0-9]*$/&&$3~/^0x[1-9a-fA-F]/{split($1,a,".");if(a[4]>=1&&a[4]<=254){print $1;exit}}' /proc/net/arp 2>/dev/null || :)
 test -n "$ip" && { printf '%s\n' '--- wlan_rtt ---'; timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :; }
 printf '=== DMESG (tail) ===\n'
-d='SerialNumber|Product:|Manufacturer:|SSID|passphrase|psk|password'
-timeout -t 2 /bin/busybox dmesg 2>/dev/null | tail -n 250 | awk -v d="$d" '$0!~d' || :
+d='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
+timeout -t 2 /bin/busybox dmesg 2>/dev/null | tail -n 250 | awk -v d="$d" 'tolower($0)!~d' || :
 if test -f /var/log/running_log/log && test ! -L /var/log/running_log/log; then
 printf '=== SYSTEM LOG (filtered) ===\n'
-tail -n 2500 /var/log/running_log/log 2>/dev/null | awk -v d="$d|PhoneBook|Contact|GPS|lat=|lon=|NMEA" '/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&$0!~d' | tail -n 250 || :
+tail -n 2500 /var/log/running_log/log 2>/dev/null | awk -v d="$d|phonebook|contact|gps|lat=|lon=|nmea" '/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&tolower($0)!~d' | tail -n 250 || :
 fi
 exit 0
 fi
@@ -83,7 +83,7 @@ trap 'exit 1' HUP INT TERM
 if test -x "$work/install" && test ! -L "$work/install"; then
     for v in sda1 sdb1 sdc1 sdd1; do
         if test -f "/tmp/mnt/$v/open-connect-log" && test ! -L "/tmp/mnt/$v/open-connect-log"; then
-            (sh "$work/session.sh" --diag-body || :) | "$work/install" --write-diag usb </dev/null >/dev/null 2>&1 || :
+            (sh "$work/session.sh" --diag-body </dev/null || :) | timeout -t 20 "$work/install" --write-diag usb >/dev/null 2>&1 || :
             break
         fi
     done

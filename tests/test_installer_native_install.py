@@ -2425,17 +2425,58 @@ class NativeInstall(unittest.TestCase):
                 self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
-            # 9) session.sh --diag-body privacy filter drops SerialNumber/SSID/PhoneBook/GPS lines.
+            # 9) Actual session.sh reason=usb snippet (no stdin clobbering!) writes --diag-body output
+            #    into open-connect-diagnostics.txt, and case-insensitive syslog filter drops
+            #    OCUSB|<token>|start, token=, lowercase ssid=/psk=, SerialNumber, PhoneBook, GPS.
+            import shlex
+            import sys
+
+            sess_src = (ROOT / "cmu/installer/session.sh").read_text()
+            sess_work = root / "sess-work"
+            sess_work.mkdir(mode=0o700)
+            shutil.copyfile(inst_bin, sess_work / "install")
+            (sess_work / "install").chmod(0o700)
+            (sess_work / "session.sh").write_text(sess_src)
+            (sess_work / "session.sh").chmod(0o700)
+            shim_dir = root / "sess-tools"
+            shim_dir.mkdir(mode=0o700)
+            (shim_dir / "timeout").write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                "a = sys.argv[1:]\n"
+                "if len(a) >= 2 and a[0] == '-t': a = a[2:]\n"
+                "os.execvp(a[0], a)\n"
+            )
+            (shim_dir / "timeout").chmod(0o700)
+            s_start = sess_src.index('if test -x "$work/install"')
+            s_end = sess_src.index("if post_restart; then exit 0; fi", s_start)
+            usb_snip = sess_src[s_start:s_end].replace(
+                "/tmp/mnt/$v/open-connect-log", f"{vol.parent}/$v/open-connect-log"
+            )
+            s_env = {**env, "PATH": str(shim_dir) + os.pathsep + env.get("PATH", "")}
+            s_res = subprocess.run(
+                ["sh", "-c", f"set -eu; work={shlex.quote(str(sess_work))}\n{usb_snip}"],
+                env=s_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(s_res.returncode, 0, s_res.stderr)
+            usb_text = diag_p.read_text()
+            self.assertIn("reason=usb\n", usb_text)
+            self.assertIn("=== SYSTEM ===\n", usb_text)
+
             awk_cmd = [
                 "sh",
                 "-c",
-                "d='SerialNumber|Product:|Manufacturer:|SSID|passphrase|psk|password'; "
-                'awk -v d="$d|PhoneBook|Contact|GPS|lat=|lon=|NMEA" '
-                "'/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&$0!~d'",
+                "d='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'; "
+                'awk -v d="$d|phonebook|contact|gps|lat=|lon=|nmea" '
+                "'/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&tolower($0)!~d'",
             ]
             sample = (
                 "CMU_NATIVE_BYPASS QuickStart ok\n"
-                "CarPlay SSID=MyHomeWiFi psk=secret123\n"
+                "open-connect OCUSB|0123456789abcdef0123456789abcdef|start\n"
+                "open-connect session token=abcdef0123456789\n"
+                "CarPlay ssid=MyHomeWiFi psk=secret123\n"
                 "CarPlay PhoneBook Contact Jane Doe\n"
                 "CarPlay GPS lat=37.77 lon=-122.41\n"
                 "CarPlay SerialNumber=ABCDEF123456\n"
@@ -2446,7 +2487,16 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", flt.stdout)
             self.assertIn("wlcore tx_retries=42 ok", flt.stdout)
             self.assertIn("TouchScreen event rate=50Hz", flt.stdout)
-            for forbidden in ("MyHomeWiFi", "secret123", "Jane Doe", "37.77", "ABCDEF123456"):
+            for forbidden in (
+                "OCUSB|",
+                "0123456789abcdef",
+                "token=",
+                "MyHomeWiFi",
+                "secret123",
+                "Jane Doe",
+                "37.77",
+                "ABCDEF123456",
+            ):
                 self.assertNotIn(forbidden, flt.stdout)
 
     def test_fresh_install_preflight_console_and_startup_refusals(self):

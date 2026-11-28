@@ -330,6 +330,222 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 self.assertEqual(out["WCP"], "stock-wcp")
                 self.assertFalse(ig_ran)
 
+    def test_oc_diag_run_verifies_and_fails_closed_on_tampered_or_symlinked_inputs(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            tools = root / "tools"
+            tools.mkdir()
+            (tools / "timeout").write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 2 and args[0] == '-t': args = args[2:]\n"
+                "os.execvp(args[0], args)\n"
+            )
+            (tools / "timeout").chmod(0o700)
+            (tools / "stat").write_text(
+                f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                "a = sys.argv[1:]\n"
+                "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
+                "st = Path(a[-1]).lstat()\n"
+                "vals = {'a': format(st.st_mode & 0o777, 'o'), 'u': 0, 'g': 0}\n"
+                "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
+                "print(fmt)\n"
+            )
+            (tools / "stat").chmod(0o700)
+            (tools / "readlink").write_text(
+                f"#!{sys.executable}\nimport os, sys\nprint(os.path.realpath(sys.argv[-1]))\n"
+            )
+            (tools / "readlink").chmod(0o700)
+
+            def run_case(damage: str | None) -> tuple[bool, str]:
+                sub = root / f"case-{damage or 'ok'}"
+                data = sub / "data"
+                ram = sub / "ram"
+                ig = ram / "ignition"
+                ig.mkdir(parents=True)
+                data.mkdir(mode=0o700)
+                data.chmod(0o700)
+                ram.chmod(0o700)
+                capture = sub / "captured.txt"
+
+                flush_bin = ig / "flush"
+                flush_bin.write_text(
+                    f"#!{sys.executable}\nimport hashlib, sys\nfrom pathlib import Path\n"
+                    "assert sys.argv[1] == 'h'\n"
+                    "print(hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest())\n"
+                )
+                flush_bin.chmod(0o700)
+
+                sess_src = "#!/bin/sh\nif [ \"${1:-}\" = --diag-body ]; then printf 'BODY_OK\\n'; exit 0; fi\n"
+                inst_src = (
+                    "#!/bin/sh\n"
+                    f'body=$(cat); printf \'%s|%s\\n\' "$2" "$body" > {shlex.quote(str(capture))}\n'
+                )
+                sess_sha = hashlib.sha256(sess_src.encode()).hexdigest()
+                inst_sha = hashlib.sha256(inst_src.encode()).hexdigest()
+                mf_text = f"{inst_sha}  install\n{sess_sha}  session.sh\n"
+                pkg_id = hashlib.sha256(mf_text.encode()).hexdigest()
+                pkg_dir = data / "packages" / pkg_id
+                pkg_dir.mkdir(parents=True)
+                pkg_dir.chmod(0o700)
+                (pkg_dir / "install").write_text(inst_src)
+                (pkg_dir / "install").chmod(0o700)
+                (pkg_dir / "session.sh").write_text(sess_src)
+                (pkg_dir / "session.sh").chmod(0o700)
+                (pkg_dir / "files.sha256").write_text(mf_text)
+                (data / "record").write_text(
+                    f"OC1|active|{'a' * 32}|{pkg_id}|{'b' * 64}|{'c' * 64}|-|-|-|3|-|-|-\n"
+                )
+
+                if damage == "bad_data_mode":
+                    data.chmod(0o755)
+                elif damage == "symlink_data":
+                    real_d = sub / "real-data"
+                    data.rename(real_d)
+                    data.symlink_to(real_d)
+                elif damage == "symlink_pkg":
+                    real_p = sub / "real-pkg"
+                    pkg_dir.rename(real_p)
+                    pkg_dir.symlink_to(real_p)
+                elif damage == "symlink_mf":
+                    real_mf = sub / "real-mf"
+                    (pkg_dir / "files.sha256").rename(real_mf)
+                    (pkg_dir / "files.sha256").symlink_to(real_mf)
+                elif damage == "tampered_mf":
+                    (pkg_dir / "files.sha256").write_text(mf_text + "\n")
+                elif damage == "tampered_install":
+                    (pkg_dir / "install").write_text(inst_src + "# tampered\n")
+                elif damage == "tampered_session":
+                    (pkg_dir / "session.sh").write_text(sess_src + "# tampered\n")
+                elif damage == "symlink_flush":
+                    real_f = sub / "real-flush"
+                    flush_bin.rename(real_f)
+                    flush_bin.symlink_to(real_f)
+                elif damage == "missing_flush":
+                    flush_bin.unlink()
+
+                hook = (ASSETS / "startup-hook.sh").read_text()
+                fn_end = hook.index("oc_finish_selection(){")
+                fn_src = hook[hook.index("oc_diag_run(){") : fn_end]
+                fn_src = fn_src.replace("/tmp/mnt/data_persist/open-connect", str(data))
+                fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+                fn_src = fn_src.replace("timeout -t ", f"{shlex.quote(str(tools / 'timeout'))} -t ")
+                driver = sub / "run_diag.sh"
+                driver.write_text(
+                    f'export PATH={shlex.quote(str(tools))}:"$PATH"\n'
+                    + fn_src
+                    + "\noc_diag_run boot\n"
+                )
+                res = subprocess.run(
+                    [*shell, str(driver)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(list(ram.glob(".diag-*")), [])
+                return capture.exists(), (capture.read_text().strip() if capture.exists() else "")
+
+            ran, got = run_case(None)
+            self.assertTrue(ran)
+            self.assertEqual(got, "boot|BODY_OK")
+            for bad in (
+                "bad_data_mode",
+                "symlink_data",
+                "symlink_pkg",
+                "symlink_mf",
+                "tampered_mf",
+                "tampered_install",
+                "tampered_session",
+                "symlink_flush",
+                "missing_flush",
+            ):
+                with self.subTest(damage=bad):
+                    ran_bad, _ = run_case(bad)
+                    self.assertFalse(ran_bad, f"oc_diag_run must fail closed on {bad}")
+
+    def test_diag_watcher_runs_on_normal_and_oc_stock_and_exits_on_boot_id_removal(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        for oc_rc in (0, 2):
+            with self.subTest(oc_result=oc_rc), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                ram = root / "ram"
+                ig = ram / "ignition"
+                ig.mkdir(parents=True)
+                (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+                mnt_sda1 = root / "mnt/sda1"
+                mnt_sda1.mkdir(parents=True)
+                (mnt_sda1 / "open-connect-log").write_text("")
+                acc_val = root / "acc_value"
+                acc_val.write_text("1\n")
+                events_log = root / "events.log"
+                pid_file = root / "watcher.pid"
+                tools = root / "tools"
+                tools.mkdir()
+                (tools / "sleep").write_text(f"#!{sys.executable}\nimport time; time.sleep(0.05)\n")
+                (tools / "sleep").chmod(0o700)
+
+                hook = (ASSETS / "startup-hook.sh").read_text()
+                start = hook.index("oc_finish_selection(){")
+                end = hook.index('\n        if test "$oc_result" = 95', start)
+                fn_src = hook[start:end]
+                fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+                fn_src = fn_src.replace(
+                    "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+                )
+                fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+                fn_src = fn_src.replace(
+                    "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                    f"PATH={tools}:/usr/bin:/bin:/usr/sbin:/sbin",
+                )
+                fn_src = fn_src.replace(
+                    "while [ -L ",
+                    f"printf '%s\\n' \"$$\" > {shlex.quote(str(pid_file))}; while [ -L ",
+                )
+                driver = root / "watch.sh"
+                driver.write_text(
+                    f'oc_diag_run(){{ printf "%s\\n" "$1" >> {shlex.quote(str(events_log))}; }}\n'
+                    f"oc_result={oc_rc}\n" + fn_src + "\noc_finish_selection\n"
+                )
+                res = subprocess.run(
+                    [*shell, str(driver)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if events_log.exists() and "boot" in events_log.read_text().splitlines():
+                        break
+                    time.sleep(0.02)
+                self.assertIn("boot", events_log.read_text().splitlines())
+                # ACC 1 -> 0 triggers acc_off capture.
+                acc_val.write_text("0\n")
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if "acc_off" in events_log.read_text().splitlines():
+                        break
+                    time.sleep(0.02)
+                self.assertIn("acc_off", events_log.read_text().splitlines())
+                # Removing boot-id exits the watcher cleanly.
+                wpid = int(pid_file.read_text().strip())
+                (ram / "boot-id").unlink()
+                deadline = time.monotonic() + 3.0
+                exited = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(wpid, 0)
+                    except ProcessLookupError:
+                        exited = True
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(exited, f"watcher pid {wpid} did not exit after boot-id unlink")
+
 
 if __name__ == "__main__":
     unittest.main()

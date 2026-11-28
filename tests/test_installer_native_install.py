@@ -587,9 +587,10 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(bs_stock.returncode, 2, bs_stock.stderr)
 
-            # 2) Post-ACC-off replenishment (rec[10] != boot & ACC_Sense=1): budget replenishes to 3,
-            #    touch=1 needs nvram=disable again -> boot-select returns 95 -> install --boot-recover
-            #    re-applies NVRAM=disable -> boot-select exits 0!
+            # 2) Post-ACC-off replenishment (rec[10] != boot, even on door-open ACC_Sense=0):
+            #    budget replenishes to 3, touch=1 needs nvram=disable again -> boot-select returns 95 ->
+            #    install --boot-recover re-applies NVRAM=disable -> boot-select exits 0!
+            (root / "sys/class/gpio/ACC_Sense/value").write_text("0\n")
             rec2 = (data / "record").read_text().strip().split("|")
             rec2[10] = rec2[11]  # mark previous boot as clean ACC-off
             (data / "record").write_text("|".join(rec2) + "\n")
@@ -610,6 +611,7 @@ class NativeInstall(unittest.TestCase):
             )
             bs_ok = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
             self.assertEqual(bs_ok.returncode, 0, bs_ok.stderr)
+            (root / "sys/class/gpio/ACC_Sense/value").write_text("1\n")
 
             # 3) D/reseal hint -> recheck + reseal + unlink D/reseal -> boot-select exits 0!
             rec3 = (data / "record").read_text().strip().split("|")

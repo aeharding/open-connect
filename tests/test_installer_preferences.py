@@ -223,6 +223,7 @@ class InstallerPreferences(unittest.TestCase):
             "blm_nms_svc",
             "bds",
             "start_network",
+            "start_wifi",
             "devicemanager",
             "aap_service",
             "jciAAPA",
@@ -387,7 +388,7 @@ class InstallerPreferences(unittest.TestCase):
                             expected.set("args", "-interface dbus -wcp")
                         if name == "start_network":
                             expected.set("args", "")
-                        if name == "devicemanager":
+                        if name in ("devicemanager", "start_wifi"):
                             expected.insert(
                                 0,
                                 ET.Element(
@@ -493,6 +494,7 @@ class InstallerPreferences(unittest.TestCase):
             "jciMMUI",
             "bds",
             "start_network",
+            "start_wifi",
             "devicemanager",
             "jcidvd",
             "jciSXMS",
@@ -558,11 +560,17 @@ class InstallerPreferences(unittest.TestCase):
                 )
                 self.assertNotEqual(self.compose(source, config).returncode, 0)
         for name in ("jciCARPLAY", "carplayd"):
-            with self.subTest(sched_priority=name):
-                source = self.profile().replace(
-                    f'name="{name}"', f'name="{name}" sched_priority="-5"'
-                )
-                self.assertNotEqual(self.compose(source, config).returncode, 0)
+            for wcp, base in itertools.product((False, True), (0, 1)):
+                with self.subTest(sched_priority=name, wcp=wcp, base=base):
+                    cfg = (
+                        self.fresh()
+                        .replace(b"base=0", f"base={base}".encode())
+                        .replace(b"wireless=0", b"wireless=1")
+                    )
+                    source = self.profile(wcp).replace(
+                        f'name="{name}"', f'name="{name}" sched_priority="-5"'
+                    )
+                    self.assertNotEqual(self.compose(source, cfg).returncode, 0)
 
     def test_base_affinity_and_gap2_refuse_missing_duplicate_or_foreign_targets(self):
         config = self.fresh().replace(b"base=0", b"base=1").replace(b"wireless=0", b"wireless=1")

@@ -138,6 +138,21 @@ class InstallerWireless(unittest.TestCase):
             source = source.replace(path, str(fixture)).replace(
                 digest, hashlib.sha256(fixture.read_bytes()).hexdigest()
             )
+        self.tcp_ll = self.root / "tcp_low_latency"
+        self.tcp_rm = self.root / "tcp_rmem"
+        self.ap_path = self.root / "ap_profiles.xml"
+        self.sw_path = self.root / "start_wifi.sh"
+        self.mount_log = self.root / "mounts.log"
+        self.mount_stub = self.tools / "mount"
+        self.mount_stub.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(self.mount_log))}\n'
+        )
+        self.mount_stub.chmod(0o700)
+        source = source.replace("/proc/sys/net/ipv4/tcp_low_latency", str(self.tcp_ll))
+        source = source.replace("/proc/sys/net/ipv4/tcp_rmem", str(self.tcp_rm))
+        source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
+        source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
+        source = source.replace("/bin/busybox mount ", shlex.quote(str(self.mount_stub)) + " ")
         self.script = self.root / "wireless.sh"
         self.script.write_text(source)
 
@@ -182,6 +197,7 @@ class InstallerWireless(unittest.TestCase):
     def test_changes_only_two_flags_and_preserves_metadata_and_physical_inputs(self):
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
         expected = XML
         for name in (b"bWifiSupport", b"bOOBSupport"):
             old = b"<name>" + name + b"</name><value>FALSE</value>"
@@ -445,84 +461,187 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), XML)
 
     def test_wireless_latency_tuning_applies_only_on_exact_stock_hashes(self):
-        ap_xml = (
-            "<AP_PROFILES><AP_SETTINGS_WPA>\n"
+        block = (
             "<wpa_pairwise>2</wpa_pairwise>\n"
             "<dtim_period>1</dtim_period>\n"
             "<logger_syslog_level>2</logger_syslog_level>\n"
             "<logger_stdout_level>2</logger_stdout_level>\n"
             "<beacon_int>100</beacon_int>\n"
             "<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]</ht_capab>\n"
-            "</AP_SETTINGS_WPA></AP_PROFILES>\n"
+        )
+        ap_xml = (
+            "<AP_PROFILES>\n"
+            f"<AP_SETTINGS_OPEN>\n{block}</AP_SETTINGS_OPEN>\n"
+            f"<AP_SETTINGS_WEP>\n{block}</AP_SETTINGS_WEP>\n"
+            f"<AP_SETTINGS_WPA>\n{block}</AP_SETTINGS_WPA>\n"
+            "</AP_PROFILES>\n"
+        )
+        tuned_block = (
+            "<wpa_pairwise>4</wpa_pairwise>\n"
+            "<dtim_period>1</dtim_period>\n"
+            "<logger_syslog_level>4</logger_syslog_level>\n"
+            "<logger_stdout_level>4</logger_stdout_level>\n"
+            "<beacon_int>40</beacon_int>\n"
+            "<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+        )
+        expected_ap = (
+            "<AP_PROFILES>\n"
+            f"<AP_SETTINGS_OPEN>\n{tuned_block}</AP_SETTINGS_OPEN>\n"
+            f"<AP_SETTINGS_WEP>\n{tuned_block}</AP_SETTINGS_WEP>\n"
+            f"<AP_SETTINGS_WPA>\n{tuned_block}</AP_SETTINGS_WPA>\n"
+            "</AP_PROFILES>\n"
         )
         start_wifi = (
             "#!/bin/sh\n"
+            "TESTMODEFILE=/tmp/testmode\n"
+            "if [[ -f $TESTMODEFILE ]] ; then\n"
+            "  echo test\n"
+            "fi\n"
             "insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko\n"
             "ifconfig wlan0 up\n"
             "touch /var/run/start_wifi_ready\n"
         )
-        ap_path = self.root / "ap_profiles.xml"
-        sw_path = self.root / "start_wifi.sh"
-        ap_path.write_text(ap_xml)
-        sw_path.write_text(start_wifi)
-        tcp_ll = self.root / "tcp_low_latency"
-        tcp_rm = self.root / "tcp_rmem"
-        mount_log = self.root / "mounts.log"
-        mount_stub = self.tools / "mount"
-        mount_stub.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(mount_log))}\n')
-        mount_stub.chmod(0o700)
+        expected_sw = (
+            "#!/bin/sh\n"
+            "TESTMODEFILE=/tmp/testmode\n"
+            "if [[ -f $TESTMODEFILE ]] ; then\n"
+            "  echo test\n"
+            "fi\n"
+            "insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+            "ifconfig wlan0 up\n"
+            "insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
+            "insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
+            "/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
+            "touch /var/run/start_wifi_ready\n"
+        )
+        self.ap_path.write_text(ap_xml)
+        self.sw_path.write_text(start_wifi)
 
         src = self.script.read_text()
-        src = src.replace("/proc/sys/net/ipv4/tcp_low_latency", str(tcp_ll))
-        src = src.replace("/proc/sys/net/ipv4/tcp_rmem", str(tcp_rm))
-        src = src.replace("/jci/nms/ap_profiles.xml", str(ap_path))
-        src = src.replace(
-            "300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534",
-            hashlib.sha256(ap_xml.encode()).hexdigest(),
-        )
-        src = src.replace("/jci/scripts/start_wifi.sh", str(sw_path))
-        src = src.replace(
-            "6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce",
-            hashlib.sha256(start_wifi.encode()).hexdigest(),
-        )
-        src = src.replace("mount --bind ", shlex.quote(str(mount_stub)) + " --bind ")
+        for old_h, new_text in (
+            ("300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534", ap_xml),
+            ("6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b", expected_ap),
+            ("6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce", start_wifi),
+            ("b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9", expected_sw),
+        ):
+            self.assertIn(old_h, src)
+            src = src.replace(old_h, hashlib.sha256(new_text.encode()).hexdigest())
         self.script.write_text(src)
+
+        def reset_run():
+            self.target.write_bytes(XML)
+            for name in (
+                "wireless-ready",
+                "wireless-original.xml",
+                "wireless-ack",
+                "wireless-go",
+                "ap_profiles.xml",
+                "ap_profiles.xml.tmp",
+                "start_wifi.sh",
+                "start_wifi.sh.tmp",
+            ):
+                (self.feature / name).unlink(missing_ok=True)
+            for p in (self.mount_log, self.tcp_ll, self.tcp_rm):
+                p.unlink(missing_ok=True)
 
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
         self.assert_released(1)
-        self.assertEqual(tcp_ll.read_text(), "1\n")
-        self.assertEqual(tcp_rm.read_text(), "4096 262144 1048576\n")
-        staged_ap = (self.feature / "ap_profiles.xml").read_text()
-        self.assertIn("<beacon_int>40</beacon_int>", staged_ap)
-        self.assertIn("<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>", staged_ap)
-        self.assertIn("<wpa_pairwise>4</wpa_pairwise>", staged_ap)
-        self.assertIn("<logger_syslog_level>4</logger_syslog_level>", staged_ap)
-        self.assertIn("<logger_stdout_level>4</logger_stdout_level>", staged_ap)
-        staged_sw = (self.feature / "start_wifi.sh").read_text()
-        self.assertIn("wl12xx.ko ap_ch_is_dominant=1", staged_sw)
-        self.assertIn("DSCP --set-dscp-class EF", staged_sw)
-        self.assertTrue(staged_sw.rstrip().endswith("touch /var/run/start_wifi_ready"))
-        self.assertIn(f"--bind {self.feature / 'ap_profiles.xml'} {ap_path}", mount_log.read_text())
-        self.assertIn(f"--bind {self.feature / 'start_wifi.sh'} {sw_path}", mount_log.read_text())
+        self.assertEqual(self.tcp_ll.read_text(), "1\n")
+        self.assertEqual(self.tcp_rm.read_text(), "4096 262144 1048576\n")
+        staged_ap = self.feature / "ap_profiles.xml"
+        staged_sw = self.feature / "start_wifi.sh"
+        self.assertEqual(staged_ap.read_text(), expected_ap)
+        self.assertEqual(staged_ap.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(staged_sw.read_text(), expected_sw)
+        self.assertEqual(staged_sw.stat().st_mode & 0o777, 0o755)
+        self.assertIn(f"-n -o bind {staged_ap} {self.ap_path}", self.mount_log.read_text())
+        self.assertIn(f"-n -o bind {staged_sw} {self.sw_path}", self.mount_log.read_text())
 
         # Mismatched stock hashes must fail closed and skip bind-mounts cleanly.
-        self.target.write_bytes(XML)
-        for name in (
-            "wireless-ready",
-            "wireless-original.xml",
-            "wireless-ack",
-            "wireless-go",
-            "ap_profiles.xml",
-            "start_wifi.sh",
-        ):
-            (self.feature / name).unlink(missing_ok=True)
-        mount_log.unlink()
-        ap_path.write_text(ap_xml + "<!-- foreign -->\n")
-        sw_path.write_text(start_wifi + "# foreign\n")
-        result2 = self.run_helper()
-        self.assertEqual(result2.returncode, 0, result2.stderr)
+        reset_run()
+        self.ap_path.write_text(ap_xml + "<!-- foreign -->\n")
+        self.sw_path.write_text(start_wifi + "# foreign\n")
+        r_mismatch = self.run_helper()
+        self.assertEqual(r_mismatch.returncode, 0, r_mismatch.stderr)
         self.assert_released(1)
-        self.assertFalse((self.feature / "ap_profiles.xml").exists())
-        self.assertFalse((self.feature / "start_wifi.sh").exists())
-        self.assertFalse(mount_log.exists())
+        self.assertFalse(staged_ap.exists())
+        self.assertFalse(staged_sw.exists())
+        self.assertFalse(self.mount_log.exists())
+
+        # Symlink inputs are refused.
+        reset_run()
+        real_ap = self.root / "real_ap.xml"
+        real_sw = self.root / "real_sw.sh"
+        real_ap.write_text(ap_xml)
+        real_sw.write_text(start_wifi)
+        self.ap_path.unlink()
+        self.sw_path.unlink()
+        self.ap_path.symlink_to(real_ap)
+        self.sw_path.symlink_to(real_sw)
+        r_sym = self.run_helper()
+        self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
+        self.assert_released(1)
+        self.assertFalse(staged_ap.exists())
+        self.assertFalse(staged_sw.exists())
+        self.assertFalse(self.mount_log.exists())
+
+        # Restore real files: pre-existing staged targets must be preserved untouched.
+        reset_run()
+        self.ap_path.unlink()
+        self.sw_path.unlink()
+        self.ap_path.write_text(ap_xml)
+        self.sw_path.write_text(start_wifi)
+        staged_ap.write_text("foreign-ap\n")
+        staged_sw.write_text("foreign-sw\n")
+        r_exist = self.run_helper()
+        self.assertEqual(r_exist.returncode, 0, r_exist.stderr)
+        self.assert_released(1)
+        self.assertEqual(staged_ap.read_text(), "foreign-ap\n")
+        self.assertEqual(staged_sw.read_text(), "foreign-sw\n")
+        self.assertFalse(self.mount_log.exists())
+
+        # Post-transform hash mismatch must clean up .tmp and skip bind-mounts.
+        reset_run()
+        saved_script = self.script.read_text()
+        self.script.write_text(
+            saved_script.replace(
+                hashlib.sha256(expected_ap.encode()).hexdigest(), "0" * 64
+            ).replace(hashlib.sha256(expected_sw.encode()).hexdigest(), "0" * 64)
+        )
+        r_badout = self.run_helper()
+        self.assertEqual(r_badout.returncode, 0, r_badout.stderr)
+        self.assert_released(1)
+        self.assertFalse(staged_ap.exists())
+        self.assertFalse((self.feature / "ap_profiles.xml.tmp").exists())
+        self.assertFalse(staged_sw.exists())
+        self.assertFalse((self.feature / "start_wifi.sh.tmp").exists())
+        self.assertFalse(self.mount_log.exists())
+        self.script.write_text(saved_script)
+
+        # Failed mount must roll back staged files while still releasing wireless-ready=1.
+        reset_run()
+        self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
+        self.mount_stub.chmod(0o700)
+        r_mntfail = self.run_helper()
+        self.assertEqual(r_mntfail.returncode, 0, r_mntfail.stderr)
+        self.assert_released(1)
+        self.assertFalse(staged_ap.exists())
+        self.assertFalse(staged_sw.exists())
+
+        # prepare() failure before mv skips tune_wireless() entirely (including TCP sysctls).
+        reset_run()
+        self.mount_stub.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(self.mount_log))}\n'
+        )
+        self.mount_stub.chmod(0o700)
+        self.target.write_bytes(XML.replace(b"bOOBSupport", b"unknownCapability"))
+        r_prefail = self.run_helper()
+        self.assertEqual(r_prefail.returncode, 0, r_prefail.stderr)
+        self.assert_released(0)
+        self.assertFalse(self.tcp_ll.exists())
+        self.assertFalse(self.tcp_rm.exists())
+        self.assertFalse(staged_ap.exists())
+        self.assertFalse(staged_sw.exists())
+        self.assertFalse(self.mount_log.exists())

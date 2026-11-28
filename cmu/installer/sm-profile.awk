@@ -155,6 +155,12 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="start_network" {
         put_attribute("args","")
     }
 }
+prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="start_wifi" {
+    start_wifi++
+    print
+    print "            <dependency type=\"service\" value=\"open_connect_wireless\"/>"
+    next
+}
 prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="devicemanager" {
     manager++
     print "        <service type=\"process\" name=\"open_connect_wireless\" path=\"/bin/busybox\" args=\"timeout -t 15 sh /tmp/open-connect/feature/wireless.sh\" autorun=\"yes\" retry_count=\"0\" reset_board=\"no\" ready_flag=\"/tmp/open-connect/feature/wireless-ready\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">"
@@ -212,7 +218,7 @@ END {
         if(prefs["service.pandora"]=="0" && irs!=1) exit 1
     }
     if(prefs["wireless"]=="1") {
-        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || carplayd!=1) exit 1
+        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || carplayd!=1 || start_wifi!=1) exit 1
         for(name in wireless_hits) if(wireless_hits[name]!=1) exit 1
     }
 }

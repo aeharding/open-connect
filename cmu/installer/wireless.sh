@@ -41,41 +41,46 @@ saved_boot=$(cat "$R/boot-id") || exit 1
 uuid "$live_boot" && uuid "$saved_boot" && test -n "$live_boot" && test "$live_boot" = "$saved_boot" || exit 1
 absent "$R/wireless-ready"
 tune_wireless() {
-    printf '1\n' > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null || :
-    printf '4096 262144 1048576\n' > /proc/sys/net/ipv4/tcp_rmem 2>/dev/null || :
-    ap=/jci/nms/ap_profiles.xml
-    if test -f "$ap" && test ! -L "$ap" && absent "$R/ap_profiles.xml" &&
+    local ap=/jci/nms/ap_profiles.xml sw=/jci/scripts/start_wifi.sh t
+    { printf '1\n' > /proc/sys/net/ipv4/tcp_low_latency; } 2>/dev/null || :
+    { printf '4096 262144 1048576\n' > /proc/sys/net/ipv4/tcp_rmem; } 2>/dev/null || :
+    t=$R/ap_profiles.xml
+    if test -f "$ap" && test ! -L "$ap" && test "$(readlink -f "$ap")" = "$ap" &&
+        absent "$t" && absent "$t.tmp" &&
         sha_is "$ap" 300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534; then
-        (set -C; sed \
-            -e 's/<beacon_int>100</<beacon_int>40</g' \
-            -e 's/<ht_capab>\[SMPS-STATIC\]\[GF\]\[SHORT-GI-20\]\[RX-STBC1\]</<ht_capab>[SHORT-GI-20][RX-STBC1]</g' \
-            -e 's/<wpa_pairwise>2</<wpa_pairwise>4</g' \
-            -e 's/<logger_syslog_level>2</<logger_syslog_level>4</g' \
-            -e 's/<logger_stdout_level>2</<logger_stdout_level>4</g' \
-            "$ap" > "$R/ap_profiles.xml") &&
-            grep -q '<beacon_int>40<' "$R/ap_profiles.xml" &&
-            chmod 644 "$R/ap_profiles.xml" &&
-            mount --bind "$R/ap_profiles.xml" "$ap" 2>/dev/null ||
-            rm -f "$R/ap_profiles.xml"
+        if (set -C; : > "$t.tmp"); then
+            if sed -e 's/<beacon_int>100</<beacon_int>40</g' \
+                -e 's/<ht_capab>\[SMPS-STATIC\]\[GF\]\[SHORT-GI-20\]\[RX-STBC1\]</<ht_capab>[SHORT-GI-20][RX-STBC1]</g' \
+                -e 's/<wpa_pairwise>2</<wpa_pairwise>4</g' \
+                -e 's/<logger_syslog_level>2</<logger_syslog_level>4</g' \
+                -e 's/<logger_stdout_level>2</<logger_stdout_level>4</g' \
+                "$ap" > "$t.tmp" &&
+                sha_is "$t.tmp" 6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b &&
+                chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$ap" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
     fi
-    sw=/jci/scripts/start_wifi.sh
-    if test -f "$sw" && test ! -L "$sw" && absent "$R/start_wifi.sh" &&
+    t=$R/start_wifi.sh
+    if test -f "$sw" && test ! -L "$sw" && test "$(readlink -f "$sw")" = "$sw" &&
+        absent "$t" && absent "$t.tmp" &&
         sha_is "$sw" 6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce; then
-        (set -C; {
-            sed -e 's|wl12xx\.ko$|wl12xx.ko ap_ch_is_dominant=1|' \
-                -e '/^touch \/var\/run\/start_wifi_ready$/d' "$sw"
-            cat <<'EOF'
+        if (set -C; : > "$t.tmp"); then
+            if {
+                sed -e 's|wl12xx\.ko$|wl12xx.ko ap_ch_is_dominant=1|' \
+                    -e '/^touch \/var\/run\/start_wifi_ready$/d' "$sw" &&
+                cat <<'EOF'
 insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :
 insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :
 /usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :
 touch /var/run/start_wifi_ready
 EOF
-        } > "$R/start_wifi.sh") &&
-            grep -q 'ap_ch_is_dominant=1' "$R/start_wifi.sh" &&
-            sh -n "$R/start_wifi.sh" 2>/dev/null &&
-            chmod 755 "$R/start_wifi.sh" &&
-            mount --bind "$R/start_wifi.sh" "$sw" 2>/dev/null ||
-            rm -f "$R/start_wifi.sh"
+            } > "$t.tmp" &&
+                sha_is "$t.tmp" b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9 &&
+                sh -n "$t.tmp" 2>/dev/null && chmod 755 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$sw" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
     fi
 }
 prepare() (

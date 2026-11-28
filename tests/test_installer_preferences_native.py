@@ -73,6 +73,8 @@ class NativePreferences(unittest.TestCase):
         entries = {
             "base": "0",
             "carplay-autoshow": "0",
+            "carplay-enhanced": "0",
+            "carplay-hd": "0",
             "hold-scroll": "0",
             "menu-loop": "0",
             "metadata": "775:1000:1000",
@@ -125,14 +127,19 @@ class NativePreferences(unittest.TestCase):
 
     def test_malformed_config_refuses_before_selection(self):
         config = self.fresh()
-        self.assertEqual(
-            self.decode(config.replace(b"carplay-autoshow=0", b"carplay-autoshow=1")), 0
-        )
-        self.assertEqual(self.decode(config.replace(b"carplay-autoshow=0\n", b"")), 0)
+        for opt_k in (b"carplay-autoshow", b"carplay-enhanced", b"carplay-hd"):
+            self.assertEqual(self.decode(config.replace(opt_k + b"=0", opt_k + b"=1")), 0)
+            self.assertEqual(self.decode(config.replace(opt_k + b"=0\n", b"")), 0)
         for changed in (
             config.replace(b"carplay-autoshow=0", b"carplay-autoshow=2"),
             config.replace(b"carplay-autoshow=0", b"carplay-autoshow=01"),
             config.replace(b"carplay-autoshow=0", b"carplay-autoshow=0\ncarplay-autoshow=1"),
+            config.replace(b"carplay-enhanced=0", b"carplay-enhanced=2"),
+            config.replace(b"carplay-enhanced=0", b"carplay-enhanced=01"),
+            config.replace(b"carplay-enhanced=0", b"carplay-enhanced=0\ncarplay-enhanced=1"),
+            config.replace(b"carplay-hd=0", b"carplay-hd=2"),
+            config.replace(b"carplay-hd=0", b"carplay-hd=01"),
+            config.replace(b"carplay-hd=0", b"carplay-hd=0\ncarplay-hd=1"),
             config.replace(b"service-ids=android-auto,pandora,siriusxm", b"service-ids=pandora"),
             config.replace(
                 b"service-ids=android-auto,pandora,siriusxm",

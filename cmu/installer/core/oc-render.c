@@ -75,7 +75,7 @@ int oc_open_composed_verified(int data_fd, const char *pkg_id, const char *snap_
     }
     /* Fresh install path (no prior snapshot yet): load & hash composed/files.sha256 directly. */
     if (oc_text(cdir,"files.sha256",cmf_buf,4096,0)<=0 || !oc_manifest(cmf_buf,cmf,0) ||
-        cmf->count!=12 || !oc_members(cdir,cmf,1)) {
+        cmf->count!=sizeof oc_composed_names/sizeof *oc_composed_names || !oc_members(cdir,cmf,1)) {
         (void)oc_close(cdir); return -1;
     }
     return cdir;

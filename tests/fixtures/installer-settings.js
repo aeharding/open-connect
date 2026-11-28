@@ -497,6 +497,47 @@ back(); assert.equal(pages.at(-1).ctrl.focussedItem, 3); back();
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:true,pending:false,version:store.version,wirelessCurrent:0}),true);
 assert.equal(settings.open(fw,{read:()=>({...values,carplayAutoshowCurrent:2})}),false);
 
+// CarPlay Enhanced & High-resolution toggles live under CarPlay & Android Auto,
+// write wire keys carplay-enhanced & carplay-hd, drive restart state, and validate bit pairs.
+values={...values,carplayEnhanced:0,carplayEnhancedCurrent:0,carplayHd:0,carplayHdCurrent:0,restart:false};
+settings.open(fw,store); choose("phone");
+let phoneCtrl=pages.at(-1).ctrl;
+assert.deepEqual(Array.from(phoneCtrl.dataList.items,r=>r.appData),["wireless",2,"carplayEnhanced","carplayHd","android-auto"]);
+phoneCtrl.selectCallback(phoneCtrl,"carplayEnhanced",{additionalData:1});
+assert.equal(modal.props.title,"Enable Enhanced CarPlay?");
+confirm("cancel"); assert.equal(pages.at(-1).ctrl.dataList.items[2].value,2);
+phoneCtrl=pages.at(-1).ctrl;
+phoneCtrl.selectCallback(phoneCtrl,"carplayEnhanced",{additionalData:1});
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["carplay-enhanced",0,1]);
+values={...values,carplayEnhanced:1,restart:true}; reply(values);
+phoneCtrl=pages.at(-1).ctrl;
+phoneCtrl.selectCallback(phoneCtrl,"carplayHd",{additionalData:1});
+assert.equal(modal.props.title,"Enable High-resolution CarPlay?");
+assert.match(modal.props.text1,/1024x608/);
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["carplay-hd",0,1]);
+values={...values,carplayHd:1,restart:true}; reply(values);
+phoneCtrl=pages.at(-1).ctrl;
+phoneCtrl.selectCallback(phoneCtrl,"carplayEnhanced",{additionalData:2});
+assert.equal(modal.props.title,"Disable Enhanced CarPlay?");
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["carplay-enhanced",1,0]);
+values={...values,carplayEnhanced:0,restart:true}; reply(values);
+phoneCtrl=pages.at(-1).ctrl;
+phoneCtrl.selectCallback(phoneCtrl,"carplayHd",{additionalData:2});
+assert.equal(modal.props.title,"Disable High-resolution CarPlay?");
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["carplay-hd",1,0]);
+values={...values,carplayHd:0,restart:false}; reply(values);
+back(); back();
+assert.equal(settings.open(fw,{read:()=>({...values,carplayEnhancedCurrent:2})}),false);
+assert.equal(settings.open(fw,{read:()=>({...values,carplayHdCurrent:2})}),false);
+
 // Issue #216: Source order lives in Audio sources, writes wire key source-order,
 // drives restart state, preserves two-level Back focus, and validates bit pairs.
 values={...values,sourceOrder:0,sourceOrderCurrent:0,restart:false,carplayAutoshow:0,carplayAutoshowCurrent:0};

@@ -20,6 +20,9 @@ function append_attribute(name, value) {
 BEGIN {
     if(operation!="compose" || invalid) refuse()
     early_wireless=(prefs["base"]=="1" && prefs["wireless"]=="1")
+    carplay_enh=(prefs["carplay-enhanced"]=="1")
+    carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")
+    carplay_prio=(prefs["wireless"]=="1" || carplay_enh)
     split("jciDAB jcitv blm_ira_stitcher irsstitcher_server blm_ira_aha offboard_service jcidvd",base_names," ")
     for(i=1;i<=7;i++) {
         name=base_names[i]
@@ -85,6 +88,28 @@ omit_service {
         if(attribute("path")!="/jci/vui/svcjcivui.so") refuse()
         put_attribute("path","/tmp/open-connect/feature/vui.so")
     }
+    if(sm_name=="jciCARPLAY") {
+        if(carplay_any) {
+            cp_so++
+            if(attribute("path")!="/jci/carplay/blmjcicarplay.so") refuse()
+            put_attribute("path","/tmp/open-connect/feature/blmjcicarplay.so")
+        }
+        if(carplay_prio) {
+            cp_so_prio++
+            append_attribute("sched_priority","-15")
+        }
+    }
+    if(sm_name=="carplayd") {
+        if(carplay_enh) {
+            cp_d++
+            if(attribute("path")!="/usr/bin/carplayd") refuse()
+            put_attribute("path","/tmp/open-connect/feature/carplayd")
+        }
+        if(carplay_prio) {
+            carplayd++
+            append_attribute("sched_priority","-15")
+        }
+    }
 }
 early_wireless && /^[ \t]*<service[ \t]/ && sm_name=="jcinavi" {
     nav++
@@ -129,14 +154,9 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
         name=sm_name
         wireless_hits[name]++
         if(prefs["base"]=="1" && name=="jciCARPLAY") append_attribute("affinity_mask","0x03")
-        if(name=="jciCARPLAY") append_attribute("sched_priority","-15")
         if(attribute_count("args")) {
             if(attribute("args")!="wcp") refuse()
         } else append_attribute("args","wcp")
-    }
-    if(sm_name=="carplayd") {
-        carplayd++
-        append_attribute("sched_priority","-15")
     }
 }
 prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="bds" {
@@ -217,8 +237,11 @@ END {
         if(aha_edges["stage_vr"]!=1 || aha_edges["stage_gap2"]!=1 || aha_edges["stage_wifi"]!=1) exit 1
         if(prefs["service.pandora"]=="0" && irs!=1) exit 1
     }
+    if(carplay_any && cp_so!=1) exit 1
+    if(carplay_enh && cp_d!=1) exit 1
+    if(carplay_prio && (carplayd!=1 || cp_so_prio!=1)) exit 1
     if(prefs["wireless"]=="1") {
-        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || carplayd!=1 || start_wifi!=1) exit 1
+        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || start_wifi!=1) exit 1
         for(name in wireless_hits) if(wireless_hits[name]!=1) exit 1
     }
 }

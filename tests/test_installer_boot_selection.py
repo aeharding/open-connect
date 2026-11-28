@@ -251,6 +251,11 @@ class NativeBootSelection(unittest.TestCase):
             "sm-wcp-off.conf",
             "vui.so",
             "vui.xml",
+            "blmjcicarplay.so",
+            "carplayd",
+            "carplay-e.xml",
+            "carplay-h.xml",
+            "carplay-eh.xml",
         ]
         for name in names:
             (composed / name).write_text("composed " + name + "\n")
@@ -2601,6 +2606,11 @@ class NativeBootSelection(unittest.TestCase):
             "sm-wcp-off.conf",
             "vui.so",
             "vui.xml",
+            "blmjcicarplay.so",
+            "carplayd",
+            "carplay-e.xml",
+            "carplay-h.xml",
+            "carplay-eh.xml",
         )
         rows = []
         for nm in comp_names:
@@ -2837,3 +2847,64 @@ class NativeBootSelection(unittest.TestCase):
                     resumed = self._run_gc(lock_fd=lf.fileno())
                     self.assertEqual(resumed.returncode, 0, resumed.stderr)
                     self.assertFalse(tomb.exists(), (store_kind, cut_point))
+
+    def test_carplay_enhanced_and_hd_boot_staging_and_gc_pin(self):
+        cases = (
+            ("0", "0", None, False),
+            ("1", "0", "carplay-e.xml", True),
+            ("0", "1", "carplay-h.xml", False),
+            ("1", "1", "carplay-eh.xml", True),
+        )
+        for ce, ch, want_xml, want_d in cases:
+            with self.subTest(carplay_enhanced=ce, carplay_hd=ch):
+                self.setUp()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("base=0\n", f"base=0\ncarplay-enhanced={ce}\ncarplay-hd={ch}\n")
+                    .replace("wireless=1", "wireless=0")
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                feat = self.ram / "feature"
+                so_p = feat / "blmjcicarplay.so"
+                xml_p = feat / "carplay.xml"
+                cpd_p = feat / "carplayd"
+                if want_xml is None:
+                    self.assertFalse(so_p.exists() or so_p.is_symlink())
+                    self.assertFalse(xml_p.exists())
+                    self.assertFalse(cpd_p.exists())
+                else:
+                    self.assertTrue(so_p.is_symlink())
+                    self.assertEqual(
+                        so_p.readlink().as_posix(),
+                        f"../../mnt/data_persist/open-connect/composed/{self.package_id}/blmjcicarplay.so",
+                    )
+                    self.assertTrue(xml_p.is_file() and not xml_p.is_symlink())
+                    self.assertEqual(xml_p.read_text(), f"composed {want_xml}\n")
+                    self.assertEqual(xml_p.stat().st_mode & 0o777, 0o600)
+                    if want_d:
+                        self.assertTrue(cpd_p.is_file() and not cpd_p.is_symlink())
+                        self.assertEqual(cpd_p.stat().st_mode & 0o777, 0o700)
+                    else:
+                        self.assertFalse(cpd_p.exists())
+
+        # GC must pin a live feature/blmjcicarplay.so symlink to an older composed package.
+        old_pid, old_pdir, old_cdir = self._make_dummy_pkg_and_comp("cp-pin")
+        fdir = self.ram / "feature"
+        (fdir / "blmjcicarplay.so").unlink()
+        (fdir / "blmjcicarplay.so").symlink_to(
+            f"../../mnt/data_persist/open-connect/composed/{old_pid}/blmjcicarplay.so"
+        )
+        with (self.ram / "lock").open("r+b") as lf:
+            import fcntl
+
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            gc_res = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_res.returncode, 0, gc_res.stderr)
+            self.assertTrue(old_cdir.is_dir())
+            (fdir / "blmjcicarplay.so").unlink()
+            gc_res2 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_res2.returncode, 0, gc_res2.stderr)
+            self.assertFalse(old_cdir.exists())

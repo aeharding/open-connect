@@ -127,7 +127,7 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
         work_allowed.rows[i+1].digest=(char *)"";
     }
     if (ok) ok=oc_members((int)work,&work_allowed,2);
-    char *new_flags[12]={0}, new_svc[65];
+    char *new_flags[14]={0}, new_svc[65];
     if (ok) ok=oc_hash_sync_owned((int)work,"config",b->owner,b->group,oc_pub.m_digest[1],&oc_pub.m_meta[1]);
     if (ok) {
         ok=oc_verified_text((int)work,"config",oc_pub.m_digest[1],oc_pub.new_cfg,sizeof oc_pub.new_cfg) &&
@@ -148,11 +148,12 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
     int same_b=ok&&oc_equal(b->flags[6],new_flags[6]);
     int same_wl=ok&&oc_equal(b->flags[7],new_flags[7]);
     int same_t2=ok&&(oc_equal(b->flags[1],"2")==oc_equal(new_flags[1],"2"));
+    int same_cp=ok&&oc_equal(b->flags[12],new_flags[12])&&oc_equal(b->flags[13],new_flags[13]);
     int same_opt=ok;
     for (unsigned i=8; same_opt&&i<12; ++i) if (!oc_equal(b->flags[i],new_flags[i])) same_opt=0;
     int reuse[5]={
-        same_t2&&same_w&&same_b&&same_wl&&same_svc,
-        same_t2&&same_w&&same_b&&same_wl&&same_svc,
+        same_t2&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
+        same_t2&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
         same_w&&same_b&&same_svc&&same_opt,
         same_w&&same_b&&same_svc,
         same_b&&same_svc
@@ -283,7 +284,7 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
  * - Requires settled active OC1 with R_BEFORE=-, R_AFTER=-, legacy_undo=-.
  * - Snapshot GC pins R_BASE, R_CURRENT, and validated live selected/access-selected.
  * - Package & composed GC pins R_BACKEND, every surviving snapshot's package/selector,
- *   live runtime/usb-runtime sessions, and live feature/{uia.so,maintenance.js} symlinks.
+ *   live runtime/usb-runtime sessions, and live feature/{uia.so,blmjcicarplay.so,maintenance.js} symlinks.
  * - Fail-closed on any unreadable/unowned surviving snapshot or malformed RAM pointer.
  * - Resumes .prune-* tombstones first; unlinks non-manifest leaves before files.sha256.
  */
@@ -676,6 +677,7 @@ int oc_gc_snapshots(const char *root_path, int lock_fd) {
         int fdir=oc_open_private(b->ram,"feature");
         pkg_safe=fdir>=0 &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"uia.so","/composed/","/uia.so") &&
+            oc_gc_pin_feature_link(fdir,b->owner,b->group,"blmjcicarplay.so","/composed/","/blmjcicarplay.so") &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"maintenance.js","/packages/","/maintenance.js");
         if (fdir>=0 && oc_close(fdir)<0) pkg_safe=0;
     }

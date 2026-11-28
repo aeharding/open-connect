@@ -10,7 +10,7 @@ out=$1
 case "$out" in /*) ;; *) out=$PWD/$out;; esac
 test -f "$out/api" || { echo 'Build with make release.' >&2; exit 1; }
 # Each staged inode has its own tmpfs page budget; spare space is not transferable.
-for limit in dialog.js:8192 runtime.js:16384 maintenance.js:20480 settings.js:28672 carplay.js:4096 loader.js:4096 service.sh:16384 wireless.sh:8192 preferences.awk:4096; do
+for limit in dialog.js:8192 runtime.js:16384 maintenance.js:20480 settings.js:28672 carplay.js:4096 loader.js:4096 system-hook.js:8192 service.sh:16384 wireless.sh:8192 usb-service.sh:4096 run.sh:4096 session.sh:8192 startup-hook.sh:8192 preferences.awk:4096 ui-profile.awk:4096 sm-profile.awk:12288 ui-modules.tsv:8192; do
     name=${limit%:*}; bytes=${limit#*:}
     test "$(wc -c < "cmu/installer/$name")" -le "$bytes" || {
         echo "$name exceeds its RAM page budget ($bytes bytes)." >&2; exit 1;
@@ -29,7 +29,9 @@ test ! -e "$out/usb" && test ! -L "$out/usb" || { echo 'Choose a fresh OUT direc
 mkdir "$out/usb"
 mkdir "$out/usb/$root_dir"
 set -- cmu/installer/usb-root/*.up
-test "$#" -eq 1 && test -f "$1" && test ! -L "$1"
+test "$#" -eq 1
+test -f "$1"
+test ! -L "$1"
 cp "$1" cmu/installer/usb-root/jci-autoupdate "$out/usb/$root_dir/"
 package=$out/usb/$root_dir/open-connect
 mkdir "$package"
@@ -53,10 +55,11 @@ cp LICENSE "$package/LICENSE"
 )
 name=$root_dir.zip
 archive=$out/$name
-test ! -e "$archive" && test ! -L "$archive"
+test ! -e "$archive"
+test ! -L "$archive"
 (
     cd "$out/usb"
-    find "$root_dir" -type d -exec chmod 0755 {} +
+    find "$root_dir" -type d -exec chmod a-st,u=rwx,go=rx {} +
     find "$root_dir" -type f -exec chmod 0644 {} +
     find "$root_dir" -exec touch -t 202601010000 {} +
     find "$root_dir" | LC_ALL=C sort | zip -q -X -@ "$archive"

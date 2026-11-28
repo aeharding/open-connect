@@ -464,7 +464,7 @@ class UsbBuild(unittest.TestCase):
                         (len(z.read(prefix + "open-connect/" + name)) + 4095) // 4096
                         for name in (*PAYLOAD, "files.sha256")
                     ),
-                    123,
+                    120,
                 )
                 for name in STATIC:
                     self.assertEqual(

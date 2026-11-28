@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.host_bins import host_flush
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -20,28 +22,27 @@ class FlushSha(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory(prefix="oc-flush-sha-")
         cls.addClassCleanup(cls.temp.cleanup)
         cls.root = Path(cls.temp.name).resolve()
-        cls.binary = cls.root / "flush"
+        cls.binary = host_flush()
         cls.fault_binary = cls.root / "flush-fault"
-        for source, target in (
-            (ROOT / "cmu/startup/flush.c", cls.binary),
-            (ROOT / "tests/fixtures/flush-sha.c", cls.fault_binary),
-        ):
-            subprocess.run(
-                [
-                    "clang",
-                    "-DOC_HOST",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    source,
-                    ROOT / "cmu/installer/core/oc-hash.c",
-                    "-o",
-                    target,
-                ],
-                check=True,
-                capture_output=True,
-                timeout=20,
-            )
+        subprocess.run(
+            [
+                "clang",
+                "-DOC_HOST",
+                "-O2",
+                "-fsanitize=address,undefined",
+                "-fno-omit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                ROOT / "tests/fixtures/flush-sha.c",
+                ROOT / "cmu/installer/core/oc-hash.c",
+                "-o",
+                cls.fault_binary,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
 
     def call(self, path, fault=None, **kwargs):
         return subprocess.run(

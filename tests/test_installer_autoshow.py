@@ -42,11 +42,28 @@ class PageBudgets(unittest.TestCase):
             "runtime.js": 16384,
             "maintenance.js": 20480,
             "dialog.js": 8192,
-            "preferences.awk": 4096,
             "loader.js": 4096,
+            "system-hook.js": 8192,
             "service.sh": 16384,
             "wireless.sh": 8192,
+            "usb-service.sh": 4096,
+            "run.sh": 4096,
+            "session.sh": 8192,
+            "startup-hook.sh": 8192,
+            "preferences.awk": 4096,
+            "ui-profile.awk": 4096,
+            "sm-profile.awk": 12288,
+            "ui-modules.tsv": 8192,
         }
+        pkg_sh = (ROOT / "tooling/package-usb.sh").read_text()
+        pkg_line = next(
+            ln for ln in pkg_sh.splitlines() if ln.startswith("for limit in dialog.js:")
+        )
+        pkg_caps = dict(
+            (item.split(":", 1)[0], int(item.split(":", 1)[1]))
+            for item in pkg_line.removeprefix("for limit in ").removesuffix("; do").split()
+        )
+        self.assertEqual(caps, pkg_caps)
         for name, cap in caps.items():
             with self.subTest(name=name):
                 self.assertLessEqual((ASSETS / name).stat().st_size, cap)

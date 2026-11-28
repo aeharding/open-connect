@@ -1162,14 +1162,8 @@ static int oc_api_dispatch(OcApiCtx *c, int kind) {
         } else {
             int held=0;
             if (!oc_session_is_closed(session_dir)) {
-                OcMeta lm;
-                long lfd=oc_openat(c->ram,"lock",OC_RW,0);
-                if (lfd>=0) {
-                    if (oc_stat((int)lfd,&lm)>=0 && (lm.mode&OC_TYPE)==OC_REGULAR &&
-                        !(lm.mode&0077) && lm.uid==(unsigned)c->owner && lm.gid==(unsigned)c->group)
-                        held=oc_lock_held_ex((int)lfd);
-                    (void)oc_close((int)lfd);
-                }
+                int lfd=oc_open_owned_lock(c->ram,"lock",OC_RW,c->owner,c->group);
+                if (lfd>=0) { held=oc_lock_held_ex(lfd); (void)oc_close(lfd); }
             }
             return api_err(c, held ? "busy" : "session_replaced");
         }
@@ -1183,23 +1177,18 @@ static int oc_api_dispatch(OcApiCtx *c, int kind) {
     if (!oc_firmware_guard(c->root,op_tag,oc_big_buf,sizeof oc_big_buf,&c->err)) return OC_API_ERR;
 
     {
-        OcMeta lm;
-        long lfd=oc_openat(c->ram,"lock",OC_RW,0);
-        if (lfd<0 || oc_stat((int)lfd,&lm)<0 || (lm.mode&OC_TYPE)!=OC_REGULAR ||
-            (lm.mode&0077) || lm.uid!=(unsigned)c->owner || lm.gid!=(unsigned)c->group) {
-            if (lfd>=0) (void)oc_close((int)lfd);
-            return api_err(c,"invalid_lock");
-        }
+        int lfd=oc_open_owned_lock(c->ram,"lock",OC_RW,c->owner,c->group);
+        if (lfd<0) return api_err(c,"invalid_lock");
         if (kind==OP_DM_USB) {
-            (void)oc_close((int)lfd);
+            (void)oc_close(lfd);
             if (!c->is_usb) return api_err(c,"invalid_request");
             if (!oc_mark_closed(session_dir)) return api_err(c,"state_changed");
             return oc_write_all(1,"{\"ok\":true}\n",12) ? OC_API_DONE : OC_API_ERR;
         }
-        if ((kind==OP_ST_SET ? oc_lock_sh((int)lfd) : oc_lock((int)lfd)) < 0) {
-            (void)oc_close((int)lfd); return api_err(c,"busy");
+        if ((kind==OP_ST_SET ? oc_lock_sh(lfd) : oc_lock(lfd)) < 0) {
+            (void)oc_close(lfd); return api_err(c,"busy");
         }
-        c->lock_fd=(int)lfd;
+        c->lock_fd=lfd;
     }
     if (!oc_check_session_pointer(c->ram,session_dir,c->ptr_name,c->owner,c->group)) return api_err(c,"session_replaced");
 
@@ -1344,14 +1333,11 @@ static int oc_api_handle_dir(const char *session_dir, const char *rev, const cha
         !oc_equal(c->err,"session_closed") && !oc_equal(c->err,"session_replaced")) {
         int log_lock=c->lock_fd, temp_lock=-1;
         if (log_lock<0 && c->ram>=0) {
-            OcMeta lm={0};
-            long lfd=oc_openat(c->ram,"lock",OC_RW,0);
-            if (lfd>=0 && oc_stat((int)lfd,&lm)>=0 && (lm.mode&OC_TYPE)==OC_REGULAR &&
-                !(lm.mode&0077) && lm.uid==(unsigned)c->owner && lm.gid==(unsigned)c->group &&
-                oc_lock((int)lfd)>=0) {
-                temp_lock=(int)lfd;
+            int lfd=oc_open_owned_lock(c->ram,"lock",OC_RW,c->owner,c->group);
+            if (lfd>=0 && oc_lock(lfd)>=0) {
+                temp_lock=lfd;
                 log_lock=temp_lock;
-            } else if (lfd>=0) (void)oc_close((int)lfd);
+            } else if (lfd>=0) (void)oc_close(lfd);
         }
         if (log_lock>=0 || (c->ram>=0 && oc_absent_at(c->ram,"lock")))
             oc_api_log_usb_failure(session_dir,op,c->err);

@@ -129,9 +129,9 @@ int oc_version_text_ok(char *text) {
         while (*p && *p!='\n') ++p;
         if (!*p) return 0;
         *p++=0;
-        if (oc_equal(line,"JCI_SW_VER=\"MAZ_CMU-150_74.00.324\"")) ++v;
-        if (oc_equal(line,"JCI_SW_VER_PATCH=\"A\"")) ++pa;
-        if (oc_equal(line,"JCI_SW_FLAVOR=\"cmu150_NA\"")) ++fl;
+        if (oc_prefix(line,"JCI_SW_VER=")) { if (!oc_equal(line,"JCI_SW_VER=\"MAZ_CMU-150_74.00.324\"")) return 0; ++v; }
+        if (oc_prefix(line,"JCI_SW_VER_PATCH=")) { if (!oc_equal(line,"JCI_SW_VER_PATCH=\"A\"")) return 0; ++pa; }
+        if (oc_prefix(line,"JCI_SW_FLAVOR=")) { if (!oc_equal(line,"JCI_SW_FLAVOR=\"cmu150_NA\"")) return 0; ++fl; }
     }
     return v==1 && pa==1 && fl==1;
 }

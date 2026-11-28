@@ -275,7 +275,7 @@ function dismiss(done){
  if(left<=0){finish(false);return;}
  post("dismiss",null,function(a){
   if(a&&a.ok===true){finish(true);}
-  else if(a&&a.ok===false&&a.error==="busy"){setTimeout(send,Math.min(500,until-Date.now()));}
+  else if(a&&a.ok===false&&a.error==="busy"){var w=until-Date.now()-6000;if(w<=0)finish(false);else setTimeout(send,Math.min(500,w));}
   else if(a&&a.ok===false){known=false;finish(false);}
   else{read(function(fresh){
    var matched=sameProof(fresh,confirmation);if(!matched)known=false;
@@ -401,10 +401,10 @@ function wake(){
  }
  if(usb&&!busy&&s&&!dialog&&!queued){choose();}
  if(queued&&!dialog&&(!originUSB||!completionWaiting())&&entry.current()){var opened=queued();if(opened){queued=null;dialog=opened;}}
- if(!probing&&originUSB){
+ if(!probing&&originUSB&&!(job&&job.phase==="unresolved")){
   probing=true;session(function(live){probing=false;if(live!==true)cancel(token);});
  }
- clearTimeout(timer);if(!dead&&(originUSB||queued||!job||job.phase!=="unresolved"))timer=setTimeout(wake,1000);
+ clearTimeout(timer);if(!dead&&(queued||!job||job.phase!=="unresolved"))timer=setTimeout(wake,1000);
 }
 function completionWaiting(){
  var settings=window.OpenConnect;

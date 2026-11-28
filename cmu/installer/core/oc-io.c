@@ -524,6 +524,18 @@ int oc_open_private(int parent, const char *path) {
     return (int)fd;
 }
 
+int oc_open_owned_lock(int dir, const char *name, unsigned opts, long owner, long group) {
+    OcMeta lm={0};
+    long lfd=oc_openat(dir,name,opts,0600);
+    if (lfd<0) return -1;
+    if (oc_stat((int)lfd,&lm)<0 || (lm.mode&OC_TYPE)!=OC_REGULAR ||
+        (lm.mode&0077) || lm.uid!=(unsigned)owner || lm.gid!=(unsigned)group) {
+        (void)oc_close((int)lfd);
+        return -1;
+    }
+    return (int)lfd;
+}
+
 int oc_split_parent_leaf(const char *path, char *parent, unsigned cap, const char **leaf_out) {
     unsigned n=oc_length(path), slash=0;
     for (unsigned i=0; i<n; ++i) if (path[i]=='/') slash=i;

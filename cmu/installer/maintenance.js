@@ -60,34 +60,34 @@ function show(fw, title, text, buttons, done, progress) {
     });
     return before;
   }
-  function finish(action) {
-    if (active!==dialog) { return; }
+  function finish(action){
+    if(active!==dialog)return;
     active=null;
     if(common._openConnectDialog===dialog)delete common._openConnectDialog;
-    while (restores.length) { restores.pop()(); }
+    while(restores.length)restores.pop()();
     fw.destroyControl(dialog);
-    try { done(action); } catch (error) { log.error("Open Connect dialog: " + error); }
+    try{done(action);}catch(error){log.error("Open Connect dialog: "+error);}
   }
-  function transition() { finish("cancel"); return previousTransition.apply(this, arguments); }
-  function input(event, first) {
-    if (!eligible()) { finish("cancel"); return previousInput.apply(this, arguments); }
-    if (progress&&/^(touchActive|controllerActive|cw|ccw|lostFocus|(?:goBack|select|left|right|up|down)(?:Start|Hold)?)$/.test(event)) { return; }
-    if (progress) { finish("cancel"); return previousInput.apply(this, arguments); }
-    if (event==="goBack") { finish("cancel"); return; }
-    if (/^(left|right|up|down)Start$/.test(event)) { return; }
-    if (/^(touchActive|controllerActive|cw|ccw|select|selectStart|left|right|up|down|lostFocus)$/.test(event)) {
-      if (!first) { dialog.handleControllerEvent(event); } return;
+  function transition(){finish("suspend");return previousTransition.apply(this,arguments);}
+  function input(event,first){
+    if(!eligible()){finish("suspend");return previousInput.apply(this,arguments);}
+    if(progress&&/^(touchActive|controllerActive|cw|ccw|lostFocus|(?:goBack|select|left|right|up|down)(?:Start|Hold)?)$/.test(event))return;
+    if(progress){finish("suspend");return previousInput.apply(this,arguments);}
+    if(event==="goBack"){finish("cancel");return;}
+    if(/^(left|right|up|down)Start$/.test(event))return;
+    if(/^(touchActive|controllerActive|cw|ccw|select|selectStart|left|right|up|down|lostFocus)$/.test(event)){
+      if(!first)dialog.handleControllerEvent(event);return;
     }
-    finish("cancel"); return previousInput.apply(this, arguments);
+    finish("suspend");return previousInput.apply(this,arguments);
   }
-  var props=progress ? {contentStyle: "style27", fullScreen: true, text1: title, text2: text,
-    meter: {meterType: "indeterminate", meterPath: "common/images/IndeterminateMeter_2.png"}} : {
-    contentStyle: "style02", titleStyle: "titleStyle01", title: title, text1: text,
-    initialFocus: 0, buttonConfig: buttons, defaultSelectCallback: function (control, action) {
-      if (control!==dialog) { return; }
-      if (!eligible()) { finish("cancel"); return; }
-      for (var key in buttons) {
-        if (own.call(buttons, key)&&buttons[key].appData===action) { finish(action); return; }
+  var props=progress?{contentStyle:"style27",fullScreen:true,text1:title,text2:text,
+    meter:{meterType:"indeterminate",meterPath:"common/images/IndeterminateMeter_2.png"}}:{
+    contentStyle:"style02",titleStyle:"titleStyle01",title:title,text1:text,
+    initialFocus:0,buttonConfig:buttons,defaultSelectCallback:function(control,action){
+      if(control!==dialog)return;
+      if(!eligible()){finish("suspend");return;}
+      for(var key in buttons){
+        if(own.call(buttons,key)&&buttons[key].appData===action){finish(action);return;}
       }
     }};
   var dialog=fw.instantiateControl("system", document.body, "Dialog3Ctrl", props);
@@ -245,17 +245,19 @@ function read(done,until,intent,purpose){
  }else{done(a);}
  },left,intent);
 }
+function later(){clearTimeout(timer);if(!dead)timer=setTimeout(wake,1000);}
 function closeUI(){var close=dialog;dialog=null;if(close){close();}}
 function endView(){var old=view;view=null;if(old){old.close();}}
-function message(title,text,hold){
+function message(title,text,hold,defer){
  if(hold)feedback=true;
  queued=function(){
  if(!job&&(framework.getCurrentApp()!=="system"||framework.getCurrCtxtId()!=="HomeScreen"))return false;
  return ui.message(framework,title,text,{button1:{label:"OK",appData:"done"}},function(action){
-  dialog=null;if(hold){if(action==="done"){feedback=false;if(boot)close();else release();}else message(title,text,hold);}
+  dialog=null;if(hold){if(action==="done"){feedback=false;if(boot)close();else release();}else if(action!=="closed")message(title,text,hold,1);}
   else if((action==="done"||action==="cancel")&&!job){if(originUSB)closeUSB();else if(boot)close();}
+  else if(action==="suspend")message(title,text,hold,1);
 });
-};wake();
+};if(defer)later();else wake();
 }
 function dismiss(done){
  if(acking)return;
@@ -372,6 +374,7 @@ function choose(){
   if(s.revision!==revision||s.version!==target)return;
   if(action==="install"||action==="uninstall"){run(action);}
   else if(action==="cancel"){closeUSB();}
+  else if(action==="suspend"){choose();later();}
  },s.version,s.retained,s.installedVersion);
 };
 }
@@ -395,7 +398,7 @@ function wake(){
     dialog=null;
     if(action==="done"||action==="settings")dismiss(action==="settings"?function(){
      var settings=window.OpenConnect;if(settings&&settings.openSettings)settings.openSettings();
-    }:null);else{shown=false;wake();}
+    }:null);else if(action!=="closed"){shown=false;later();}
    });
   };shown=true;
  }
@@ -404,7 +407,7 @@ function wake(){
  if(!probing&&originUSB&&!(job&&job.phase==="unresolved")){
   probing=true;session(function(live){probing=false;if(live!==true)cancel(token);});
  }
- clearTimeout(timer);if(!dead&&(queued||!job||job.phase!=="unresolved"))timer=setTimeout(wake,1000);
+ if(queued||!job||job.phase!=="unresolved")later();else clearTimeout(timer);
 }
 function completionWaiting(){
  var settings=window.OpenConnect;

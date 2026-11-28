@@ -492,3 +492,69 @@ f.reply(f.operation('dismiss')[0],{ok:false,error:'busy'});
 f.advance(100);
 assert.equal(f.operation('dismiss').length,1,'capped retry fires at 6000ms and stops without extra send');
 assert.equal(f.dialog.props.title,'Open Connect installed','capped retry finishes at 6000ms without overshooting into readback window');
+
+// Preempting the USB chooser (e.g. CarPlay or Settings taking over HomeScreen) suspends
+// without sending dismiss|usb and re-shows automatically on return to HomeScreen (#283).
+f=fresh();metadata(f);
+assert.match(f.dialog.props.title,/Install/);
+f.nativeSettings();
+assert.equal(f.dialog,undefined,'transition tears down chooser without synchronous reopen');
+assert.equal(f.operation('dismiss').length,0,'preemption must not dismiss USB session');
+assert.equal(f.fw.common.handleControllerEvent,f.oldInput);
+assert.equal(f.fw.common.getCommonTransitionData,f.oldTransition);
+assert.equal(f.ctx.OpenConnectMaintenance.autoshowState(),2,'re-queued chooser holds autoshow priority');
+f.advance(2000);
+assert.equal(f.dialog,undefined,'chooser stays hidden while away from HomeScreen');
+f.homeScreen();f.advance(1000);
+assert.match(f.dialog.props.title,/Install/,'returning to HomeScreen re-shows the chooser');
+f.pick('install');
+assert.equal(f.operation('install').length,1,'re-shown chooser executes install cleanly');
+
+// Removing the USB drive while suspended closes the session cleanly without showing on return.
+f=fresh();metadata(f);f.nativeSettings();
+assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,0);
+f.closeUSB();f.advance(1000);
+assert.equal(f.ctx.OpenConnectMaintenance,null,'USB removal while suspended closes session');
+f.homeScreen();f.advance(2000);
+assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,0);
+
+// Explicit Commander goBack still permanently dismisses the USB chooser.
+f=fresh();metadata(f);
+assert.equal(f.fw.common.handleControllerEvent('goBack',false),undefined);
+assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,1);
+assert.equal(f.operation('dismiss')[0].body.split('|')[3],'usb');
+f.reply(f.operation('dismiss')[0],{ok:true});
+assert.equal(f.ctx.OpenConnectMaintenance,null);
+f.advance(2000);assert.equal(f.dialog,undefined);
+
+// Hardware key or VUI preemption suspends the chooser and re-shows once HomeScreen is eligible again.
+f=fresh();metadata(f);
+f.fw.common._cachedVuiState='Listening';
+assert.equal(f.fw.common.handleControllerEvent('cw',false),'Mazda input');
+assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,0);
+f.advance(2000);assert.equal(f.dialog,undefined);
+f.fw.common._cachedVuiState='Idle';f.advance(1000);
+assert.match(f.dialog.props.title,/Install/);
+assert.equal(f.fw.common.handleControllerEvent('nav',false),'Mazda input');
+assert.equal(f.dialog,undefined);assert.equal(f.operation('dismiss').length,0);
+f.advance(1000);assert.match(f.dialog.props.title,/Install/);
+
+// Preempting an unresolved USB error modal re-queues it so returning to HomeScreen re-displays it.
+f=fresh();metadata(f);f.pick('install');f.reply(f.operation('install')[0],null);f.advance(12000);
+assert.match(f.dialog.props.title,/Unable to confirm/);
+f.nativeSettings();
+assert.equal(f.dialog,undefined);
+f.advance(2000);assert.equal(f.dialog,undefined);
+f.homeScreen();f.advance(1000);
+assert.match(f.dialog.props.title,/Unable to confirm/);
+f.pick('done');assert.equal(f.timers.size,0);
+
+// Preempting the boot completion modal tears down cleanly without synchronous reopen and re-shows on HomeScreen.
+f=fixture(folder,{notice:'installed'});f.install();f.reply(f.requests[0],f.proof());
+assert.match(f.dialog.props.title,/installed/);
+f.fw._currTmpltInstance={divElt:f.dialog.divElt.parentNode};
+f.fw.common.getCommonTransitionData();
+assert.equal(f.dialog,undefined,'completion dialog does not synchronously reopen during transition');
+f.homeScreen();f.advance(1000);
+assert.match(f.dialog.props.title,/installed/);
+console.log('Preemption recovery: USB chooser, unresolved modal and completion suspend/re-queue passed');

@@ -55,6 +55,8 @@ class InstallerPreferences(unittest.TestCase):
         entries = {
             "base": "0",
             "carplay-autoshow": "0",
+            "carplay-enhanced": "0",
+            "carplay-hd": "0",
             "hold-scroll": "0",
             "menu-loop": "0",
             "metadata": "775:1000:1000",
@@ -106,7 +108,14 @@ class InstallerPreferences(unittest.TestCase):
 
     def test_optional_keys_and_malformed_values_validated_in_compose(self):
         current = self.fresh()
-        for key in ("carplay-autoshow", "source-order", "menu-loop", "hold-scroll"):
+        for key in (
+            "carplay-autoshow",
+            "carplay-enhanced",
+            "carplay-hd",
+            "source-order",
+            "menu-loop",
+            "hold-scroll",
+        ):
             old = current.replace(f"{key}=0\n".encode(), b"")
             self.assertEqual(self.run_preferences("compose", old).returncode, 0)
             self.assertEqual(
@@ -259,7 +268,13 @@ class InstallerPreferences(unittest.TestCase):
                 )
             elif name == "jciVUI":
                 attributes["path"] = "/jci/vui/svcjcivui.so"
-            elif name in ("jciUSBMGR", "jciCARPLAY", "jciBCA", "blm_nms_svc") and wcp:
+            elif name == "jciCARPLAY":
+                attributes["path"] = "/jci/carplay/blmjcicarplay.so"
+                if wcp:
+                    attributes["args"] = "wcp"
+            elif name == "carplayd":
+                attributes["path"] = "/usr/bin/carplayd"
+            elif name in ("jciUSBMGR", "jciBCA", "blm_nms_svc") and wcp:
                 attributes["args"] = "wcp"
             elif name == "bds":
                 attributes["args"] = "-interface dbus" + (" -wcp" if wcp else "")
@@ -653,6 +668,55 @@ class InstallerPreferences(unittest.TestCase):
             1,
         )
         self.assertNotEqual(self.compose(stray, config).returncode, 0)
+
+    def test_carplay_enhanced_and_hd_rewrite_paths_and_priority(self):
+        for wcp, wl, ce, ch in itertools.product((False, True), (0, 1), (0, 1), (0, 1)):
+            with self.subTest(wcp=wcp, wireless=wl, carplay_enhanced=ce, carplay_hd=ch):
+                cfg = self.fresh(
+                    **{
+                        "wireless": str(wl),
+                        "carplay-enhanced": str(ce),
+                        "carplay-hd": str(ch),
+                    }
+                )
+                result = self.compose(self.profile(wcp), cfg)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                jobs = {n.get("name"): n for n in ET.fromstring(result.stdout)}
+                self.assertEqual(
+                    jobs["jciCARPLAY"].get("path"),
+                    "/tmp/open-connect/feature/blmjcicarplay.so"
+                    if (ce or ch)
+                    else "/jci/carplay/blmjcicarplay.so",
+                )
+                self.assertEqual(
+                    jobs["carplayd"].get("path"),
+                    "/tmp/open-connect/feature/carplayd" if ce else "/usr/bin/carplayd",
+                )
+                want_prio = "-15" if (wl or ce) else None
+                self.assertEqual(jobs["jciCARPLAY"].get("sched_priority"), want_prio)
+                self.assertEqual(jobs["carplayd"].get("sched_priority"), want_prio)
+        # Wrong stock path or pre-existing sched_priority must fail closed.
+        cfg_ce = self.fresh(**{"carplay-enhanced": "1"})
+        cfg_ch = self.fresh(**{"carplay-hd": "1"})
+        self.assertNotEqual(
+            self.compose(
+                self.profile().replace("/jci/carplay/blmjcicarplay.so", "/wrong.so"), cfg_ch
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            self.compose(
+                self.profile().replace("/usr/bin/carplayd", "/wrong/carplayd"), cfg_ce
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            self.compose(
+                self.profile().replace('name="carplayd"', 'name="carplayd" sched_priority="-5"'),
+                cfg_ce,
+            ).returncode,
+            0,
+        )
 
     def test_adding_a_service_requires_only_a_catalog_row(self):
         with self.catalog.open("a") as stream:

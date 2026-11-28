@@ -8,45 +8,45 @@ var entries=[
 {key:"carplayAutoshow",title:"Show CarPlay on connection",choices:["Factory behavior","Automatically show"]},
 {key:"sourceOrder",title:"Source order",choices:["Factory order","Phone & media first"]}
 ];
-var own=Object.prototype.hasOwnProperty,optKeys=["carplayAutoshow","sourceOrder","menuLoop","holdScroll"];
+var own=Object.prototype.hasOwnProperty,optKeys=["carplayAutoshow","carplayEnhanced","carplayHd","sourceOrder","menuLoop","holdScroll"];
 function bit(v){return v===0||v===1;}
 function has(o,k){return o[k]!==undefined;}
 function isFn(f){return typeof f==="function";}
-function optional(v){return v===undefined||bit(v);}
+function opt(v){return v===undefined||bit(v);}
 
-function validServices(rows){
+function vSvc(rows){
 if(rows===undefined)return true;
 if(!Array.isArray(rows)||rows.length<1||rows.length>16)return false;
 var prev="";
 return rows.every(function(r){
 if(!r||!/^[a-z][a-z0-9-]{0,31}$/.test(r.id)||r.id<=prev||
-/^(touch|warning|base|wireless|uart|ssh|carplay-autoshow|source-order|menu-loop|hold-scroll)$/.test(r.id)||
+/^(touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(r.id)||
 !bit(r.saved)||(r.current!==null&&!bit(r.current)))return false;
 prev=r.id;
 return["label","enable","disable"].every(function(k){
 return typeof r[k]==="string"&&r[k].length>0&&r[k].length<=(k==="label"?64:256)&&!/[\x00-\x1f\x7f]/.test(r[k]);
 });});}
-var versionRE=/^[0-9]+(?:\.[0-9]+){1,3}(?:[-.][a-zA-Z0-9.-]+)?$/;
+var verRE=/^[0-9]+(?:\.[0-9]+){1,3}(?:[-.][a-zA-Z0-9.-]+)?$/;
 function validStatus(s){
 return s&&s.ok===true&&valid(s)&&/^(?:-|[a-f0-9]{32}|[a-f0-9]{64})$/.test(s.revision)&&
 ["installed","retained","conflict","restart","pending"].every(function(k){return typeof s[k]==="boolean";})&&
-(s.wireless===undefined||bit(s.wirelessCurrent))&&
-(s.developer===undefined||(typeof s.developer==="boolean"&&bit(s.uart)&&bit(s.ssh)&&
+(!has(s,"wireless")||bit(s.wirelessCurrent))&&
+(!has(s,"developer")||(typeof s.developer==="boolean"&&bit(s.uart)&&bit(s.ssh)&&
 bit(s.uartCurrent)&&bit(s.sshCurrent)&&/^(?:-|[a-f0-9]{64})$/.test(s.key)&&/^(?:-|[a-f0-9:]{47})$/.test(s.fingerprint)))&&
-versionRE.test(s.version)&&(s.installedVersion===undefined||s.installedVersion==="-"||versionRE.test(s.installedVersion));
+verRE.test(s.version)&&(!has(s,"installedVersion")||s.installedVersion==="-"||verRE.test(s.installedVersion));
 }
-function service(v,k){
-var rows=v&&v.services,i;
-for(i=0;rows&&i<rows.length;i++)if(rows[i].id===k)return rows[i];
+function svc(v,k){
+var r=v&&v.services,i;
+for(i=0;r&&i<r.length;i++)if(r[i].id===k)return r[i];
 return null;
 }
-function preference(v,k){var r=service(v,k);return r?r.saved:v[k];}
+function pref(v,k){var r=svc(v,k);return r?r.saved:v[k];}
 function valid(v){
-return v&&validServices(v.services)&&(bit(v.touch)||v.touch===2)&&bit(v.warning)&&
-optional(v.pandora)&&optional(v.base)&&optKeys.every(function(k){return bitPair(v,k);})&&
-optional(v.wireless)&&(v.wirelessFactory===undefined||typeof v.wirelessFactory==="boolean");
+return v&&vSvc(v.services)&&(bit(v.touch)||v.touch===2)&&bit(v.warning)&&
+opt(v.pandora)&&opt(v.base)&&optKeys.every(function(k){return bitPair(v,k);})&&
+opt(v.wireless)&&(!has(v,"wirelessFactory")||typeof v.wirelessFactory==="boolean");
 }
-function bitPair(s,k){return s[k]===undefined||(bit(s[k])&&bit(s[k+"Current"]));}
+function bitPair(s,k){return!has(s,k)||(bit(s[k])&&bit(s[k+"Current"]));}
 function toggle(t,on,k){return{text1:t,itemStyle:"styleOnOff",value:on?1:2,hasCaret:false,appData:k};}
 
 function slide(f,t,b,d,r,par){
@@ -96,7 +96,7 @@ var wn={},bs=false,qu=null,qd=false,pr={owner:st,failure:null,changed:null};
 function pd(v){return!st.pending||st.pending(v);}
 function df(v,k){var c=k+"Current";return has(sv,c)&&v[k]!==sv[c];}
 function needR(v){
-if(!has(sv,"touchCurrent"))return!!(sv.restart||ks(wn).some(function(k){return preference(sv,k)!==wn[k];}));
+if(!has(sv,"touchCurrent"))return!!(sv.restart||ks(wn).some(function(k){return pref(sv,k)!==wn[k];}));
 if(sv.restartFixed||v.touch!==sv.touchCurrent||df(v,"warning")||
 (has(v,"base")&&df(v,"base"))||
 (has(v,"wireless")&&!v.wirelessFactory&&df(v,"wireless"))||
@@ -119,19 +119,19 @@ function fl(){
 var k2=ks(wn);if(bs)return;
 if(!k2.length){pd(false);dr(!pr.failure);return;}
 var k=k2[0],req=wn[k];
-if(preference(sv,k)===req){delete wn[k];fl();if(pr.changed)pr.changed(false);return;}
+if(pref(sv,k)===req){delete wn[k];fl();if(pr.changed)pr.changed(false);return;}
 bs=true;var ans=false;
 function fn(ac,out){
 if(ans)return;ans=true;bs=false;
 if(out==="restart")wn={};else if(!valid(ac))ac=rd();
 if(valid(ac))sv=ac;
-var rec=out==="reconciled",fa=(!!out&&!rec)||!valid(ac)||preference(ac,k)!==req;
+var rec=out==="reconciled",fa=(!!out&&!rec)||!valid(ac)||pref(ac,k)!==req;
 if(fa){wn={};pr.failure=out==="restart"?"restart":k;pd(false);if(pr.changed)pr.changed(true);dr(false);return;}
 if(rec&&qd)dr(false);
 if(wn[k]===req)delete wn[k];
 fl();if(pr.changed)pr.changed(rec?"sync":false);
 }
-try{st.write(k.replace(/[A-Z]/g,function(c){return"-"+c.toLowerCase();}),preference(sv,k),req,fn);}
+try{st.write(k.replace(/[A-Z]/g,function(c){return"-"+c.toLowerCase();}),pref(sv,k),req,fn);}
 catch(e){fn(null);}
 }
 pr.pending=function(){return bs||ks(wn).length>0;};
@@ -169,7 +169,7 @@ if(active||!inTab(fw)||!host||!host.list2Ctrl)return false;
 var prefs=preferences(store);if(!prefs)return false;
 var page,choice,dismiss=null,wait=null,moving=null,closed=false,leaving=false,ns=false,undo=[];
 var parent=host.divElt.parentNode,oldD=host.divElt.style.display,tab=fw.getCurrCtxtId();
-var R="after restarting Mazda Connect.",CA="Changes apply "+R,T="Try again in a moment.";
+var R="after restarting Mazda Connect.",A="Applies "+R,CA="Changes apply "+R,T="Try again in a moment.";
 function okMsg(t,x,d){return dialogs.message(fw,t,x,{button1:{label:"OK",appData:"done"}},d);}
 function current(){return!closed&&!leaving&&fw._currTmpltInstance===host&&inTab(fw)&&fw.getCurrCtxtId()===tab;}
 function endWait(w){if(w&&wait!==w)return;w=wait;wait=null;if(w)w.close();}
@@ -189,52 +189,49 @@ ns=false;
 var v=prefs.failure?null:prefs.values();
 if(!v){index="unknown";focus=0;}
 var rows=[],title="Open Connect",i,row;
-function action(t,k,c,d){rows.push({text1:t,itemStyle:"style01",hasCaret:!!c,appData:k,disabled:!!d});}
-function addToggle(t,k){if(has(v,k))rows.push(toggle(t,v[k],k));}
-function entry(i){
+function act(t,k,c,d){rows.push({text1:t,itemStyle:"style01",hasCaret:!!c,appData:k,disabled:!!d});}
+function aT(t,k){if(has(v,k))rows.push(toggle(t,v[k],k));}
+function ent(i){
 var e=entries[i];
 if(has(v,e.key))rows.push({text1:e.title,label1:i===2?["Factory","Auto"][v.carplayAutoshow]:i===3?["Factory","Phone first"][v.sourceOrder]:e.choices[v[e.key]],
 itemStyle:"style06",labelWidth:i?"normal":"wide",hasCaret:true,appData:i});
 }
-function integrations(phone){
+function intg(p){
 if(v.services)v.services.forEach(function(s){
-if((s.id==="android-auto")===phone)rows.push(toggle(s.label+(s.current===null?" (startup unknown)":s.current!==s.saved?" (restart needed)":""),s.saved,s.id));
+if((s.id==="android-auto")===p)rows.push(toggle(s.label+(s.current===null?" (startup unknown)":s.current!==s.saved?" (restart needed)":""),s.saved,s.id));
 });
-else if(!phone)addToggle("Pandora","pandora");
+else if(!p)aT("Pandora","pandora");
 }
 if(index===null){
-entry(0);entry(1);
-addToggle("Startup optimizations","base");
-if(has(v,"wireless")||has(v,"carplayAutoshow")||service(v,"android-auto"))action("CarPlay & Android Auto","phone",true);
-if(v.services||has(v,"pandora")||has(v,"sourceOrder"))action("Audio sources","sources",true);
-if(has(v,"menuLoop")||has(v,"holdScroll"))action("Commander Dial","dial",true);
-if(isFn(store.exportPrefs)||isFn(store.importPrefs))action("Backup & restore","backup",true);
-if(v.developer)action("Developer options","developer",true);
-action("Apply changes","restart",false,!canRestart());
-action("Uninstall","uninstall",false,!isFn(store.uninstall));
-action("About","about");
+ent(0);ent(1);aT("Startup optimizations","base");
+if(has(v,"wireless")||has(v,"carplayAutoshow")||has(v,"carplayEnhanced")||has(v,"carplayHd")||svc(v,"android-auto"))act("CarPlay & Android Auto","phone",true);
+if(v.services||has(v,"pandora")||has(v,"sourceOrder"))act("Audio sources","sources",true);
+if(has(v,"menuLoop")||has(v,"holdScroll"))act("Commander Dial","dial",true);
+if(isFn(store.exportPrefs)||isFn(store.importPrefs))act("Backup & restore","backup",true);
+if(v.developer)act("Developer options","developer",true);
+act("Apply changes","restart",false,!canR());
+act("Uninstall","uninstall",false,!isFn(store.uninstall));
+act("About","about");
 }else if(index==="phone"){
 title="CarPlay & Android Auto";
 if(has(v,"wireless"))rows.push({text1:"Wireless CarPlay"+(v.wirelessFactory?" (factory enabled)":""),
 itemStyle:"styleOnOff",value:v.wirelessFactory||v.wireless?1:2,disabled:v.wirelessFactory===true,hasCaret:false,appData:"wireless"});
-entry(2);integrations(true);
+ent(2);aT("Enhanced CarPlay","carplayEnhanced");aT("High-resolution CarPlay","carplayHd");intg(true);
 }else if(index==="unknown"){
 title=prefs.failure==="restart"?"Restart Mazda Connect":"Change could not be confirmed";
-action("Return to Mazda Settings",0);
-}else if(index==="sources"){title="Audio sources";entry(3);integrations(false);
+act("Return to Mazda Settings",0);
+}else if(index==="sources"){title="Audio sources";ent(3);intg(false);
 }else if(index==="dial"){
-title="Commander Dial";
-addToggle("Wrap-around menus & lists","menuLoop");
-addToggle("Faster hold-scroll","holdScroll");
+title="Commander Dial";aT("Wrap-around menus & lists","menuLoop");aT("Faster hold-scroll","holdScroll");
 }else if(index==="backup"){
 title="Backup & restore";
-action("Export preferences","exportPrefs",true,!isFn(store.exportPrefs));
-action("Import preferences","importPrefs",true,!isFn(store.importPrefs));
+act("Export preferences","exportPrefs",true,!isFn(store.exportPrefs));
+act("Import preferences","importPrefs",true,!isFn(store.importPrefs));
 }else if(index==="developer"){
 title="Developer options";
 rows.push(toggle("UART",v.uart,"uart"));
 row=toggle("SSH",v.ssh,"ssh");row.disabled=v.key==="-";rows.push(row);
-action("Import public key","import",true,!isFn(store.importKey));
+act("Import public key","import",true,!isFn(store.importKey));
 }else{
 row=entries[index];title=row.title;
 for(i=0;i<row.choices.length;i++)rows.push({text1:row.choices[i],image1:"radio",checked:i===v[row.key],itemStyle:"style03",hasCaret:false,appData:i});
@@ -247,56 +244,56 @@ var off=fw._offscreenTemplateParent,next=fw.instantiateTemplate("syssettings",of
 if(!next)return false;
 var old=page||host,anim=!!off&&(!page||choice!==index);
 page=next;choice=index;
-function focusPage(){next.handleControllerEvent("acceptFocusInit");next.handleControllerEvent(fw.multicontroller.getMode());}
+function fP(){next.handleControllerEvent("acceptFocusInit");next.handleControllerEvent(fw.multicontroller.getMode());}
 if(anim){
 moving=slide(old,next,back,function(c){
 moving=null;if(old===host)host.divElt.style.display="none";else discard(old);
-if(!c&&!closed&&page===next)focusPage();
+if(!c&&!closed&&page===next)fP();
 },undefined,parent);
 }else{
 if(next.divElt.parentNode!==parent)parent.appendChild(next.divElt);
 if(old===host)host.divElt.style.display="none";else discard(old);
-focusPage();
+fP();
 }
 return true;
 }
-function canRestart(){
+function canR(){
 var v=prefs.values();
 return v&&v.restart===true&&isFn(store.restart)&&!(store.busy&&store.busy()&&!prefs.pending());
 }
-function showWait(t){endWait();wait=dialogs.progress(fw,t,"Do not turn off the car.",function(){wait=null;prefs.cancelQueue();if(ns)prefs.changed("sync");});return wait;}
-function runAction(a){
-if(a==="restart"&&!canRestart()){prefs.changed(false);return;}
+function sW(t){endWait();wait=dialogs.progress(fw,t,"Do not turn off the car.",function(){wait=null;prefs.cancelQueue();if(ns)prefs.changed("sync");});return wait;}
+function rA(a){
+if(a==="restart"&&!canR()){prefs.changed(false);return;}
 if(store[a](close))return;
 dismiss=okMsg(T,"Another action is finishing.",function(a){dismiss=null;if(a!=="closed"&&current())prefs.changed(false);});
 }
 function maintain(a){
 dismiss=null;if(!current()||(a!=="restart"&&a!=="uninstall"))return;
-if(a==="restart"&&!canRestart()){prefs.changed(false);return;}
-if(!prefs.pending()){runAction(a);return;}
-var w=showWait(a==="restart"?"Applying changes":"Removing Open Connect");if(!w)return;
-prefs.queue(function(ok){if(!ok)ns=false;endWait(w);if(ok&&current())runAction(a);},a==="uninstall");
+if(a==="restart"&&!canR()){prefs.changed(false);return;}
+if(!prefs.pending()){rA(a);return;}
+var w=sW(a==="restart"?"Applying changes":"Removing Open Connect");if(!w)return;
+prefs.queue(function(ok){if(!ok)ns=false;endWait(w);if(ok&&current())rA(a);},a==="uninstall");
 }
-function confirmToggle(origin,item,label,text,on,desired,act){
-act=act||"apply";
-dismiss=ask((on?"Enable ":"Disable ")+label+"?",text,on?"Enable":"Disable",act,function(a){
-dismiss=null;if(a===act&&current())prefs.select(item,desired);
-if(a!=="closed"&&current()&&choice===origin)render(origin,item);
+function cT(o,k,l,x,on,d,a){
+a=a||"apply";
+dismiss=ask((on?"Enable ":"Disable ")+l+"?",x,on?"Enable":"Disable",a,function(r){
+dismiss=null;if(r===a&&current())prefs.select(k,d);
+if(r!=="closed"&&current()&&choice===o)render(o,k);
 });
 }
-function usbTask(origin,item,call,qt,qx,ql,qa,wt,doneMsg){
+function uT(o,k,call,qt,qx,ql,qa,wt,dm){
 dismiss=ask(qt,qx,ql,qa,function(a){
 dismiss=null;if(a!==qa||!current())return;
-var w=showWait(wt);if(!w)return;
+var w=sW(wt);if(!w)return;
 prefs.queue(function(ok){
 if(!ok||!current()){if(!ok)ns=false;endWait(w);return;}
-prefs.task(call,function(act){
-if(current()&&choice===origin&&(!wait||wait===w))ns=false;
-endWait(w);if(!current()||choice!==origin||wait)return false;
+prefs.task(call,function(ac){
+if(current()&&choice===o&&(!wait||wait===w))ns=false;
+endWait(w);if(!current()||choice!==o||wait)return false;
 if(dismiss)dismiss();
-render(origin,item);
-if(choice!==origin)return true;
-var m=doneMsg(act);
+render(o,k);
+if(choice!==o)return true;
+var m=dm(ac);
 dismiss=okMsg(m[0],m[1],function(){dismiss=null;});
 return true;
 });});});
@@ -304,64 +301,69 @@ return true;
 function select(control,item,params){
 if(!current()||dismiss||wait||!page||control!==page.list2Ctrl)return;
 if(moving)moving(false);
-var d=params&&params.additionalData,v,on,desired,row,label,text;
+var d=params&&params.additionalData,v,on,des,row,label,text;
 if(choice===null&&/^(developer|phone|sources|dial|backup)$/.test(item)){render(item,0);return;}
 if(choice==="phone"&&item===2||choice==="sources"&&item===3){v=prefs.values();if(v)render(item,v[entries[item].key]);return;}
 if(choice==="backup"){
 var pf="open-connect.prefs",ud=" on the USB drive.";
-if(item==="exportPrefs"&&isFn(store.exportPrefs))usbTask("backup",item,store.exportPrefs,"Export preferences?","Save your settings to "+pf+ud,"Export","export","Exporting preferences",function(act){return act?["Preferences exported","Saved to "+pf+ud]:["Export failed","Insert one FAT32 USB drive and try again."];});
-else if(item==="importPrefs"&&isFn(store.importPrefs))usbTask("backup",item,store.importPrefs,"Import preferences?","Load settings from "+pf+ud+" "+CA,"Import","import","Importing preferences",function(act){return act?["Preferences imported",act.restart?CA:"Preferences already match."]:["Import failed","Use one FAT32 USB drive with a valid "+pf+" file."];});
+if(item==="exportPrefs"&&isFn(store.exportPrefs))uT("backup",item,store.exportPrefs,"Export preferences?","Save your settings to "+pf+ud,"Export","export","Exporting preferences",function(a){return a?["Preferences exported","Saved to "+pf+ud]:["Export failed","Insert one FAT32 USB drive and try again."];});
+else if(item==="importPrefs"&&isFn(store.importPrefs))uT("backup",item,store.importPrefs,"Import preferences?","Load settings from "+pf+ud+" "+CA,"Import","import","Importing preferences",function(a){return a?["Preferences imported",a.restart?CA:"Preferences already match."]:["Import failed","Use one FAT32 USB drive with a valid "+pf+" file."];});
 return;
 }
-if(choice==="phone"&&item==="wireless"||choice==="dial"&&(item==="menuLoop"||item==="holdScroll")||choice===null&&item==="base"||choice==="phone"||choice==="sources"){
+if(choice==="phone"||choice==="sources"||choice==="dial"&&(item==="menuLoop"||item==="holdScroll")||choice===null&&item==="base"){
 if(d!==1&&d!==2)return;
-on=d===1;desired=on?1:0;v=prefs.values();
+on=d===1;des=on?1:0;v=prefs.values();
 if(!v){render("unknown",0);return;}
 if(item==="wireless"){
-if(v.wirelessFactory===true||v.wireless===undefined||v.wireless===desired)return;
+if(v.wirelessFactory===true||!has(v,"wireless")||v.wireless===des)return;
 label="Wireless CarPlay";
 text=on?CA+" Then select Apple CarPlay in Mazda's Wi-Fi settings and pair your iPhone over Bluetooth."+(v.base?" Delays Mazda Navigation about 20 s.":""):"Restores the original CarPlay behavior "+R;
+}else if(item==="carplayEnhanced"||item==="carplayHd"){
+if(!has(v,item)||v[item]===des)return;
+label=item==="carplayEnhanced"?"Enhanced CarPlay":"High-resolution CarPlay";
+text=item==="carplayEnhanced"?(on?"Direct touch drag, pinch-to-zoom, and lower CPU use for wired and wireless CarPlay. "+A:"Restores stock CarPlay touch and service behavior "+R):
+(on?"Renders CarPlay at 1024x608 for sharper scaling. Older iOS may show smaller UI. "+A:"Restores stock 800x480 CarPlay resolution "+R);
 }else if(choice==="dial"){
-if(v[item]===undefined||v[item]===desired)return;
+if(!has(v,item)||v[item]===des)return;
 label=item==="menuLoop"?"Wrap-around menus & lists":"Faster hold-scroll";
-text=item==="menuLoop"?(on?"Wraps Commander Dial focus across menu and list ends. Applies "+R:"Restores factory stop-at-ends navigation "+R):
-(on?"Starts list hold-scroll sooner (1.0 s instead of 1.5 s). Applies "+R:"Restores the factory 1.5 s hold-scroll delay "+R);
+text=item==="menuLoop"?(on?"Wraps Commander Dial focus across menu and list ends. "+A:"Restores factory stop-at-ends navigation "+R):
+(on?"Starts list hold-scroll sooner (1.0 s instead of 1.5 s). "+A:"Restores the factory 1.5 s hold-scroll delay "+R);
 }else{
-row=service(v,item);
+row=svc(v,item);
 if(item!=="base"&&!row&&!(item==="pandora"&&!v.services))return;
-if(preference(v,item)===undefined||preference(v,item)===desired)return;
+if(pref(v,item)===undefined||pref(v,item)===des)return;
 label=item==="base"?"Startup optimizations":row?row.label:"Pandora";
 text=item==="base"?(on?(v.services?"Reduces background logging and unused services. Applies after restart.":"Reduces native diagnostic logging. Applies after restart."):
 (v.services?"Restores original logging and startup behavior "+R:"Restores original native logging "+R)):row?(on?row.enable:row.disable):CA;
 if(item==="base"&&on&&v.wireless)text+=" Wireless CarPlay delays Mazda Navigation about 20 s.";
 }
-confirmToggle(choice,item,label,text,on,desired);return;
+cT(choice,item,label,text,on,des);return;
 }
 if(choice==="developer"){
 if((item==="uart"||item==="ssh")&&(d===1||d===2)){
 v=prefs.values();if(!v){render("unknown",0);return;}
 if(item==="ssh"&&v.key==="-")return;
 if(d===1&&v[item]===0){
-confirmToggle("developer",item,item==="uart"?"UART":"SSH",item==="uart"?"Passwordless root access over UART. Changes apply after restart.":CA,true,1,"enable");return;
+cT("developer",item,item==="uart"?"UART":"SSH",item==="uart"?"Passwordless root access over UART. Changes apply after restart.":CA,true,1,"enable");return;
 }
 prefs.select(item,d===1?1:0);
 }else if(item==="import"&&isFn(store.importKey)){
-usbTask("developer","import",store.importKey,"Import public key?","Put open-connect.pub on the USB drive. RSA and ECDSA public keys are supported. The imported key will be replaced.","Import","import","Importing public key",function(act){
-return act?["Public key imported","Fingerprint (MD5):\n"+act.fingerprint.slice(0,23)+"\n"+act.fingerprint.slice(24)+"\nEnable SSH when ready."]:
+uT("developer","import",store.importKey,"Import public key?","Put open-connect.pub on the USB drive. RSA and ECDSA public keys are supported. The imported key will be replaced.","Import","import","Importing public key",function(a){
+return a?["Public key imported","Fingerprint (MD5):\n"+a.fingerprint.slice(0,23)+"\n"+a.fingerprint.slice(24)+"\nEnable SSH when ready."]:
 ["Key could not be imported","Use one USB drive with open-connect.pub: an RSA key of at least 2048 bits or an ECDSA public key. Private keys and Ed25519 are not supported."];
 });}
 return;
 }
 if(choice===null&&item==="about"){dismiss=dialogs.about(fw,store.version,function(a){dismiss=null;if(a!=="closed"&&current())prefs.changed(false);});return;}
-if(choice===null&&item==="restart"){if(canRestart())dismiss=ask("Apply changes?","Restart Mazda Connect to apply your saved changes.","Restart","restart",maintain);return;}
+if(choice===null&&item==="restart"){if(canR())dismiss=ask("Apply changes?","Restart Mazda Connect to apply your saved changes.","Restart","restart",maintain);return;}
 if(choice===null&&item==="uninstall"&&isFn(store.uninstall)){dismiss=dialogs.confirmUninstall(fw,prefs.pending(),maintain);return;}
 if(choice==="unknown"){if(item===0){prefs.failure=null;close();}return;}
 if(typeof item!=="number"||item<0||item>=(choice===null?entries.length:entries[choice].choices.length))return;
 if(choice===null){v=prefs.values();if(v&&has(v,entries[item].key))render(item,v[entries[item].key]);return;}
 if(choice===2&&item===1){
 v=prefs.values();if(!v){render("unknown",0);return;}
-if(preference(v,"carplayAutoshow")===0){
-dismiss=ask("Automatically show CarPlay?","Opens CarPlay when your phone connects. Applies "+R,"Enable","apply",function(a){
+if(pref(v,"carplayAutoshow")===0){
+dismiss=ask("Automatically show CarPlay?","Opens CarPlay when your phone connects. "+A,"Enable","apply",function(a){
 dismiss=null;if(current()){if(a==="apply")prefs.select("carplayAutoshow",1);else if(a!=="closed")render(choice,0);}
 });return;
 }
@@ -384,7 +386,7 @@ render(choice,fi?fi.appData:0);return;
 if(!failed){
 if(ns&&!wait){prefs.changed("sync");return;}
 if(current()&&choice===null&&!dismiss&&!wait){
-page.list2Ctrl.dataList.items.forEach(function(r,i){if(r.appData==="restart"){r.disabled=!canRestart();page.list2Ctrl.updateItems(i,i);}});
+page.list2Ctrl.dataList.items.forEach(function(r,i){if(r.appData==="restart"){r.disabled=!canR();page.list2Ctrl.updateItems(i,i);}});
 }return;
 }
 ns=false;endWait();if(dismiss)dismiss();if(current())render("unknown",0);else close();

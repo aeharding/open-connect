@@ -45,9 +45,10 @@ const char *const oc_root_digests[19]={
     "19a56b9e7b9f7399b152dbc7e8bd8de3fa01f154e45e8981becec6e96d3f70eb"
 };
 const char *const oc_orig_autostart_digest="a8d019650c2a17a50b5ff39435f916c2cbeb3556af128fd913b9714b380e06bd";
-const char *const oc_composed_names[12]={
+const char *const oc_composed_names[17]={
     "autostart","uia.so","mmui.so","mmui.xml","index-on.html","index-off.html",
-    "sm-normal-on.conf","sm-normal-off.conf","sm-wcp-on.conf","sm-wcp-off.conf","vui.so","vui.xml"
+    "sm-normal-on.conf","sm-normal-off.conf","sm-wcp-on.conf","sm-wcp-off.conf","vui.so","vui.xml",
+    "blmjcicarplay.so","carplayd","carplay-e.xml","carplay-h.xml","carplay-eh.xml"
 };
 const OcPin oc_touch_pins[2]={
     {"touch/devices/svc","/jci/devices/svc-com-jci-cpp-devices.so","e438bef5acb59c65c810df905488c7b1230cce88b20a295dc2da182f78da2695",1},
@@ -59,6 +60,11 @@ const OcPin oc_base_pins[5]={
     {"base/log-defaults.js","/jci/gui/common/js/logDefaults.js","83f5a71617f34427bb903c90ac5df53ed4e0e6437cca8a8bdb509909a324ba3a",0},
     {"base/vui/vui.so","/jci/vui/svcjcivui.so","ba72171a04dcc264ff5f690ac25ac2b009624158499159cdb6aebb08a9ab34f4",1},
     {"base/vui/vui.xml","/jci/vui/vui_config.xml","d2511533b59bc9773f92d8fff9cbcf591d9ff461c33839ff4eaaae6f5d0aaef0",1}
+};
+const OcPin oc_carplay_pins[3]={
+    {"carplay/blmjcicarplay.so","/jci/carplay/blmjcicarplay.so","9cff95c48f6196714d5db2269521a1eceb8044dbfd338ab68fe1bfa5659fb046",1},
+    {"carplay/carplayd","/usr/bin/carplayd","51fddcaf3e1f7efab12512c1c8ebee13b2bf5ce1d8d22fd0a53fe2440fc3a7a4",1},
+    {"carplay/carplay.xml","/jci/carplay/carplay_config_create.xml","088a7e1f939e74fa733ce71b9c4e3ce20bc7dae9804ab0cfcab693e3481b4a4c",1}
 };
 
 int oc_mounts_next(char **cursor, char *f[6]) {

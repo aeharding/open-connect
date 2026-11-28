@@ -811,6 +811,7 @@ def part_b_full_lifecycle(
             chroot / "jci/lvds",
             chroot / "jci/vui/plugins",
             chroot / "jci/devices",
+            chroot / "jci/carplay",
             chroot / "config/common/log",
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -871,6 +872,28 @@ def part_b_full_lifecycle(
         vui_path_blob = (release_dir / "vui-path.bin").read_bytes()
         vui_expected = bytearray(vui_so_bytes)
         vui_expected[68196 : 68196 + 24] = vui_path_blob
+        cp_so = bytearray(0x1A8654 + 64)
+        cp_so[0x1A8654 : 0x1A8654 + 39] = b"/jci/carplay/carplay_config_create.xml\x00"
+        cp_so_bytes = bytes(cp_so)
+        cp_so_exp = bytearray(cp_so_bytes)
+        for off, rep in (
+            (0xCD79C, bytes.fromhex("270ca0e3")),
+            (0xD045C, bytes.fromhex("0000a0e1")),
+            (0xD1B4C, bytes.fromhex("0000a0e1")),
+            (0x11A110, bytes.fromhex("0230a0e3")),
+            (0x11A3C0, bytes.fromhex("0000a0e1")),
+            (0x11A3D0, bytes.fromhex("010053e3")),
+            (0x11A3E8, bytes.fromhex("0000a0e10000a0e1")),
+            (0x1A8654, b"/tmp/open-connect/feature/carplay.xml\x00\x00"),
+        ):
+            cp_so_exp[off : off + len(rep)] = rep
+        cp_d_bytes = bytes(0xE620)
+        cp_d_exp = bytearray(cp_d_bytes)
+        cp_d_exp[0xE5F4 : 0xE5F4 + 20] = bytes.fromhex("d331d5e5000053e32400000a0130a0e30a30cde5")
+        cp_xml_bytes = (
+            b'<carplay><hid lowFidelity="TRUE" multiTouch="FALSE"/>'
+            b'<screen heightPixel="480" widthPixel="800"/></carplay>\n'
+        )
 
         stock_files = {
             "originals/autostart": ("usr/bin/autostart", autostart_bytes, 0o755),
@@ -917,6 +940,9 @@ def part_b_full_lifecycle(
                 0o755,
             ),
             "touch/devices/lib": ("jci/lib/libjcidevices.so", b"devices lib\n", 0o755),
+            "carplay/blmjcicarplay.so": ("jci/carplay/blmjcicarplay.so", cp_so_bytes, 0o755),
+            "carplay/carplayd": ("usr/bin/carplayd", cp_d_bytes, 0o755),
+            "carplay/carplay.xml": ("jci/carplay/carplay_config_create.xml", cp_xml_bytes, 0o644),
         }
         pin_lines = []
         for pin_key, (rel, content, mode) in stock_files.items():
@@ -936,6 +962,8 @@ def part_b_full_lifecycle(
         (chroot / "etc/ssh/sshd_config").chmod(0o644)
         pin_lines.append(f"originals/mmui.xml={sha(mmui_xml)}\n")
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
+        pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
+        pin_lines.append(f"composed/carplayd={sha(bytes(cp_d_exp))}\n")
         (chroot / "etc/oc-test-pins").write_text("".join(pin_lines))
         (chroot / "etc/oc-test-pins").chmod(0o644)
         orig_runlogin_ino = (chroot / "usr/bin/runlogin").stat().st_ino

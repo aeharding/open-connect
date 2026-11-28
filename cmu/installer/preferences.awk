@@ -6,7 +6,7 @@ function bit(v) { return v=="0" || v=="1" }
 function touch_mode(v) { return bit(v) || v=="2" }
 function service_id(v) {
   return length(v)<=32 && v~/^[a-z][a-z0-9-]*$/ &&
-    v!~/^(touch|warning|base|wireless|uart|ssh|carplay-autoshow|source-order|menu-loop|hold-scroll)$/
+    v!~/^(touch|warning|base|wireless|uart|ssh|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/
 }
 function load_catalog(path, ln, c, nf, id, mem, n, i, m, j, bytes) {
   while ((cr=getline ln < path)>0) {
@@ -40,7 +40,7 @@ function metadata(v, f, n, i) {
   return 1
 }
 function known_key(k, id) {
-  if(k~/^(package|touch|warning|nvram|metadata|base|wireless|service-ids|carplay-autoshow|source-order|menu-loop|hold-scroll)$/) return 1
+  if(k~/^(package|touch|warning|nvram|metadata|base|wireless|service-ids|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/) return 1
   if(index(k,"service.")!=1) return 0
   id=substr(k,9); return id in service_default
 }
@@ -77,7 +77,8 @@ function validate_preferences(k, v) {
 BEGIN {
   if(legacy!="" || operation!="compose" || input=="") refuse()
   load_catalog(catalog)
-  prefs["carplay-autoshow"]="0"; prefs["source-order"]="0"; prefs["menu-loop"]="0"; prefs["hold-scroll"]="0"
+  prefs["carplay-autoshow"]="0"; prefs["carplay-enhanced"]="0"; prefs["carplay-hd"]="0"
+  prefs["source-order"]="0"; prefs["menu-loop"]="0"; prefs["hold-scroll"]="0"
   load_preferences(input)
   validate_preferences()
 }

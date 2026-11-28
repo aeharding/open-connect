@@ -73,6 +73,8 @@ class NativePreferences(unittest.TestCase):
         entries = {
             "base": "0",
             "carplay-autoshow": "0",
+            "carplay-enhanced": "0",
+            "carplay-hd": "0",
             "hold-scroll": "0",
             "menu-loop": "0",
             "metadata": "775:1000:1000",

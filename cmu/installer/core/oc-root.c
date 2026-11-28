@@ -664,14 +664,16 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
     if (!oc_equal(hdr,"OCPREFS1")) return 0;
 
     unsigned seen_scalar=0, seen_svc=0, applied=0, chg=0;
-    static const char *const skeys[8]={
-        "base","carplay-autoshow","hold-scroll","menu-loop","source-order","touch","warning","wireless"
+    static const char *const skeys[10]={
+        "base","carplay-autoshow","carplay-enhanced","carplay-hd","hold-scroll",
+        "menu-loop","source-order","touch","warning","wireless"
     };
-    char **slots[8]={
-        &prefs->base,&prefs->autoshow,&prefs->hold_scroll,&prefs->menu_loop,
-        &prefs->source_order,&prefs->touch,&prefs->warning,&prefs->wireless
+    char **slots[10]={
+        &prefs->base,&prefs->autoshow,&prefs->carplay_enhanced,&prefs->carplay_hd,&prefs->hold_scroll,
+        &prefs->menu_loop,&prefs->source_order,&prefs->touch,&prefs->warning,&prefs->wireless
     };
-    int *has_opt[8]={0,&prefs->has_autoshow,&prefs->has_hold_scroll,&prefs->has_menu_loop,&prefs->has_source_order,0,0,0};
+    int *has_opt[10]={0,&prefs->has_autoshow,&prefs->has_carplay_enhanced,&prefs->has_carplay_hd,
+        &prefs->has_hold_scroll,&prefs->has_menu_loop,&prefs->has_source_order,0,0,0};
 
     while (*p) {
         char *ln=p;
@@ -687,10 +689,10 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
         *eq=0;
         const char *k=ln, *v=eq+1;
         int matched=0;
-        for (unsigned i=0; i<8; ++i) {
+        for (unsigned i=0; i<10; ++i) {
             if (!oc_equal(k,skeys[i])) continue;
             if (seen_scalar&(1u<<i)) return 0;
-            char *sv=oc_static_val(v,i==5);
+            char *sv=oc_static_val(v,i==7);
             if (!sv) return 0;
             seen_scalar|=1u<<i;
             if (!oc_equal(*slots[i],sv)) chg|=1u<<i;
@@ -707,7 +709,7 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
             if (!oc_equal(sid,cat->rows[i].id)) continue;
             if (seen_svc&(1u<<i)) return 0;
             seen_svc|=1u<<i;
-            if (!oc_equal(prefs->svc_vals[i],sv)) chg|=256u;
+            if (!oc_equal(prefs->svc_vals[i],sv)) chg|=1024u;
             prefs->svc_vals[i]=sv;
             if (oc_equal(sid,"pandora")) prefs->pandora=sv;
             ++applied; matched=1; break;
@@ -724,6 +726,8 @@ int oc_prefs_preset_write(const OcCatalog *cat, const OcPrefs *p, char *out, uns
     if (!cat || !cat->count || cat->count>16 || cat->count!=p->svc_count) return 0;
     if (!oc_append(out,cap,&at,"OCPREFS1\nbase=") || !oc_append(out,cap,&at,p->base) ||
         !oc_append(out,cap,&at,"\ncarplay-autoshow=") || !oc_append(out,cap,&at,p->autoshow) ||
+        !oc_append(out,cap,&at,"\ncarplay-enhanced=") || !oc_append(out,cap,&at,p->carplay_enhanced) ||
+        !oc_append(out,cap,&at,"\ncarplay-hd=") || !oc_append(out,cap,&at,p->carplay_hd) ||
         !oc_append(out,cap,&at,"\nhold-scroll=") || !oc_append(out,cap,&at,p->hold_scroll) ||
         !oc_append(out,cap,&at,"\nmenu-loop=") || !oc_append(out,cap,&at,p->menu_loop)) return 0;
     for (unsigned i=0; i<cat->count; ++i) {

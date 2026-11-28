@@ -2465,14 +2465,9 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("reason=usb\n", usb_text)
             self.assertIn("=== SYSTEM ===\n", usb_text)
 
-            awk_cmd = [
-                "sh",
-                "-c",
-                "d='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'; "
-                'awk -v d="$d|phonebook|contact|gps|lat=|lon=|nmea" '
-                "'/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/&&tolower($0)!~d'",
-            ]
-            sample = (
+            # Execute the real session.sh --diag-body syslog filter against a temp sample log file.
+            sample_log = root / "running.log"
+            sample_log.write_text(
                 "CMU_NATIVE_BYPASS QuickStart ok\n"
                 "open-connect OCUSB|0123456789abcdef0123456789abcdef|start\n"
                 "open-connect session token=abcdef0123456789\n"
@@ -2483,10 +2478,22 @@ class NativeInstall(unittest.TestCase):
                 "wlcore tx_retries=42 ok\n"
                 "TouchScreen event rate=50Hz\n"
             )
-            flt = subprocess.run(awk_cmd, input=sample, capture_output=True, text=True, check=True)
-            self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", flt.stdout)
-            self.assertIn("wlcore tx_retries=42 ok", flt.stdout)
-            self.assertIn("TouchScreen event rate=50Hz", flt.stdout)
+            sess_log_test = sess_work / "session-log-test.sh"
+            sess_log_test.write_text(sess_src.replace("/var/log/running_log/log", str(sample_log)))
+            sess_log_test.chmod(0o700)
+            flt = subprocess.run(
+                ["sh", str(sess_log_test), "--diag-body"],
+                env=s_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertIn("=== SYSTEM LOG (filtered) ===\n", flt.stdout)
+            sys_log_out = flt.stdout.split("=== SYSTEM LOG (filtered) ===\n", 1)[1]
+            self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", sys_log_out)
+            self.assertIn("wlcore tx_retries=42 ok", sys_log_out)
+            self.assertIn("TouchScreen event rate=50Hz", sys_log_out)
             for forbidden in (
                 "OCUSB|",
                 "0123456789abcdef",
@@ -2497,7 +2504,7 @@ class NativeInstall(unittest.TestCase):
                 "37.77",
                 "ABCDEF123456",
             ):
-                self.assertNotIn(forbidden, flt.stdout)
+                self.assertNotIn(forbidden, sys_log_out)
 
     def test_fresh_install_preflight_console_and_startup_refusals(self):
         with tempfile.TemporaryDirectory() as td:

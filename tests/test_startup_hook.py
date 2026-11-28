@@ -502,9 +502,11 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
                     f"PATH={tools}:/usr/bin:/bin:/usr/sbin:/sbin",
                 )
+                # Standalone BusyBox runs built-in sleep without searching PATH.
+                fn_src = fn_src.replace("sleep 5", f"{shlex.quote(str(tools / 'sleep'))} 5")
                 fn_src = fn_src.replace(
-                    "while [ -L ",
-                    f"printf '%s\\n' \"$$\" > {shlex.quote(str(pid_file))}; while [ -L ",
+                    "done)</dev/null >/dev/null 2>&1 &",
+                    f"done)</dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
                 )
                 driver = root / "watch.sh"
                 driver.write_text(
@@ -518,33 +520,41 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     timeout=10,
                 )
                 self.assertEqual(res.returncode, 0, res.stderr)
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    if events_log.exists() and "boot" in events_log.read_text().splitlines():
-                        break
-                    time.sleep(0.02)
-                self.assertIn("boot", events_log.read_text().splitlines())
-                # ACC 1 -> 0 triggers acc_off capture.
-                acc_val.write_text("0\n")
-                deadline = time.monotonic() + 3.0
-                while time.monotonic() < deadline:
-                    if "acc_off" in events_log.read_text().splitlines():
-                        break
-                    time.sleep(0.02)
-                self.assertIn("acc_off", events_log.read_text().splitlines())
-                # Removing boot-id exits the watcher cleanly.
                 wpid = int(pid_file.read_text().strip())
-                (ram / "boot-id").unlink()
-                deadline = time.monotonic() + 3.0
-                exited = False
-                while time.monotonic() < deadline:
+                try:
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if events_log.exists() and "boot" in events_log.read_text().splitlines():
+                            break
+                        time.sleep(0.02)
+                    self.assertIn("boot", events_log.read_text().splitlines())
+                    # ACC 1 -> 0 triggers acc_off capture.
+                    acc_val.write_text("0\n")
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if "acc_off" in events_log.read_text().splitlines():
+                            break
+                        time.sleep(0.02)
+                    self.assertIn("acc_off", events_log.read_text().splitlines())
+                    # Verify watcher process is genuinely alive BEFORE unlinking boot-id.
+                    os.kill(wpid, 0)
+                    # Removing boot-id exits the watcher cleanly.
+                    (ram / "boot-id").unlink()
+                    deadline = time.monotonic() + 3.0
+                    exited = False
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(wpid, 0)
+                        except ProcessLookupError:
+                            exited = True
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(exited, f"watcher pid {wpid} did not exit after boot-id unlink")
+                finally:
                     try:
-                        os.kill(wpid, 0)
+                        os.kill(wpid, 9)
                     except ProcessLookupError:
-                        exited = True
-                        break
-                    time.sleep(0.02)
-                self.assertTrue(exited, f"watcher pid {wpid} did not exit after boot-id unlink")
+                        pass
 
 
 if __name__ == "__main__":

@@ -154,9 +154,8 @@ fw._templateTransitionCompleteCallback=complete;
 function skipApp(app,id,ctxs,cbName,ev){
 var tb=app&&app._contextTable,cb=app&&app[cbName],tm=null,ls,gn=0,i;
 if(!tb||typeof cb!=="function")return;
-function stop(){if(tm!==null){clearTimeout(tm);tm=null;}}
+function stop(){gn++;if(tm!==null){clearTimeout(tm);tm=null;}}
 function mark(){var c=app._currentContext;if(c&&c.contextSeq!==undefined)ls=c.contextSeq;}
-app[cbName]=function(){stop();mark();return cb.apply(this,arguments);};
 function hook(nm){
 var e=tb[nm],od,oh,dp,os;
 if(!e)return;
@@ -167,17 +166,20 @@ if(typeof os==="function"){
 dp.defaultSelectCallback=function(){stop();mark();return os.apply(this,arguments);};
 }
 e.displayedFunction=function(){
-var c=app._currentContext,sq=c?c.contextSeq:undefined,g,r;
+var c,sq,g,r;
 if(typeof od==="function")r=od.apply(app,arguments);
 stop();
+c=app._currentContext;sq=c?c.contextSeq:undefined;
 if(!c||c.ctxtId!==nm||(sq!==undefined&&sq===ls))return r;
 g=++gn;
 tm=setTimeout(function(){
-var cur=app._currentContext;tm=null;
+var cur=app._currentContext,fs=fw._focusStack;tm=null;
 if(g!==gn||!cur||cur.ctxtId!==nm||cur.contextSeq!==sq)return;
 if(fw._appInstances&&fw._appInstances[id]!==app)return;
 if(typeof fw.getCurrentApp==="function"&&fw.getCurrentApp()!==id)return;
-if(fw._FWK_STATE_TMPLT_CHANGE!==undefined&&fw._frameworkState===fw._FWK_STATE_TMPLT_CHANGE)return;
+if(typeof fw.getCurrCtxtId==="function"&&fw.getCurrCtxtId()!==nm)return;
+if(fs&&fs[0]&&fs[0].id!==id)return;
+if(fw._FWK_STATE_IDLE!==undefined&&fw._frameworkState!==fw._FWK_STATE_IDLE)return;
 if(sq!==undefined)ls=sq;
 cb.call(app,null,ev,null);
 },0);

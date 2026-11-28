@@ -467,15 +467,20 @@ assert.equal(f.dialog.props.contentStyle,'style27');
 assert.equal(f.fw.common.handleControllerEvent('home',false),'Mazda input');
 assert.equal(f.dialog,undefined);
 
-// USB unresolved state stops both status|session polling and the 1s wake timer once dismissed.
+// USB unresolved state stops status|session polling while queued and stops the 1s wake timer once dismissed.
 f=fresh();metadata(f);f.pick('install');
+f.fw.common._cachedVuiState='Listening';
 f.reply(f.operation('install')[0],null);f.advance(65000);
+const sentWhileQueued=f.allRequests.length;
+f.advance(5000);
+assert.equal(f.allRequests.length,sentWhileQueued,'USB unresolved with queued modal sends no status|session XHRs');
+f.fw.common._cachedVuiState='Idle';f.advance(1000);
 assert.match(f.dialog.props.title,/Unable to confirm/);
 f.pick('done');
-const sentAfterUnresolved=f.requests.length;
+const sentAfterUnresolved=f.allRequests.length;
 assert.equal(f.timers.size,0,'USB unresolved dismiss leaves zero idle timers');
 f.advance(5000);
-assert.equal(f.requests.length,sentAfterUnresolved,'USB unresolved dismiss sends no further status|session XHRs');
+assert.equal(f.allRequests.length,sentAfterUnresolved,'USB unresolved dismiss sends no further status|session XHRs');
 
 // Completion dismiss() busy-retry caps delay to stay within the 6s write budget (leaving 6s for readback).
 f=fixture(folder,{notice:'installed'});f.install();

@@ -978,11 +978,7 @@ int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
 
     /* 3. Reconcile touch=1 NVRAM policy against current boot budget (revert on 0, re-apply on >0). */
     int bud=rec[9][0]-'0';
-    if (!oc_equal(rec[10],"-") && !oc_equal(rec[10],boot)) {
-        char acc[8];
-        if (oc_text(root,"sys/class/gpio/ACC_Sense/value",acc,sizeof acc,1)>0 &&
-            oc_one_line(acc) && oc_equal(acc,"1")) bud=3;
-    }
+    if (!oc_equal(rec[10],"-") && !oc_equal(rec[10],boot)) bud=3;
     const char *want_nv=(bud>0 && oc_equal(cur->touch,"1")) ? "disable" : base->nvram;
     if (!oc_equal(cur->nvram,want_nv)) {
         int cdir=oc_open_sub(data,"snapshots",rec[5]);

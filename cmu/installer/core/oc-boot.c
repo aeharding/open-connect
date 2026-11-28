@@ -154,11 +154,10 @@ static int oc_ui_alias(OcBoot *b) {
 }
 
 static int oc_budget_policy(OcBoot *b) {
-    char acc[8], nvram[16];
-    if (oc_text(b->root,"sys/class/gpio/ACC_Sense/value",acc,sizeof acc,1)<0||
-        !oc_one_line(acc)||!oc_bit(acc)||!oc_nvram(b,nvram)||!oc_equal(nvram,b->flags[3])) return 0;
+    char nvram[16];
+    if (!oc_nvram(b,nvram)||!oc_equal(nvram,b->flags[3])) return 0;
     unsigned budget=(unsigned)(b->record_fields[9][0]-'0');
-    if (!oc_equal(b->record_fields[10],"-") && !oc_equal(b->record_fields[10],b->boot) && oc_equal(acc,"1")) budget=3;
+    if (!oc_equal(b->record_fields[10],"-") && !oc_equal(b->record_fields[10],b->boot)) budget=3;
     b->selected=budget>0;
     const char *wanted=b->base_flags[3];
     if (b->selected && oc_equal(b->flags[1],"1")) wanted="disable";

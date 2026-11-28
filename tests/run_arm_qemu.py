@@ -1678,7 +1678,7 @@ def part_b_full_lifecycle(
         r_bs2 = chroot_run(chroot, ["/usr/bin/open-connect-boot-select", "select"])
         assert r_bs2.returncode == 2, f"expected OC_STOCK (2) at budget=0, got {r_bs2.returncode}"
 
-        # ACC-off recorded on previous boot + ACC=1 now -> boot-recover replenishes NVRAM & budget!
+        # ACC-off recorded on previous boot (regardless of ACC_Sense at boot) -> boot-recover replenishes NVRAM & budget!
         rec_acc = (data / "record").read_text().strip().split("|")
         rec_acc[10] = BOOT3
         (data / "record").write_text("|".join(rec_acc) + "\n")

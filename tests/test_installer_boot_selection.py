@@ -1202,6 +1202,88 @@ class NativeBootSelection(unittest.TestCase):
             (self.data / "record").read_text().split("|")[9:12], ["2", "-", self.boot_token()]
         )
 
+    def test_door_open_boot_with_acc_zero_renews_budget_once_without_loop_refill(self):
+        # Real-car door-open boot (#288): CMU boots while ACC_Sense=0 after a prior
+        # kernel observed ACC ON -> sustained ACC OFF (rec[10] != boot).
+        config = (
+            (self.snapshot / "config")
+            .read_text()
+            .replace("touch=1", "touch=0")
+            .replace("nvram=disable", "nvram=absent")
+        )
+        self.change_current("config", config)
+        (self.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").unlink()
+        self.put("sys/class/gpio/ACC_Sense/value", "0\n")
+        self.record[9] = "0"
+        self.record[10] = "87654321-1234-1234-1234-123456789abc"
+        self.save_record()
+        self.assertEqual(self.invoke().returncode, 0)
+        self.assertEqual(
+            (self.data / "record").read_text().split("|")[9:12], ["2", "-", self.boot_token()]
+        )
+        # Subsequent ACC=0 crash-loop boots have rec[10]="-" and still drain 2 -> 1 -> 0 -> stock.
+        for idx, (expected_rc, expected_budget) in enumerate(
+            [(0, "1"), (0, "0"), (2, "0")], start=2
+        ):
+            for child in list(self.ram.iterdir()):
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+            self.put(
+                "proc/sys/kernel/random/boot_id", f"12345678-1234-1234-1234-12345678900{idx}\n"
+            )
+            self.assertEqual(self.invoke().returncode, expected_rc)
+            self.assertEqual(
+                (self.data / "record").read_text().split("|")[9:11], [expected_budget, "-"]
+            )
+
+    def test_same_kernel_off_under_acc_zero_and_bad_acc_gpio_policy(self):
+        # Same-kernel rec[10] == boot under ACC_Sense=0 must refuse budget replenishment:
+        # 95 when touch=1/nvram=disable (needs boot-recover to restore stock NVRAM),
+        # 2 (OC_STOCK) when touch=0/nvram=absent.
+        self.put("sys/class/gpio/ACC_Sense/value", "0\n")
+        (self.ram / "boot-id").symlink_to(BOOT)
+        self.record[9:11] = ["0", BOOT]
+        self.save_record()
+        self.assertEqual(self.invoke().returncode, 95)
+        self.assertEqual((self.data / "record").read_text().split("|")[9:11], ["0", BOOT])
+
+        config = (
+            (self.snapshot / "config")
+            .read_text()
+            .replace("touch=1", "touch=0")
+            .replace("nvram=disable", "nvram=absent")
+        )
+        self.change_current("config", config)
+        (self.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").unlink()
+        self.record[9:11] = ["0", BOOT]
+        self.save_record()
+        self.assertEqual(self.invoke().returncode, 2)
+        self.assertEqual((self.data / "record").read_text().split("|")[9:11], ["0", "-"])
+
+        # Missing or corrupt ACC_Sense GPIO does not break prior-boot rec[10] replenishment.
+        for idx, gpio_case in enumerate(("missing", "corrupt"), start=5):
+            with self.subTest(gpio=gpio_case):
+                for child in list(self.ram.iterdir()):
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                self.put(
+                    "proc/sys/kernel/random/boot_id",
+                    f"12345678-1234-1234-1234-12345678900{idx}\n",
+                )
+                acc_path = self.root / "sys/class/gpio/ACC_Sense/value"
+                if gpio_case == "missing":
+                    acc_path.unlink(missing_ok=True)
+                else:
+                    self.put("sys/class/gpio/ACC_Sense/value", "2\n")
+                self.record[9:11] = ["0", "87654321-1234-1234-1234-123456789abc"]
+                self.save_record()
+                self.assertEqual(self.invoke().returncode, 0)
+                self.assertEqual((self.data / "record").read_text().split("|")[9:11], ["2", "-"])
+
     def test_same_kernel_off_requires_factory_nvram_restore_in_full_verifier(self):
         (self.ram / "boot-id").symlink_to(BOOT)
         self.record[9:11] = ["0", BOOT]

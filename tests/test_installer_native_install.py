@@ -587,9 +587,10 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(bs_stock.returncode, 2, bs_stock.stderr)
 
-            # 2) Post-ACC-off replenishment (rec[10] != boot & ACC_Sense=1): budget replenishes to 3,
-            #    touch=1 needs nvram=disable again -> boot-select returns 95 -> install --boot-recover
-            #    re-applies NVRAM=disable -> boot-select exits 0!
+            # 2) Post-ACC-off replenishment (rec[10] != boot, even on door-open ACC_Sense=0):
+            #    budget replenishes to 3, touch=1 needs nvram=disable again -> boot-select returns 95 ->
+            #    install --boot-recover re-applies NVRAM=disable -> boot-select exits 0!
+            (root / "sys/class/gpio/ACC_Sense/value").write_text("0\n")
             rec2 = (data / "record").read_text().strip().split("|")
             rec2[10] = rec2[11]  # mark previous boot as clean ACC-off
             (data / "record").write_text("|".join(rec2) + "\n")
@@ -610,6 +611,69 @@ class NativeInstall(unittest.TestCase):
             )
             bs_ok = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
             self.assertEqual(bs_ok.returncode, 0, bs_ok.stderr)
+            self.assertEqual((data / "record").read_text().strip().split("|")[9:11], ["2", "-"])
+
+            # 2b) Same-kernel rec[10] == boot under ACC_Sense=0 with budget=0 must NOT replenish:
+            #     boot-select returns 95 (nvram=disable needs revert), --boot-recover reverts NVRAM
+            #     to absent and keeps budget=0, and boot-select then exits 2 (OC_STOCK).
+            rec2b = (data / "record").read_text().strip().split("|")
+            same_boot = "11111111-1234-1234-1234-123456789abc"
+            rec2b[9] = "0"
+            rec2b[10] = same_boot
+            rec2b[11] = "-"
+            (data / "record").write_text("|".join(rec2b) + "\n")
+            cold_ram()
+            (ram / "boot-id").symlink_to(same_boot)
+            bs2b = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
+            self.assertEqual(bs2b.returncode, 95)
+            br2b = subprocess.run(
+                [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(br2b.returncode, 0, br2b.stdout + br2b.stderr)
+            self.assertFalse(
+                (root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").exists()
+            )
+            self.assertEqual(
+                (data / "record").read_text().strip().split("|")[9:11], ["0", same_boot]
+            )
+            bs2b_stock = subprocess.run(
+                [str(bs_bin), "select", str(root)], env=env, capture_output=True
+            )
+            self.assertEqual(bs2b_stock.returncode, 2, bs2b_stock.stderr)
+            self.assertEqual((data / "record").read_text().strip().split("|")[9:11], ["0", "-"])
+
+            # 2c) Missing/corrupt ACC_Sense with prior-boot rec[10] != boot keeps boot-select and
+            #     --boot-recover in sync (replenishes NVRAM=disable and budget).
+            acc_path = root / "sys/class/gpio/ACC_Sense/value"
+            acc_path.unlink()
+            rec2c = (data / "record").read_text().strip().split("|")
+            rec2c[10] = rec2c[11]  # mark previous boot as clean ACC-off
+            (data / "record").write_text("|".join(rec2c) + "\n")
+            cold_ram()
+            bs2c = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
+            self.assertEqual(bs2c.returncode, 95)
+            br2c = subprocess.run(
+                [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(br2c.returncode, 0, br2c.stdout + br2c.stderr)
+            self.assertEqual(
+                (root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").read_text(),
+                "disable\n",
+            )
+            bs2c_ok = subprocess.run(
+                [str(bs_bin), "select", str(root)], env=env, capture_output=True
+            )
+            self.assertEqual(bs2c_ok.returncode, 0, bs2c_ok.stderr)
+            self.assertEqual((data / "record").read_text().strip().split("|")[9:11], ["2", "-"])
+            acc_path.write_text("1\n")
 
             # 3) D/reseal hint -> recheck + reseal + unlink D/reseal -> boot-select exits 0!
             rec3 = (data / "record").read_text().strip().split("|")

@@ -175,6 +175,42 @@ reconnection. Menu code alone does not prove either.
 and delayed inputs. Work is tracked in [#8](https://github.com/aeharding/open-connect/issues/8)
 and [#54](https://github.com/aeharding/open-connect/issues/54).
 
+## Wireless latency and stability tuning
+
+Live `wl12xx` debugfs and RTT measurements on `74.00.324A NA` identified three
+fixable wireless latency sources and one hardware limit on the 2.4 GHz
+`wl1285q` (HT20, 1×1, 72.2 Mbps MCS 7) AP:
+
+1. **802.11 Power Save beacon wakeup ceiling:** Stock `ap_profiles.xml` uses
+   `beacon_int=100` (102.4 ms), producing variable 50–124 ms spikes when an idle
+   iPhone wakes for input. Lowering `beacon_int` to `40` (40.96 ms, with
+   `dtim_period=1`) cuts the idle wakeup ceiling roughly 2.5×. Removing
+   `[SMPS-STATIC][GF]` stops advertising unsupported Greenfield/SMPS
+   capabilities in `ht_capab`, setting `wpa_pairwise=4` enforces CCMP, and
+   raising `logger_*_level` from `2` to `4` raises the configured `hostapd`
+   syslog/stdout severity threshold.
+2. **Radio priority and WMM voice queue:** Loading `wl12xx.ko ap_ch_is_dominant=1`
+   and marking outgoing `wlan0` traffic `DSCP EF` (`0x2e`, WMM `AC_VO`) via
+   `iptable_mangle` + `xt_DSCP` prioritizes HID input and TCP ACKs over
+   background contention.
+3. **TCP buffering and service scheduling:** Setting `tcp_low_latency=1`,
+   bounding `tcp_rmem` to `4096 262144 1048576` (down from stock 17–40 MiB),
+   and setting `sched_priority="-15"` on `carplayd` and `jciCARPLAY` reduce
+   queuing jitter.
+
+**Observed hardware limit:** TI `wl1285q` firmware supports only 3 simultaneous
+RX Block-Ack (`BA_RX`) sessions across all associated stations. Keeping a
+second idle iPhone associated to the CarPlay AP can occupy 2 slots and starve
+the active phone's video `TID 04` session.
+
+This tuning applies only when Open Connect's Wireless CarPlay option
+(`wireless=1`) is enabled. `tcp_low_latency` and `tcp_rmem` run after the v74
+Device Manager/EEM hashes pass, while the RAM-only `/jci/nms/ap_profiles.xml`
+and `/jci/scripts/start_wifi.sh` bind-mounts (`mount -n -o bind` from
+`/tmp/open-connect/feature`) are additionally gated on their exact stock and
+post-transform v74 SHA-256 hashes (ordered ahead of `start_wifi` in Service
+Manager) so unexpected files fall back cleanly to stock.
+
 ## Firmware source
 
 Analysis used Mazda's hosted

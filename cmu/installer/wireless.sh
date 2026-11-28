@@ -6,21 +6,18 @@ umask 077
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
 R=/tmp/open-connect/feature
 T=/tmp/devmgr_config_edit.xml
-sha() { local value; value=$(openssl dgst -sha256 < "$1") || return; printf '%s\n' "${value##* }"; }
+sha() { local v; v=$(openssl dgst -sha256 < "$1") || return; printf '%s\n' "${v##* }"; }
 hex() { test "${#1}" -eq "$2" && case "$1" in *[!a-f0-9]*) false;; *) true;; esac; }
-sha_is() { local digest; digest=$(sha "$1") && hex "$digest" 64 && test "$digest" = "$2"; }
+sha_is() { local d; d=$(sha "$1") && hex "$d" 64 && test "$d" = "$2"; }
 absent() { test ! -e "$1" && test ! -L "$1"; }
 uuid() {
-    local value=$1 digit
-    case "$value" in ????????-????-????-????-????????????) ;; *) return 1;; esac
-    for digit in 1 2 3 4; do value=${value%%-*}${value#*-}; done
-    test "${#value}" = 32 && case "$value" in *[!a-f0-9]*) false;; *) true;; esac
+    local v=$1 d
+    case "$v" in ????????-????-????-????-????????????) ;; *) return 1;; esac
+    for d in 1 2 3 4; do v=${v%%-*}${v#*-}; done
+    test "${#v}" = 32 && case "$v" in *[!a-f0-9]*) false;; *) true;; esac
 }
 case "${1:-}" in
     --prepare)
-        # No commands with children or XML writes before the supervisor has
-        # confirmed this session. The inherited FIFO descriptors never open
-        # a new endpoint here; both were opened read/write before launch.
         test "$#" = 2
         test "$2" = "$$"
         printf '%s\n' "$$" >&3
@@ -43,43 +40,81 @@ test -f "$R/boot-id" && test ! -L "$R/boot-id" &&
 saved_boot=$(cat "$R/boot-id") || exit 1
 uuid "$live_boot" && uuid "$saved_boot" && test -n "$live_boot" && test "$live_boot" = "$saved_boot" || exit 1
 absent "$R/wireless-ready"
+tune_wireless() {
+    local ap=/jci/nms/ap_profiles.xml sw=/jci/scripts/start_wifi.sh t
+    { printf '1\n' > /proc/sys/net/ipv4/tcp_low_latency; } 2>/dev/null || :
+    { printf '4096 262144 1048576\n' > /proc/sys/net/ipv4/tcp_rmem; } 2>/dev/null || :
+    t=$R/ap_profiles.xml
+    if test -f "$ap" && test ! -L "$ap" && test "$(readlink -f "$ap")" = "$ap" &&
+        absent "$t" && absent "$t.tmp" &&
+        sha_is "$ap" 300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534; then
+        if (set -C; : > "$t.tmp"); then
+            if sed -e 's/<beacon_int>100</<beacon_int>40</g' \
+                -e 's/<ht_capab>\[SMPS-STATIC\]\[GF\]\[SHORT-GI-20\]\[RX-STBC1\]</<ht_capab>[SHORT-GI-20][RX-STBC1]</g' \
+                -e 's/<wpa_pairwise>2</<wpa_pairwise>4</g' \
+                -e 's/<logger_syslog_level>2</<logger_syslog_level>4</g' \
+                -e 's/<logger_stdout_level>2</<logger_stdout_level>4</g' \
+                "$ap" > "$t.tmp" &&
+                sha_is "$t.tmp" 6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b &&
+                chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$ap" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
+    fi
+    t=$R/start_wifi.sh
+    if test -f "$sw" && test ! -L "$sw" && test "$(readlink -f "$sw")" = "$sw" &&
+        absent "$t" && absent "$t.tmp" &&
+        sha_is "$sw" 6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce; then
+        if (set -C; : > "$t.tmp"); then
+            if {
+                sed -e 's|wl12xx\.ko$|wl12xx.ko ap_ch_is_dominant=1|' \
+                    -e '/^touch \/var\/run\/start_wifi_ready$/d' "$sw" &&
+                cat <<'EOF'
+insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :
+insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :
+/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :
+touch /var/run/start_wifi_ready
+EOF
+            } > "$t.tmp" &&
+                sha_is "$t.tmp" b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9 &&
+                sh -n "$t.tmp" 2>/dev/null && chmod 755 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$sw" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
+    fi
+}
 prepare() (
-    # Keep every failure explicit; no partial output authorizes publication.
     sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || exit 1
     sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || exit 1
     sha_is /jci/devicemanager/libdevicemanager.so 88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563 || exit 1
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || exit 1
     absent "$R/wireless-original.xml" && absent "$R/wireless-new.xml" || exit 1
     before=$(sha "$T") && hex "$before" 64 || exit 1
-    identity=$(stat -c '%d:%i:%a:%u:%g' "$T") || exit 1
-    mode=$(stat -c '%a' "$T") || exit 1
-    owner=$(stat -c '%u:%g' "$T") || exit 1
+    id=$(stat -c '%d:%i:%a:%u:%g' "$T") || exit 1
+    m=$(stat -c '%a' "$T") || exit 1
+    o=$(stat -c '%u:%g' "$T") || exit 1
     (set -C; cat "$T" > "$R/wireless-original.xml") || exit 1
     sha_is "$R/wireless-original.xml" "$before" || exit 1
     awk -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || exit 1
-    chmod "$mode" "$R/wireless-new.xml" || exit 1
-    chown "$owner" "$R/wireless-new.xml" || exit 1
+    chmod "$m" "$R/wireless-new.xml" || exit 1
+    chown "$o" "$R/wireless-new.xml" || exit 1
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || exit 1
-    test "$(stat -c '%d:%i:%a:%u:%g' "$T")" = "$identity" && sha_is "$T" "$before" || exit 1
+    test "$(stat -c '%d:%i:%a:%u:%g' "$T")" = "$id" && sha_is "$T" "$before" || exit 1
     mv "$R/wireless-new.xml" "$T" || exit 1
+    tune_wireless
 )
 if test "${1:-}" = --prepare; then prepare; exit; fi
-
 worker=; worker_done=0; group_ready=0
 stop_worker() {
     test "$worker_done" = 0 || return 0
-    # $! also closes the signal window between starting and assigning the PID.
     set +u; worker=${worker:-$!}; set -u
     test -n "$worker" || return 0
     if read -r process_stat 2>/dev/null < "/proc/$worker/stat"; then
-        # State, parent, group and session follow the final ')' in proc stat.
         set -- ${process_stat##*) }
         if test "$#" -ge 4 && test "$2" = "$$"; then
             if test "$group_ready" = 1 && test "$3" = "$worker" && test "$4" = "$worker"; then
                 kill -9 "-$worker" 2>/dev/null || :
             else
-                # Preparation is still gated, even if setsid completes between
-                # this identity read and KILL. No publisher can survive it.
                 kill -9 "$worker" 2>/dev/null || :
             fi
         fi
@@ -88,32 +123,26 @@ stop_worker() {
     worker_done=1
 }
 applied_policy() {
-    local size wifi oob lines cr line
+    local sz w o n cr l
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1
-    size=$(stat -c %s "$T") || return 1
-    case "$size" in ''|*[!0-9]*) return 1;; esac
-    test "$size" -le 65536 || return 1
-    wifi=0; oob=0; lines=0; cr=$(printf '\r')
-    while IFS= read -r line || test -n "$line"; do
-        lines=$((lines+1)); test "$lines" -le 512 || return 1
-        line=${line%"$cr"}
-        case "$line" in
-            *bWifiSupport*)
-                test "$line" = '<config><name>bWifiSupport</name><value>TRUE</value></config>' || return 1
-                wifi=$((wifi+1));;
-            *bOOBSupport*)
-                test "$line" = '<config><name>bOOBSupport</name><value>TRUE</value></config>' || return 1
-                oob=$((oob+1));;
+    sz=$(stat -c %s "$T") || return 1
+    case "$sz" in ''|*[!0-9]*) return 1;; esac
+    test "$sz" -le 65536 || return 1
+    w=0; o=0; n=0; cr=$(printf '\r')
+    while IFS= read -r l || test -n "$l"; do
+        n=$((n+1)); test "$n" -le 512 || return 1
+        l=${l%"$cr"}
+        case "$l" in
+            *bWifiSupport*) test "$l" = '<config><name>bWifiSupport</name><value>TRUE</value></config>' || return 1; w=$((w+1));;
+            *bOOBSupport*) test "$l" = '<config><name>bOOBSupport</name><value>TRUE</value></config>' || return 1; o=$((o+1));;
         esac
     done < "$T"
-    test "$wifi:$oob" = 1:1
+    test "$w:$o" = 1:1
 }
 finish() {
     trap - EXIT
     trap ':' HUP INT TERM
     stop_worker
-    # Cancellation can arrive on either side of the atomic XML rename. Report
-    # the actual policy released to Device Manager, rather than worker status.
     applied=0
     if applied_policy; then applied=1; fi
     absent "$R/wireless-applied.next" || exit 1
@@ -126,24 +155,19 @@ trap finish EXIT
 trap 'exit 1' HUP INT TERM
 absent "$R/wireless-ack" && absent "$R/wireless-go" || exit 1
 mkfifo "$R/wireless-ack" "$R/wireless-go"
-# Linux FIFO read/write opens do not wait for a peer. All later I/O uses the
-# inherited descriptors; an absent worker cannot block an endpoint open.
 exec 3<>"$R/wireless-ack" 4<>"$R/wireless-go"
-# An asynchronous wait is interruptible when BusyBox timeout signals only this
-# supervisor PID. The isolated worker group is stopped before readiness.
 /bin/sh -c 'exec /bin/busybox setsid /bin/sh "$1" --prepare "$$"' wireless-worker "$0" &
 worker=$!
-attempt=0; acknowledged=
-while test "$attempt" -lt 10; do
+a=0; acknowledged=
+while test "$a" -lt 10; do
     if IFS= read -r -t 1 acknowledged <&3; then break; fi
-    attempt=$((attempt+1))
+    a=$((a+1))
 done
 test "$acknowledged" = "$worker"
 read -r process_stat 2>/dev/null < "/proc/$worker/stat"
 set -- ${process_stat##*) }
 test "$#" -ge 4
 test "$2:$3:$4" = "$$:$worker:$worker"
-# This assignment must precede GO: from here cancellation kills the group.
 group_ready=1
 printf 'go\n' >&4
 wait "$worker" || :

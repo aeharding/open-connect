@@ -78,6 +78,7 @@ class AATouchInterposer(unittest.TestCase):
         self.assertEqual(
             exports,
             {
+                "JCIDBUS_signal_create",
                 "aap_create_session",
                 "aap_start_session",
                 "aap_stop_session",
@@ -98,9 +99,11 @@ class AATouchInterposer(unittest.TestCase):
                 "clock_gettime",
                 "close",
                 "dbus_bus_add_match",
+                "dbus_bus_get_unique_name",
                 "dbus_bus_register",
                 "dbus_connection_close",
                 "dbus_connection_flush",
+                "dbus_connection_get_is_connected",
                 "dbus_connection_get_unix_fd",
                 "dbus_connection_open_private",
                 "dbus_connection_pop_message",
@@ -111,6 +114,7 @@ class AATouchInterposer(unittest.TestCase):
                 "dbus_error_free",
                 "dbus_error_init",
                 "dbus_error_is_set",
+                "dbus_message_get_sender",
                 "dbus_message_is_signal",
                 "dbus_message_iter_append_basic",
                 "dbus_message_iter_append_fixed_array",

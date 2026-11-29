@@ -179,7 +179,9 @@ extern void dbus_error_free(oc_dbus_error_t *err);
 extern uint32_t dbus_error_is_set(const oc_dbus_error_t *err);
 extern DBusConnection *dbus_connection_open_private(const char *addr, oc_dbus_error_t *err);
 extern uint32_t dbus_bus_register(DBusConnection *conn, oc_dbus_error_t *err);
+extern const char *dbus_bus_get_unique_name(DBusConnection *conn);
 extern void dbus_bus_add_match(DBusConnection *conn, const char *rule, oc_dbus_error_t *err);
+extern uint32_t dbus_connection_get_is_connected(DBusConnection *conn);
 extern void dbus_connection_close(DBusConnection *conn);
 extern void dbus_connection_unref(DBusConnection *conn);
 extern uint32_t dbus_connection_send(DBusConnection *conn, DBusMessage *msg, uint32_t *serial);
@@ -193,6 +195,7 @@ extern DBusMessage *dbus_message_new_method_call(
     const char *dest, const char *path, const char *iface, const char *method);
 extern DBusMessage *dbus_message_new_signal(
     const char *path, const char *iface, const char *name);
+extern const char *dbus_message_get_sender(DBusMessage *msg);
 extern void dbus_message_unref(DBusMessage *msg);
 extern uint32_t dbus_message_is_signal(DBusMessage *msg, const char *iface, const char *name);
 extern uint32_t dbus_message_iter_init(DBusMessage *msg, oc_dbus_iter_t *iter);
@@ -235,6 +238,8 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_BDS_SIG_SET_FILTER      127u
 #define OC_BDS_SIG_CONNECTED       130u
 #define OC_BDS_SIG_DISCONNECTED    131u
+#define OC_CARPLAY_SIG_LOCK_ADD    1001u
+#define OC_CARPLAY_SIG_UNLOCK_ADD  1002u
 #define OC_BDS_SVC_HFP             1u
 #define OC_BDS_SVC_A2DP            2u
 #define OC_BDS_SVC_AA_WIRELESS     15u
@@ -242,9 +247,10 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_BDS_FILTER_SVC_A2DP     16u
 #define OC_BDS_STATUS_OK           100u
 
-#define OC_SPP_COOLDOWN_MS          15000u
-#define OC_A2DP_REAPPLY_COOLDOWN_MS 500u
-#define OC_A2DP_ACK_TTL_MS          3000u
+#define OC_SPP_COOLDOWN_MS             15000u
+#define OC_A2DP_REAPPLY_COOLDOWN_MS    500u
+#define OC_A2DP_ACK_TTL_MS             3000u
+#define OC_BT_ADD_REAPPLY_COOLDOWN_MS  2000u
 
 /* AA Wireless RFCOMM message IDs. */
 enum {
@@ -309,6 +315,7 @@ typedef int (*oc_aap_start_fn)(void *handle, void *start_info);
 typedef int (*oc_aap_update_fn)(void *handle, const oc_aap_update_info_t *info);
 typedef int (*oc_dm_reg_fn)(void **out_handle, uint32_t cap, void *cb_struct, void *ctx);
 typedef int (*oc_dm_get_settings_fn)(void *dm_handle, void *dev_handle, uint32_t *settings);
+typedef void *(*oc_jcidbus_sig_create_fn)(const char *path, const char *iface, const char *name);
 
 #ifdef OC_AA_WIRELESS_HOST_TEST
 extern int mock_aa_wireless_enabled(void);
@@ -316,6 +323,7 @@ extern int mock_aap_start_session(void *handle, void *start_info);
 extern int mock_aap_update_info(void *handle, const oc_aap_update_info_t *info);
 extern int mock_dm_register_process(void **out_handle, uint32_t cap, void *cb_struct, void *ctx);
 extern int mock_dm_get_device_settings(void *dm_handle, void *dev_handle, uint32_t *settings);
+extern void *mock_jcidbus_signal_create(const char *path, const char *iface, const char *name);
 extern int mock_nms_get_ap_creds(oc_ap_creds_t *out);
 extern int mock_nms_start_ap(void);
 extern int mock_bds_send_connect(const uint8_t payload[44]);
@@ -332,6 +340,7 @@ static void *real_aap_start;
 static void *real_aap_update;
 static void *real_dm_register;
 static void *real_dm_get_settings;
+static void *real_jcidbus_sig_create;
 
 /* Lock order: g_sup_life_lock -> g_dm_cb_lock -> g_wlock. */
 static oc_wmutex_t g_sup_life_lock;
@@ -358,6 +367,8 @@ static uint32_t g_wired_count;
 static int g_tcp_connected;
 static int g_wifi_active;
 static int g_wifi_pending_start;
+static int g_wifi_bt_ready;
+static int g_bt_add_unlock_pending;
 static uint32_t g_pending_ev;
 static char g_last_bt_mac[18];
 
@@ -454,6 +465,16 @@ static oc_dm_get_settings_fn get_dm_settings(void) {
 #else
     return (oc_dm_get_settings_fn)resolve_wnext(&real_dm_get_settings,
                                                 "eDevMgrGetDeviceSettings");
+#endif
+}
+
+static oc_jcidbus_sig_create_fn get_jcidbus_sig_create(void) {
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    (void)real_jcidbus_sig_create;
+    return mock_jcidbus_signal_create;
+#else
+    return (oc_jcidbus_sig_create_fn)resolve_wnext(&real_jcidbus_sig_create,
+                                                   "JCIDBUS_signal_create");
 #endif
 }
 
@@ -871,20 +892,73 @@ static int dbus_bca_set_add_lock(DBusConnection *conn, int lock) {
     static const char kLock[] = "LockAddSignal";
     static const char kUnlock[] = "UnlockAddSignal";
 
-    if (!conn) return 0;
+    if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
     DBusMessage *msg = dbus_message_new_signal(kPath, kIface, lock ? kLock : kUnlock);
     if (!msg) return 0;
     int ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;
-    if (ok) dbus_connection_flush(conn);
+    if (ok) {
+        dbus_connection_flush(conn);
+        if (!dbus_connection_get_is_connected(conn)) ok = 0;
+    }
     dbus_message_unref(msg);
     return ok;
 }
 
-static int dbus_parse_bds_signal(DBusMessage *msg, oc_bds_event_t *out) {
+static DBusConnection *open_service_dbus(int *fd_out) {
+    static const char kBusAddr[] = "unix:path=/tmp/dbus_service_socket";
+    static const char kMatchBds[] = "type='signal',interface='com.jci.bds'";
+    static const char kMatchCarPlay[] = "type='signal',interface='com.jci.carplay'";
+
+    *fd_out = -1;
+    oc_dbus_error_t err;
+    dbus_error_init(&err);
+    DBusConnection *conn = dbus_connection_open_private(kBusAddr, &err);
+    if (!conn || dbus_error_is_set(&err) || !dbus_bus_register(conn, &err)) {
+        dbus_error_free(&err);
+        if (conn) {
+            dbus_connection_close(conn);
+            dbus_connection_unref(conn);
+        }
+        return NULL;
+    }
+    dbus_bus_add_match(conn, kMatchBds, &err);
+    if (!dbus_error_is_set(&err)) {
+        dbus_bus_add_match(conn, kMatchCarPlay, &err);
+    }
+    dbus_connection_flush(conn);
+    int fd = -1;
+    if (dbus_error_is_set(&err) || !dbus_connection_get_is_connected(conn) ||
+        !dbus_connection_get_unix_fd(conn, &fd) || fd < 0) {
+        dbus_error_free(&err);
+        dbus_connection_close(conn);
+        dbus_connection_unref(conn);
+        return NULL;
+    }
+    dbus_error_free(&err);
+    *fd_out = fd;
+    return conn;
+}
+
+static int dbus_parse_bds_signal(DBusConnection *conn, DBusMessage *msg, oc_bds_event_t *out) {
     static const char kIface[] = "com.jci.bds";
     static const char kConn[] = "SignalConnected_cb";
     static const char kDisc[] = "SignalDisconnected_cb";
     static const char kFilter[] = "SignalDeviceSetConnectFilter_cb";
+    static const char kCpIface[] = "com.jci.carplay";
+    static const char kCpLock[] = "LockAddSignal";
+    static const char kCpUnlock[] = "UnlockAddSignal";
+
+    if (dbus_message_is_signal(msg, kCpIface, kCpLock) ||
+        dbus_message_is_signal(msg, kCpIface, kCpUnlock)) {
+        const char *sender = dbus_message_get_sender(msg);
+        const char *self_name = conn ? dbus_bus_get_unique_name(conn) : NULL;
+        if (!self_name || (sender && oc_aa_streq(sender, self_name))) return 0;
+        oc_aa_zero(out, sizeof(*out));
+        out->msg_type = dbus_message_is_signal(msg, kCpIface, kCpLock)
+                            ? OC_CARPLAY_SIG_LOCK_ADD
+                            : OC_CARPLAY_SIG_UNLOCK_ADD;
+        return 1;
+    }
 
     uint32_t want = 0;
     if (dbus_message_is_signal(msg, kIface, kConn)) want = OC_BDS_SIG_CONNECTED;
@@ -1070,6 +1144,7 @@ static void handle_wake_events(void) {
         if (need_dis || ev == OC_WEV_DISC || ev == OC_WEV_RECONN) {
             g_wifi_active = 0;
             g_wifi_pending_start = 0;
+            g_wifi_bt_ready = 0;
         }
         pthread_mutex_unlock(&g_wlock);
 
@@ -1090,6 +1165,7 @@ static void handle_wake_events(void) {
             if (!g_wired_active && g_aap_handle && g_tcp_connected) {
                 g_wifi_pending_start = 1;
                 g_wifi_active = 1;
+                g_wifi_bt_ready = 0;
             } else {
                 en_cb = NULL;
             }
@@ -1126,6 +1202,10 @@ typedef struct {
     uint32_t a2dp_reapply_ms;
     int bt_add_locked;
     int bt_add_need_reapply;
+    int bt_add_need_unlock;
+    int bt_add_cooldown_armed;
+    uint32_t bt_add_reapply_ms;
+    int carplay_add_locked;
     int connect_tries;
     uint32_t connect_at_ms;
 } oc_sup_state_t;
@@ -1139,6 +1219,9 @@ static void expire_timers(oc_sup_state_t *st, uint32_t now) {
     }
     if (st->a2dp_filter_acks > 0u && time_reached(now, st->a2dp_ack_expire_ms)) {
         st->a2dp_filter_acks = 0u;
+    }
+    if (st->bt_add_cooldown_armed && time_reached(now, st->bt_add_reapply_ms)) {
+        st->bt_add_cooldown_armed = 0;
     }
 }
 
@@ -1196,6 +1279,7 @@ static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
 
     pthread_mutex_lock(&g_wlock);
     int wifi_only = g_wifi_active && !g_wired_active;
+    int bt_ready = g_wifi_bt_ready;
     pthread_mutex_unlock(&g_wlock);
 
     int want_block = wifi_only && st->has_peer;
@@ -1235,17 +1319,56 @@ static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
         }
     }
 
-    if (wifi_only) {
-        if (!st->bt_add_locked || st->bt_add_need_reapply) {
+    /*
+     * Only engage jciBCA's ADD lock after jciAAPA finishes ActivateAapSession()
+     * (NotifyBTConnectionComplete). Locking earlier stalls jciBCA's internal
+     * incoming-connection timer inside bca_IdleConnectibleState_EventHandler,
+     * preventing bca_disconnectProfileForAndroidAuto from sending
+     * BTPairingResult(true) and leaving the Mazda Home screen AA icon hidden.
+     */
+    int want_add_lock = wifi_only && bt_ready;
+
+    if (want_add_lock) {
+        if (!st->bt_add_locked) {
             if (send_bca_add_lock(dbus_conn, 1)) {
                 st->bt_add_locked = 1;
                 st->bt_add_need_reapply = 0;
+                st->bt_add_need_unlock = 0;
+                st->bt_add_cooldown_armed = 1;
+                st->bt_add_reapply_ms = now + OC_BT_ADD_REAPPLY_COOLDOWN_MS;
+                pthread_mutex_lock(&g_wlock);
+                g_bt_add_unlock_pending = 0;
+                pthread_mutex_unlock(&g_wlock);
+            }
+        } else if (st->bt_add_need_reapply && !st->bt_add_cooldown_armed) {
+            st->bt_add_cooldown_armed = 1;
+            st->bt_add_reapply_ms = now + OC_BT_ADD_REAPPLY_COOLDOWN_MS;
+            if (send_bca_add_lock(dbus_conn, 1)) {
+                st->bt_add_need_reapply = 0;
             }
         }
-    } else if (st->bt_add_locked) {
-        if (send_bca_add_lock(dbus_conn, 0)) {
+    } else if (st->bt_add_locked || st->bt_add_need_unlock) {
+        if (st->carplay_add_locked) {
+            /* Stock CarPlay owns the shared gs_isADDLock; do not unlock underneath it. */
             st->bt_add_locked = 0;
             st->bt_add_need_reapply = 0;
+            st->bt_add_need_unlock = 0;
+            st->bt_add_cooldown_armed = 0;
+            pthread_mutex_lock(&g_wlock);
+            g_bt_add_unlock_pending = 0;
+            pthread_mutex_unlock(&g_wlock);
+        } else {
+            st->bt_add_locked = 0;
+            st->bt_add_need_reapply = 0;
+            st->bt_add_cooldown_armed = 0;
+            if (send_bca_add_lock(dbus_conn, 0)) {
+                st->bt_add_need_unlock = 0;
+                pthread_mutex_lock(&g_wlock);
+                g_bt_add_unlock_pending = 0;
+                pthread_mutex_unlock(&g_wlock);
+            } else {
+                st->bt_add_need_unlock = 1;
+            }
         }
     }
 }
@@ -1328,6 +1451,21 @@ static void pump_pty_rx(oc_sup_state_t *st, int stop_fd) {
 static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                              const oc_bds_event_t *ev) {
     expire_timers(st, now_ms());
+    if (ev->msg_type == OC_CARPLAY_SIG_LOCK_ADD) {
+        st->carplay_add_locked = 1;
+        st->bt_add_need_unlock = 0;
+        pthread_mutex_lock(&g_wlock);
+        g_bt_add_unlock_pending = 0;
+        pthread_mutex_unlock(&g_wlock);
+        return;
+    }
+    if (ev->msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
+        st->carplay_add_locked = 0;
+        if (st->bt_add_locked) {
+            st->bt_add_need_reapply = 1;
+        }
+        return;
+    }
     if (ev->msg_type == OC_BDS_SIG_SET_FILTER) {
         if (st->a2dp_filter_acks > 0u) {
             --st->a2dp_filter_acks;
@@ -1468,10 +1606,11 @@ static void *wireless_supervisor_main(void *arg) {
     oc_sup_state_t st;
     oc_aa_zero(&st, sizeof(st));
     st.pty_fd = -1;
+    pthread_mutex_lock(&g_wlock);
+    st.bt_add_need_unlock = g_bt_add_unlock_pending;
+    pthread_mutex_unlock(&g_wlock);
 
 #ifndef OC_AA_WIRELESS_HOST_TEST
-    static const char kBusAddr[] = "unix:path=/tmp/dbus_service_socket";
-    static const char kMatch[] = "type='signal',interface='com.jci.bds'";
     DBusConnection *conn = NULL;
     int dbus_fd = -1;
 #else
@@ -1482,35 +1621,17 @@ static void *wireless_supervisor_main(void *arg) {
     while (!wstop_requested(stop_fd)) {
 #ifndef OC_AA_WIRELESS_HOST_TEST
         if (!conn) {
-            oc_dbus_error_t err;
-            dbus_error_init(&err);
-            conn = dbus_connection_open_private(kBusAddr, &err);
-            if (conn && !dbus_error_is_set(&err) && dbus_bus_register(conn, &err)) {
-                dbus_bus_add_match(conn, kMatch, &err);
-                dbus_connection_flush(conn);
-                if (dbus_error_is_set(&err) || !dbus_connection_get_unix_fd(conn, &dbus_fd) ||
-                    dbus_fd < 0) {
-                    dbus_error_free(&err);
-                    dbus_connection_close(conn);
-                    dbus_connection_unref(conn);
-                    conn = NULL;
-                    dbus_fd = -1;
-                } else {
-                    dbus_error_free(&err);
-                    st.a2dp_filter_acks = 0u;
-                    if (st.a2dp_blocked) st.a2dp_need_reapply = 1;
-                    if (st.bt_add_locked) st.bt_add_need_reapply = 1;
+            conn = open_service_dbus(&dbus_fd);
+            if (conn) {
+                st.a2dp_filter_acks = 0u;
+                if (st.a2dp_blocked) st.a2dp_need_reapply = 1;
+                if (st.bt_add_locked) {
+                    st.bt_add_need_reapply = 1;
+                    st.bt_add_cooldown_armed = 0;
                 }
-            } else {
-                dbus_error_free(&err);
-                if (conn) {
-                    dbus_connection_close(conn);
-                    dbus_connection_unref(conn);
-                    conn = NULL;
-                }
-                dbus_fd = -1;
             }
-        } else if (!dbus_connection_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
+        } else if (!dbus_connection_get_is_connected(conn) ||
+                   !dbus_connection_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
             dbus_connection_close(conn);
             dbus_connection_unref(conn);
             conn = NULL;
@@ -1520,6 +1641,7 @@ static void *wireless_supervisor_main(void *arg) {
         dbus_fd = mock_dbus_poll_fd();
 #endif
 
+        sync_a2dp_policy(&st, conn);
         handle_wake_events();
         sync_a2dp_policy(&st, conn);
         maybe_send_outbound_connect(&st, conn);
@@ -1567,6 +1689,13 @@ static void *wireless_supervisor_main(void *arg) {
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
         }
+        if (dbus_fd >= 0 && st.bt_add_locked && st.bt_add_need_reapply &&
+            st.bt_add_cooldown_armed) {
+            uint32_t now = now_ms();
+            int32_t diff = (int32_t)(st.bt_add_reapply_ms - now);
+            if (diff <= 0) timeout_ms = 0;
+            else if (diff < timeout_ms) timeout_ms = (int)diff;
+        }
 
         int pr = poll(pfds, nfds, timeout_ms);
         if (pr < 0) {
@@ -1576,6 +1705,7 @@ static void *wireless_supervisor_main(void *arg) {
         if (pfds[0].revents & OC_WPOLL_STOP) break;
         if (pfds[1].revents & OC_POLLIN) {
             drain_fd(wake_fd);
+            sync_a2dp_policy(&st, conn);
             handle_wake_events();
             sync_a2dp_policy(&st, conn);
         }
@@ -1594,7 +1724,8 @@ static void *wireless_supervisor_main(void *arg) {
                 handle_bds_event(&st, conn, stop_fd, &ev);
             }
 #else
-            if ((pfds[dbus_idx].revents & OC_POLLNVAL) || !dbus_connection_read_write(conn, 0)) {
+            if ((pfds[dbus_idx].revents & OC_POLLNVAL) || !dbus_connection_read_write(conn, 0) ||
+                !dbus_connection_get_is_connected(conn)) {
                 dbus_connection_close(conn);
                 dbus_connection_unref(conn);
                 conn = NULL;
@@ -1606,7 +1737,7 @@ static void *wireless_supervisor_main(void *arg) {
                 DBusMessage *msg = dbus_connection_pop_message(conn);
                 if (!msg) break;
                 oc_bds_event_t ev;
-                if (dbus_parse_bds_signal(msg, &ev)) {
+                if (dbus_parse_bds_signal(conn, msg, &ev)) {
                     handle_bds_event(&st, conn, stop_fd, &ev);
                 }
                 dbus_message_unref(msg);
@@ -1616,13 +1747,30 @@ static void *wireless_supervisor_main(void *arg) {
     }
 
     close_pty(&st);
+#ifndef OC_AA_WIRELESS_HOST_TEST
+    if (!conn &&
+        (st.a2dp_blocked ||
+         ((st.bt_add_locked || st.bt_add_need_unlock) && !st.carplay_add_locked))) {
+        conn = open_service_dbus(&dbus_fd);
+    }
+#endif
     if (st.a2dp_blocked) {
         (void)send_bds_a2dp_filter(conn, NULL, 0);
         st.a2dp_blocked = 0;
     }
-    if (st.bt_add_locked) {
-        (void)send_bca_add_lock(conn, 0);
+    if ((st.bt_add_locked || st.bt_add_need_unlock) && !st.carplay_add_locked) {
+        int unlocked = send_bca_add_lock(conn, 0);
         st.bt_add_locked = 0;
+        st.bt_add_need_unlock = unlocked ? 0 : 1;
+        pthread_mutex_lock(&g_wlock);
+        g_bt_add_unlock_pending = unlocked ? 0 : 1;
+        pthread_mutex_unlock(&g_wlock);
+    } else {
+        st.bt_add_locked = 0;
+        st.bt_add_need_unlock = 0;
+        pthread_mutex_lock(&g_wlock);
+        g_bt_add_unlock_pending = 0;
+        pthread_mutex_unlock(&g_wlock);
     }
 #ifndef OC_AA_WIRELESS_HOST_TEST
     if (conn) {
@@ -1699,6 +1847,7 @@ static void stop_supervisor_life_locked(void) {
     g_tcp_connected = 0;
     g_wifi_active = 0;
     g_wifi_pending_start = 0;
+    g_wifi_bt_ready = 0;
     g_pending_ev = OC_WEV_NONE;
     pthread_mutex_unlock(&g_wlock);
 
@@ -1726,6 +1875,7 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
     if (info && info[0] == OC_AAP_STATUS_TCP_CONN) {
         pthread_mutex_lock(&g_wlock);
         g_tcp_connected = 1;
+        g_wifi_bt_ready = 0;
         if (g_pending_ev == OC_WEV_DISC) {
             g_pending_ev = OC_WEV_RECONN;
         } else {
@@ -1741,6 +1891,7 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
     if (info && info[0] == OC_AAP_STATUS_DISCONNECTED) {
         pthread_mutex_lock(&g_wlock);
         g_tcp_connected = 0;
+        g_wifi_bt_ready = 0;
         if (g_wifi_active) {
             g_pending_ev = OC_WEV_DISC;
             wake_supervisor_locked();
@@ -1794,6 +1945,7 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
         had_wifi = g_wifi_active;
         g_wifi_active = 0;
         g_wifi_pending_start = 0;
+        g_wifi_bt_ready = 0;
         g_pending_ev = OC_WEV_NONE;
         if (had_wifi) wake_supervisor_locked();
     }
@@ -1869,6 +2021,10 @@ void oc_aa_wireless_on_stop(void *handle) {
     pthread_mutex_lock(&g_wlock);
     if (g_aap_handle == handle) {
         g_wifi_pending_start = 0;
+        if (g_wifi_bt_ready) {
+            g_wifi_bt_ready = 0;
+            wake_supervisor_locked();
+        }
     }
     pthread_mutex_unlock(&g_wlock);
 }
@@ -1966,4 +2122,32 @@ int eDevMgrGetDeviceSettings(void *dm_handle, void *dev_handle, uint32_t *settin
     oc_dm_get_settings_fn fn = get_dm_settings();
     if (!fn) return 0;
     return fn(dm_handle, dev_handle, settings);
+}
+
+/*
+ * Observe blmjciaapa.so's NotifyBTConnectionComplete signal creation (its sole
+ * caller is the end of AapConnectionManager::ActivateAapSession, after jciBCA
+ * has sent BTPairingResult(true) and NotifyStatusMenuInfo(true) has been
+ * emitted). Gating LockAddSignal on this keeps jciBCA unlocked through the AA
+ * BT pairing handshake so the Home screen Android Auto icon always appears.
+ */
+__attribute__((visibility("default")))
+void *JCIDBUS_signal_create(const char *path, const char *iface, const char *name) {
+    oc_jcidbus_sig_create_fn fn = get_jcidbus_sig_create();
+    if (!fn) return NULL;
+    void *sig = fn(path, iface, name);
+    if (sig && wireless_enabled() && iface && name) {
+        static const char kAapaIface[] = "com.jci.aapa";
+        static const char kBtDone[] = "NotifyBTConnectionComplete";
+        if (oc_aa_streq(iface, kAapaIface) && oc_aa_streq(name, kBtDone)) {
+            ensure_wsync();
+            pthread_mutex_lock(&g_wlock);
+            if (g_wifi_active && !g_wired_active) {
+                g_wifi_bt_ready = 1;
+                wake_supervisor_locked();
+            }
+            pthread_mutex_unlock(&g_wlock);
+        }
+    }
+    return sig;
 }

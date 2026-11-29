@@ -186,6 +186,7 @@ extern int aap_destroy_session(void *handle);
 extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
 extern int eDevMgrRegisterProcess(void **out_handle, uint32_t cap, void *cb_struct, void *ctx);
 extern int eDevMgrGetDeviceSettings(void *dm_handle, void *dev_handle, uint32_t *settings);
+extern void *JCIDBUS_signal_create(const char *path, const char *iface, const char *name);
 extern int oc_test_bds_parse_event(uint32_t expected_type, const uint8_t *buf, size_t len,
                                    test_bds_event_t *out);
 extern uint32_t oc_test_channel_to_freq_mhz(uint32_t ch);
@@ -374,6 +375,18 @@ int mock_bca_set_add_lock(int lock) {
     g_bca_lock_state = lock ? 1 : 0;
     pthread_mutex_unlock(&g_mu);
     return 1;
+}
+
+static int g_sig_create_calls = 0;
+static int g_sig_dummy = 0;
+void *mock_jcidbus_signal_create(const char *path, const char *iface, const char *name) {
+    (void)path;
+    (void)iface;
+    (void)name;
+    pthread_mutex_lock(&g_mu);
+    ++g_sig_create_calls;
+    pthread_mutex_unlock(&g_mu);
+    return &g_sig_dummy;
 }
 
 static int g_pty_pair[2] = {-1, -1};
@@ -776,6 +789,14 @@ int main(int argc, char **argv) {
     wait_cond(&g_en_calls, 1, __LINE__);
     wait_cond(&g_bds_filter_enable_calls, 1, __LINE__);
     wait_cond(&g_bds_disconnect_calls, 1, __LINE__);
+    /* jciBCA ADD lock MUST stay unlocked until ActivateAapSession() emits
+     * NotifyBTConnectionComplete, so jciBCA's bca_disconnectProfileForAndroidAuto
+     * can finish BTPairingResult(true) and put the AA icon on the Home screen. */
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "AOASessionStatus") == &g_sig_dummy);
+    usleep(40000);
+    assert(g_bca_lock_calls == 0 && g_bca_lock_state == 0);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+           &g_sig_dummy);
     wait_cond(&g_bca_lock_calls, 1, __LINE__);
     assert(g_bca_lock_state == 1 && g_bca_unlock_calls == 0);
     {
@@ -813,6 +834,19 @@ int main(int argc, char **argv) {
     g_clock_ms = 3600u;
     pthread_mutex_unlock(&g_mu);
     wait_cond(&g_bds_filter_enable_calls, 2, __LINE__);
+
+    /* External CarPlay UnlockAddSignal (1002) while Wireless AA is locked waits for the 2000 ms
+     * ADD reapply cooldown (armed at t=3000 -> expires at t=5000) before re-locking. */
+    test_bds_event_t cp_unlock = {0};
+    cp_unlock.msg_type = 1002u;
+    push_bds_event(&cp_unlock);
+    usleep(40000);
+    assert(g_bca_lock_calls == 1);
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 5100u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bca_lock_calls, 2, __LINE__);
+    assert(g_bca_lock_state == 1);
 
     /* Pending self-ack expires after 3000 ms TTL so a dropped BDS echo cannot swallow a later
      * external filter clear; also verify failed reapply backs off instead of busy-spinning. */
@@ -889,25 +923,61 @@ int main(int argc, char **argv) {
     assert(g_last_start_transport == 2u);
 
     /* 4. TCP disconnect (0x300) forwards to orig_status_cb, emits DevMgrDisabledCapCb(0xaa02),
-     *    clears the BlueGo AVDTP connect filter (filterDeviceNumber == 0), and unlocks jciBCA ADD. */
+     *    clears the BlueGo AVDTP connect filter (filterDeviceNumber == 0), and unlocks jciBCA ADD.
+     *    Verify bus-drop unlock failure retries cleanly once bus recovers (Astra R1 Blocker #2). */
     int flt_clears_before = g_bds_filter_clear_calls;
     int bca_unlocks_before = g_bca_unlock_calls;
-    assert(g_bca_lock_calls == 1 && g_bca_lock_state == 1);
+    assert(g_bca_lock_calls == 2 && g_bca_lock_state == 1);
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_fail = 1;
+    g_bca_lock_fail_calls = 0;
+    pthread_mutex_unlock(&g_mu);
     uint32_t tcp_disc[2] = {0x0300u, 0u};
     g_captured_status_cb(NULL, tcp_disc);
     wait_cond(&g_dis_calls, 1, __LINE__);
     wait_cond(&g_bds_filter_clear_calls, flt_clears_before + 1, __LINE__);
+    wait_cond(&g_bca_lock_fail_calls, 1, __LINE__);
+    assert(g_bca_unlock_calls == bca_unlocks_before && g_bca_lock_state == 1);
+    /* Bus recovers -> supervisor immediately reconciles pending unlock! */
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_fail = 0;
+    pthread_mutex_unlock(&g_mu);
     wait_cond(&g_bca_unlock_calls, bca_unlocks_before + 1, __LINE__);
     assert(g_last_bds_filter[0x0c] == 0u);
     assert(g_bca_lock_state == 0);
     assert(g_orig_status_calls == 1 && g_orig_last_status == 0x0300u);
     assert(g_dis_handles[0] == (void *)(uintptr_t)0xaa02u);
 
+    /* 4a. Stock CarPlay LockAddSignal (1001) while Wireless AA is locked preserves CarPlay's
+     *     lock when Wireless AA disconnects (Astra R1 Blocker #1). */
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, 2, __LINE__);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+           &g_sig_dummy);
+    wait_cond(&g_bca_lock_calls, 3, __LINE__);
+    assert(g_bca_lock_state == 1);
+    test_bds_event_t cp_lock = {0};
+    cp_lock.msg_type = 1001u;
+    push_bds_event(&cp_lock);
+    usleep(30000);
+    int bca_unlocks_cp = g_bca_unlock_calls;
+    g_captured_status_cb(NULL, tcp_disc);
+    wait_cond(&g_dis_calls, 2, __LINE__);
+    usleep(50000);
+    /* Must NOT send UnlockAddSignal while CarPlay owns the lock! */
+    assert(g_bca_unlock_calls == bca_unlocks_cp && g_bca_lock_state == 1);
+    /* CarPlay finishes and emits UnlockAddSignal (1002). */
+    push_bds_event(&cp_unlock);
+    usleep(30000);
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_state = 0;
+    pthread_mutex_unlock(&g_mu);
+
     /* 4b. Rapid 0x0303 -> 0x0300 before wakeup must NOT emit a zombie en_cb (Blocker #3). */
     g_captured_status_cb(NULL, tcp_conn);
     g_captured_status_cb(NULL, tcp_disc);
     usleep(80000);
-    assert(g_en_calls == 1 && g_dis_calls == 1);
+    assert(g_en_calls == 2 && g_dis_calls == 2);
 
     /* 4c. After 15 s SPP cooldown expires, HFP connect schedules outbound BDS_SIGIN_CONNECT again. */
     pthread_mutex_lock(&g_mu);
@@ -926,20 +996,27 @@ int main(int argc, char **argv) {
     int bca_lk_wired = g_bca_lock_calls;
     int bca_unlk_wired = g_bca_unlock_calls;
     g_captured_status_cb(NULL, tcp_conn);
-    wait_cond(&g_en_calls, 2, __LINE__);
+    wait_cond(&g_en_calls, 3, __LINE__);
     wait_cond(&g_bds_filter_enable_calls, flt_en_wired + 1, __LINE__);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+           &g_sig_dummy);
     wait_cond(&g_bca_lock_calls, bca_lk_wired + 1, __LINE__);
     assert(g_bca_lock_state == 1);
     uint8_t wired_info[2184] = {0};
     void *wired_h = (void *)(uintptr_t)0x1234u;
     memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
     g_reg_en_cb(dm_h, wired_info, g_reg_ctx);
-    assert(g_dis_calls == 2 && g_dis_handles[1] == (void *)(uintptr_t)0xaa02u);
-    assert(g_en_calls == 3 && g_en_handles[2] == wired_h);
+    assert(g_dis_calls == 3 && g_dis_handles[2] == (void *)(uintptr_t)0xaa02u);
+    assert(g_en_calls == 4 && g_en_handles[3] == wired_h);
     wait_cond(&g_bds_filter_clear_calls, flt_clr_wired + 1, __LINE__);
     wait_cond(&g_bca_unlock_calls, bca_unlk_wired + 1, __LINE__);
     assert(g_last_bds_filter[0x0c] == 0u);
     assert(g_bca_lock_state == 0);
+    /* NotifyBTConnectionComplete during wired USB session must NOT lock jciBCA. */
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+           &g_sig_dummy);
+    usleep(30000);
+    assert(g_bca_lock_calls == bca_lk_wired + 1 && g_bca_lock_state == 0);
 
     /* Second wired USB phone attaches and detaches; first phone keeps wired active! */
     uint8_t wired_info2[2184] = {0};
@@ -948,7 +1025,7 @@ int main(int argc, char **argv) {
     g_reg_en_cb(dm_h, wired_info2, g_reg_ctx);
     uint8_t cause[8] = {0};
     g_reg_dis_cb(dm_h, wired_info2, cause, g_reg_ctx);
-    assert(g_en_calls == 4 && g_dis_calls == 3);
+    assert(g_en_calls == 5 && g_dis_calls == 4);
 
     /* Inbound RFCOMM while wired is active must NOT open PTY or push AP (Minor #10). */
     int pty_before = g_pty_open_calls;
@@ -959,23 +1036,23 @@ int main(int argc, char **argv) {
     /* TCP connect while wired is active must NOT fire wireless DevMgrEnabledCapCb. */
     g_captured_status_cb(NULL, tcp_conn);
     usleep(50000);
-    assert(g_en_calls == 4);
+    assert(g_en_calls == 5);
     memcpy(start_info + 20, &usb_t, 4);
     assert(aap_start_session(&aap_h, start_info) == 0);
     assert(g_last_start_transport == 1u);
 
     /* Unplug first wired phone -> wireless can connect again. */
     g_reg_dis_cb(dm_h, wired_info, cause, g_reg_ctx);
-    assert(g_dis_calls == 4 && g_dis_handles[3] == wired_h);
+    assert(g_dis_calls == 5 && g_dis_handles[4] == wired_h);
     g_captured_status_cb(NULL, tcp_conn);
-    wait_cond(&g_en_calls, 5, __LINE__);
-    assert(g_en_handles[4] == (void *)(uintptr_t)0xaa02u);
+    wait_cond(&g_en_calls, 6, __LINE__);
+    assert(g_en_handles[5] == (void *)(uintptr_t)0xaa02u);
 
     /* 5b. Null dev_info must NOT preempt active wireless (R2 Finding #3). */
     g_reg_en_cb(dm_h, NULL, g_reg_ctx);
     g_reg_dis_cb(dm_h, NULL, cause, g_reg_ctx);
-    assert(g_en_calls == 6 && g_en_handles[5] == NULL);
-    assert(g_dis_calls == 5 && g_dis_handles[4] == NULL);
+    assert(g_en_calls == 7 && g_en_handles[6] == NULL);
+    assert(g_dis_calls == 6 && g_dis_handles[5] == NULL);
     memcpy(start_info + 20, &usb_t, 4);
     assert(aap_start_session(&aap_h, start_info) == 0);
     assert(g_last_start_transport == 2u);
@@ -1031,7 +1108,8 @@ int main(int argc, char **argv) {
     assert(g_en_calls == en_before_destroy);
 
     /* Re-create session, establish peer + active wireless (with transient ADD lock failure retry),
-     * and verify teardown clears A2DP filter + unlocks jciBCA ADD. */
+     * verify teardown unlock failure persists g_bt_add_unlock_pending across supervisor restarts
+     * (Astra R1 Blocker #3), and verify normal stop + destroy teardown clears everything. */
     assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
     int flt_en_td = g_bds_filter_enable_calls;
     int flt_clr_td = g_bds_filter_clear_calls;
@@ -1046,6 +1124,8 @@ int main(int argc, char **argv) {
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, en_before_destroy + 1, __LINE__);
     wait_cond(&g_bds_filter_enable_calls, flt_en_td + 1, __LINE__);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+           &g_sig_dummy);
     wait_cond(&g_bca_lock_fail_calls, 1, __LINE__);
     assert(g_bca_lock_state == 0);
     pthread_mutex_lock(&g_mu);
@@ -1055,13 +1135,35 @@ int main(int argc, char **argv) {
     assert(g_bca_lock_state == 1);
     assert(g_dis_calls == dis_before_destroy + 1);
 
-    /* 6. Clean stop + destroy teardown clears AVDTP filter + unlocks jciBCA ADD + stress loop. */
-    assert(aap_stop_session(&aap_h) == 0);
+    /* 6a. Teardown while bus unlock fails persists g_bt_add_unlock_pending so the next supervisor
+     *     reconciles and unlocks jciBCA immediately once the bus is back! */
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_fail = 1;
+    g_bca_lock_fail_calls = 0;
+    pthread_mutex_unlock(&g_mu);
     assert(aap_destroy_session(&aap_h) == 0);
     assert(g_bds_filter_clear_calls == flt_clr_td + 1);
     assert(g_last_bds_filter[0x0c] == 0u);
-    assert(g_bca_unlock_calls == bca_unlk_td + 1);
+    assert(g_bca_lock_fail_calls >= 1);
+    assert(g_bca_unlock_calls == bca_unlk_td && g_bca_lock_state == 1);
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_fail = 0;
+    pthread_mutex_unlock(&g_mu);
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    wait_cond(&g_bca_unlock_calls, bca_unlk_td + 1, __LINE__);
     assert(g_bca_lock_state == 0);
+
+    /* 6b. aap_stop_session while active & locked unlocks jciBCA immediately, then clean destroy + stress. */
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, en_before_destroy + 2, __LINE__);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+           &g_sig_dummy);
+    wait_cond(&g_bca_lock_calls, bca_lk_td + 2, __LINE__);
+    assert(g_bca_lock_state == 1);
+    assert(aap_stop_session(&aap_h) == 0);
+    wait_cond(&g_bca_unlock_calls, bca_unlk_td + 2, __LINE__);
+    assert(g_bca_lock_state == 0);
+    assert(aap_destroy_session(&aap_h) == 0);
     for (int i = 0; i < 20; ++i) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         assert(aap_destroy_session(&aap_h) == 0);

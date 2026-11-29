@@ -218,6 +218,7 @@ typedef struct {
     int32_t id;
     int32_t x;
     int32_t y;
+    int32_t pid;
 } oc_finger_t;
 
 typedef struct {
@@ -359,8 +360,23 @@ static void mt_init(oc_mt_state_t *s) {
         s->slots[i].id = -1;
         s->slots[i].x = 0;
         s->slots[i].y = 0;
+        s->slots[i].pid = -1;
     }
     s->n_active = 0;
+}
+
+static int32_t alloc_pointer_id(const oc_snap_entry_t *live, int n_live) {
+    for (int32_t pid = 0; pid < OC_MAX_FINGERS; ++pid) {
+        int used = 0;
+        for (int j = 0; j < n_live; ++j) {
+            if (live[j].fg.pid == pid) {
+                used = 1;
+                break;
+            }
+        }
+        if (!used) return pid;
+    }
+    return 0;
 }
 
 static void mt_recount(oc_mt_state_t *s) {
@@ -638,8 +654,10 @@ static void send_aap_touch_direct(aap_touch_fn fn, void *sess,
     for (int i = 0; i < n; ++i) {
         evt.x[i] = scale_coord(entries[i].fg.x, OC_DISPLAY_W);
         evt.y[i] = scale_coord(entries[i].fg.y, OC_DISPLAY_H);
-        /* Android MotionEvent enforces pointer_id <= 31; slot is always 0..9. */
-        evt.pointer_id[i] = (uint32_t)entries[i].slot;
+        /* Per-gesture pointer_id in 0..9 starting at 0 on ACTION_DOWN so
+         * aap_service's g_first_pointer_id subtraction never underflows. */
+        evt.pointer_id[i] = (entries[i].fg.pid >= 0) ? (uint32_t)entries[i].fg.pid
+                                                     : (uint32_t)entries[i].slot;
     }
     (void)fn(sess, &evt);
 }
@@ -789,6 +807,7 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
                 int idx = n_live;
                 live[n_live].slot = i;
                 copy_mem(&live[n_live].fg, &cur->slots[i], sizeof(oc_finger_t));
+                live[n_live].fg.pid = alloc_pointer_id(live, n_live);
                 ++n_live;
                 if (n_live == 1) {
                     send_aap_touch_direct(fn, sess, live, 1, OC_AAP_TOUCH_DOWN, 0);
@@ -803,6 +822,7 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
     int moved = 0;
     for (int j = 0; j < n_live; ++j) {
         int slot = live[j].slot;
+        int32_t keep_pid = live[j].fg.pid;
         oc_finger_t nf;
         copy_mem(&nf, &cur->slots[slot], sizeof(oc_finger_t));
         if (scale_coord(live[j].fg.x, OC_DISPLAY_W) != scale_coord(nf.x, OC_DISPLAY_W) ||
@@ -810,13 +830,21 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
             moved = 1;
         }
         copy_mem(&live[j].fg, &nf, sizeof(oc_finger_t));
+        live[j].fg.pid = keep_pid;
     }
     if (moved && n_live > 0) {
         send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_MOVE, 0);
     }
 
+    oc_mt_state_t next_sent;
+    copy_mem(&next_sent, cur, sizeof(next_sent));
+    for (int i = 0; i < OC_MAX_FINGERS; ++i) next_sent.slots[i].pid = -1;
+    for (int j = 0; j < n_live; ++j) {
+        next_sent.slots[live[j].slot].pid = live[j].fg.pid;
+    }
+
     pthread_mutex_lock(&g_lock);
-    copy_mem(&g_sent, cur, sizeof(g_sent));
+    copy_mem(&g_sent, &next_sent, sizeof(g_sent));
     pthread_mutex_unlock(&g_lock);
 
     pthread_mutex_unlock(&g_send_lock);
@@ -1145,4 +1173,25 @@ int aap_send_stream_focus_state(void *handle, uint32_t stream_type, uint32_t str
         pthread_mutex_unlock(&g_lock);
     }
     return rc;
+}
+
+/*
+ * Suppress stock blmjciaapa.so's duplicate TUI single-touch calls while our
+ * evdev multi-touch reader owns touch for the active session. Without this,
+ * splicing <touch_screen> into aa.xml enables both HMIEventHandler::InputTouchScreen
+ * (sending TUI contact_ids) and our evdev reader simultaneously, interleaving
+ * conflicting DOWN/MOVE/UP streams and corrupting aap_service's g_first_pointer_id.
+ */
+__attribute__((visibility("default")))
+int aap_send_touch_input(void *handle, const oc_aap_touch_event_t *evt) {
+    ensure_sync();
+    if (touch_enabled() && handle) {
+        pthread_mutex_lock(&g_lock);
+        int owned = (handle == g_session);
+        pthread_mutex_unlock(&g_lock);
+        if (owned) return 0;
+    }
+    aap_touch_fn fn = get_touch();
+    if (!fn) return 0x103;
+    return fn(handle, evt);
 }

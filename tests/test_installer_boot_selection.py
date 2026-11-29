@@ -3030,3 +3030,14 @@ class NativeBootSelection(unittest.TestCase):
             gc_res2 = self._run_gc(lock_fd=lf.fileno())
             self.assertEqual(gc_res2.returncode, 0, gc_res2.stderr)
             self.assertFalse(old_cdir.exists())
+
+            # Legacy v0.3.0-dev.31 17-file composed/<pkg> containing "carplayd" must also be pruned cleanly.
+            leg_pid, _, leg_cdir = self._make_dummy_pkg_and_comp("cp-legacy-17")
+            leg_cpd = b"composed-cp-legacy-17-carplayd\n"
+            (leg_cdir / "carplayd").write_bytes(leg_cpd)
+            (leg_cdir / "carplayd").chmod(0o600)
+            with (leg_cdir / "files.sha256").open("a") as mf:
+                mf.write(f"{sha(leg_cpd)}  carplayd\n")
+            gc_res3 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_res3.returncode, 0, gc_res3.stderr)
+            self.assertFalse(leg_cdir.exists(), f"legacy 17-file composed/{leg_pid} leaked in GC")

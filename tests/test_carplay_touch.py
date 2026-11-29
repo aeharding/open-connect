@@ -68,6 +68,30 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "HIDDevicePostReport",
             },
         )
+        # Guard exact UND imports so compiler changes cannot silently emit libc/libgcc calls.
+        undefs = set(
+            re.findall(r"NOTYPE\s+GLOBAL\s+DEFAULT\s+UND\s+(\S+)", report),
+        )
+        self.assertEqual(
+            undefs,
+            {
+                "CFGetTypeID",
+                "CFDataGetTypeID",
+                "CFDataGetBytePtr",
+                "CFDataGetLength",
+                "dlsym",
+                "pthread_mutex_init",
+                "pthread_mutex_lock",
+                "pthread_mutex_unlock",
+                "pthread_cond_init",
+                "pthread_cond_wait",
+                "pthread_cond_signal",
+                "pthread_create",
+                "pthread_detach",
+                "pthread_self",
+                "pthread_equal",
+            },
+        )
         version = (ROOT / "cmu/installer/VERSION").read_text().strip()
         packaged = folder / f"usb/open-connect-{version}-usb/open-connect"
         self.assertEqual((packaged / "carplay-touch.so").read_bytes(), shim.read_bytes())

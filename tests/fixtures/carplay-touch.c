@@ -38,7 +38,7 @@ long CFDataGetLength(const void *data) {
     return ((const struct MockCFData *)data)->len;
 }
 
-/* Mock AirPlay / CoreUtils state */
+/* Mock AirPlay / CoreUtils state — all mutable fields guarded by g_m */
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER;
 static void *g_session_ptr = (void *)0x1000;
 static hid_post_report_fn g_sym_post;
@@ -69,43 +69,80 @@ static struct PendingComp g_comps[32];
 static int g_ncomps;
 static int g_non_touch_done_preserved;
 
+static void reset_counts(void) {
+    pthread_mutex_lock(&g_m);
+    g_nposted = 0;
+    g_ncomps = 0;
+    pthread_mutex_unlock(&g_m);
+}
+
+static int get_nposted(void) {
+    pthread_mutex_lock(&g_m);
+    int v = g_nposted;
+    pthread_mutex_unlock(&g_m);
+    return v;
+}
+
+static int get_ncomps(void) {
+    pthread_mutex_lock(&g_m);
+    int v = g_ncomps;
+    pthread_mutex_unlock(&g_m);
+    return v;
+}
+
+static void set_send_mode(int rc, int auto_comp) {
+    pthread_mutex_lock(&g_m);
+    g_send_cmd_rc = rc;
+    g_auto_complete = auto_comp;
+    pthread_mutex_unlock(&g_m);
+}
+
 static int mock_hid_set_prop(void *dev, void *prop, void *qual, void *val) {
     (void)dev; (void)prop; (void)qual; (void)val;
+    pthread_mutex_lock(&g_m);
     g_set_prop_calls++;
+    pthread_mutex_unlock(&g_m);
     return 0;
 }
 
 static int mock_hid_deregister(void *dev) {
     (void)dev;
+    pthread_mutex_lock(&g_m);
     g_dereg_calls++;
+    pthread_mutex_unlock(&g_m);
     return 0;
 }
 
 static void mock_ap_set_delegate(void *session, const void *del) {
     (void)session; (void)del;
+    pthread_mutex_lock(&g_m);
     g_set_del_calls++;
+    pthread_mutex_unlock(&g_m);
 }
 
 static int mock_ap_send_cmd(void *session, void *cmd, ap_cmd_completion_fn done, void *ctx) {
     (void)session; (void)cmd;
-    if (g_send_cmd_rc != 0) return g_send_cmd_rc;
-    if (done != NULL) {
-        if (g_auto_complete) {
-            done(0, NULL, ctx);
-        } else {
-            pthread_mutex_lock(&g_m);
-            assert(g_ncomps < 32);
-            g_comps[g_ncomps].fn = done;
-            g_comps[g_ncomps].ctx = ctx;
-            g_ncomps++;
-            pthread_mutex_unlock(&g_m);
-        }
+    pthread_mutex_lock(&g_m);
+    int rc = g_send_cmd_rc;
+    int auto_comp = g_auto_complete;
+    if (rc == 0 && done != NULL && !auto_comp) {
+        assert(g_ncomps < 32);
+        g_comps[g_ncomps].fn = done;
+        g_comps[g_ncomps].ctx = ctx;
+        g_ncomps++;
+    }
+    pthread_mutex_unlock(&g_m);
+    if (rc != 0) return rc;
+    if (done != NULL && auto_comp) {
+        done(0, NULL, ctx);
     }
     return 0;
 }
 
-/* Mirrors real libCoreUtils.so::HIDDevicePostReport -> AirPlayReceiverSessionSendCommand */
+/* Mirrors real libCoreUtils.so::HIDDevicePostReport -> AirPlayReceiverSessionSendCommand.
+ * Record g_posted AFTER g_sym_send_cmd returns so g_ncomps is always visible once g_nposted advances. */
 static int mock_hid_post_report(void *dev, const void *report, size_t len) {
+    int rc = g_sym_send_cmd(g_session_ptr, (void *)0x2000, NULL, NULL);
     pthread_mutex_lock(&g_m);
     assert(g_nposted < 64);
     g_posted[g_nposted].dev = dev;
@@ -114,8 +151,7 @@ static int mock_hid_post_report(void *dev, const void *report, size_t len) {
     memcpy(g_posted[g_nposted].data, report, len <= 12 ? len : 12);
     g_nposted++;
     pthread_mutex_unlock(&g_m);
-    /* Synchronously call interposed AirPlayReceiverSessionSendCommand just like libAirPlay.so */
-    return g_sym_send_cmd(g_session_ptr, (void *)0x2000, NULL, NULL);
+    return rc;
 }
 
 void *cp_lookup(void *handle, const char *name) {
@@ -152,21 +188,25 @@ static void *complete_thread(void *arg) {
 
 static void dummy_non_touch_done(int status, void *resp, void *ctx) {
     (void)status; (void)resp;
-    if (ctx == (void *)0xCAFE) g_non_touch_done_preserved = 1;
+    if (ctx == (void *)0xCAFE) {
+        pthread_mutex_lock(&g_m);
+        g_non_touch_done_preserved = 1;
+        pthread_mutex_unlock(&g_m);
+    }
 }
 
-static int wait_posted(int want, int timeout_ms) {
+static void wait_posted_and_comps(int want_posted, int want_comps, int timeout_ms) {
     for (int i = 0; i < timeout_ms; ++i) {
         pthread_mutex_lock(&g_m);
-        int cur = g_nposted;
+        int np = g_nposted, nc = g_ncomps;
         pthread_mutex_unlock(&g_m);
-        if (cur >= want) return cur;
+        if (np >= want_posted && nc >= want_comps) return;
         usleep(1000);
     }
     pthread_mutex_lock(&g_m);
-    int cur = g_nposted;
+    int np = g_nposted, nc = g_ncomps;
     pthread_mutex_unlock(&g_m);
-    return cur;
+    assert(np >= want_posted && nc >= want_comps);
 }
 
 int main(int argc, char **argv) {
@@ -199,17 +239,17 @@ int main(int argc, char **argv) {
     assert(g_sym_set_prop(pad_dev, prop_key, NULL, &cf_pad) == 0);
 
     uint8_t krep[2] = { 0x01, 0x02 };
-    g_auto_complete = 0;
+    set_send_mode(0, 0);
     assert(g_sym_post(knob_dev, krep, 2) == 0);
-    assert(g_nposted == 1 && g_posted[0].dev == knob_dev && g_posted[0].len == 2);
-    assert(g_ncomps == 0); /* non-touch never attaches touch completion! */
+    assert(get_nposted() == 1 && g_posted[0].dev == knob_dev && g_posted[0].len == 2);
+    assert(get_ncomps() == 0); /* non-touch never attaches touch completion! */
 
     /* Non-touch AirPlayReceiverSessionSendCommand preserves caller completion */
-    g_auto_complete = 1;
+    set_send_mode(0, 1);
     assert(g_sym_send_cmd(g_session_ptr, (void *)0x3000, dummy_non_touch_done, (void *)0xCAFE) == 0);
     assert(g_non_touch_done_preserved == 1);
 
-    /* 2. Register multi-touch touchscreen (05 0D 09 04 ... 09 38) */
+    /* 2. Register multi-touch touchscreen (05 0D 09 04 ... 09 38 under Usage Page 0x0D) */
     static const uint8_t mt_desc[24] = {
         0x05,0x0d,0x09,0x04,0xa1,0x01,0x05,0x0d,0x09,0x22,0xa1,0x02,
         0x05,0x0d,0x09,0x38,0x75,0x08,0x95,0x01,0x81,0x02,0x09,0x33
@@ -220,10 +260,11 @@ int main(int argc, char **argv) {
     assert(g_set_del_calls == 1);
 
     /* 3. Stock carplayd 1-finger 5B report -> expanded to 12B MT report with buf[6]=1 */
-    g_nposted = 0; g_ncomps = 0; g_auto_complete = 0;
+    reset_counts();
+    set_send_mode(0, 0);
     uint8_t f1_down[5] = { 1, 100, 0, 200, 0 };
     assert(g_sym_post(touch_dev, f1_down, 5) == 0);
-    assert(g_nposted == 1 && g_ncomps == 1);
+    assert(get_nposted() == 1 && get_ncomps() == 1);
     assert(g_posted[0].len == 12 && g_posted[0].data[0] == 0 && g_posted[0].data[1] == 1 &&
            g_posted[0].data[2] == 100 && g_posted[0].data[4] == 200 && g_posted[0].data[6] == 1);
 
@@ -232,50 +273,51 @@ int main(int argc, char **argv) {
     uint8_t f1_m2[5] = { 1, 140, 0, 200, 0 };
     assert(g_sym_post(touch_dev, f1_m1, 5) == 0);
     assert(g_sym_post(touch_dev, f1_m2, 5) == 0);
-    assert(g_nposted == 1); /* coalesced while DOWN is in flight */
+    assert(get_nposted() == 1); /* coalesced while DOWN is in flight */
 
     /* Complete DOWN on a separate thread (simulating libAirPlay httpQueue) -> flusher wakes! */
     pthread_t ct;
     struct CompThreadArg cta = { 0, 0 };
     assert(pthread_create(&ct, NULL, complete_thread, &cta) == 0);
     assert(pthread_join(ct, NULL) == 0);
-    assert(wait_posted(2, 500) == 2);
+    wait_posted_and_comps(2, 2, 500);
     assert(g_posted[1].len == 12 && g_posted[1].data[2] == 140 && g_posted[1].data[6] == 1);
-    assert(g_ncomps == 2);
 
     /* 5. Transitions (pinch 1 -> 3 -> 1 -> 0) flush pending MOVE strictly BEFORE transition */
     uint8_t f1_m3[5] = { 1, 150, 0, 200, 0 };
     assert(g_sym_post(touch_dev, f1_m3, 5) == 0); /* coalesced while f1_m2 is in flight */
-    assert(g_nposted == 2);
+    assert(get_nposted() == 2);
     uint8_t f2_down[12] = { 0, 1, 150, 0, 200, 0, 1, 1, 44, 1, 200, 0 }; /* x1=300 */
     assert(g_sym_post(touch_dev, f2_down, 12) == 0); /* flushes 150 THEN sends 2-finger */
-    assert(g_nposted == 4);
+    assert(get_nposted() == 4);
     assert(g_posted[2].data[1] == 1 && g_posted[2].data[7] == 0 && g_posted[2].data[2] == 150);
     assert(g_posted[3].data[1] == 1 && g_posted[3].data[7] == 1 && g_posted[3].data[8] == 44);
     uint8_t f1_up[5] = { 0, 150, 0, 200, 0 };
     assert(g_sym_post(touch_dev, f1_up, 5) == 0);
-    assert(g_nposted == 5 && g_posted[4].data[1] == 0 && g_posted[4].data[7] == 0);
+    assert(get_nposted() == 5 && g_posted[4].data[1] == 0 && g_posted[4].data[7] == 0);
 
     /* Drain remaining completions */
-    for (int i = 1; i < g_ncomps; ++i) complete_one(i, 0);
+    int total_c = get_ncomps();
+    for (int i = 1; i < total_c; ++i) complete_one(i, 0);
 
     /* 6. Immediate AirPlayReceiverSessionSendCommand error decrements inflight back (no wedge) */
-    g_nposted = 0; g_ncomps = 0; g_send_cmd_rc = -6700;
+    reset_counts();
+    set_send_mode(-6700, 0);
     assert(g_sym_post(touch_dev, f1_down, 5) == -6700);
-    g_send_cmd_rc = 0;
+    set_send_mode(0, 0);
     /* Subsequent pure MOVE must NOT think link is stuck busy (g_inflight == 0)! */
     assert(g_sym_post(touch_dev, f1_m1, 5) == 0);
-    assert(g_nposted == 2 && g_ncomps == 1);
+    assert(get_nposted() == 2 && get_ncomps() == 1);
 
     /* 7. Disconnect error (status != 0) drops stale pending move without flushing */
     assert(g_sym_post(touch_dev, f1_m2, 5) == 0); /* coalesced */
-    assert(g_nposted == 2);
+    assert(get_nposted() == 2);
     complete_one(0, -6722); /* socket closed */
     usleep(30000);
-    assert(g_nposted == 2); /* must NOT flush onto dead socket! */
+    assert(get_nposted() == 2); /* must NOT flush onto dead socket! */
 
     /* 8. Same-pointer reconnect bumps generation; late old-session completion is ignored */
-    g_nposted = 0; g_ncomps = 0;
+    reset_counts();
     assert(g_sym_post(touch_dev, f1_down, 5) == 0); /* gen N, comp[0] */
     assert(g_sym_post(touch_dev, f1_m1, 5) == 0);   /* pending on gen N */
     g_sym_set_del(g_session_ptr, (const void *)0xD002); /* reconnect same ptr -> gen N+1! */
@@ -283,41 +325,46 @@ int main(int argc, char **argv) {
     assert(g_sym_post(touch_dev, s2_down, 5) == 0); /* gen N+1, comp[1], inflight=1 */
     uint8_t s2_move[5] = { 1, 88, 0, 88, 0 };
     assert(g_sym_post(touch_dev, s2_move, 5) == 0); /* coalesced on gen N+1 */
-    assert(g_nposted == 2);
+    assert(get_nposted() == 2);
     /* Stale gen N completion arrives late -> MUST NOT decrement gen N+1 inflight or flush! */
     complete_one(0, 0);
     usleep(30000);
-    assert(g_nposted == 2);
+    assert(get_nposted() == 2);
     /* Real gen N+1 completion arrives -> auto-flushes s2_move (x=88)! */
     complete_one(1, 0);
-    assert(wait_posted(3, 500) == 3);
+    wait_posted_and_comps(3, 3, 500);
     assert(g_posted[2].data[2] == 88);
     complete_one(2, 0);
 
     /* 9. HIDDeregisterDevice clears touchscreen tracking; subsequent posts passthrough */
     assert(g_sym_dereg(touch_dev) == 0 && g_dereg_calls == 1);
-    g_nposted = 0; g_ncomps = 0;
+    reset_counts();
     assert(g_sym_post(touch_dev, f1_down, 5) == 0);
-    assert(g_nposted == 1 && g_posted[0].len == 5 && g_ncomps == 0);
+    assert(get_nposted() == 1 && g_posted[0].len == 5 && get_ncomps() == 0);
 
-    /* 10. Single-touch 5-byte descriptor preserves 5B reports and coalesces + auto-flushes */
-    static const uint8_t st_desc[20] = {
-        0x05,0x0d,0x09,0x04,0xa1,0x01,0x05,0x0d,0x09,0x22,0xa1,0x02,
-        0x05,0x0d,0x09,0x33,0x15,0x00,0x25,0x01
+    /* 10. Single-touch 5B descriptor with false-positive 09 38 bytes (data payload + Usage Page 0x01 Wheel)
+     *     MUST still be classified as single-touch (5B), coalesce, and auto-flush cleanly. */
+    static const uint8_t st_tricky_desc[32] = {
+        0x05,0x0d, 0x09,0x04, 0xa1,0x01,             /* Digitizers, Touch Screen, App Collection */
+        0x05,0x0d, 0x09,0x22, 0xa1,0x02,             /* Digitizers, Finger, Logical Collection */
+        0x09,0x33, 0x15,0x00, 0x25,0x01,             /* Touch, Logical Min 0, Max 1 */
+        0x05,0x01, 0x09,0x38,                        /* Generic Desktop (0x01) Usage 0x38 (Wheel!) */
+        0x26,0x09,0x38,                              /* Logical Max = 0x3809 (payload bytes 09 38!) */
+        0x75,0x08, 0x95,0x01, 0x81,0x02, 0xc0
     };
-    struct MockCFData cf_st = { MOCK_CFDATA_TYPE, st_desc, sizeof(st_desc) };
+    struct MockCFData cf_st = { MOCK_CFDATA_TYPE, st_tricky_desc, sizeof(st_tricky_desc) };
     void *st_dev = (void *)0xA004;
     assert(g_sym_set_prop(st_dev, prop_key, NULL, &cf_st) == 0);
-    g_nposted = 0; g_ncomps = 0;
+    reset_counts();
     uint8_t st1[5] = { 1, 55, 0, 66, 0 };
     uint8_t st2[5] = { 1, 77, 0, 88, 0 };
     uint8_t st3[5] = { 1, 99, 0, 88, 0 };
     assert(g_sym_post(st_dev, st1, 5) == 0);
     assert(g_sym_post(st_dev, st2, 5) == 0);
     assert(g_sym_post(st_dev, st3, 5) == 0);
-    assert(g_nposted == 1 && g_posted[0].len == 5 && g_posted[0].data[1] == 55);
+    assert(get_nposted() == 1 && g_posted[0].len == 5 && g_posted[0].data[1] == 55);
     complete_one(0, 0);
-    assert(wait_posted(2, 500) == 2);
+    wait_posted_and_comps(2, 2, 500);
     assert(g_posted[1].len == 5 && g_posted[1].data[1] == 99);
     complete_one(1, 0);
 

@@ -146,20 +146,43 @@ static void oc_carplay_touch_init(void) {
  * Standard USB HID Touch Screen descriptor check:
  *   05 0D       Usage Page (Digitizers)
  *   09 04       Usage (Touch Screen)
- * Multi-touch descriptors include Usage (Transducer Index) = 09 38 inside the
- * Finger logical collection before Usage (Touch) = 09 33.
+ * Walks USB HID short/long item boundaries tracking the active Usage Page,
+ * and classifies as 12-byte multi-touch only when Usage (Transducer Index = 0x38)
+ * appears under Usage Page 0x0D (Digitizers).
  */
 static int classify_touch_descriptor(const uint8_t *desc, long len, int *is_mt) {
     if (!desc || len < 16) return 0;
     if (desc[0] != 0x05u || desc[1] != 0x0Du || desc[2] != 0x09u || desc[3] != 0x04u) {
         return 0;
     }
+    uint16_t usage_page = 0x0Du;
     int mt = 0;
-    for (long i = 4; i + 1 < len; ++i) {
-        if (desc[i] == 0x09u && desc[i + 1] == 0x38u) {
-            mt = 1;
-            break;
+    long i = 4;
+    while (i < len) {
+        uint8_t tag = desc[i];
+        long step;
+        if (tag == 0xFEu) {
+            if (i + 2 >= len) break;
+            step = 3 + (long)desc[i + 1];
+        } else {
+            uint8_t sz = (tag & 3u) == 3u ? 4u : (uint8_t)(tag & 3u);
+            step = 1 + (long)sz;
+            if (i + step > len) break;
+            uint8_t prefix = (uint8_t)(tag & 0xFCu);
+            if (prefix == 0x04u) {
+                /* Global item: Usage Page */
+                if (sz == 1u) {
+                    usage_page = desc[i + 1];
+                } else if (sz == 2u) {
+                    usage_page = (uint16_t)(desc[i + 1] | ((uint16_t)desc[i + 2] << 8));
+                }
+            } else if (prefix == 0x08u && sz == 1u && usage_page == 0x0Du && desc[i + 1] == 0x38u) {
+                /* Local item: Usage (Transducer Index) under Digitizers */
+                mt = 1;
+                break;
+            }
         }
+        i += step;
     }
     *is_mt = mt;
     return 1;
@@ -214,7 +237,8 @@ static void *flusher_main(void *arg) {
     return NULL;
 }
 
-static void ensure_flusher_locked(void) {
+/* Called under g_post_lock only (never under leaf mutex g_lock). */
+static void ensure_flusher_under_post_lock(void) {
     if (g_flusher_started) return;
     oc_thread_t tid = 0;
     if (pthread_create(&tid, NULL, flusher_main, NULL) == 0) {
@@ -250,12 +274,12 @@ int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
         int is_mt = 0;
         if (classify_touch_descriptor(CFDataGetBytePtr(val), CFDataGetLength(val), &is_mt)) {
             (void)pthread_mutex_lock(&g_post_lock);
+            ensure_flusher_under_post_lock();
             (void)pthread_mutex_lock(&g_lock);
             __atomic_store_n(&g_touch_dev, dev, __ATOMIC_RELEASE);
             g_touch_is_mt = is_mt;
             g_prev_tip_mask = 0;
             g_has_pending = 0;
-            ensure_flusher_locked();
             (void)pthread_mutex_unlock(&g_lock);
             (void)pthread_mutex_unlock(&g_post_lock);
         }
@@ -375,8 +399,10 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         ? (uint8_t)((buf[1] & 1u) | ((buf[7] & 1u) << 1))
         : (uint8_t)(buf[0] & 1u);
 
+    int is_pure_move = (tip_mask != 0u && tip_mask == g_prev_tip_mask);
+
     /* Pure MOVE while an earlier touch report is in flight -> coalesce to latest. */
-    if (tip_mask != 0u && tip_mask == g_prev_tip_mask && g_inflight > 0u) {
+    if (is_pure_move && g_inflight > 0u) {
         copy_bytes(g_pending_report, buf, out_len);
         g_pending_len = (uint8_t)out_len;
         g_has_pending = 1u;
@@ -385,15 +411,23 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         return 0;
     }
 
-    /* Transition (DOWN / UP / finger-count change) or idle -> flush pending then send. */
+    /*
+     * Transition (DOWN / UP / finger-count change): flush any pending MOVE
+     * strictly ahead of the transition.
+     * Idle pure MOVE (g_inflight == 0): buf strictly supersedes any unconsumed
+     * pending MOVE (e.g. if we acquired g_post_lock ahead of flusher_main), so
+     * discard g_has_pending and send only buf.
+     */
     int do_flush = 0;
     uint8_t flush_buf[12];
     size_t flush_len = 0;
     if (g_has_pending) {
-        flush_len = g_pending_len;
-        copy_bytes(flush_buf, g_pending_report, flush_len);
+        if (!is_pure_move) {
+            flush_len = g_pending_len;
+            copy_bytes(flush_buf, g_pending_report, flush_len);
+            do_flush = 1;
+        }
         g_has_pending = 0u;
-        do_flush = 1;
     }
     g_prev_tip_mask = tip_mask;
     (void)pthread_mutex_unlock(&g_lock);

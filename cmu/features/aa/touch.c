@@ -1112,9 +1112,8 @@ static void stop_reader(void) {
  * process exposes THREAD_100 guarantees both queues are already recreated and
  * listening before libaap_interface.so connects.
  */
-#define OC_AAP_ERR_TIMEOUT 0x106
 #define OC_AAP_READY_WAIT_MS 3000u
-#define OC_AAP_READY_POLL_MS 20
+#define OC_AAP_READY_POLL_MS 20u
 
 static int touch_mono_ms(uint32_t *out) {
     oc_timespec_t ts;
@@ -1169,6 +1168,29 @@ static int read_comm_eq(const char *path, const char *want) {
 
 typedef int (*oc_num_entry_cb)(const char *name, void *ctx);
 
+#ifdef OC_AA_TOUCH_HOST_TEST
+int oc_aa_parse_dirent64_buf(const uint8_t *buf, size_t limit, oc_num_entry_cb cb, void *ctx)
+#else
+static int parse_dirent64_buf(const uint8_t *buf, size_t limit, oc_num_entry_cb cb, void *ctx)
+#endif
+{
+    size_t pos = 0;
+    while (pos + 20u <= limit) {
+        uint16_t reclen = (uint16_t)buf[pos + 16u] |
+                          (uint16_t)((uint16_t)buf[pos + 17u] << 8);
+        if (reclen < 20u || pos + reclen > limit) break;
+        const char *name = (const char *)(buf + pos + 19u);
+        size_t max_name = (size_t)reclen - 19u;
+        size_t nul = 0;
+        while (nul < max_name && name[nul] != '\0') ++nul;
+        if (nul < max_name && is_ascii_pid(name) && cb(name, ctx)) {
+            return 1;
+        }
+        pos += reclen;
+    }
+    return 0;
+}
+
 static int scan_numeric_dir(const char *dir_path, oc_num_entry_cb cb, void *ctx) {
 #ifdef OC_AA_TOUCH_HOST_TEST
     DIR *dir = opendir(dir_path);
@@ -1186,29 +1208,16 @@ static int scan_numeric_dir(const char *dir_path, oc_num_entry_cb cb, void *ctx)
 #else
     int fd = open(dir_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
     if (fd < 0) return 0;
-    uint8_t buf[1024];
+    uint8_t buf[1024] __attribute__((aligned(8)));
     int found = 0;
     for (;;) {
         long n = syscall(OC_SYS_GETDENTS64, fd, buf, sizeof(buf));
         if (n < 0 && OC_ERRNO == OC_EINTR) continue;
-        if (n <= 0) break;
-        size_t pos = 0;
-        size_t limit = (size_t)n;
-        while (pos + 20u <= limit) {
-            uint16_t reclen = (uint16_t)buf[pos + 16u] |
-                              (uint16_t)((uint16_t)buf[pos + 17u] << 8);
-            if (reclen < 20u || pos + reclen > limit) break;
-            const char *name = (const char *)(buf + pos + 19u);
-            size_t max_name = (size_t)reclen - 19u;
-            size_t nul = 0;
-            while (nul < max_name && name[nul] != '\0') ++nul;
-            if (nul < max_name && is_ascii_pid(name) && cb(name, ctx)) {
-                found = 1;
-                break;
-            }
-            pos += reclen;
+        if (n <= 0 || (size_t)n > sizeof(buf)) break;
+        if (parse_dirent64_buf(buf, (size_t)n, cb, ctx)) {
+            found = 1;
+            break;
         }
-        if (found) break;
     }
     close(fd);
     return found;
@@ -1246,19 +1255,27 @@ static int wait_for_aap_service_ready(void) {
 #endif
     uint32_t t0 = 0;
     int has_clock = touch_mono_ms(&t0);
-    uint32_t max_iters = (wait_ms / (uint32_t)OC_AAP_READY_POLL_MS) + 2u;
-    for (uint32_t iter = 0; iter < max_iters; ++iter) {
+    uint32_t fallback_iters = (wait_ms / OC_AAP_READY_POLL_MS) + 2u;
+    uint32_t iter = 0;
+    for (;;) {
         if (scan_numeric_dir(proc_root, check_proc_aap_service, (void *)proc_root)) {
             return 1;
         }
-        uint32_t now = 0;
-        if (has_clock && touch_mono_ms(&now) && (uint32_t)(now - t0) >= wait_ms) {
-            return 0;
-        }
         if (wait_ms == 0u) return 0;
-        (void)poll(NULL, 0, OC_AAP_READY_POLL_MS);
+        uint32_t slice = OC_AAP_READY_POLL_MS;
+        uint32_t now = 0;
+        if (has_clock && touch_mono_ms(&now)) {
+            uint32_t elapsed = now - t0;
+            if (elapsed >= wait_ms) return 0;
+            uint32_t rem = wait_ms - elapsed;
+            if (rem < slice) slice = rem;
+        } else {
+            has_clock = 0;
+            if (++iter >= fallback_iters) return 0;
+        }
+        /* Sleep one bounded slice; EINTR wakes early without burning a clock-mode cap. */
+        (void)poll(NULL, 0, (int)slice);
     }
-    return 0;
 }
 
 __attribute__((visibility("default")))
@@ -1276,19 +1293,14 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
         if (t_on && release_sent_pointers(handle_out, 1, 1)) {
             stop_reader();
         }
+        (void)wait_for_aap_service_ready();
     }
 
     const char *use_xml = t_on ? prepare_touch_xml(xml_path) : xml_path;
     void *cbs_buf[OC_AAP_CBS_WORDS];
     void *prev_wcb = NULL;
     void *use_cbs = oc_aa_wireless_wrap_cbs(cbs, cbs_buf, &prev_wcb);
-    if (handle_out) {
-        (void)wait_for_aap_service_ready();
-    }
     int rc = fn(use_xml, arg1, use_cbs, handle_out);
-    if (rc == OC_AAP_ERR_TIMEOUT && handle_out && wait_for_aap_service_ready()) {
-        rc = fn(use_xml, arg1, use_cbs, handle_out);
-    }
     if (rc == 0 && handle_out) {
         if (t_on) {
             (void)release_sent_pointers(NULL, 1, 1);

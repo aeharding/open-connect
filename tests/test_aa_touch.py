@@ -167,6 +167,7 @@ class AATouchInterposer(unittest.TestCase):
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -192,6 +193,8 @@ extern int aap_stop_session(void *handle);
 extern int aap_destroy_session(void *handle);
 extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
 extern int aap_send_touch_input(void *handle, const test_aap_touch_t *evt);
+extern int oc_aa_parse_dirent64_buf(const uint8_t *buf, size_t limit,
+                                    int (*cb)(const char *, void *), void *ctx);
 
 static char g_xml_in[256];
 static char g_xml_out[256];
@@ -230,7 +233,6 @@ static int make_touch_pipe(void) {
 }
 
 static int g_create_calls;
-static int g_create_fail_once_rc;
 static char g_require_file[256];
 
 int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
@@ -242,13 +244,8 @@ int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_o
         close(fd);
     }
     snprintf(g_seen_xml, sizeof(g_seen_xml), "%s", xml ? xml : "");
-    if (g_create_fail_once_rc != 0) {
-        int rc = g_create_fail_once_rc;
-        g_create_fail_once_rc = 0;
-        return rc;
-    }
     if (g_create_rc != 0) return g_create_rc;
-    *(uintptr_t *)handle_out = 0x12345678u;
+    if (handle_out) *(uintptr_t *)handle_out = 0x12345678u;
     return 0;
 }
 int mock_aap_stop_session(void *handle) { (void)handle; return 0; }
@@ -310,6 +307,35 @@ static void *delayed_thread_100_fn(void *arg) {
 
 static void mk_dir_ok(const char *path) {
     assert(mkdir(path, 0700) == 0);
+}
+
+typedef struct {
+    int count;
+    char last[32];
+    const char *match;
+} dirent_cb_ctx_t;
+
+static int test_dirent_cb(const char *name, void *arg) {
+    dirent_cb_ctx_t *c = (dirent_cb_ctx_t *)arg;
+    ++c->count;
+    snprintf(c->last, sizeof(c->last), "%s", name);
+    return c->match && strcmp(name, c->match) == 0;
+}
+
+static size_t append_dirent64(uint8_t *buf, size_t pos, size_t cap,
+                              const char *name, int add_nul) {
+    size_t nlen = strlen(name) + (add_nul ? 1u : 0u);
+    size_t reclen = (19u + nlen + 7u) & ~7u;
+    assert(pos + reclen <= cap);
+    memset(buf + pos, 0, reclen);
+    buf[pos + 16u] = (uint8_t)(reclen & 0xffu);
+    buf[pos + 17u] = (uint8_t)((reclen >> 8) & 0xffu);
+    memcpy(buf + pos + 19u, name, strlen(name));
+    if (!add_nul) {
+        /* Fill trailing padding with non-NUL bytes to simulate missing NUL. */
+        memset(buf + pos + 19u + strlen(name), '9', reclen - 19u - strlen(name));
+    }
+    return pos + reclen;
 }
 
 int main(int argc, char **argv) {
@@ -596,7 +622,7 @@ int main(int argc, char **argv) {
     assert(strcmp(g_seen_xml, g_xml_in) == 0);
     assert(aap_destroy_session(&handle) == 0);
 
-    /* 11. aap_service startup IPC race guard: wait for THREAD_100 + bounded 0x106 retry. */
+    /* 11. aap_service startup IPC race guard: wait for THREAD_100 + dirent64 parser tests. */
     char fake_proc[256], p_other[256], p_other_task[256], p_other_tid[256];
     char p_aap[256], p_aap_task[256], p_aap_tid[256], p_aap_comm[256], p_t100_comm[256];
     snprintf(fake_proc, sizeof(fake_proc), "%s/fake_proc", argv[1]);
@@ -627,7 +653,7 @@ int main(int argc, char **argv) {
     assert(setenv("OC_AA_TEST_PROC_ROOT", fake_proc, 1) == 0);
     assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "150", 1) == 0);
 
-    /* 11a. Absent THREAD_100 times out cleanly without hanging and does not retry 0x106 endlessly. */
+    /* 11a. Absent THREAD_100 times out cleanly without hanging and forwards once. */
     g_create_calls = 0;
     g_create_rc = 0x106;
     g_require_file[0] = '\0';
@@ -635,7 +661,21 @@ int main(int argc, char **argv) {
     assert(g_create_calls == 1);
     g_create_rc = 0;
 
-    /* 11b. Delayed THREAD_100 creation (80 ms): aap_create_session MUST wait until THREAD_100 exists. */
+    /* 11b. handle_out == NULL must NOT wait for aap_service readiness. */
+    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "5000", 1) == 0);
+    struct timespec t_null0, t_null1;
+    assert(clock_gettime(CLOCK_MONOTONIC, &t_null0) == 0);
+    g_create_calls = 0;
+    g_create_rc = 0x101;
+    assert(aap_create_session(other_xml, NULL, NULL, NULL) == 0x101);
+    assert(clock_gettime(CLOCK_MONOTONIC, &t_null1) == 0);
+    assert(g_create_calls == 1);
+    long null_ms = (t_null1.tv_sec - t_null0.tv_sec) * 1000L +
+                   (t_null1.tv_nsec - t_null0.tv_nsec) / 1000000L;
+    assert(null_ms < 500L);
+    g_create_rc = 0;
+
+    /* 11c. Delayed THREAD_100 creation (80 ms): aap_create_session MUST wait until THREAD_100 exists. */
     assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "1500", 1) == 0);
     g_create_calls = 0;
     snprintf(g_require_file, sizeof(g_require_file), "%s", p_t100_comm);
@@ -646,15 +686,49 @@ int main(int argc, char **argv) {
     assert(g_create_calls == 1);
     assert(aap_destroy_session(&handle) == 0);
 
-    /* 11c. Transient 0x106 while THREAD_100 is ready retries once and succeeds. */
+    /* 11d. OEM 0x106 is returned directly (no unverified blind retry). */
     g_create_calls = 0;
-    g_create_fail_once_rc = 0x106;
-    assert(aap_create_session(other_xml, NULL, NULL, &handle) == 0);
-    assert(g_create_calls == 2);
-    assert(aap_destroy_session(&handle) == 0);
+    g_create_rc = 0x106;
+    assert(aap_create_session(other_xml, NULL, NULL, &handle) == 0x106);
+    assert(g_create_calls == 1);
+    g_create_rc = 0;
     g_require_file[0] = '\0';
     assert(unsetenv("OC_AA_TEST_PROC_ROOT") == 0);
     assert(unsetenv("OC_AA_TEST_AAP_WAIT_MS") == 0);
+
+    /* 11e. Target linux_dirent64 parser under ASan+UBSan (valid, non-numeric, truncated, bad reclen, missing NUL, >15 digits). */
+    uint8_t dbuf[256];
+    size_t dpos = 0;
+    dpos = append_dirent64(dbuf, dpos, sizeof(dbuf), ".", 1);
+    dpos = append_dirent64(dbuf, dpos, sizeof(dbuf), "self", 1);
+    dpos = append_dirent64(dbuf, dpos, sizeof(dbuf), "1234567890123456", 1); /* 16 digits: rejected */
+    dpos = append_dirent64(dbuf, dpos, sizeof(dbuf), "2312", 1);
+    dpos = append_dirent64(dbuf, dpos, sizeof(dbuf), "9999", 1);
+    dirent_cb_ctx_t dctx = {0, "", "2312"};
+    assert(oc_aa_parse_dirent64_buf(dbuf, dpos, test_dirent_cb, &dctx) == 1);
+    assert(dctx.count == 1 && strcmp(dctx.last, "2312") == 0);
+
+    /* Truncated trailing record must stop cleanly without OOB read. */
+    memset(&dctx, 0, sizeof(dctx));
+    assert(oc_aa_parse_dirent64_buf(dbuf, dpos - 3u, test_dirent_cb, &dctx) == 0);
+    assert(dctx.count == 1 && strcmp(dctx.last, "2312") == 0);
+
+    /* Malformed reclen == 0 or reclen < 20 must terminate immediately (no infinite loop). */
+    uint8_t bad_reclen[32];
+    memset(bad_reclen, 0, sizeof(bad_reclen));
+    memset(&dctx, 0, sizeof(dctx));
+    assert(oc_aa_parse_dirent64_buf(bad_reclen, sizeof(bad_reclen), test_dirent_cb, &dctx) == 0);
+    assert(dctx.count == 0);
+    bad_reclen[16] = 19;
+    assert(oc_aa_parse_dirent64_buf(bad_reclen, sizeof(bad_reclen), test_dirent_cb, &dctx) == 0);
+    assert(dctx.count == 0);
+
+    /* Record without NUL terminator inside reclen - 19 must be ignored without OOB read. */
+    uint8_t no_nul[64];
+    size_t nn_pos = append_dirent64(no_nul, 0, sizeof(no_nul), "1234", 0);
+    memset(&dctx, 0, sizeof(dctx));
+    assert(oc_aa_parse_dirent64_buf(no_nul, nn_pos, test_dirent_cb, &dctx) == 0);
+    assert(dctx.count == 0);
 
     puts("AA_TOUCH_HOST_OK");
     return 0;

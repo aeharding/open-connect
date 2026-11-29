@@ -1154,8 +1154,9 @@ def _run_features_suite(
                 f"nng-speed.sh execution failed: {r_nng.output!r}"
             )
 
-            # Exercise wireless.sh directly in aa-wireless=1, wireless=0 mode (verifies boot-id
-            # check, setsid worker handshake, /proc/$worker/stat validation, and ready flag)
+            # Exercise wireless.sh directly in aa-wireless=1, wireless=0 mode (verifies pre-trap
+            # security guards including boot-id UUID match, clean exit, wireless-ready, and the
+            # wireless-applied=0 contract; setsid/stat internals are unit-tested separately).
             r_wl = cmu.exec(
                 "rm -f /tmp/open-connect/feature/wireless-ready "
                 "/tmp/open-connect/feature/wireless-ack "
@@ -1173,35 +1174,47 @@ def _run_features_suite(
             ld_checks = (
                 (
                     "aa.so",
-                    "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib LD_TRACE_LOADED_OBJECTS=1 "
-                    "/lib/ld-linux.so.3 /tmp/open-connect/feature/aa.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/aa.so",
                     ("blmjciaapa.so", "libaap_interface.so", "libdevmgr_interface.so"),
                 ),
                 (
                     "aa-nms.so",
-                    "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib LD_TRACE_LOADED_OBJECTS=1 "
-                    "/lib/ld-linux.so.3 /tmp/open-connect/feature/aa-nms.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/aa-nms.so",
                     ("blm_nms.so",),
                 ),
                 (
                     "carplay-touch.so + carplayd",
                     "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
                     "LD_PRELOAD=/tmp/open-connect/feature/carplay-touch.so "
-                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 /usr/bin/carplayd",
-                    ("carplay-touch.so", "libCoreUtils.so", "libAirPlay.so"),
+                    "LD_TRACE_LOADED_OBJECTS=1 LD_WARN=1 LD_BIND_NOW=1 "
+                    "/usr/bin/carplayd",
+                    (
+                        "/tmp/open-connect/feature/carplay-touch.so (0x",
+                        "libCoreUtils.so",
+                        "libAirPlay.so",
+                    ),
                 ),
                 (
                     "blmjcicarplay.so",
-                    "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib LD_TRACE_LOADED_OBJECTS=1 "
-                    "/lib/ld-linux.so.3 /tmp/open-connect/feature/blmjcicarplay.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/blmjcicarplay.so",
                     ("libc.so.6",),
                 ),
             )
             for label, cmd, expected_libs in ld_checks:
                 r_ld = cmu.exec(cmd)
-                assert r_ld.returncode == 0 and "not found" not in r_ld.output, (
-                    f"Dynamic link check failed ({label}): {r_ld.output!r}"
-                )
+                assert (
+                    r_ld.returncode == 0
+                    and "not found" not in r_ld.output
+                    and "ERROR:" not in r_ld.output
+                    and "cannot be preloaded" not in r_ld.output
+                    and "undefined symbol" not in r_ld.output
+                ), f"Dynamic link check failed ({label}): {r_ld.output!r}"
                 for lib in expected_libs:
                     assert lib in r_ld.output, (
                         f"Expected {lib!r} in ld-linux.so.3 output for {label}: {r_ld.output!r}"

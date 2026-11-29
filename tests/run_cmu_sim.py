@@ -187,7 +187,9 @@ def run_suite(
         # Phase 1: Stock boot + Cold USB Install
         assert cmu.disclaimer_seen, "Expected stock Disclaimer screen on initial boot"
         stock_hashes = _hash_guest_files(cmu, STOCK_FILES)
-        assert stock_hashes["/usr/bin/autostart"] != "ABSENT", "Missing stock /usr/bin/autostart"
+        assert all(v != "ABSENT" for v in stock_hashes.values()), (
+            f"Missing stock baseline file(s): {stock_hashes!r}"
+        )
         print(
             f"[phase 1] Stock boot OK (autostart={stock_hashes['/usr/bin/autostart']})", flush=True
         )
@@ -261,7 +263,7 @@ def run_suite(
                 r_cfg = cmu.exec(
                     f"cat /tmp/mnt/data_persist/open-connect/snapshots/{snap_id}/config"
                 )
-                if r_cfg.returncode == 0 and "base=1" in r_cfg.output:
+                if r_cfg.returncode == 0 and "base=1" in r_cfg.output.splitlines():
                     rec_after = rec_cur
                     active_cfg = r_cfg.output
                     break
@@ -295,7 +297,7 @@ def run_suite(
             "test -e /tmp/open-connect/vui-hold.so && "
             "test -e /tmp/open-connect/v.xml && "
             "test -L /tmp/open-connect/vui-plugins && "
-            "grep -Fq 'base-logging.js' /tmp/open-connect/feature/index.html && "
+            "grep -Fq 'logDefaults.__global__ = \"warn\";' /tmp/open-connect/feature/index.html && "
             "cat /tmp/common/log/settings.txt"
         )
         assert r_stage.returncode == 0 and r_stage.output.strip() == "COMMON_LOG_LEVEL=Warn", (

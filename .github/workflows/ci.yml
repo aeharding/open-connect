@@ -223,12 +223,15 @@ jobs:
         if: steps.gate.outputs.enabled == 'true'
         with:
           python-version: "3.13"
-      - name: Restore simulator cache
+      - name: Restore simulator tool cache
         if: steps.gate.outputs.enabled == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/open-connect-sim
-          key: cmu-sim-v2-${{ runner.os }}-7d5031a84ae46bf0cd2a408f8c150c741eeeb2fb-${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}-${{ vars.CMU_FIRMWARE_SHA256 || 'secret' }}
+          path: |
+            ~/.cache/open-connect-sim/qemu
+            ~/.cache/open-connect-sim/mesa/stage
+            ~/.cache/open-connect-sim/host
+          key: cmu-sim-tools-v1-${{ runner.os }}-7d5031a84ae46bf0cd2a408f8c150c741eeeb2fb
       - name: Install build and simulator dependencies
         if: steps.gate.outputs.enabled == 'true'
         run: |
@@ -250,25 +253,21 @@ jobs:
             exit 1
           fi
           state_dir="$HOME/.cache/open-connect-sim"
-          cached_sha="$(cat "$state_dir/firmware/.verified-sha256" 2>/dev/null || true)"
-          if [ ! -d "$state_dir/firmware/rootfs/jci" ] || [ "$cached_sha" != "$CMU_FIRMWARE_SHA256" ]; then
-            dl_dir="$(mktemp -d)"
-            trap 'rm -rf "$dl_dir"' EXIT
-            gh release download "$CMU_FIRMWARE_TAG" \
-              --repo "$CMU_FIRMWARE_REPO" \
-              --pattern '*.up' \
-              --dir "$dl_dir"
-            mapfile -t up_files < <(find "$dl_dir" -maxdepth 1 -type f -name '*.up' | sort)
-            if [ "${#up_files[@]}" -ne 1 ]; then
-              echo "::error::Expected exactly 1 .up asset in $CMU_FIRMWARE_REPO@$CMU_FIRMWARE_TAG, found ${#up_files[@]}."
-              exit 1
-            fi
-            up_file="${up_files[0]}"
-            printf '%s  %s\n' "$CMU_FIRMWARE_SHA256" "$up_file" | sha256sum -c -
-            ./.cmu-sim/cmu-sim --state-dir "$state_dir" import --up "$up_file"
-            printf '%s\n' "$CMU_FIRMWARE_SHA256" > "$state_dir/firmware/.verified-sha256"
-            rm -rf "$dl_dir"
+          dl_dir="$(mktemp -d)"
+          trap 'rm -rf "$dl_dir"' EXIT
+          gh release download "$CMU_FIRMWARE_TAG" \
+            --repo "$CMU_FIRMWARE_REPO" \
+            --pattern '*.up' \
+            --dir "$dl_dir"
+          mapfile -t up_files < <(find "$dl_dir" -maxdepth 1 -type f -name '*.up' | sort)
+          if [ "${#up_files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .up asset in $CMU_FIRMWARE_REPO@$CMU_FIRMWARE_TAG, found ${#up_files[@]}."
+            exit 1
           fi
+          up_file="${up_files[0]}"
+          printf '%s  %s\n' "$CMU_FIRMWARE_SHA256" "$up_file" | sha256sum -c -
+          ./.cmu-sim/cmu-sim --state-dir "$state_dir" import --up "$up_file"
+          rm -rf "$dl_dir"
           if [ ! -x "$state_dir/qemu/qemu-arm" ]; then
             ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-qemu --user-only
             rm -rf "$state_dir/qemu-build"
@@ -276,7 +275,7 @@ jobs:
           if [ ! -x "$state_dir/mesa/stage/opt/cmu-lab-gl/bin/cmu-exec-agent" ]; then
             ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-mesa \
               --rootfs "$state_dir/firmware/rootfs" --helpers-only
-            rm -rf "$state_dir/mesa/src" "$state_dir/mesa/dl"
+            rm -rf "$state_dir/mesa/src" "$state_dir/mesa/dl" "$state_dir/mesa/sysroot"
           fi
       - name: Build unmodified release USB bundle
         if: steps.gate.outputs.enabled == 'true'
@@ -288,7 +287,7 @@ jobs:
         run: |
           set -euo pipefail
           state_dir="$HOME/.cache/open-connect-sim"
-          trap 'rm -rf "$state_dir/runs"' EXIT
+          trap 'rm -rf "$state_dir/runs" "$state_dir/firmware"' EXIT
           xvfb-run -a -s "-screen 0 800x480x24" python3 -B tests/run_cmu_sim.py \
             --sim-dir "$PWD/.cmu-sim" \
             --state-dir "$state_dir" \

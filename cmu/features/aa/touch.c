@@ -40,8 +40,7 @@
  *    across DT_JMPREL and skips binding rel.plt[0]. Keep DT_RELCOUNT == 0 and
  *    initialize synchronization primitives lazily via atomics.
  */
-#include <stddef.h>
-#include <stdint.h>
+#include "aa-internal.h"
 
 #ifdef OC_AA_TOUCH_HOST_TEST
 #include <errno.h>
@@ -249,6 +248,7 @@ static oc_mutex_t g_xml_lock;
 static oc_mutex_t g_send_lock;
 static oc_mutex_t g_lock;
 static int g_sync_state; /* 0 = uninit, 1 = initing, 2 = ready */
+static int g_touch_enabled; /* 0 = unchecked, 1 = disabled, 2 = enabled */
 
 static void *g_session;
 static int g_video_focus;
@@ -258,25 +258,24 @@ static int g_thread_alive;
 static oc_thread_t g_thread;
 static int g_stop_pipe[2] = {-1, -1};
 
-static void zero_mem(void *dst, size_t n) {
+void oc_aa_zero(void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;
     for (size_t i = 0; i < n; ++i) p[i] = 0;
 }
 
-static void copy_mem(void *dst, const void *src, size_t n) {
+void oc_aa_copy(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
     const uint8_t *s = (const uint8_t *)src;
     for (size_t i = 0; i < n; ++i) d[i] = s[i];
 }
 
-static size_t str_len(const char *s) {
+size_t oc_aa_strlen(const char *s) {
     size_t n = 0;
     while (s[n]) ++n;
     return n;
 }
 
-#ifndef OC_AA_TOUCH_HOST_TEST
-static int str_eq(const char *a, const char *b) {
+int oc_aa_streq(const char *a, const char *b) {
     if (!a || !b) return 0;
     while (*a && *b && *a == *b) {
         ++a;
@@ -284,7 +283,42 @@ static int str_eq(const char *a, const char *b) {
     }
     return *a == 0 && *b == 0;
 }
+
+void oc_aa_strlcpy(char *dst, const char *src, size_t cap) {
+    if (!dst || cap == 0) return;
+    size_t i = 0;
+    if (src) {
+        while (i + 1u < cap && src[i]) {
+            dst[i] = src[i];
+            ++i;
+        }
+    }
+    dst[i] = '\0';
+}
+
+#define zero_mem oc_aa_zero
+#define copy_mem oc_aa_copy
+#define str_len  oc_aa_strlen
+#define str_eq   oc_aa_streq
+
+static int touch_enabled(void) {
+#ifdef OC_AA_TOUCH_HOST_TEST
+    (void)g_touch_enabled;
+    return 1;
+#else
+    int s = __atomic_load_n(&g_touch_enabled, __ATOMIC_ACQUIRE);
+    if (s != 0) return s == 2;
+    static const char kFlag[] = "/tmp/open-connect/feature/aa-touch.on";
+    int fd = open(kFlag, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (fd >= 0) {
+        close(fd);
+        __atomic_store_n(&g_touch_enabled, 2, __ATOMIC_RELEASE);
+        return 1;
+    }
+    __atomic_store_n(&g_touch_enabled, 1, __ATOMIC_RELEASE);
+    return 0;
 #endif
+}
 
 static int match_at(const char *hay, size_t hlen, size_t pos, const char *needle, size_t nlen) {
     if (pos + nlen > hlen) return 0;
@@ -1026,24 +1060,37 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
     aap_create_fn fn = get_create();
     if (!fn) return 0x103;
 
+    int t_on = touch_enabled();
+
     /* If caller is re-creating into the same handle slot without destroy, stop
-     * any active reader first so OEM create cannot race on *handle_out. */
-    if (handle_out && release_sent_pointers(handle_out, 1, 1)) {
-        stop_reader();
+     * any active threads first so OEM create cannot race on *handle_out. */
+    if (handle_out) {
+        oc_aa_wireless_before_destroy(handle_out);
+        if (t_on && release_sent_pointers(handle_out, 1, 1)) {
+            stop_reader();
+        }
     }
 
-    const char *use_xml = prepare_touch_xml(xml_path);
-    int rc = fn(use_xml, arg1, cbs, handle_out);
+    const char *use_xml = t_on ? prepare_touch_xml(xml_path) : xml_path;
+    void *cbs_buf[OC_AAP_CBS_WORDS];
+    void *prev_wcb = NULL;
+    void *use_cbs = oc_aa_wireless_wrap_cbs(cbs, cbs_buf, &prev_wcb);
+    int rc = fn(use_xml, arg1, use_cbs, handle_out);
     if (rc == 0 && handle_out) {
-        (void)release_sent_pointers(NULL, 1, 1);
-        stop_reader();
-        pthread_mutex_lock(&g_lock);
-        g_session = handle_out;
-        g_video_focus = 0;
-        ++g_focus_gen;
-        mt_init(&g_sent);
-        start_reader_locked();
-        pthread_mutex_unlock(&g_lock);
+        if (t_on) {
+            (void)release_sent_pointers(NULL, 1, 1);
+            stop_reader();
+            pthread_mutex_lock(&g_lock);
+            g_session = handle_out;
+            g_video_focus = 0;
+            ++g_focus_gen;
+            mt_init(&g_sent);
+            start_reader_locked();
+            pthread_mutex_unlock(&g_lock);
+        }
+        oc_aa_wireless_after_create(handle_out);
+    } else if (use_cbs != cbs) {
+        oc_aa_wireless_restore_cb(prev_wcb);
     }
     return rc;
 }
@@ -1052,7 +1099,10 @@ __attribute__((visibility("default")))
 int aap_stop_session(void *handle) {
     ensure_sync();
     if (handle) {
-        (void)release_sent_pointers(handle, 1, 0);
+        if (touch_enabled()) {
+            (void)release_sent_pointers(handle, 1, 0);
+        }
+        oc_aa_wireless_on_stop(handle);
     }
     aap_stop_fn fn = get_stop();
     if (!fn) return 0x103;
@@ -1062,8 +1112,11 @@ int aap_stop_session(void *handle) {
 __attribute__((visibility("default")))
 int aap_destroy_session(void *handle) {
     ensure_sync();
-    if (handle && release_sent_pointers(handle, 1, 1)) {
-        stop_reader();
+    if (handle) {
+        oc_aa_wireless_before_destroy(handle);
+        if (touch_enabled() && release_sent_pointers(handle, 1, 1)) {
+            stop_reader();
+        }
     }
     aap_destroy_fn fn = get_destroy();
     if (!fn) return 0x103;
@@ -1074,14 +1127,15 @@ __attribute__((visibility("default")))
 int aap_send_stream_focus_state(void *handle, uint32_t stream_type, uint32_t stream_state,
                                 uint8_t unsolicited) {
     ensure_sync();
-    if (handle && stream_type == OC_AAP_STREAM_VIDEO &&
+    int t_on = touch_enabled();
+    if (t_on && handle && stream_type == OC_AAP_STREAM_VIDEO &&
         stream_state != OC_AAP_VIDEO_PROJECTED) {
         (void)release_sent_pointers(handle, 1, 0);
     }
     aap_focus_fn fn = get_focus();
     if (!fn) return 0x103;
     int rc = fn(handle, stream_type, stream_state, unsolicited);
-    if (rc == 0 && handle && stream_type == OC_AAP_STREAM_VIDEO &&
+    if (t_on && rc == 0 && handle && stream_type == OC_AAP_STREAM_VIDEO &&
         stream_state == OC_AAP_VIDEO_PROJECTED) {
         pthread_mutex_lock(&g_lock);
         if (g_session == handle && !g_video_focus) {

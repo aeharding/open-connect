@@ -50,6 +50,7 @@ Open Connect sits just above **About** in Mazda’s System menu:
     - **High-resolution CarPlay**: <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` (hardware-scaled to the `800×480` display) for sharper text and maps on both wired and wireless CarPlay. Newer iOS (Smart Display Zoom) keeps UI sizing comfortable; older iOS versions may render smaller UI elements. *(Note: enabling High-resolution CarPlay with Enhanced CarPlay off still loads the patched `blmjcicarplay.so` service binary to redirect `carplay.xml`.)*
     - [Android Auto](android-auto.md): <span class="oc-default oc-default--on">On</span> by default.
     - [Android Auto touchscreen](android-auto.md#android-auto-touchscreen): <span class="oc-default oc-default--on">On</span> by default. Enables capacitive single- and multi-touch input inside Android Auto, respecting your Touchscreen speed-lock setting.
+    - [Wireless Android Auto](android-auto.md#wireless-android-auto): <span class="oc-default oc-default--off">Off</span> by default. Enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi (works independently or alongside Wireless CarPlay; wired USB takes precedence).
 5. **Audio sources**:
     - [Source order](source-order.md): <span class="oc-default oc-default--off">Factory order</span> by default (**Factory** in the list); choose **Phone &amp; media first** (**Phone first**).
     - [Pandora](pandora.md): <span class="oc-default oc-default--on">On</span> by default.

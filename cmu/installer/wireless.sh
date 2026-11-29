@@ -83,24 +83,61 @@ EOF
         fi
     fi
 }
+prepare_aa_wireless() {
+    local bds=/jci/bds/BdsConfiguration.xml fw=/jci/scripts/jci-fw.sh t
+    t=$R/BdsConfiguration.xml
+    if test -f "$bds" && test ! -L "$bds" && test "$(readlink -f "$bds")" = "$bds" &&
+        absent "$t" && absent "$t.tmp" &&
+        sha_is "$bds" 33a2450c5c932f2ae3523f21e148effcce7db8341f163f7cb72ac277d96e301d; then
+        if (set -C; : > "$t.tmp"); then
+            if awk '/^[ \t]*<\/serviceConfiguration>$/ { print "       <serialPort id=\"15\" name=\"Android Auto Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"4DE17A0052CB11E6BDF40800200C9A66\" uuidClient=\"4DE17A0052CB11E6BDF40800200C9A66\" writeDelay=\"3\"/>" } { print }' \
+                "$bds" > "$t.tmp" &&
+                sha_is "$t.tmp" c6683ceadeab050c18dbaa4336b7a3477d3322cdaf13448fa6f7ba00302a9a6d &&
+                chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$bds" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
+    fi
+    t=$R/jci-fw.sh
+    if test -f "$fw" && test ! -L "$fw" && test "$(readlink -f "$fw")" = "$fw" &&
+        absent "$t" && absent "$t.tmp" &&
+        sha_is "$fw" c1f41c3662d88f8bc2619b1799f6a5c50e0d2ba95d6ce2411067da0898ffdaa0; then
+        if (set -C; : > "$t.tmp"); then
+            if awk '{ print } /echo "No chain for WCP packets"/ { print "        $IPTABLES -N wcp_packets" } /--dport 53 -m state --state NEW -j ACCEPT$/ && /-p tcp/ { print "    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277 -m state --state NEW -j ACCEPT" }' \
+                "$fw" > "$t.tmp" &&
+                sha_is "$t.tmp" b2c097a37a9fcab775bba6cac33bba8081c3f64bf43e3a0e27f7da0d2ed1e448 &&
+                sh -n "$t.tmp" 2>/dev/null && chmod 755 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$fw" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
+    fi
+}
+prepare_carplay() {
+    sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || return 1
+    sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || return 1
+    sha_is /jci/devicemanager/libdevicemanager.so 88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563 || return 1
+    test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1
+    absent "$R/wireless-original.xml" && absent "$R/wireless-new.xml" || return 1
+    before=$(sha "$T") && hex "$before" 64 || return 1
+    id=$(stat -c '%d:%i:%a:%u:%g' "$T") || return 1
+    m=$(stat -c '%a' "$T") || return 1
+    o=$(stat -c '%u:%g' "$T") || return 1
+    (set -C; cat "$T" > "$R/wireless-original.xml") || return 1
+    sha_is "$R/wireless-original.xml" "$before" || return 1
+    awk -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || return 1
+    chmod "$m" "$R/wireless-new.xml" || return 1
+    chown "$o" "$R/wireless-new.xml" || return 1
+    test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1
+    test "$(stat -c '%d:%i:%a:%u:%g' "$T")" = "$id" && sha_is "$T" "$before" || return 1
+    mv "$R/wireless-new.xml" "$T" || return 1
+}
 prepare() (
-    sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || exit 1
-    sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || exit 1
-    sha_is /jci/devicemanager/libdevicemanager.so 88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563 || exit 1
-    test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || exit 1
-    absent "$R/wireless-original.xml" && absent "$R/wireless-new.xml" || exit 1
-    before=$(sha "$T") && hex "$before" 64 || exit 1
-    id=$(stat -c '%d:%i:%a:%u:%g' "$T") || exit 1
-    m=$(stat -c '%a' "$T") || exit 1
-    o=$(stat -c '%u:%g' "$T") || exit 1
-    (set -C; cat "$T" > "$R/wireless-original.xml") || exit 1
-    sha_is "$R/wireless-original.xml" "$before" || exit 1
-    awk -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || exit 1
-    chmod "$m" "$R/wireless-new.xml" || exit 1
-    chown "$o" "$R/wireless-new.xml" || exit 1
-    test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || exit 1
-    test "$(stat -c '%d:%i:%a:%u:%g' "$T")" = "$id" && sha_is "$T" "$before" || exit 1
-    mv "$R/wireless-new.xml" "$T" || exit 1
+    if (test -f "$R/wireless.on" && test ! -L "$R/wireless.on") || absent "$R/aa-wireless.on"; then
+        prepare_carplay || exit 1
+    fi
+    if test -f "$R/aa-wireless.on" && test ! -L "$R/aa-wireless.on"; then
+        prepare_aa_wireless
+    fi
     tune_wireless
 )
 if test "${1:-}" = --prepare; then prepare; exit; fi
@@ -144,7 +181,9 @@ finish() {
     trap ':' HUP INT TERM
     stop_worker
     applied=0
-    if applied_policy; then applied=1; fi
+    if (test -f "$R/wireless.on" && test ! -L "$R/wireless.on") || absent "$R/aa-wireless.on"; then
+        if applied_policy; then applied=1; fi
+    fi
     absent "$R/wireless-applied.next" || exit 1
     (set -C; printf '%s\n' "$applied" > "$R/wireless-applied.next") || exit 1
     mv "$R/wireless-applied.next" "$R/wireless-applied" || exit 1

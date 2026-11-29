@@ -504,12 +504,31 @@ back(); assert.equal(pages.at(-1).ctrl.focussedItem, 3); back();
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:true,pending:false,version:store.version,wirelessCurrent:0}),true);
 assert.equal(settings.open(fw,{read:()=>({...values,carplayAutoshowCurrent:2})}),false);
 
-// CarPlay Enhanced, High-resolution & Android Auto touchscreen toggles live under CarPlay & Android Auto,
-// write wire keys carplay-enhanced, carplay-hd & aa-touch, drive restart state, and validate bit pairs.
-values={...values,aaTouch:0,aaTouchCurrent:0,carplayEnhanced:0,carplayEnhancedCurrent:0,carplayHd:0,carplayHdCurrent:0,restart:false};
+// CarPlay Enhanced, High-resolution, Android Auto touchscreen & Wireless Android Auto toggles
+// live under CarPlay & Android Auto, write wire keys, drive restart state, and validate bit pairs.
+values={...values,aaTouch:0,aaTouchCurrent:0,aaWireless:0,aaWirelessCurrent:0,carplayEnhanced:0,carplayEnhancedCurrent:0,carplayHd:0,carplayHdCurrent:0,restart:false};
 settings.open(fw,store); choose("phone");
 let phoneCtrl=pages.at(-1).ctrl;
-assert.deepEqual(Array.from(phoneCtrl.dataList.items,r=>r.appData),["wireless",2,"carplayEnhanced","carplayHd","android-auto","aaTouch"]);
+assert.deepEqual(Array.from(phoneCtrl.dataList.items,r=>r.appData),["wireless",2,"carplayEnhanced","carplayHd","android-auto","aaTouch","aaWireless"]);
+phoneCtrl.selectCallback(phoneCtrl,"aaWireless",{additionalData:1});
+assert.equal(modal.props.title,"Enable Wireless Android Auto?");
+assert.ok(modal.props.text1.length<=125);
+confirm("cancel"); assert.equal(pages.at(-1).ctrl.dataList.items[6].value,2);
+phoneCtrl=pages.at(-1).ctrl;
+phoneCtrl.selectCallback(phoneCtrl,"aaWireless",{additionalData:1});
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["aa-wireless",0,1]);
+values={...values,aaWireless:1,restart:true}; reply(values);
+phoneCtrl=pages.at(-1).ctrl;
+phoneCtrl.selectCallback(phoneCtrl,"aaWireless",{additionalData:2});
+assert.equal(modal.props.title,"Disable Wireless Android Auto?");
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["aa-wireless",1,0]);
+values={...values,aaWireless:0,restart:false}; reply(values);
+phoneCtrl=pages.at(-1).ctrl;
+assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:false,pending:false,version:store.version,aaWirelessCurrent:2}),false);
 phoneCtrl.selectCallback(phoneCtrl,"aaTouch",{additionalData:1});
 assert.equal(modal.props.title,"Enable Android Auto touchscreen?");
 assert.ok(modal.props.text1.length<=125);

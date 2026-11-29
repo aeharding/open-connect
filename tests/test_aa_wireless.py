@@ -1,0 +1,907 @@
+"""Check Wireless Android Auto ELF contracts (aa-nms.so) and ASan/UBSan host behavior."""
+
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+READELF = shutil.which("llvm-readelf") or next(
+    (
+        p
+        for p in ("/opt/homebrew/opt/llvm/bin/llvm-readelf", "/usr/bin/readelf")
+        if Path(p).exists()
+    ),
+    None,
+)
+
+
+class AAWirelessInterposer(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name).resolve()
+
+    @unittest.skipUnless(READELF and shutil.which("ld.lld"), "LLVM tools required")
+    def test_aa_nms_elf_layout_zero_relcount_and_budget(self):
+        subprocess.run(
+            ["make", "release", "OUT=" + str(self.folder / "build")],
+            cwd=ROOT,
+            check=True,
+            capture_output=True,
+            timeout=45,
+        )
+        shim = self.folder / "build/aa-nms.so"
+        self.assertLessEqual(shim.stat().st_size, 8192)
+        report = subprocess.check_output(
+            [READELF, "-l", "-S", "-d", "-r", "--dyn-syms", shim],
+            text=True,
+        )
+        loads = re.findall(r"^\s+LOAD\s+.*$", report, re.M)
+        self.assertEqual(len(loads), 2)
+        self.assertRegex(loads[0], r"R E 0x1000$")
+        self.assertRegex(loads[1], r"RW  0x1000$")
+        self.assertIn("BIND_NOW", report)
+        self.assertNotIn("GNU_RELRO", report)
+        self.assertNotIn("RELCOUNT", report)
+        self.assertNotIn("R_ARM_RELATIVE", report)
+        self.assertNotIn(".init_array", report)
+        self.assertIn("Library rpath: [/jci/nms:/jci/lib:/usr/lib]", report)
+        self.assertEqual(
+            re.findall(r"Shared library: \[([^\]]+)\]", report),
+            ["blm_nms.so", "libdl.so.2"],
+        )
+        exports = set(re.findall(r"FUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(\S+)", report))
+        self.assertEqual(exports, {"BLM_NMS_InterfaceWiFiModeChanged"})
+        undefs = set(re.findall(r"\S+\s+(?:GLOBAL|WEAK)\s+DEFAULT\s+UND\s+(\S+)", report))
+        self.assertEqual(undefs, {"dlsym"})
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_aa_nms_host_suppresses_ap_mode_only(self):
+        harness = self.folder / "nms_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern int BLM_NMS_InterfaceWiFiModeChanged(void *conn, const char *dest,
+                                            int32_t ifc_id, int32_t mode);
+
+static int g_calls = 0;
+static void *g_last_conn = NULL;
+static const char *g_last_dest = NULL;
+static int32_t g_last_ifc = -1;
+static int32_t g_last_mode = -1;
+
+int mock_blm_nms_wifi_mode_changed(void *conn, const char *dest,
+                                   int32_t ifc_id, int32_t mode) {
+    ++g_calls;
+    g_last_conn = conn;
+    g_last_dest = dest;
+    g_last_ifc = ifc_id;
+    g_last_mode = mode;
+    return 42;
+}
+
+int main(void) {
+    int dummy = 7;
+    /* AP mode (2) must be suppressed cleanly with return 0. */
+    assert(BLM_NMS_InterfaceWiFiModeChanged(&dummy, NULL, 100, 2) == 0);
+    assert(g_calls == 0);
+
+    /* Off (0) and Client (1) pass straight through with exact args. */
+    assert(BLM_NMS_InterfaceWiFiModeChanged(&dummy, "com.jci.mmui", 100, 0) == 42);
+    assert(g_calls == 1 && g_last_conn == &dummy && strcmp(g_last_dest, "com.jci.mmui") == 0);
+    assert(g_last_ifc == 100 && g_last_mode == 0);
+
+    assert(BLM_NMS_InterfaceWiFiModeChanged(&dummy, NULL, 100, 1) == 42);
+    assert(g_calls == 2 && g_last_dest == NULL && g_last_ifc == 100 && g_last_mode == 1);
+
+    puts("AA_NMS_HOST_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_nms_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_NMS_HOST_TEST",
+            "-fsanitize=address,undefined",
+            str(ROOT / "cmu/features/aa/nms.c"),
+            str(harness),
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        res = subprocess.run([str(exe)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "AA_NMS_HOST_OK")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_aa_wireless_host_rfcomm_ap_session_wired_precedence_and_teardown(self):
+        harness = self.folder / "wireless_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef struct {
+    uint32_t type;
+    char ip_address[128];
+    uint32_t port;
+    char bssid[128];
+    char ssid[128];
+    char passphrase[256];
+    uint32_t security_mode;
+    uint32_t num_channels;
+    uint32_t channels[10];
+    uint32_t tcp_recv_wind;
+} test_aap_update_info_t;
+
+typedef struct {
+    char ssid[128];
+    char passphrase[256];
+    char bssid[32];
+    uint32_t freq_mhz;
+    int ready;
+} test_ap_creds_t;
+
+typedef struct {
+    uint32_t msg_type;
+    uint8_t bd_addr[6];
+    char bd_addr_str[18];
+    uint32_t device_id;
+    uint32_t service_id;
+    uint32_t service_type;
+    uint32_t status;
+    char pty_path[24];
+} test_bds_event_t;
+
+typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
+typedef void (*dm_en_cb_t)(void *dm_h, const void *dev_info, void *ctx);
+typedef void (*dm_dis_cb_t)(void *dm_h, const void *dev_info, const void *cause, void *ctx);
+
+extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
+extern int aap_start_session(void *handle, void *start_info);
+extern int aap_stop_session(void *handle);
+extern int aap_destroy_session(void *handle);
+extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
+extern int eDevMgrRegisterProcess(void **out_handle, uint32_t cap, void *cb_struct, void *ctx);
+extern int eDevMgrGetDeviceSettings(void *dm_handle, void *dev_handle, uint32_t *settings);
+extern int oc_test_bds_parse_event(uint32_t expected_type, const uint8_t *buf, size_t len,
+                                   test_bds_event_t *out);
+extern uint32_t oc_test_channel_to_freq_mhz(uint32_t ch);
+extern void oc_test_handle_rfcomm_not_ready(int pty_fd);
+
+static int g_wireless_on = 1;
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Touch mocks (touch disabled via disallowed XML path + closed dev fd). */
+int mock_open_touch_dev(void) { return -1; }
+const char *mock_xml_out_path(void) { return "/nonexistent/aa.xml"; }
+const char *mock_xml_tmp_path(void) { return "/nonexistent/aa.xml.tmp"; }
+int mock_xml_in_allowed(const char *path) { (void)path; return 0; }
+int mock_aap_send_touch_input(void *h, const void *ev) { (void)h; (void)ev; return 0; }
+
+static status_cb_t g_captured_status_cb = NULL;
+static int g_orig_status_calls = 0;
+static uint32_t g_orig_last_status = 0;
+static void orig_status_cb(void *ctx, const uint32_t *info) {
+    (void)ctx;
+    pthread_mutex_lock(&g_mu);
+    ++g_orig_status_calls;
+    g_orig_last_status = info ? info[0] : 0;
+    pthread_mutex_unlock(&g_mu);
+}
+
+static int g_create_rc = 0;
+int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
+    (void)xml; (void)a1;
+    if (g_create_rc != 0) return g_create_rc;
+    void **arr = (void **)cbs;
+    pthread_mutex_lock(&g_mu);
+    g_captured_status_cb = arr ? (status_cb_t)arr[1] : NULL;
+    pthread_mutex_unlock(&g_mu);
+    *(uintptr_t *)handle_out = 0x55aa0001u;
+    return 0;
+}
+int mock_aap_stop_session(void *h) { (void)h; return 0; }
+int mock_aap_destroy_session(void *h) { (void)h; return 0; }
+int mock_aap_send_stream_focus_state(void *h, uint32_t t, uint32_t s, uint8_t u) {
+    (void)h; (void)t; (void)s; (void)u; return 0;
+}
+
+static uint32_t g_last_start_transport = 0;
+static int g_start_calls = 0;
+int mock_aap_start_session(void *handle, void *start_info) {
+    (void)handle;
+    pthread_mutex_lock(&g_mu);
+    ++g_start_calls;
+    memcpy(&g_last_start_transport, (const uint8_t *)start_info + 20, 4);
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+static int g_update_calls = 0;
+static test_aap_update_info_t g_last_update;
+int mock_aap_update_info(void *handle, const test_aap_update_info_t *info) {
+    assert(handle != NULL);
+    pthread_mutex_lock(&g_mu);
+    ++g_update_calls;
+    g_last_update = *info;
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+
+static void **g_retained_cb_struct = NULL;
+static void **g_retained_tbl = NULL;
+static dm_en_cb_t g_reg_en_cb = NULL;
+static dm_dis_cb_t g_reg_dis_cb = NULL;
+static void *g_reg_ctx = NULL;
+static void *g_dm_fake_handle = (void *)(uintptr_t)0xdead0001u;
+
+int mock_dm_register_process(void **out_handle, uint32_t cap, void *cb_struct, void *ctx) {
+    assert(cap == 8u);
+    void **cb = (void **)cb_struct;
+    void **tbl = (void **)cb[3];
+    pthread_mutex_lock(&g_mu);
+    g_retained_cb_struct = cb;
+    g_retained_tbl = tbl;
+    g_reg_en_cb = (dm_en_cb_t)tbl[0];
+    g_reg_dis_cb = (dm_dis_cb_t)tbl[1];
+    g_reg_ctx = ctx;
+    pthread_mutex_unlock(&g_mu);
+    *out_handle = g_dm_fake_handle;
+    return 1;
+}
+
+static int g_dm_settings_passthrough = 0;
+int mock_dm_get_device_settings(void *dm_h, void *dev_h, uint32_t *settings) {
+    (void)dm_h; (void)dev_h;
+    pthread_mutex_lock(&g_mu);
+    ++g_dm_settings_passthrough;
+    pthread_mutex_unlock(&g_mu);
+    settings[0] = 9; settings[1] = 8; settings[2] = 7;
+    return 1;
+}
+
+static int g_ap_started = 0;
+static int g_ap_start_calls = 0;
+static int g_ap_start_fail = 0;
+static int g_ap_start_attach_wired = 0;
+static uint8_t g_ap_hook_wired_info[2184];
+int mock_nms_start_ap(void) {
+    pthread_mutex_lock(&g_mu);
+    ++g_ap_start_calls;
+    int fail = g_ap_start_fail;
+    int attach = g_ap_start_attach_wired;
+    g_ap_start_attach_wired = 0;
+    if (!fail) g_ap_started = 1;
+    pthread_mutex_unlock(&g_mu);
+    if (attach) {
+        g_reg_en_cb(g_dm_fake_handle, g_ap_hook_wired_info, g_reg_ctx);
+    }
+    return fail ? 0 : 1;
+}
+
+int mock_nms_get_ap_creds(test_ap_creds_t *out) {
+    pthread_mutex_lock(&g_mu);
+    int on = g_ap_started;
+    pthread_mutex_unlock(&g_mu);
+    memset(out, 0, sizeof(*out));
+    if (!on) return 0;
+    snprintf(out->ssid, sizeof(out->ssid), "Mazda-test01");
+    snprintf(out->passphrase, sizeof(out->passphrase), "pass12345678");
+    snprintf(out->bssid, sizeof(out->bssid), "0C:D9:C1:8D:89:38");
+    out->freq_mhz = 2437u;
+    out->ready = 1;
+    return 1;
+}
+
+static int g_bds_connect_calls = 0;
+static uint8_t g_last_bds_req[44];
+int mock_bds_send_connect(const uint8_t payload[44]) {
+    pthread_mutex_lock(&g_mu);
+    ++g_bds_connect_calls;
+    memcpy(g_last_bds_req, payload, 44);
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
+static int g_pty_pair[2] = {-1, -1};
+static int g_pty_open_calls = 0;
+int mock_open_pty(const char *path) {
+    assert(strncmp(path, "/dev/pts/", 9) == 0);
+    pthread_mutex_lock(&g_mu);
+    ++g_pty_open_calls;
+    int fd = g_pty_pair[0];
+    g_pty_pair[0] = -1;
+    pthread_mutex_unlock(&g_mu);
+    return fd;
+}
+
+static int g_dbus_pipe[2] = {-1, -1};
+static test_bds_event_t g_bds_q[8];
+static int g_bds_head = 0, g_bds_tail = 0;
+
+int mock_dbus_poll_fd(void) { return g_dbus_pipe[0]; }
+int mock_dbus_pop_bds_event(test_bds_event_t *out) {
+    pthread_mutex_lock(&g_mu);
+    if (g_bds_head == g_bds_tail) {
+        char drain[16];
+        while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    *out = g_bds_q[g_bds_head];
+    g_bds_head = (g_bds_head + 1) % 8;
+    if (g_bds_head == g_bds_tail) {
+        char drain[16];
+        while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
+    }
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
+static void push_bds_event(const test_bds_event_t *ev) {
+    pthread_mutex_lock(&g_mu);
+    g_bds_q[g_bds_tail] = *ev;
+    g_bds_tail = (g_bds_tail + 1) % 8;
+    pthread_mutex_unlock(&g_mu);
+    char b = 1;
+    assert(write(g_dbus_pipe[1], &b, 1) == 1);
+}
+
+static uint32_t g_clock_ms = 1000u;
+uint32_t mock_now_ms(void) {
+    pthread_mutex_lock(&g_mu);
+    uint32_t v = g_clock_ms;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+int mock_aa_wireless_enabled(void) { return g_wireless_on; }
+
+/* Captured DevMgr callbacks delivered to blmjciaapa. */
+static int g_en_calls = 0;
+static int g_dis_calls = 0;
+static void *g_en_handles[16];
+static void *g_dis_handles[16];
+static uint8_t g_last_en_info[2184];
+
+/* Synchronization hooks for deterministic concurrency tests (R2 Findings #1 & #2). */
+static pthread_cond_t g_cb_cv = PTHREAD_COND_INITIALIZER;
+static int g_en_pause = 0;
+static int g_en_in_flight = 0;
+static int g_dis_hook_mode = 0; /* 1 = inject 0x0300, 2 = signal & wait for destroy */
+static int g_dis_in_flight = 0;
+
+static void blm_enabled_cb(void *dm_h, const void *dev_info, void *ctx) {
+    assert(dm_h == g_dm_fake_handle);
+    (void)ctx;
+    void *h = NULL;
+    if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
+    pthread_mutex_lock(&g_mu);
+    assert(g_en_calls < 16);
+    g_en_handles[g_en_calls++] = h;
+    if (dev_info) memcpy(g_last_en_info, dev_info, sizeof(g_last_en_info));
+    if (g_en_pause) {
+        g_en_in_flight = 1;
+        pthread_cond_broadcast(&g_cb_cv);
+        while (g_en_pause) {
+            pthread_cond_wait(&g_cb_cv, &g_mu);
+        }
+        g_en_in_flight = 0;
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+static void blm_disabled_cb(void *dm_h, const void *dev_info, const void *cause, void *ctx) {
+    assert(dm_h == g_dm_fake_handle);
+    (void)cause; (void)ctx;
+    void *h = NULL;
+    if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
+    pthread_mutex_lock(&g_mu);
+    assert(g_dis_calls < 16);
+    g_dis_handles[g_dis_calls++] = h;
+    int hook = g_dis_hook_mode;
+    g_dis_hook_mode = 0;
+    if (hook == 2) {
+        g_dis_in_flight = 1;
+        pthread_cond_broadcast(&g_cb_cv);
+    }
+    pthread_mutex_unlock(&g_mu);
+    if (hook == 1) {
+        uint32_t tcp_disc[2] = {0x0300u, 0u};
+        g_captured_status_cb(NULL, tcp_disc);
+    } else if (hook == 2) {
+        /* Give main thread time to enter stop_supervisor_life_locked() and wait in join. */
+        usleep(60000);
+    }
+}
+
+static int read_frame(int fd, uint16_t *msg_id, uint8_t *payload, size_t cap, size_t *plen_out) {
+    uint8_t hdr[4];
+    size_t got = 0;
+    for (int tries = 0; tries < 200 && got < 4; ++tries) {
+        ssize_t r = read(fd, hdr + got, 4 - got);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            usleep(10000);
+            continue;
+        }
+        return 0;
+    }
+    if (got != 4) return 0;
+    uint16_t plen = (uint16_t)(((uint16_t)hdr[0] << 8) | hdr[1]);
+    *msg_id = (uint16_t)(((uint16_t)hdr[2] << 8) | hdr[3]);
+    assert(plen <= cap);
+    got = 0;
+    for (int tries = 0; tries < 200 && got < plen; ++tries) {
+        ssize_t r = read(fd, payload + got, plen - got);
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+            usleep(10000);
+            continue;
+        }
+        return 0;
+    }
+    assert(got == plen);
+    *plen_out = plen;
+    return 1;
+}
+
+static void write_frame(int fd, uint16_t msg_id, const uint8_t *payload, uint16_t plen) {
+    uint8_t hdr[4] = {
+        (uint8_t)(plen >> 8), (uint8_t)(plen & 0xff),
+        (uint8_t)(msg_id >> 8), (uint8_t)(msg_id & 0xff)
+    };
+    assert(write(fd, hdr, 4) == 4);
+    if (plen > 0) assert(write(fd, payload, plen) == plen);
+}
+
+static void wait_cond(int *counter, int want, int line) {
+    for (int i = 0; i < 250; ++i) {
+        pthread_mutex_lock(&g_mu);
+        int cur = *counter;
+        pthread_mutex_unlock(&g_mu);
+        if (cur >= want) return;
+        usleep(10000);
+    }
+    fprintf(stderr, "line %d: timed out waiting for %d (got %d)\n", line, want, *counter);
+    assert(0);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    assert(pipe(g_dbus_pipe) == 0);
+    assert(fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK) == 0);
+
+    void *dm_tbl[3] = {(void *)blm_enabled_cb, (void *)blm_disabled_cb, NULL};
+    void *dm_cbs[5] = {NULL, NULL, NULL, dm_tbl, NULL};
+    void *dm_h = NULL;
+
+    if (strcmp(argv[1], "disabled") == 0) {
+        g_wireless_on = 0;
+        assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cbs, NULL) == 1);
+        /* Disabled mode passes original callbacks directly without wrapping. */
+        assert(g_reg_en_cb == blm_enabled_cb && g_reg_dis_cb == blm_disabled_cb);
+        uint32_t s[3] = {0};
+        assert(eDevMgrGetDeviceSettings(dm_h, (void *)(uintptr_t)0xaa02u, s) == 1);
+        assert(g_dm_settings_passthrough == 1 && s[0] == 9);
+        uint8_t start_info[64] = {0};
+        uint32_t usb_t = 1u;
+        memcpy(start_info + 20, &usb_t, 4);
+        assert(aap_start_session((void *)1, start_info) == 0);
+        assert(g_last_start_transport == 1u);
+
+        /* Unit-test channel_to_freq_mhz and bds_parse_event (52B disconnect + 72B connect + bounds). */
+        assert(oc_test_channel_to_freq_mhz(1u) == 2412u);
+        assert(oc_test_channel_to_freq_mhz(6u) == 2437u);
+        assert(oc_test_channel_to_freq_mhz(11u) == 2462u);
+        assert(oc_test_channel_to_freq_mhz(14u) == 2484u);
+        assert(oc_test_channel_to_freq_mhz(36u) == 5180u);
+        assert(oc_test_channel_to_freq_mhz(149u) == 5745u);
+        assert(oc_test_channel_to_freq_mhz(0u) == 2437u);
+
+        uint8_t bds_raw[72] = {0};
+        uint32_t u32 = 130u; memcpy(bds_raw + 0x00, &u32, 4);
+        uint8_t addr[6] = {0x74, 0x74, 0x46, 0xB0, 0xED, 0x51};
+        memcpy(bds_raw + 0x08, addr, 6);
+        memcpy(bds_raw + 0x0e, "74:74:46:B0:ED:51", 17);
+        u32 = 3u; memcpy(bds_raw + 0x20, &u32, 4);
+        u32 = 15u; memcpy(bds_raw + 0x24, &u32, 4);
+        u32 = 0x4000u; memcpy(bds_raw + 0x28, &u32, 4);
+        u32 = 100u; memcpy(bds_raw + 0x2c, &u32, 4);
+        memcpy(bds_raw + 0x30, "/dev/pts/0", 10);
+        test_bds_event_t parsed = {0};
+        assert(oc_test_bds_parse_event(130u, bds_raw, 72u, &parsed) == 1);
+        assert(parsed.device_id == 3u && parsed.service_id == 15u && parsed.service_type == 0x4000u);
+        assert(parsed.status == 100u && strcmp(parsed.pty_path, "/dev/pts/0") == 0);
+        assert(strcmp(parsed.bd_addr_str, "74:74:46:B0:ED:51") == 0);
+        /* Truncated & mismatched payloads must fail closed. */
+        assert(oc_test_bds_parse_event(130u, bds_raw, 40u, &parsed) == 0);
+        assert(oc_test_bds_parse_event(131u, bds_raw, 72u, &parsed) == 0);
+        /* 52-byte SignalDisconnected_cb (zeroed tail at 0x30) parses cleanly. */
+        memset(bds_raw + 0x30, 0, 20);
+        u32 = 131u; memcpy(bds_raw + 0x00, &u32, 4);
+        assert(oc_test_bds_parse_event(131u, bds_raw, 52u, &parsed) == 1);
+        assert(parsed.msg_type == 131u && parsed.service_id == 15u && parsed.pty_path[0] == '\0');
+
+        /* WifiInfoRequest arriving before AP creds are ready writes nothing (R2 Finding #6). */
+        int sp_nr[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_nr) == 0);
+        assert(fcntl(sp_nr[1], F_SETFL, O_NONBLOCK) == 0);
+        oc_test_handle_rfcomm_not_ready(sp_nr[0]);
+        uint8_t nr_byte = 0;
+        assert(read(sp_nr[1], &nr_byte, 1) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        close(sp_nr[0]);
+        close(sp_nr[1]);
+
+        puts("AA_WIRELESS_DISABLED_OK");
+        return 0;
+    }
+
+    g_wireless_on = 1;
+    {
+        void *dm_tbl_tmp[3] = {(void *)blm_enabled_cb, (void *)blm_disabled_cb, NULL};
+        void *dm_cbs_tmp[5] = {NULL, NULL, NULL, dm_tbl_tmp, NULL};
+        assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cbs_tmp, (void *)0x1234) == 1);
+    }
+    /* Verify pointer retention past caller stack scope (Major #7): retained pointers stay valid! */
+    assert(g_retained_cb_struct != NULL && g_retained_cb_struct[3] == g_retained_tbl);
+    assert((dm_en_cb_t)g_retained_tbl[0] == g_reg_en_cb && g_reg_en_cb != blm_enabled_cb);
+    assert((dm_dis_cb_t)g_retained_tbl[1] == g_reg_dis_cb && g_reg_dis_cb != blm_disabled_cb);
+
+    void *aap_cbs[19] = {0};
+    aap_cbs[1] = (void *)orig_status_cb;
+    uintptr_t aap_h = 0;
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    assert(g_captured_status_cb != NULL && g_captured_status_cb != orig_status_cb);
+
+    /* Failed aap_create_session must restore prior status_cb (Minor #13). */
+    void *bad_cbs[19] = {0};
+    uintptr_t bad_h = 0;
+    g_create_rc = 0x101;
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, bad_cbs, &bad_h) == 0x101);
+    g_create_rc = 0;
+
+    /* 1. HFP connect schedules outbound BDS_SIGIN_CONNECT after 1500 ms;
+     *    cross-profile A2DP disconnect must NOT cancel HFP's pending connect (Nit #19). */
+    test_bds_event_t hfp = {0};
+    hfp.msg_type = 130u;
+    uint8_t mac[6] = {0x74, 0x74, 0x46, 0xB0, 0xED, 0x51};
+    memcpy(hfp.bd_addr, mac, 6);
+    snprintf(hfp.bd_addr_str, sizeof(hfp.bd_addr_str), "74:74:46:B0:ED:51");
+    hfp.device_id = 3u;
+    hfp.service_id = 1u;
+    hfp.service_type = 0x100u;
+    hfp.status = 100u;
+    push_bds_event(&hfp);
+    test_bds_event_t a2dp_disc = hfp;
+    a2dp_disc.msg_type = 131u;
+    a2dp_disc.service_id = 2u;
+    push_bds_event(&a2dp_disc);
+    usleep(50000);
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 3000u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bds_connect_calls, 1, __LINE__);
+    assert(memcmp(g_last_bds_req + 0x08, mac, 6) == 0);
+    assert(strcmp((const char *)(g_last_bds_req + 0x0e), "74:74:46:B0:ED:51") == 0);
+    uint32_t req_dev = 0, req_svc = 0, req_type = 0;
+    memcpy(&req_dev, g_last_bds_req + 0x20, 4);
+    memcpy(&req_svc, g_last_bds_req + 0x24, 4);
+    memcpy(&req_type, g_last_bds_req + 0x28, 4);
+    assert(req_dev == 3u && req_svc == 15u && req_type == 0x4000u);
+
+    /* 2a. AP start failure aborts cleanly without opening PTY or calling aap_update_info. */
+    test_bds_event_t spp = hfp;
+    spp.service_id = 15u;
+    spp.service_type = 0x4000u;
+    snprintf(spp.pty_path, sizeof(spp.pty_path), "/dev/pts/0");
+    pthread_mutex_lock(&g_mu);
+    g_ap_start_fail = 1;
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&spp);
+    wait_cond(&g_ap_start_calls, 1, __LINE__);
+    usleep(30000);
+    assert(g_update_calls == 0 && g_pty_open_calls == 0);
+    pthread_mutex_lock(&g_mu);
+    g_ap_start_fail = 0;
+    g_ap_start_calls = 0;
+    pthread_mutex_unlock(&g_mu);
+
+    /* 2. BDS_SIGOUT_CONNECTED(service=15, /dev/pts/0) starts AP, pushes aap_update_info,
+     *    and runs WPP handshake (WifiStartRequest, WifiVersionResponse, WifiInfoResponse). */
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
+    assert(fcntl(g_pty_pair[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(g_pty_pair[1], F_SETFL, O_NONBLOCK) == 0);
+    int phone_fd = g_pty_pair[1];
+
+    push_bds_event(&spp);
+
+    wait_cond(&g_update_calls, 1, __LINE__);
+    assert(g_ap_start_calls == 1);
+    assert(g_last_update.type == 1u);
+    assert(strcmp(g_last_update.ip_address, "192.168.100.1") == 0);
+    assert(g_last_update.port == 5277u);
+    assert(strcmp(g_last_update.ssid, "Mazda-test01") == 0);
+    assert(strcmp(g_last_update.passphrase, "pass12345678") == 0);
+    assert(strcmp(g_last_update.bssid, "0C:D9:C1:8D:89:38") == 0);
+    assert(g_last_update.security_mode == 8u);
+    assert(g_last_update.num_channels == 1u && g_last_update.channels[0] == 2437u);
+    assert(g_last_update.tcp_recv_wind == 262144u);
+
+    /* Read WifiStartRequest (msg_id=1). */
+    uint16_t mid = 0;
+    uint8_t buf[512];
+    size_t plen = 0;
+    assert(read_frame(phone_fd, &mid, buf, sizeof(buf), &plen));
+    assert(mid == 1u && plen > 0);
+    assert(memmem(buf, plen, "192.168.100.1", 13) != NULL);
+
+    /* Send WifiVersionRequest (msg_id=4) fragmented 1 byte at a time -> expect WifiVersionResponse. */
+    uint8_t vreq[4] = {0x00, 0x00, 0x00, 0x04};
+    for (int i = 0; i < 4; ++i) {
+        assert(write(phone_fd, &vreq[i], 1) == 1);
+        usleep(5000);
+    }
+    assert(read_frame(phone_fd, &mid, buf, sizeof(buf), &plen));
+    assert(mid == 5u && plen == 6u);
+
+    /* Send WifiInfoRequest (msg_id=2) -> expect WifiInfoResponse (msg_id=3) with SSID/pass/BSSID. */
+    write_frame(phone_fd, 2u, NULL, 0);
+    assert(read_frame(phone_fd, &mid, buf, sizeof(buf), &plen));
+    assert(mid == 3u && plen > 30u);
+    assert(memmem(buf, plen, "Mazda-test01", 12) != NULL);
+    assert(memmem(buf, plen, "pass12345678", 12) != NULL);
+    assert(memmem(buf, plen, "0C:D9:C1:8D:89:38", 17) != NULL);
+
+    /* Oversized frame (plen=600 > 512) closes PTY cleanly without crash. */
+    uint8_t bad_hdr[4] = {0x02, 0x58, 0x00, 0x02};
+    assert(write(phone_fd, bad_hdr, 4) == 4);
+    for (int i = 0; i < 100; ++i) {
+        uint8_t z;
+        ssize_t r = read(phone_fd, &z, 1);
+        if (r == 0) break;
+        usleep(10000);
+    }
+    close(phone_fd);
+
+    /* 2b. Wired USB attaching during ensure_ap_and_push_info suppresses PTY open (R2 Finding #4). */
+    void *hook_wired_h = (void *)(uintptr_t)0x2468u;
+    memset(g_ap_hook_wired_info, 0, sizeof(g_ap_hook_wired_info));
+    memcpy(g_ap_hook_wired_info + 4, &hook_wired_h, sizeof(hook_wired_h));
+    int pty_before_hook = g_pty_open_calls;
+    pthread_mutex_lock(&g_mu);
+    g_ap_started = 0;
+    g_ap_start_attach_wired = 1;
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&spp);
+    wait_cond(&g_ap_start_calls, 2, __LINE__);
+    usleep(30000);
+    assert(g_pty_open_calls == pty_before_hook);
+    assert(g_en_calls == 1 && g_en_handles[0] == hook_wired_h);
+    uint8_t hook_cause[8] = {0};
+    g_reg_dis_cb(dm_h, g_ap_hook_wired_info, hook_cause, g_reg_ctx);
+    assert(g_dis_calls == 1 && g_dis_handles[0] == hook_wired_h);
+    pthread_mutex_lock(&g_mu);
+    g_en_calls = 0;
+    g_dis_calls = 0;
+    pthread_mutex_unlock(&g_mu);
+
+    /* 3. TCP connect (0x303) triggers synthetic DevMgrEnabledCapCb(0xaa02) +
+     *    known-allowed eDevMgrGetDeviceSettings + AAP_TRANSPORT_WIFI rewrite. */
+    uint32_t tcp_conn[2] = {0x0303u, 0u};
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, 1, __LINE__);
+    assert(g_en_handles[0] == (void *)(uintptr_t)0xaa02u);
+    uint32_t dtype = 0, vid = 0, pid = 0;
+    memcpy(&dtype, g_last_en_info + 0x00, 4);
+    memcpy(&vid, g_last_en_info + 0x14, 4);
+    memcpy(&pid, g_last_en_info + 0x18, 4);
+    assert(dtype == 0xb01fu && vid == 0x18d1u && pid == 0x2d01u);
+    assert(strcmp((const char *)(g_last_en_info + 0x1c), "wireless") == 0);
+    assert(strcmp((const char *)(g_last_en_info + 0x328), "74:74:46:B0:ED:51") == 0);
+
+    uint32_t settings[3] = {0};
+    assert(eDevMgrGetDeviceSettings(dm_h, (void *)(uintptr_t)0xaa02u, settings) == 1);
+    assert(settings[0] == 1u && settings[1] == 0u && settings[2] == 0x8000u);
+    assert(g_dm_settings_passthrough == 0);
+
+    uint8_t start_info[64] = {0};
+    uint32_t usb_t = 1u;
+    uintptr_t bogus_aap = 0x9999u;
+    memcpy(start_info + 20, &usb_t, 4);
+    /* Wrong handle must not rewrite transport (Major #9). */
+    assert(aap_start_session(&bogus_aap, start_info) == 0);
+    assert(g_last_start_transport == 1u);
+    /* Matching handle rewrites to Wi-Fi (2) AND restores caller buffer to 1! */
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 2u);
+    uint32_t restored_t = 0;
+    memcpy(&restored_t, start_info + 20, 4);
+    assert(restored_t == 1u);
+    /* Retry while wireless is still active continues to use Wi-Fi (2). */
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 2u);
+
+    /* 4. TCP disconnect (0x300) forwards to orig_status_cb AND emits DevMgrDisabledCapCb(0xaa02). */
+    uint32_t tcp_disc[2] = {0x0300u, 0u};
+    g_captured_status_cb(NULL, tcp_disc);
+    wait_cond(&g_dis_calls, 1, __LINE__);
+    assert(g_orig_status_calls == 1 && g_orig_last_status == 0x0300u);
+    assert(g_dis_handles[0] == (void *)(uintptr_t)0xaa02u);
+
+    /* 4b. Rapid 0x0303 -> 0x0300 before wakeup must NOT emit a zombie en_cb (Blocker #3). */
+    g_captured_status_cb(NULL, tcp_conn);
+    g_captured_status_cb(NULL, tcp_disc);
+    usleep(80000);
+    assert(g_en_calls == 1 && g_dis_calls == 1);
+
+    /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12). */
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, 2, __LINE__);
+    uint8_t wired_info[2184] = {0};
+    void *wired_h = (void *)(uintptr_t)0x1234u;
+    memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
+    g_reg_en_cb(dm_h, wired_info, g_reg_ctx);
+    assert(g_dis_calls == 2 && g_dis_handles[1] == (void *)(uintptr_t)0xaa02u);
+    assert(g_en_calls == 3 && g_en_handles[2] == wired_h);
+
+    /* Second wired USB phone attaches and detaches; first phone keeps wired active! */
+    uint8_t wired_info2[2184] = {0};
+    void *wired_h2 = (void *)(uintptr_t)0x5678u;
+    memcpy(wired_info2 + 4, &wired_h2, sizeof(wired_h2));
+    g_reg_en_cb(dm_h, wired_info2, g_reg_ctx);
+    uint8_t cause[8] = {0};
+    g_reg_dis_cb(dm_h, wired_info2, cause, g_reg_ctx);
+    assert(g_en_calls == 4 && g_dis_calls == 3);
+
+    /* Inbound RFCOMM while wired is active must NOT open PTY or push AP (Minor #10). */
+    int pty_before = g_pty_open_calls;
+    push_bds_event(&spp);
+    usleep(50000);
+    assert(g_pty_open_calls == pty_before);
+
+    /* TCP connect while wired is active must NOT fire wireless DevMgrEnabledCapCb. */
+    g_captured_status_cb(NULL, tcp_conn);
+    usleep(50000);
+    assert(g_en_calls == 4);
+    memcpy(start_info + 20, &usb_t, 4);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 1u);
+
+    /* Unplug first wired phone -> wireless can connect again. */
+    g_reg_dis_cb(dm_h, wired_info, cause, g_reg_ctx);
+    assert(g_dis_calls == 4 && g_dis_handles[3] == wired_h);
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, 5, __LINE__);
+    assert(g_en_handles[4] == (void *)(uintptr_t)0xaa02u);
+
+    /* 5b. Null dev_info must NOT preempt active wireless (R2 Finding #3). */
+    g_reg_en_cb(dm_h, NULL, g_reg_ctx);
+    g_reg_dis_cb(dm_h, NULL, cause, g_reg_ctx);
+    assert(g_en_calls == 6 && g_en_handles[5] == NULL);
+    assert(g_dis_calls == 5 && g_dis_handles[4] == NULL);
+    memcpy(start_info + 20, &usb_t, 4);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 2u);
+
+    /* 5c. OC_WEV_RECONN with 0x0300 arriving in-flight during dis_cb must NOT emit a zombie
+     *     en_cb (R2 Finding #1). First pause inside blm_enabled_cb on a reconnect, queue
+     *     0x0300 -> 0x0303 (upgrading g_pending_ev to OC_WEV_RECONN), then inject 0x0300
+     *     inside blm_disabled_cb while dis_cb runs. */
+    int en_base = g_en_calls;
+    int dis_base = g_dis_calls;
+    pthread_mutex_lock(&g_mu);
+    g_en_pause = 1;
+    g_en_in_flight = 0;
+    pthread_mutex_unlock(&g_mu);
+    g_captured_status_cb(NULL, tcp_conn);
+    pthread_mutex_lock(&g_mu);
+    while (!g_en_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    /* Supervisor is inside en_cb holding g_dm_cb_lock with g_wifi_active == 1.
+     * Queue 0x0300 (OC_WEV_DISC) then 0x0303 (OC_WEV_RECONN), and arm dis_cb hook. */
+    g_captured_status_cb(NULL, tcp_disc);
+    g_captured_status_cb(NULL, tcp_conn);
+    pthread_mutex_lock(&g_mu);
+    g_dis_hook_mode = 1;
+    g_en_pause = 0;
+    pthread_cond_broadcast(&g_cb_cv);
+    pthread_mutex_unlock(&g_mu);
+    /* Expect 1 dis_cb for the first back-to-back reconnect + 1 dis_cb for OC_WEV_RECONN,
+     * and only 1 en_cb (the paused one), NEVER a zombie second en_cb after 0x0300! */
+    wait_cond(&g_dis_calls, dis_base + 2, __LINE__);
+    usleep(60000);
+    assert(g_en_calls == en_base + 1);
+    assert(g_dis_calls == dis_base + 2);
+
+    /* 5d. aap_destroy_session racing in-flight handle_wake_events must suppress en_cb and
+     *     leave zero stale g_wifi_active (R2 Finding #2). */
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, en_base + 2, __LINE__);
+    int en_before_destroy = g_en_calls;
+    int dis_before_destroy = g_dis_calls;
+    pthread_mutex_lock(&g_mu);
+    g_dis_hook_mode = 2;
+    g_dis_in_flight = 0;
+    pthread_mutex_unlock(&g_mu);
+    /* Back-to-back 0x0303 enters dis_cb with want_en == 1 and g_tcp_connected == 1. */
+    g_captured_status_cb(NULL, tcp_conn);
+    pthread_mutex_lock(&g_mu);
+    while (!g_dis_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    /* Call aap_destroy_session while supervisor is inside dis_cb! */
+    assert(aap_destroy_session(&aap_h) == 0);
+    assert(g_dis_calls == dis_before_destroy + 1);
+    assert(g_en_calls == en_before_destroy);
+
+    /* Re-create session and verify no stale g_wifi_active survived teardown. */
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, en_before_destroy + 1, __LINE__);
+    assert(g_dis_calls == dis_before_destroy + 1);
+
+    /* 6. Clean stop + destroy teardown + rapid create/destroy stress loop (Blocker #1 & Major #4). */
+    assert(aap_stop_session(&aap_h) == 0);
+    assert(aap_destroy_session(&aap_h) == 0);
+    for (int i = 0; i < 20; ++i) {
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        assert(aap_destroy_session(&aap_h) == 0);
+    }
+    close(g_dbus_pipe[0]);
+    close(g_dbus_pipe[1]);
+
+    puts("AA_WIRELESS_ENABLED_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_wireless_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_TOUCH_HOST_TEST",
+            "-DOC_AA_WIRELESS_HOST_TEST",
+            "-fsanitize=address,undefined",
+            str(ROOT / "cmu/features/aa/touch.c"),
+            str(ROOT / "cmu/features/aa/wireless.c"),
+            str(harness),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+
+        res_dis = subprocess.run([str(exe), "disabled"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(res_dis.returncode, 0, res_dis.stdout + res_dis.stderr)
+        self.assertEqual(res_dis.stdout.strip(), "AA_WIRELESS_DISABLED_OK")
+
+        res_en = subprocess.run([str(exe), "enabled"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_en.returncode, 0, res_en.stdout + res_en.stderr)
+        self.assertEqual(res_en.stdout.strip(), "AA_WIRELESS_ENABLED_OK")

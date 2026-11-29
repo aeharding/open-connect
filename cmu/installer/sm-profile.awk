@@ -22,6 +22,9 @@ BEGIN {
     early_wireless=(prefs["base"]=="1" && prefs["wireless"]=="1")
     nng_speed=(prefs["touch"]=="3")
     aa_touch=(prefs["aa-touch"]=="1" && prefs["service.android-auto"]!="0")
+    aa_wireless=(prefs["aa-wireless"]=="1" && prefs["service.android-auto"]!="0")
+    aa_any=(aa_touch || aa_wireless)
+    need_wireless_svc=(prefs["wireless"]=="1" || aa_wireless)
     carplay_enh=(prefs["carplay-enhanced"]=="1")
     carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")
     carplay_prio=(prefs["wireless"]=="1" || carplay_enh)
@@ -76,10 +79,10 @@ omit_service {
         if(attribute("path")!="/jci/devices/svc-com-jci-cpp-devices.so") refuse()
         put_attribute("path","/tmp/open-connect/feature/touch-disable.so")
     }
-    if(sm_name=="jciAAPA" && aa_touch) {
+    if(sm_name=="jciAAPA" && aa_any) {
         aa_so++
         if(attribute("path")!="/jci/aapa/blmjciaapa.so") refuse()
-        put_attribute("path","/tmp/open-connect/feature/aa-touch.so")
+        put_attribute("path","/tmp/open-connect/feature/aa.so")
     }
     if(sm_name=="stage_1") stage++
     if(sm_name=="stage_3") stage3++
@@ -170,6 +173,14 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
         } else append_attribute("args","wcp")
     }
 }
+aa_wireless && prefs["wireless"]!="1" && /^[ \t]*<service[ \t]/ && sm_name=="blm_nms_svc" {
+    blm_nms_aa++
+    if(!attribute_count("args")) {
+        if(attribute("path")!="/jci/nms/blm_nms.so") refuse()
+        put_attribute("path","/tmp/open-connect/feature/aa-nms.so")
+        append_attribute("args","wcp")
+    } else if(attribute("args")!="wcp") refuse()
+}
 prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="bds" {
     bds++
     args=attribute("args")
@@ -177,6 +188,12 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="bds" {
         if(args!="-interface dbus") refuse()
         put_attribute("args","-interface dbus -wcp")
     }
+}
+aa_wireless && /^[ \t]*<service[ \t]/ && sm_name=="bds" {
+    bds_aa++
+    print
+    print "            <dependency type=\"service\" value=\"open_connect_wireless\"/>"
+    next
 }
 prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="start_network" {
     network++
@@ -186,19 +203,25 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="start_network" {
         put_attribute("args","")
     }
 }
-prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="start_wifi" {
+aa_wireless && /^[ \t]*<service[ \t]/ && sm_name=="start_network" {
+    network_aa++
+    print
+    print "            <dependency type=\"service\" value=\"open_connect_wireless\"/>"
+    next
+}
+need_wireless_svc && /^[ \t]*<service[ \t]/ && sm_name=="start_wifi" {
     start_wifi++
     print
     print "            <dependency type=\"service\" value=\"open_connect_wireless\"/>"
     next
 }
-prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="devicemanager" {
+need_wireless_svc && /^[ \t]*<service[ \t]/ && sm_name=="devicemanager" {
     manager++
     print "        <service type=\"process\" name=\"open_connect_wireless\" path=\"/bin/busybox\" args=\"timeout -t 15 sh /tmp/open-connect/feature/wireless.sh\" autorun=\"yes\" retry_count=\"0\" reset_board=\"no\" ready_flag=\"/tmp/open-connect/feature/wireless-ready\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">"
     print "            <dependency type=\"service\" value=\"jciVBS\"/>"
     print "        </service>"
     print
-    print "            <dependency type=\"service\" value=\"open_connect_wireless\"/>"
+    if(prefs["wireless"]=="1") print "            <dependency type=\"service\" value=\"open_connect_wireless\"/>"
     next
 }
 early_wireless && /^[ \t]*<dependency[ \t]/ && sm_name=="bds" {
@@ -240,7 +263,7 @@ early_wireless && /^[ \t]*<dependency[ \t]/ && sm_name=="stage_wifi" {
 {print}
 END {
     if(prefs["touch"]=="2" && devices!=1) exit 1
-    if(aa_touch && aa_so!=1) exit 1
+    if(aa_any && aa_so!=1) exit 1
     if(nng_speed && (navi_stage!=1 || nng_dep!=1)) exit 1
     if(invalid || omit_service || stage!=1 || stage3!=1 || end!=1) exit 1
     if(early_wireless && (bds_stage!=1 || bds_settings!=1 || bds_registry!=1 ||
@@ -257,8 +280,11 @@ END {
     }
     if(carplay_any && cp_so!=1) exit 1
     if(carplay_prio && (carplayd!=1 || cp_so_prio!=1)) exit 1
+    if(need_wireless_svc && (manager!=1 || vbs!=1 || start_wifi!=1)) exit 1
+    if(aa_wireless && (bds_aa!=1 || network_aa!=1)) exit 1
+    if(aa_wireless && prefs["wireless"]!="1" && blm_nms_aa!=1) exit 1
     if(prefs["wireless"]=="1") {
-        if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || start_wifi!=1) exit 1
+        if(mmui!=1 || bds!=1 || network!=1) exit 1
         for(name in wireless_hits) if(wireless_hits[name]!=1) exit 1
     }
 }

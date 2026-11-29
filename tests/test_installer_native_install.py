@@ -269,8 +269,10 @@ class NativeInstall(unittest.TestCase):
         (usb_sess / "touch-disable.so").chmod(0o600)
         (usb_sess / "carplay-touch.so").write_bytes(b"carplay-touch-shim\n")
         (usb_sess / "carplay-touch.so").chmod(0o600)
-        (usb_sess / "aa-touch.so").write_bytes(b"aa-touch-shim\n")
-        (usb_sess / "aa-touch.so").chmod(0o600)
+        (usb_sess / "aa.so").write_bytes(b"aa-shim\n")
+        (usb_sess / "aa.so").chmod(0o600)
+        (usb_sess / "aa-nms.so").write_bytes(b"aa-nms-shim\n")
+        (usb_sess / "aa-nms.so").chmod(0o600)
         (usb_sess / "native.bin").write_bytes(b"\x01\x02\x03\x04" * 16)
         (usb_sess / "branch.bin").write_bytes(b"\xeb\x00\x00\x00")
         (usb_sess / "sizes.bin").write_bytes(struct.pack("<II", 0x6F79C + 64, 0x6F79C + 64))
@@ -459,7 +461,7 @@ class NativeInstall(unittest.TestCase):
             init_sm = (data / "snapshots" / snap1 / "sm-normal.conf").read_text()
             self.assertIn('path="/tmp/open-connect/feature/blmjcicarplay.so"', init_sm)
             self.assertIn('path="/tmp/open-connect/feature/carplayd"', init_sm)
-            self.assertIn('path="/tmp/open-connect/feature/aa-touch.so"', init_sm)
+            self.assertIn('path="/tmp/open-connect/feature/aa.so"', init_sm)
             p_ce, r_ce = self._call_api(
                 api_bin, set_sess, r_hs["revision"], "set", "carplay-enhanced", "1", "0", env=env
             )
@@ -1982,6 +1984,7 @@ class NativeInstall(unittest.TestCase):
                 b"# Owner preset\r\n"
                 b"\r\n"
                 b"aa-touch=0\r\n"
+                b"aa-wireless=1\r\n"
                 b"base=1\r\n"
                 b"carplay-autoshow=1\r\n"
                 b"carplay-enhanced=0\r\n"
@@ -2006,6 +2009,7 @@ class NativeInstall(unittest.TestCase):
             cfg1 = (data / "snapshots" / snap1 / "config").read_text()
             for expected_line in (
                 "aa-touch=0",
+                "aa-wireless=1",
                 "base=1",
                 "carplay-autoshow=1",
                 "hold-scroll=1",
@@ -2070,6 +2074,7 @@ class NativeInstall(unittest.TestCase):
                 exported,
                 "OCPREFS1\n"
                 "aa-touch=0\n"
+                "aa-wireless=1\n"
                 "base=1\n"
                 "carplay-autoshow=1\n"
                 "carplay-enhanced=0\n"
@@ -2714,10 +2719,13 @@ class NativeInstall(unittest.TestCase):
             self.assertTrue(r_up["ok"], r_up)
             self.assertEqual(r_up["aaTouch"], 1)
             self.assertEqual(r_up["aaTouchCurrent"], 0)
+            self.assertEqual(r_up["aaWireless"], 0)
+            self.assertEqual(r_up["aaWirelessCurrent"], 0)
             self.assertTrue(r_up["restart"])
             new_snap = r_up["revision"]
             self.assertIn("aa-touch=1\n", (data / "snapshots" / new_snap / "config").read_text())
+            self.assertIn("aa-wireless=0\n", (data / "snapshots" / new_snap / "config").read_text())
             self.assertIn(
-                'path="/tmp/open-connect/feature/aa-touch.so"',
+                'path="/tmp/open-connect/feature/aa.so"',
                 (data / "snapshots" / new_snap / "sm-normal.conf").read_text(),
             )

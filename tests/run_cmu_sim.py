@@ -1147,19 +1147,28 @@ def _run_features_suite(
             n_list2 = _count_log(cmu, "template transition complete for List2Tmplt")
             n_sys = _count_log(cmu, "Recv ctxtChg:SystemTab")
             # From HomeScreen (focus index 2 = Communication), cw x2 -> Settings (index 4), select
-            _step_keys(cmu, "cw", 2, delay=0.3)
+            _step_keys(cmu, "cw", 2, delay=0.5)
             cmu.key("select")
             _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list2, timeout=20.0)
             cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=8.0)
 
-            for _ in range(10):
+            for _ in range(8):
                 if _count_log(cmu, "Recv ctxtChg:SystemTab") > n_sys:
                     break
+                n_tab = _count_log(cmu, "template transition complete for List2Tmplt")
                 cmu.key("right")
-                time.sleep(0.8)
-            assert _count_log(cmu, "Recv ctxtChg:SystemTab") > n_sys, (
-                "Failed to navigate to Settings SystemTab"
-            )
+                try:
+                    _wait_new_log(
+                        cmu, "template transition complete for List2Tmplt", n_tab, timeout=15.0
+                    )
+                except TimeoutError:
+                    break
+                cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=6.0)
+            if _count_log(cmu, "Recv ctxtChg:SystemTab") <= n_sys:
+                ctxts = [
+                    m.group(1) for ln in cmu.logs() if (m := re.search(r"Recv ctxtChg:(\S+)", ln))
+                ][-8:]
+                raise AssertionError(f"Failed to navigate to Settings SystemTab (ctxts={ctxts!r})")
             cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=8.0)
 
             # With menuLoop=1 active in Opera 12: ccw wraps row 0 -> About, ccw -> Open Connect!

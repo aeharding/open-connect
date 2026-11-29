@@ -216,7 +216,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: a4a62db7e42d851a2d6415474fb855682778398f # fix: latch quicktranlogo fallback across either ordering
+          ref: ee4a164e892c13c1730458de1415d2143ad8a9d2 # fix: raise SM retry_count for core HMI services under QEMU TCG
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

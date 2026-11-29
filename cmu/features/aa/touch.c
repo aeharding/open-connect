@@ -43,11 +43,14 @@
 #include "aa-internal.h"
 
 #ifdef OC_AA_TOUCH_HOST_TEST
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdlib.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
 #include <stdio.h>
 #define OC_ERRNO errno
@@ -66,9 +69,11 @@
 #define OC_EAGAIN EAGAIN
 #define OC_EINTR EINTR
 #define OC_EWOULDBLOCK EWOULDBLOCK
+#define OC_CLOCK_MONOTONIC CLOCK_MONOTONIC
 typedef pthread_mutex_t oc_mutex_t;
 typedef pthread_t oc_thread_t;
 typedef struct pollfd oc_pollfd_t;
+typedef struct timespec oc_timespec_t;
 typedef ssize_t oc_ssize_t;
 #else
 #define RTLD_NEXT ((void *)-1)
@@ -87,6 +92,8 @@ typedef ssize_t oc_ssize_t;
 #define OC_EINTR 4
 #define OC_EAGAIN 11
 #define OC_EWOULDBLOCK 11
+#define OC_CLOCK_MONOTONIC 1
+#define OC_SYS_GETDENTS64 217
 
 typedef struct {
     long long opaque[16];
@@ -99,6 +106,11 @@ typedef struct {
     short events;
     short revents;
 } oc_pollfd_t;
+
+typedef struct {
+    long tv_sec;
+    long tv_nsec;
+} oc_timespec_t;
 
 typedef long oc_ssize_t;
 
@@ -122,6 +134,8 @@ extern int poll(oc_pollfd_t *fds, unsigned long nfds, int timeout);
 extern int ioctl(int fd, unsigned long req, ...);
 extern int unlink(const char *path);
 extern int rename(const char *oldpath, const char *newpath);
+extern int clock_gettime(int clk_id, oc_timespec_t *tp);
+extern long syscall(long num, ...);
 #endif
 
 #define OC_POLL_STOP (OC_POLLIN | OC_POLLHUP | OC_POLLERR | OC_POLLNVAL)
@@ -1082,6 +1096,171 @@ static void stop_reader(void) {
     }
 }
 
+/*
+ * Mazda v74 startup IPC race guard:
+ *
+ * Service Manager marks aap_service STARTED right after exec(), before
+ * aap_service finishes aap_util_ipc_connect(). During aap_util_ipc_connect(),
+ * aap_service unconditionally closes (IPC_RMID) and recreates SysV message
+ * queues 300 and 100, and ONLY THEN spawns THREAD_100 to service requests.
+ * On ~30% of boots, jciAAPA calls aap_create_session() before THREAD_100
+ * exists; aap_service destroys the queues out from under jciAAPA's THREAD_700,
+ * causing aap_create_session() to time out with 0x106 (which RaceAap::Init
+ * does not retry), leaving Android Auto dead for the entire boot.
+ *
+ * Waiting (bounded well below SM's 30 s ping watchdog) until an aap_service
+ * process exposes THREAD_100 guarantees both queues are already recreated and
+ * listening before libaap_interface.so connects.
+ */
+#define OC_AAP_ERR_TIMEOUT 0x106
+#define OC_AAP_READY_WAIT_MS 3000u
+#define OC_AAP_READY_POLL_MS 20
+
+static int touch_mono_ms(uint32_t *out) {
+    oc_timespec_t ts;
+    if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0;
+    /* Exact for 0..999999999 without pulling in libgcc division helpers. */
+    uint32_t ns = (uint32_t)ts.tv_nsec;
+    uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
+    *out = (uint32_t)ts.tv_sec * 1000u + ms;
+    return 1;
+}
+
+static int is_ascii_pid(const char *s) {
+    if (!s || !s[0]) return 0;
+    size_t n = 0;
+    while (s[n]) {
+        if (s[n] < '0' || s[n] > '9' || n >= 15u) return 0;
+        ++n;
+    }
+    return 1;
+}
+
+static int join_path4(char *dst, size_t cap, const char *a, const char *b,
+                      const char *c, const char *d) {
+    const char *parts[4] = {a, b, c, d};
+    size_t pos = 0;
+    for (int i = 0; i < 4; ++i) {
+        const char *s = parts[i];
+        if (!s) continue;
+        while (*s) {
+            if (pos + 1u >= cap) return 0;
+            dst[pos++] = *s++;
+        }
+    }
+    dst[pos] = '\0';
+    return 1;
+}
+
+static int read_comm_eq(const char *path, const char *want) {
+    int fd = open(path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    char buf[32];
+    oc_ssize_t r;
+    do {
+        r = read(fd, buf, sizeof(buf) - 1u);
+    } while (r < 0 && OC_ERRNO == OC_EINTR);
+    close(fd);
+    if (r <= 0) return 0;
+    if (buf[r - 1] == '\n') --r;
+    buf[r] = '\0';
+    return str_eq(buf, want);
+}
+
+typedef int (*oc_num_entry_cb)(const char *name, void *ctx);
+
+static int scan_numeric_dir(const char *dir_path, oc_num_entry_cb cb, void *ctx) {
+#ifdef OC_AA_TOUCH_HOST_TEST
+    DIR *dir = opendir(dir_path);
+    if (!dir) return 0;
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        if (is_ascii_pid(de->d_name) && cb(de->d_name, ctx)) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+#else
+    int fd = open(dir_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    uint8_t buf[1024];
+    int found = 0;
+    for (;;) {
+        long n = syscall(OC_SYS_GETDENTS64, fd, buf, sizeof(buf));
+        if (n < 0 && OC_ERRNO == OC_EINTR) continue;
+        if (n <= 0) break;
+        size_t pos = 0;
+        size_t limit = (size_t)n;
+        while (pos + 20u <= limit) {
+            uint16_t reclen = (uint16_t)buf[pos + 16u] |
+                              (uint16_t)((uint16_t)buf[pos + 17u] << 8);
+            if (reclen < 20u || pos + reclen > limit) break;
+            const char *name = (const char *)(buf + pos + 19u);
+            size_t max_name = (size_t)reclen - 19u;
+            size_t nul = 0;
+            while (nul < max_name && name[nul] != '\0') ++nul;
+            if (nul < max_name && is_ascii_pid(name) && cb(name, ctx)) {
+                found = 1;
+                break;
+            }
+            pos += reclen;
+        }
+        if (found) break;
+    }
+    close(fd);
+    return found;
+#endif
+}
+
+static int check_task_thread_100(const char *tid, void *ctx) {
+    const char *task_dir = (const char *)ctx;
+    char path[256];
+    if (!join_path4(path, sizeof(path), task_dir, "/", tid, "/comm")) return 0;
+    return read_comm_eq(path, "THREAD_100");
+}
+
+static int check_proc_aap_service(const char *pid, void *ctx) {
+    const char *proc_root = (const char *)ctx;
+    char path[256];
+    if (!join_path4(path, sizeof(path), proc_root, "/", pid, "/comm")) return 0;
+    if (!read_comm_eq(path, "aap_service")) return 0;
+    if (!join_path4(path, sizeof(path), proc_root, "/", pid, "/task")) return 0;
+    return scan_numeric_dir(path, check_task_thread_100, path);
+}
+
+__attribute__((noinline))
+static int wait_for_aap_service_ready(void) {
+    const char *proc_root = "/proc";
+    uint32_t wait_ms = OC_AAP_READY_WAIT_MS;
+#ifdef OC_AA_TOUCH_HOST_TEST
+    proc_root = getenv("OC_AA_TEST_PROC_ROOT");
+    if (!proc_root || !proc_root[0]) return 1;
+    const char *wait_env = getenv("OC_AA_TEST_AAP_WAIT_MS");
+    if (wait_env && wait_env[0]) {
+        long parsed = strtol(wait_env, NULL, 10);
+        if (parsed >= 0 && parsed <= 10000) wait_ms = (uint32_t)parsed;
+    }
+#endif
+    uint32_t t0 = 0;
+    int has_clock = touch_mono_ms(&t0);
+    uint32_t max_iters = (wait_ms / (uint32_t)OC_AAP_READY_POLL_MS) + 2u;
+    for (uint32_t iter = 0; iter < max_iters; ++iter) {
+        if (scan_numeric_dir(proc_root, check_proc_aap_service, (void *)proc_root)) {
+            return 1;
+        }
+        uint32_t now = 0;
+        if (has_clock && touch_mono_ms(&now) && (uint32_t)(now - t0) >= wait_ms) {
+            return 0;
+        }
+        if (wait_ms == 0u) return 0;
+        (void)poll(NULL, 0, OC_AAP_READY_POLL_MS);
+    }
+    return 0;
+}
+
 __attribute__((visibility("default")))
 int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle_out) {
     ensure_sync();
@@ -1103,7 +1282,13 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
     void *cbs_buf[OC_AAP_CBS_WORDS];
     void *prev_wcb = NULL;
     void *use_cbs = oc_aa_wireless_wrap_cbs(cbs, cbs_buf, &prev_wcb);
+    if (handle_out) {
+        (void)wait_for_aap_service_ready();
+    }
     int rc = fn(use_xml, arg1, use_cbs, handle_out);
+    if (rc == OC_AAP_ERR_TIMEOUT && handle_out && wait_for_aap_service_ready()) {
+        rc = fn(use_xml, arg1, use_cbs, handle_out);
+    }
     if (rc == 0 && handle_out) {
         if (t_on) {
             (void)release_sent_pointers(NULL, 1, 1);

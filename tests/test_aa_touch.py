@@ -44,7 +44,7 @@ class AATouchInterposer(unittest.TestCase):
         )
         folder = self.folder / "build"
         shim = folder / "aa.so"
-        self.assertLessEqual(shim.stat().st_size, 32768)
+        self.assertLessEqual(shim.stat().st_size, 49152)
         report = subprocess.check_output(
             [READELF, "-l", "-S", "-d", "-r", "--dyn-syms", shim],
             text=True,
@@ -140,6 +140,7 @@ class AATouchInterposer(unittest.TestCase):
                 "pthread_mutex_unlock",
                 "read",
                 "rename",
+                "syscall",
                 "unlink",
                 "write",
             },
@@ -163,6 +164,7 @@ class AATouchInterposer(unittest.TestCase):
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -227,9 +229,24 @@ static int make_touch_pipe(void) {
     return fds[1];
 }
 
+static int g_create_calls;
+static int g_create_fail_once_rc;
+static char g_require_file[256];
+
 int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
     (void)a1; (void)cbs;
+    ++g_create_calls;
+    if (g_require_file[0]) {
+        int fd = open(g_require_file, O_RDONLY);
+        assert(fd >= 0);
+        close(fd);
+    }
     snprintf(g_seen_xml, sizeof(g_seen_xml), "%s", xml ? xml : "");
+    if (g_create_fail_once_rc != 0) {
+        int rc = g_create_fail_once_rc;
+        g_create_fail_once_rc = 0;
+        return rc;
+    }
     if (g_create_rc != 0) return g_create_rc;
     *(uintptr_t *)handle_out = 0x12345678u;
     return 0;
@@ -282,6 +299,17 @@ static void write_file_str(const char *path, const char *s) {
     assert(f != NULL);
     assert(fwrite(s, 1, strlen(s), f) == strlen(s));
     fclose(f);
+}
+
+static void *delayed_thread_100_fn(void *arg) {
+    const char *path = (const char *)arg;
+    usleep(80000);
+    write_file_str(path, "THREAD_100\n");
+    return NULL;
+}
+
+static void mk_dir_ok(const char *path) {
+    assert(mkdir(path, 0700) == 0);
 }
 
 int main(int argc, char **argv) {
@@ -567,6 +595,66 @@ int main(int argc, char **argv) {
     assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
     assert(strcmp(g_seen_xml, g_xml_in) == 0);
     assert(aap_destroy_session(&handle) == 0);
+
+    /* 11. aap_service startup IPC race guard: wait for THREAD_100 + bounded 0x106 retry. */
+    char fake_proc[256], p_other[256], p_other_task[256], p_other_tid[256];
+    char p_aap[256], p_aap_task[256], p_aap_tid[256], p_aap_comm[256], p_t100_comm[256];
+    snprintf(fake_proc, sizeof(fake_proc), "%s/fake_proc", argv[1]);
+    mk_dir_ok(fake_proc);
+    /* Wrong process with THREAD_100 must NOT satisfy the readiness check. */
+    snprintf(p_other, sizeof(p_other), "%s/100", fake_proc);
+    snprintf(p_other_task, sizeof(p_other_task), "%s/task", p_other);
+    snprintf(p_other_tid, sizeof(p_other_tid), "%s/101", p_other_task);
+    mk_dir_ok(p_other);
+    mk_dir_ok(p_other_task);
+    mk_dir_ok(p_other_tid);
+    snprintf(p_aap_comm, sizeof(p_aap_comm), "%s/comm", p_other);
+    write_file_str(p_aap_comm, "other_proc\n");
+    snprintf(p_t100_comm, sizeof(p_t100_comm), "%s/comm", p_other_tid);
+    write_file_str(p_t100_comm, "THREAD_100\n");
+
+    /* Real aap_service process exists, but THREAD_100 has not spawned yet (mid-IPC_RMID race). */
+    snprintf(p_aap, sizeof(p_aap), "%s/200", fake_proc);
+    snprintf(p_aap_task, sizeof(p_aap_task), "%s/task", p_aap);
+    snprintf(p_aap_tid, sizeof(p_aap_tid), "%s/205", p_aap_task);
+    mk_dir_ok(p_aap);
+    mk_dir_ok(p_aap_task);
+    mk_dir_ok(p_aap_tid);
+    snprintf(p_aap_comm, sizeof(p_aap_comm), "%s/comm", p_aap);
+    write_file_str(p_aap_comm, "aap_service\n");
+    snprintf(p_t100_comm, sizeof(p_t100_comm), "%s/comm", p_aap_tid);
+
+    assert(setenv("OC_AA_TEST_PROC_ROOT", fake_proc, 1) == 0);
+    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "150", 1) == 0);
+
+    /* 11a. Absent THREAD_100 times out cleanly without hanging and does not retry 0x106 endlessly. */
+    g_create_calls = 0;
+    g_create_rc = 0x106;
+    g_require_file[0] = '\0';
+    assert(aap_create_session(other_xml, NULL, NULL, &handle) == 0x106);
+    assert(g_create_calls == 1);
+    g_create_rc = 0;
+
+    /* 11b. Delayed THREAD_100 creation (80 ms): aap_create_session MUST wait until THREAD_100 exists. */
+    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "1500", 1) == 0);
+    g_create_calls = 0;
+    snprintf(g_require_file, sizeof(g_require_file), "%s", p_t100_comm);
+    pthread_t spawn_thr;
+    assert(pthread_create(&spawn_thr, NULL, delayed_thread_100_fn, p_t100_comm) == 0);
+    assert(aap_create_session(other_xml, NULL, NULL, &handle) == 0);
+    assert(pthread_join(spawn_thr, NULL) == 0);
+    assert(g_create_calls == 1);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* 11c. Transient 0x106 while THREAD_100 is ready retries once and succeeds. */
+    g_create_calls = 0;
+    g_create_fail_once_rc = 0x106;
+    assert(aap_create_session(other_xml, NULL, NULL, &handle) == 0);
+    assert(g_create_calls == 2);
+    assert(aap_destroy_session(&handle) == 0);
+    g_require_file[0] = '\0';
+    assert(unsetenv("OC_AA_TEST_PROC_ROOT") == 0);
+    assert(unsetenv("OC_AA_TEST_AAP_WAIT_MS") == 0);
 
     puts("AA_TOUCH_HOST_OK");
     return 0;

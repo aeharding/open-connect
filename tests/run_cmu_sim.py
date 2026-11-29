@@ -160,12 +160,13 @@ def _dump_open_connect_diag(cmu) -> None:
         "/tmp/open-connect/startup-times "
         "/tmp/open-connect/usb-runtime/offer; do "
         'echo "=== $f ==="; '
-        'if [ -f "$f" ]; then sed -E "s/[a-f0-9]{32}/<token>/g" "$f"; else echo ABSENT; fi; '
+        'if [ -f "$f" ]; then cat "$f"; else echo ABSENT; fi; '
         "done"
     )
     try:
         res = cmu.exec(cmd, timeout=10.0)
-        print(f"[diag] Open Connect state on failure:\n{res.output}", file=sys.stderr, flush=True)
+        scrubbed = re.sub(r"\b[a-f0-9]{32}\b", "<token>", res.output)
+        print(f"[diag] Open Connect state on failure:\n{scrubbed}", file=sys.stderr, flush=True)
     except Exception as exc:
         print(f"[diag] Unable to collect Open Connect state: {exc}", file=sys.stderr, flush=True)
 
@@ -179,16 +180,18 @@ def _assert_offer_and_no_legacy_nav(cmu, nav_before: int) -> tuple[str, str]:
     r_offer = cmu.exec("cat /tmp/open-connect/usb-runtime/offer")
     assert r_offer.returncode == 0, f"Failed to read OC_USB_OFFER_V1 offer: {r_offer.output!r}"
     offer_match = OFFER_RE.match(r_offer.output.strip())
-    assert offer_match is not None, f"Malformed OC_USB_OFFER_V1 offer: {r_offer.output!r}"
+    assert offer_match is not None, "Malformed OC_USB_OFFER_V1 offer format"
     offer_session, offer_token = offer_match.groups()
 
     r_rt = cmu.exec(
         'basename "$(readlink -f /tmp/open-connect/usb-runtime)" && '
         "cat /tmp/open-connect/usb-runtime/token"
     )
-    assert r_rt.returncode == 0 and r_rt.output.splitlines() == [offer_session, offer_token], (
-        f"Offer mismatch against usb-runtime: {r_rt.output!r} vs {(offer_session, offer_token)}"
+    rt_lines = r_rt.output.splitlines()
+    assert r_rt.returncode == 0 and len(rt_lines) == 2 and rt_lines[0] == offer_session, (
+        f"Offer session mismatch against usb-runtime: {rt_lines[:1]!r} vs {offer_session!r}"
     )
+    assert rt_lines[1] == offer_token, "Offer token mismatch against usb-runtime/token"
     assert _count_log(cmu, "__ocUSBLoading") == nav_before, (
         "Unexpected legacy Opera.Navigate __ocUSBLoading fallback on OC_USB_OFFER_V1 re-plug"
     )
@@ -326,9 +329,10 @@ def run_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=5.0)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "05-settings-toggled.png")
 
-            # Scroll from row 2 ("Startup optimizations") down 5 rows to "Apply changes"
-            # (CarPlay & AA -> Audio sources -> Commander Dial -> Backup & restore -> Apply changes)
-            for _ in range(5):
+            # Scroll from row 2 ("Startup optimizations") down 6 rows to row 8 ("Apply changes"):
+            # CarPlay & AA -> Audio sources -> Commander Dial -> Backup & restore ->
+            # Developer options -> Apply changes
+            for _ in range(6):
                 cmu.key("cw")
                 time.sleep(0.25)
             h_apply = _body_hash(cmu, poll_frame)
@@ -502,13 +506,29 @@ def run_suite(
                 "USB diagnostic log leaked OC_USB_OFFER_V1 session token!"
             )
 
-            # Click "Cancel" (button1: select) and verify clean dismissal without reboot
+            # Click "Cancel" (button1: select) and verify clean dismissal + USB session teardown
             h_cancel = _body_hash(cmu, poll_frame)
             cmu.key("select")
             _wait_for_body_change(cmu, h_cancel, poll_frame, timeout=15.0)
             cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
             assert not cmu.reboot_requested(), "Cancel unexpectedly triggered reboot"
             _wait_listener(cmu, timeout=10.0)
+
+            # Wait for cancelled session.sh to stop usb-service.sh and release open-connect-usb.lock
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                r_idle = cmu.exec(
+                    "test ! -e /tmp/open-connect/usb-runtime && "
+                    "test ! -e /tmp/open-connect/usb-listener && "
+                    "/bin/busybox flock -n /tmp/open-connect-usb.lock true"
+                )
+                if r_idle.returncode == 0:
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError(
+                    "Cancelled USB maintenance session did not release usb-runtime/lock in time"
+                )
 
             # Re-insert USB and select "Uninstall" (button3: cw, cw, select)
             cmu.eject_usb("sda1")

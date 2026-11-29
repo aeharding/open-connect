@@ -10,7 +10,7 @@ var ocCarPlay = (function (fw, win) {
   var mark = "oc107:" + bootId + ":";
   var armed;
   var liveDevice = "";
-  var edge = null;
+  var edge;
   var ttlTimer;
   var pumpTimer;
   var inputCount = 0;

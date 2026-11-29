@@ -1090,9 +1090,9 @@ class InstallerService(unittest.TestCase):
 
     def assert_interrupted_start(self, needle):
         script = self.source / "service.sh"
-        script.write_text(
-            script.read_text().replace(needle, self.busybox + " usleep 500000\n" + needle, 1)
-        )
+        source = script.read_text()
+        self.assertEqual(source.count(needle), 1)
+        script.write_text(source.replace(needle, self.busybox + " usleep 500000\n" + needle, 1))
         self.manifest()
         process = subprocess.Popen(
             ["sh", self.source / "usb-service.sh"],
@@ -1124,14 +1124,14 @@ class InstallerService(unittest.TestCase):
             _cleanup_proc(process)
 
     def test_signal_during_unpublished_start_reaps_child_and_cannot_publish_later(self):
-        self.assert_interrupted_start("service_tick; deadline=")
+        self.assert_interrupted_start("    service_tick\n    deadline=")
 
     def test_parent_term_between_fork_and_pid_capture_reaps_unpublished_child(self):
-        self.assert_interrupted_start("pid=$!")
+        self.assert_interrupted_start("    pid=$!")
 
     def test_term_at_ready_handoff_is_not_forgotten(self):
         script = self.source / "service.sh"
-        needle = "trap - EXIT HUP INT TERM\nunset p_pid p_st p_wk p_can p_pub"
+        needle = "    trap - EXIT HUP INT TERM\n    unset p_pid p_st p_wk p_can p_pub"
         source = script.read_text()
         self.assertEqual(source.count(needle), 1)
         script.write_text(source.replace(needle, self.busybox + " usleep 500000\n" + needle, 1))

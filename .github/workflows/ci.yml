@@ -242,7 +242,7 @@ jobs:
           GH_TOKEN: ${{ secrets.CMU_FIRMWARE_TOKEN }}
           CMU_FIRMWARE_REPO: ${{ vars.CMU_FIRMWARE_REPO || 'aeharding/open-connect-private-fixtures' }}
           CMU_FIRMWARE_TAG: ${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}
-          CMU_FIRMWARE_SHA256: ${{ secrets.CMU_FIRMWARE_SHA256 }}
+          CMU_FIRMWARE_SHA256: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
         run: |
           set -euo pipefail
           state_dir="$HOME/.cache/open-connect-sim"

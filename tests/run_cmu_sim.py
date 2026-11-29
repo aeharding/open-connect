@@ -258,6 +258,65 @@ def _dump_open_connect_diag(cmu) -> None:
         print(f"[diag] Unable to collect Open Connect state: {exc}", file=sys.stderr, flush=True)
 
 
+def _wait_lock_free(cmu, lock_path: str, *, timeout: float = 20.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = cmu.exec(f"/bin/busybox flock -n {lock_path} true")
+        if res.returncode == 0:
+            return
+        time.sleep(0.25)
+    raise AssertionError(f"Lock {lock_path} remained held after {timeout:.1f}s")
+
+
+def _wait_ocusb_trailer(cmu, *, pattern: str = r"<!-- OCUSB1\|", timeout: float = 25.0) -> str:
+    deadline = time.monotonic() + timeout
+    last_out = ""
+    while time.monotonic() < deadline:
+        res = cmu.exec("tail -n 5 /tmp/open-connect/feature/index.html")
+        last_out = res.output
+        if res.returncode == 0 and re.search(pattern, last_out):
+            return last_out
+        time.sleep(0.3)
+    raise AssertionError(
+        f"Timed out waiting for {pattern!r} in /tmp/open-connect/feature/index.html: {last_out!r}"
+    )
+
+
+def _wait_completion_dialog(
+    cmu,
+    poll_frame: Path,
+    *,
+    ocusb_pattern: str = r"<!-- OCUSB1\|",
+    timeout: float = 25.0,
+) -> tuple[str, str]:
+    """Deterministically wait for the first-boot 'Open Connect installed' completion dialog."""
+    had_ocusb = (
+        cmu.exec("grep -Fq '<!-- OCUSB1|' /tmp/open-connect/feature/index.html").returncode == 0
+    )
+    h_pre = _body_hash(cmu, poll_frame)
+    listener_info = _wait_listener(cmu, timeout=timeout)
+    ocusb_tail = _wait_ocusb_trailer(cmu, pattern=ocusb_pattern, timeout=timeout)
+    if not had_ocusb:
+        _wait_for_body_change(cmu, h_pre, poll_frame, timeout=timeout)
+    cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
+    return listener_info, ocusb_tail
+
+
+def _dismiss_ok_dialog_after_usb_task(cmu, poll_frame: Path, h_progress: str) -> None:
+    """Wait for api lock release and progress->OK transition before dismissing OK."""
+    _wait_lock_free(cmu, "/tmp/open-connect/lock", timeout=20.0)
+    # Wait for progress dialog to transition to the OK result dialog (if still showing progress).
+    try:
+        _wait_for_body_change(cmu, h_progress, poll_frame, timeout=10.0)
+    except TimeoutError:
+        pass
+    cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=6.0)
+    h_ok = _body_hash(cmu, poll_frame)
+    cmu.key("select")
+    _wait_for_body_change(cmu, h_ok, poll_frame, timeout=10.0)
+    cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+
+
 def _maybe_shot(cmu, save_screenshots: bool, path: Path) -> None:
     if save_screenshots:
         cmu.screenshot(path)
@@ -408,21 +467,20 @@ def _run_lifecycle_suite(
             cmu.eject_usb("sda1")
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
 
+            listener_info, _ocusb = _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
             r_nv = cmu.exec("cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction")
             assert r_nv.returncode == 0 and r_nv.output.strip() == "disable", (
                 f"Expected NVRAM lvds_speed_restriction=disable, got: {r_nv.output!r}"
             )
             rec1 = _read_record_fields(cmu)
-            assert rec1[1] == "active" and rec1[9] == "2", f"Unexpected post-install record: {rec1}"
-            listener_info = _wait_listener(cmu, timeout=25.0)
+            assert rec1[1] == "active" and rec1[9] == "2" and rec1[12] == "installed", (
+                f"Unexpected post-install record: {rec1}"
+            )
             print(
                 f"[phase 2] Installed boot OK (NVRAM=disable, budget={rec1[9]}, "
                 f"listener={listener_info})",
                 flush=True,
             )
-
-            # Wait for "Open Connect installed" completion dialog and open Settings
-            time.sleep(3.5)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "02-installed-complete.png")
 
             n_list = _count_log(cmu, "template transition complete for List2Tmplt")
@@ -693,29 +751,49 @@ def _run_features_suite(
                 cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots
             )
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=True, auto_agree=False)
-            _wait_listener(cmu, timeout=25.0)
+            # Wait deterministically for OCUSB1 trailer (1-1:<devnum>;) and completion dialog
+            _wait_completion_dialog(
+                cmu,
+                poll_frame,
+                ocusb_pattern=r"<!-- OCUSB1\|[^|]+\|1-1:[0-9]+; -->",
+                timeout=25.0,
+            )
             rec_installed = _read_record_fields(cmu)
-
-            # Verify OCUSB1 trailer latched the still-inserted USB stick in index.html
-            r_ocusb = cmu.exec("tail -n 5 /tmp/open-connect/feature/index.html")
-            assert r_ocusb.returncode == 0 and re.search(
-                r"<!-- OCUSB1\|[^|]+\|1-1:[0-9]+; -->", r_ocusb.output
-            ), f"Expected OCUSB1 same-boot trailer in index.html: {r_ocusb.output!r}"
+            assert rec_installed[1] == "active" and rec_installed[12] == "installed", (
+                f"Unexpected F1 post-install record: {rec_installed}"
+            )
 
             # Dismiss "Open Connect installed" completion dialog via button1 ("Done")
-            time.sleep(3.5)
             h_done = _body_hash(cmu, poll_frame)
             cmu.key("select")
             _wait_for_body_change(cmu, h_done, poll_frame, timeout=15.0)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if _read_record_fields(cmu)[12] == "-":
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError(
+                    f"Completion 'Done' did not clear notice: {_read_record_fields(cmu)}"
+                )
             cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
 
             # Re-triggering USB autoupdate on the SAME plugged-in devnum must be suppressed!
+            ocusb_logs_before = _count_log(cmu, "OCUSB|")
             r_sup = cmu.trigger_usb_autoupdate("sda1")
             assert r_sup.returncode == 0, f"USB autoupdate trigger failed: {r_sup.output!r}"
-            time.sleep(2.5)
-            r_no_offer = cmu.exec("test ! -e /tmp/open-connect/usb-runtime")
+            # Give forked session.sh a moment to acquire lock, then wait for clean exit
+            time.sleep(0.5)
+            _wait_lock_free(cmu, "/tmp/open-connect-usb.lock", timeout=20.0)
+            r_no_offer = cmu.exec(
+                "test ! -e /tmp/open-connect/usb-runtime && "
+                "test ! -e /tmp/open-connect/usb-listener"
+            )
             assert r_no_offer.returncode == 0, (
                 "Same-boot USB drive should have been suppressed by OCUSB1 trailer!"
+            )
+            assert _count_log(cmu, "OCUSB|") == ocusb_logs_before, (
+                "Same-boot suppressed USB unexpectedly emitted OCUSB| offer log!"
             )
 
             # Eject & re-insert USB (new devnum) -> OC_USB_OFFER_V1 pops up -> select "Reinstall"
@@ -742,12 +820,18 @@ def _run_features_suite(
             # Phase F2: Feature matrix + Backup & restore + Developer options (SSH/UART) via UI
             cmu.eject_usb("sda1")
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
-            _wait_listener(cmu, timeout=25.0)
-            rec_reinst = _read_record_fields(cmu)
-            assert rec_reinst[2] != rec_installed[2], "Expected fresh revision after Reinstall"
+            _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
+            rec_reinst, init_cfg = _read_active_snapshot_file(cmu, "config")
+            assert rec_reinst[1] == "active" and rec_reinst[12] == "installed", (
+                f"Expected fresh 'installed' notice after Reinstall, got {rec_reinst}"
+            )
+            init_lines = set(init_cfg.splitlines())
+            assert {"carplay-enhanced=1", "aa-touch=1", "carplay-hd=0"}.issubset(init_lines), (
+                f"Unexpected post-install defaults: {init_cfg!r}"
+            )
+            cur_snap = rec_reinst[5]
 
-            # Open Settings from the post-reinstall completion dialog ("Open settings" = button2)
-            time.sleep(3.5)
+            # Open Settings from post-reinstall completion dialog ("Open settings" = button2)
             n_list = _count_log(cmu, "template transition complete for List2Tmplt")
             _confirm_dialog_button2(cmu, poll_frame, trigger=False)
             _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list, timeout=20.0)
@@ -758,26 +842,49 @@ def _run_features_suite(
             # Default touch=1 is focused; cw x2 moves 1 -> 2 -> 3
             _step_keys(cmu, "cw", 2, delay=0.3)
             cmu.key("select")
-            _wait_snapshot_config(cmu, ("touch=3",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(cmu, ("touch=3",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
             _leave_submenu(cmu, poll_frame)
 
             # Row 3: CarPlay & Android Auto (cw x3 from row 0)
             _step_keys(cmu, "cw", 3, delay=0.25)
             _open_submenu(cmu, poll_frame)
-            # Row 2: Enhanced CarPlay (cw x2 from row 0)
+            # Row 2: Enhanced CarPlay defaults to 1; round-trip 1 -> 0 -> 1
             _step_keys(cmu, "cw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(cmu, ("carplay-enhanced=1",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("carplay-enhanced=0",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 3: High-resolution CarPlay (cw x1 from row 2)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("carplay-enhanced=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 3: High-resolution CarPlay (defaults to 0; cw x1 from row 2 -> enable)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(cmu, ("carplay-hd=1",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("carplay-hd=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 5: Android Auto touchscreen (#299; cw x2 past row 4 Android Auto)
+            # Row 5: Android Auto touchscreen (#299; defaults to 1; cw x2 past row 4)
+            # Round-trip 1 -> 0 -> 1 to exercise both disable & re-enable
             _step_keys(cmu, "cw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(cmu, ("aa-touch=1",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("aa-touch=0",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
@@ -786,12 +893,18 @@ def _run_features_suite(
             _open_submenu(cmu, poll_frame)
             # Row 0: Wrap-around menus & lists (menuLoop=1)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(cmu, ("menu-loop=1",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("menu-loop=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             # Row 1: Faster hold-scroll (holdScroll=1)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(cmu, ("hold-scroll=1",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("hold-scroll=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
@@ -799,8 +912,9 @@ def _run_features_suite(
             cmu.insert_usb(None, slot="sda1", preset="empty")
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
-            # Row 0: Export preferences -> confirm -> wait for open-connect.prefs on USB
+            # Row 0: Export preferences -> confirm -> wait for open-connect.prefs + lock release
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            h_exp_prog = _body_hash(cmu, poll_frame)
             deadline = time.monotonic() + 20.0
             prefs_txt = ""
             while time.monotonic() < deadline:
@@ -822,18 +936,14 @@ def _run_features_suite(
                 assert expected_pref in prefs_txt.splitlines(), (
                     f"Missing {expected_pref!r} in exported open-connect.prefs: {prefs_txt!r}"
                 )
-            # Dismiss "Preferences exported" OK dialog
-            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
-            h_ok = _body_hash(cmu, poll_frame)
-            cmu.key("select")
-            _wait_for_body_change(cmu, h_ok, poll_frame, timeout=10.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_exp_prog)
             _leave_submenu(cmu, poll_frame)
 
             # Mutate Row 2 ("Startup optimizations", ccw x4) to base=1, then restore via Import!
             _step_keys(cmu, "ccw", 4, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(cmu, ("base=1",), timeout=20.0)
+            rec_t, _ = _wait_snapshot_config(cmu, ("base=1",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
             # Return to Row 6 ("Backup & restore", cw x4 from row 2) -> Row 1 ("Import preferences")
@@ -841,7 +951,8 @@ def _run_features_suite(
             _open_submenu(cmu, poll_frame)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_config(
+            h_imp_prog = _body_hash(cmu, poll_frame)
+            rec_t, _ = _wait_snapshot_config(
                 cmu,
                 (
                     "base=0",
@@ -852,13 +963,11 @@ def _run_features_suite(
                     "menu-loop=1",
                     "hold-scroll=1",
                 ),
+                prev_snap=cur_snap,
                 timeout=20.0,
             )
-            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
-            h_ok2 = _body_hash(cmu, poll_frame)
-            cmu.key("select")
-            _wait_for_body_change(cmu, h_ok2, poll_frame, timeout=10.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            cur_snap = rec_t[5]
+            _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_imp_prog)
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
 
@@ -870,18 +979,13 @@ def _run_features_suite(
 
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
-            # Row 2: Import public key (cw x2; row 1 SSH is disabled until key imported, so check
-            # whether List2Ctrl skips disabled row 1 -> let's navigate to bottom row cleanly!)
-            # Wait: row 0 = UART, row 1 = SSH (disabled), row 2 = Import public key.
-            # On Mazda List2Ctrl, cw skips disabled items, so 1 cw from row 0 lands on row 2!
+            # Row 0=UART, Row 1=SSH (disabled until key imported), Row 2=Import public key.
+            # Mazda List2Ctrl skips disabled items, so 1 cw from row 0 lands on row 2.
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            h_key_prog = _body_hash(cmu, poll_frame)
             _wait_snapshot_access(cmu, key_present=True, timeout=25.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
-            h_ok3 = _body_hash(cmu, poll_frame)
-            cmu.key("select")
-            _wait_for_body_change(cmu, h_ok3, poll_frame, timeout=10.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_key_prog)
 
             # Now SSH (row 1) is enabled! ccw x1 from row 2 -> row 1 (SSH)
             _step_keys(cmu, "ccw", 1, delay=0.25)
@@ -930,6 +1034,7 @@ def _run_features_suite(
                 "test -f /tmp/open-connect/feature/blmjcicarplay.so && "
                 "test -f /tmp/open-connect/feature/carplay-touch.so && "
                 "test -f /tmp/open-connect/feature/carplayd && "
+                "grep -Fq 'widthPixel=\"1024\"' /tmp/open-connect/feature/carplay.xml && "
                 "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq '/tmp/open-connect/feature/aa-touch.so' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq '/tmp/open-connect/feature/blmjcicarplay.so' /tmp/open-connect/feature/sm.conf && "
@@ -937,6 +1042,7 @@ def _run_features_suite(
                 "grep -Fq 'sched_priority=\"-15\"' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq 'function unlockSpeed()' /tmp/open-connect/feature/index.html && "
                 "grep -Fq '_ocMenuLoop' /tmp/open-connect/feature/index.html && "
+                "grep -Fq 'autoscrollTier1Timeout = 1000;' /tmp/open-connect/feature/index.html && "
                 "grep -Fq '/data_persist/open-connect/keys/' /etc/ssh/sshd_config && "
                 "cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction"
             )
@@ -973,8 +1079,15 @@ def _run_features_suite(
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
             _wait_listener(cmu, timeout=25.0)
             rec_recov = _read_record_fields(cmu)
-            assert rec_recov[1] == "active" and rec_recov[6] == "-" and rec_recov[7] == "-", (
-                f"Expected --boot-recover to settle record back to active: {rec_recov}"
+            assert (
+                rec_recov[1] == "active"
+                and rec_recov[6] == "-"
+                and rec_recov[7] == "-"
+                and rec_recov[9] == "2"
+                and rec_recov[12] == "restart"
+            ), (
+                f"Expected --boot-recover to settle record back to active "
+                f"(budget=2, restart): {rec_recov}"
             )
             assert rec_recov[2] != interrupted_rev, (
                 f"Expected --boot-recover to commit a fresh revision: {rec_recov}"

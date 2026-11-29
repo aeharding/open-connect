@@ -234,7 +234,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update -qq
           sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -y --no-install-recommends \
-            install bubblewrap clang lld llvm gcc zlib1g-dev xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libegl1
+            install bubblewrap clang lld llvm gcc zlib1g-dev xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Prepare firmware rootfs and simulator binaries
         if: steps.gate.outputs.enabled == 'true'
@@ -274,11 +274,13 @@ jobs:
         run: make release OUT=runs/release
       - name: Run real-CMU end-to-end suite
         if: steps.gate.outputs.enabled == 'true'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
         run: |
           set -euo pipefail
           state_dir="$HOME/.cache/open-connect-sim"
           trap 'rm -rf "$state_dir/runs"' EXIT
-          python3 -B tests/run_cmu_sim.py \
+          xvfb-run -a -s "-screen 0 800x480x24" python3 -B tests/run_cmu_sim.py \
             --sim-dir "$PWD/.cmu-sim" \
             --state-dir "$state_dir" \
             --artifacts-dir runs/cmu-sim-e2e

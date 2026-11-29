@@ -216,7 +216,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: 9bb883bef6446f45e53c71d5fc150165a44adee3 # fix: gate quicktranlogo fallback on gui_apps_ready
+          ref: a4a62db7e42d851a2d6415474fb855682778398f # fix: latch quicktranlogo fallback across either ordering
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -231,7 +231,7 @@ jobs:
             ~/.cache/open-connect-sim/qemu
             ~/.cache/open-connect-sim/mesa/stage
             ~/.cache/open-connect-sim/host
-          key: cmu-sim-tools-v1-${{ runner.os }}-9bb883bef6446f45e53c71d5fc150165a44adee3
+          key: cmu-sim-tools-v2-${{ runner.os }}-${{ hashFiles('.cmu-sim/qemu/**', '.cmu-sim/guest/**', '.cmu-sim/host/**', '.cmu-sim/mesa/**') }}
       - name: Install build and simulator dependencies
         if: steps.gate.outputs.enabled == 'true'
         run: |

@@ -1073,7 +1073,8 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
 
     const char *use_xml = t_on ? prepare_touch_xml(xml_path) : xml_path;
     void *cbs_buf[OC_AAP_CBS_WORDS];
-    void *use_cbs = oc_aa_wireless_wrap_cbs(cbs, cbs_buf);
+    void *prev_wcb = NULL;
+    void *use_cbs = oc_aa_wireless_wrap_cbs(cbs, cbs_buf, &prev_wcb);
     int rc = fn(use_xml, arg1, use_cbs, handle_out);
     if (rc == 0 && handle_out) {
         if (t_on) {
@@ -1088,6 +1089,8 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
             pthread_mutex_unlock(&g_lock);
         }
         oc_aa_wireless_after_create(handle_out);
+    } else if (use_cbs != cbs) {
+        oc_aa_wireless_restore_cb(prev_wcb);
     }
     return rc;
 }

@@ -1022,7 +1022,8 @@ def _run_features_suite(
             feat_checks = (
                 ("nng-speed.sh staged", "test -f /tmp/open-connect/feature/nng-speed.sh"),
                 ("stock NNG ini present", "test -f /jci/nng/NNG_debugging_OFF.ini"),
-                ("aa-touch.so staged", "test -f /tmp/open-connect/feature/aa-touch.so"),
+                ("aa.so staged", "test -f /tmp/open-connect/feature/aa.so"),
+                ("aa-touch.on staged", "test -f /tmp/open-connect/feature/aa-touch.on"),
                 ("blmjcicarplay.so staged", "test -f /tmp/open-connect/feature/blmjcicarplay.so"),
                 ("carplay-touch.so staged", "test -f /tmp/open-connect/feature/carplay-touch.so"),
                 ("carplayd wrapper staged", "test -f /tmp/open-connect/feature/carplayd"),
@@ -1035,9 +1036,8 @@ def _run_features_suite(
                     "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf",
                 ),
                 (
-                    "sm.conf aa-touch.so",
-                    "grep -Fq '/tmp/open-connect/feature/aa-touch.so' "
-                    "/tmp/open-connect/feature/sm.conf",
+                    "sm.conf aa.so",
+                    "grep -Fq '/tmp/open-connect/feature/aa.so' /tmp/open-connect/feature/sm.conf",
                 ),
                 (
                     "sm.conf blmjcicarplay.so",

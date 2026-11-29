@@ -821,6 +821,31 @@ class InstallerPreferences(unittest.TestCase):
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["start_network"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["start_wifi"]])
 
+        # Factory WCP board (sm_WCP.conf) with wireless=0, aa-wireless=1 keeps stock blm_nms.so.
+        res_fwcp = self.compose(self.profile(True), cfg_indep)
+        self.assertEqual(res_fwcp.returncode, 0, res_fwcp.stderr)
+        jobs_fw = {n.get("name"): n for n in ET.fromstring(res_fwcp.stdout)}
+        self.assertEqual(jobs_fw["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_fw["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
+        self.assertEqual(jobs_fw["blm_nms_svc"].get("args"), "wcp")
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["bds"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["start_network"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["start_wifi"]])
+
+        # Early wireless + aa-wireless coexistence (base=1, wireless=1, aa-wireless=1).
+        cfg_early = self.fresh(
+            **{"base": "1", "wireless": "1", "aa-wireless": "1", "service.android-auto": "1"}
+        )
+        res_early = self.compose(self.profile(False), cfg_early)
+        self.assertEqual(res_early.returncode, 0, res_early.stderr)
+        jobs_e = {n.get("name"): n for n in ET.fromstring(res_early.stdout)}
+        self.assertEqual(jobs_e["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_e["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_e["bds"]])
+        self.assertIn("jciUSBMGR", [d.get("value") for d in jobs_e["bds"]])
+        self.assertIn("open_connect_gap2", jobs_e)
+        self.assertIn("open_connect_nav", jobs_e)
+
         # Disabled Android Auto service disables aa-wireless completely.
         cfg_off = self.fresh(**{"aa-wireless": "1", "wireless": "0", "service.android-auto": "0"})
         res_off = self.compose(self.profile(False), cfg_off)

@@ -79,7 +79,7 @@ typedef ssize_t oc_wssize_t;
 #define OC_EAGAIN 11
 #define OC_EWOULDBLOCK 11
 
-/* Linux ARMv7 termios ABI (struct termios, 60 bytes). */
+/* Linux ARMv7 termios ABI (36-byte kernel struct prefix; 60 bytes covers glibc too). */
 #define OC_TCGETS 0x5401UL
 #define OC_TCSETS 0x5402UL
 #define OC_IGNBRK 0000001u
@@ -247,11 +247,15 @@ enum {
     OC_WAA_MSG_WIFI_START_RESP   = 7
 };
 
-/* Wake events posted from SessionStatusCb to the supervisor thread. */
+/* Ordered wake event states posted from SessionStatusCb to the supervisor thread. */
 enum {
-    OC_WEV_TCP_CONN = 1u << 0,
-    OC_WEV_TCP_DISC = 1u << 1
+    OC_WEV_NONE   = 0u,
+    OC_WEV_DISC   = 1u,
+    OC_WEV_CONN   = 2u,
+    OC_WEV_RECONN = 3u
 };
+
+#define OC_MAX_WIRED_HANDLES 4u
 
 /* Verified 700-byte AAP_UpdateInfo struct for aap_update_info(). */
 typedef struct {
@@ -311,11 +315,14 @@ extern int mock_dbus_pop_bds_event(oc_bds_event_t *out);
 extern uint32_t mock_now_ms(void);
 #endif
 
-static oc_aap_start_fn real_aap_start;
-static oc_aap_update_fn real_aap_update;
-static oc_dm_reg_fn real_dm_register;
-static oc_dm_get_settings_fn real_dm_get_settings;
+static void *real_aap_start;
+static void *real_aap_update;
+static void *real_dm_register;
+static void *real_dm_get_settings;
 
+/* Lock order: g_sup_life_lock -> g_dm_cb_lock -> g_wlock. */
+static oc_wmutex_t g_sup_life_lock;
+static oc_wmutex_t g_dm_cb_lock;
 static oc_wmutex_t g_wlock;
 static int g_wsync_state; /* 0 = uninit, 1 = initing, 2 = ready */
 #ifndef OC_AA_WIRELESS_HOST_TEST
@@ -329,20 +336,29 @@ static void *g_dm_handle;
 static void *g_dm_ctx;
 static oc_dm_enabled_cb_t g_dm_enabled_cb;
 static oc_dm_disabled_cb_t g_dm_disabled_cb;
+static void *g_dm_cb_copy[5];
+static void *g_dm_tbl_copy[3];
 
 static int g_wired_active;
-static void *g_wired_handle;
+static void *g_wired_handles[OC_MAX_WIRED_HANDLES];
+static uint32_t g_wired_count;
 static int g_wifi_active;
 static int g_wifi_pending_start;
 static uint32_t g_pending_ev;
 static char g_last_bt_mac[18];
 
+typedef struct {
+    int stop_fd;
+    int wake_fd;
+} oc_sup_args_t;
+
 static int g_sup_alive;
 static oc_wthread_t g_sup_thread;
+static oc_sup_args_t g_sup_args;
 static int g_wstop_pipe[2] = {-1, -1};
 static int g_wake_pipe[2] = {-1, -1};
 
-static oc_ap_creds_t g_pushed_ap;
+/* Guarded exclusively by g_dm_cb_lock. */
 static uint8_t g_wifi_dev_info[OC_DEVMGR_DEV_INFO_SIZE];
 
 static void ensure_wsync(void) {
@@ -350,6 +366,8 @@ static void ensure_wsync(void) {
     int expected = 0;
     if (__atomic_compare_exchange_n(&g_wsync_state, &expected, 1, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_init(&g_sup_life_lock, NULL);
+        pthread_mutex_init(&g_dm_cb_lock, NULL);
         pthread_mutex_init(&g_wlock, NULL);
         __atomic_store_n(&g_wsync_state, 2, __ATOMIC_RELEASE);
         return;
@@ -393,7 +411,7 @@ static oc_aap_start_fn get_aap_start(void) {
     (void)real_aap_start;
     return mock_aap_start_session;
 #else
-    return (oc_aap_start_fn)resolve_wnext((void **)&real_aap_start, "aap_start_session");
+    return (oc_aap_start_fn)resolve_wnext(&real_aap_start, "aap_start_session");
 #endif
 }
 
@@ -402,7 +420,7 @@ static oc_aap_update_fn get_aap_update(void) {
     (void)real_aap_update;
     return mock_aap_update_info;
 #else
-    return (oc_aap_update_fn)resolve_wnext((void **)&real_aap_update, "aap_update_info");
+    return (oc_aap_update_fn)resolve_wnext(&real_aap_update, "aap_update_info");
 #endif
 }
 
@@ -411,7 +429,7 @@ static oc_dm_reg_fn get_dm_register(void) {
     (void)real_dm_register;
     return mock_dm_register_process;
 #else
-    return (oc_dm_reg_fn)resolve_wnext((void **)&real_dm_register, "eDevMgrRegisterProcess");
+    return (oc_dm_reg_fn)resolve_wnext(&real_dm_register, "eDevMgrRegisterProcess");
 #endif
 }
 
@@ -420,7 +438,7 @@ static oc_dm_get_settings_fn get_dm_settings(void) {
     (void)real_dm_get_settings;
     return mock_dm_get_device_settings;
 #else
-    return (oc_dm_get_settings_fn)resolve_wnext((void **)&real_dm_get_settings,
+    return (oc_dm_get_settings_fn)resolve_wnext(&real_dm_get_settings,
                                                 "eDevMgrGetDeviceSettings");
 #endif
 }
@@ -473,6 +491,7 @@ static void drain_fd(int fd) {
 }
 
 static int wstop_requested(int stop_fd) {
+    if (stop_fd < 0) return 1;
     oc_wpollfd_t pfd;
     pfd.fd = stop_fd;
     pfd.events = OC_POLLIN;
@@ -485,6 +504,7 @@ static int wstop_requested(int stop_fd) {
 }
 
 static int wwait_stop_ms(int stop_fd, int ms) {
+    if (stop_fd < 0) return 1;
     oc_wpollfd_t pfd;
     pfd.fd = stop_fd;
     pfd.events = OC_POLLIN;
@@ -654,7 +674,10 @@ static int read_wlan0_bssid(char out[32]) {
     int fd = open(kAddr, OC_O_RDONLY | OC_O_CLOEXEC, 0);
     if (fd < 0) return 0;
     char buf[32];
-    oc_wssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    oc_wssize_t n;
+    do {
+        n = read(fd, buf, sizeof(buf) - 1u);
+    } while (n < 0 && OC_ERRNO == OC_EINTR);
     close(fd);
     if (n < 17) return 0;
     for (int i = 0; i < 17; ++i) {
@@ -810,6 +833,7 @@ static int dbus_parse_bds_signal(DBusMessage *msg, oc_bds_event_t *out) {
     dbus_message_iter_recurse(&it, &st);
     if (dbus_message_iter_get_arg_type(&st) != OC_DBUS_TYPE_ARRAY) return 0;
     dbus_message_iter_recurse(&st, &arr);
+    if (dbus_message_iter_get_arg_type(&arr) != OC_DBUS_TYPE_BYTE) return 0;
     const uint8_t *bytes = NULL;
     int n_bytes = 0;
     dbus_message_iter_get_fixed_array(&arr, &bytes, &n_bytes);
@@ -865,12 +889,13 @@ static int ap_creds_equal(const oc_ap_creds_t *a, const oc_ap_creds_t *b) {
            oc_aa_streq(a->bssid, b->bssid);
 }
 
-static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd, oc_ap_creds_t *ap_out) {
+static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd,
+                                   oc_ap_creds_t *pushed_ap, oc_ap_creds_t *ap_out) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
     (void)dbus_conn;
     int have = mock_nms_get_ap_creds(ap_out);
     if (!have) {
-        (void)mock_nms_start_ap();
+        if (!mock_nms_start_ap()) return 0;
         for (int tries = 0; tries < 40 && !wstop_requested(stop_fd); ++tries) {
             if (mock_nms_get_ap_creds(ap_out)) {
                 have = 1;
@@ -883,7 +908,7 @@ static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd, oc_ap_creds_t *
     DBusConnection *conn = (DBusConnection *)dbus_conn;
     int have = dbus_get_ap_creds(conn, ap_out);
     if (!have) {
-        (void)dbus_start_ap_async(conn);
+        if (!dbus_start_ap_async(conn)) return 0;
         for (int tries = 0; tries < 40 && !wstop_requested(stop_fd); ++tries) {
             if (wwait_stop_ms(stop_fd, 250)) return 0;
             if (dbus_get_ap_creds(conn, ap_out)) {
@@ -895,7 +920,7 @@ static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd, oc_ap_creds_t *
 #endif
     if (!have || !ap_out->ready) return 0;
 
-    if (ap_creds_equal(&g_pushed_ap, ap_out)) return 1;
+    if (ap_creds_equal(pushed_ap, ap_out)) return 1;
 
     pthread_mutex_lock(&g_wlock);
     void *aap = g_aap_handle;
@@ -919,7 +944,7 @@ static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd, oc_ap_creds_t *
     info.tcp_recv_wind = OC_AA_TCP_RECV_WIND;
 
     if (fn(aap, &info) != 0) return 0;
-    oc_aa_copy(&g_pushed_ap, ap_out, sizeof(g_pushed_ap));
+    oc_aa_copy(pushed_ap, ap_out, sizeof(*pushed_ap));
     return 1;
 }
 
@@ -940,7 +965,9 @@ static void build_wifi_dev_info(const char *bt_mac) {
 
 static void handle_wake_events(void) {
     for (;;) {
-        uint32_t ev = 0;
+        pthread_mutex_lock(&g_dm_cb_lock);
+
+        uint32_t ev = OC_WEV_NONE;
         void *dm_h = NULL;
         void *dm_ctx = NULL;
         oc_dm_enabled_cb_t en_cb = NULL;
@@ -951,7 +978,7 @@ static void handle_wake_events(void) {
 
         pthread_mutex_lock(&g_wlock);
         ev = g_pending_ev;
-        g_pending_ev = 0;
+        g_pending_ev = OC_WEV_NONE;
         dm_h = g_dm_handle;
         dm_ctx = g_dm_ctx;
         en_cb = g_dm_enabled_cb;
@@ -959,22 +986,25 @@ static void handle_wake_events(void) {
         wired = g_wired_active;
         was_wifi = g_wifi_active;
         oc_aa_strlcpy(mac, g_last_bt_mac, sizeof(mac));
-        if (ev & OC_WEV_TCP_DISC) {
+        if (ev == OC_WEV_DISC || ev == OC_WEV_RECONN) {
             g_wifi_active = 0;
             g_wifi_pending_start = 0;
         }
         pthread_mutex_unlock(&g_wlock);
 
-        if (!ev) break;
+        if (ev == OC_WEV_NONE) {
+            pthread_mutex_unlock(&g_dm_cb_lock);
+            break;
+        }
 
-        if ((ev & OC_WEV_TCP_DISC) && was_wifi && dis_cb && dm_h) {
+        if ((ev == OC_WEV_DISC || ev == OC_WEV_RECONN) && was_wifi && dis_cb && dm_h) {
             uint8_t detach[8];
             oc_aa_zero(detach, sizeof(detach));
             dis_cb(dm_h, g_wifi_dev_info, detach, dm_ctx);
             was_wifi = 0;
         }
 
-        if ((ev & OC_WEV_TCP_CONN) && !wired && en_cb && dm_h) {
+        if ((ev == OC_WEV_CONN || ev == OC_WEV_RECONN) && !wired && en_cb && dm_h) {
             if (was_wifi && dis_cb) {
                 uint8_t detach[8];
                 oc_aa_zero(detach, sizeof(detach));
@@ -993,6 +1023,8 @@ static void handle_wake_events(void) {
                 en_cb(dm_h, g_wifi_dev_info, dm_ctx);
             }
         }
+
+        pthread_mutex_unlock(&g_dm_cb_lock);
     }
 }
 
@@ -1001,10 +1033,12 @@ typedef struct {
     uint8_t rx_buf[1024];
     size_t rx_len;
     oc_ap_creds_t ap;
+    oc_ap_creds_t pushed_ap;
     int has_peer;
     uint8_t peer_addr[6];
     char peer_str[18];
     uint32_t peer_dev_id;
+    uint32_t peer_profiles; /* bit 0 = HFP, bit 1 = A2DP */
     int connect_tries;
     uint32_t connect_at_ms;
 } oc_sup_state_t;
@@ -1080,14 +1114,19 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
         if (ev->service_id == OC_BDS_SVC_AA_WIRELESS &&
             ev->service_type == OC_BDS_SVCTYPE_SPP) {
             st->connect_tries = 0;
+            pthread_mutex_lock(&g_wlock);
+            int wired = g_wired_active;
             if (ev->bd_addr_str[0]) {
-                pthread_mutex_lock(&g_wlock);
                 oc_aa_strlcpy(g_last_bt_mac, ev->bd_addr_str, sizeof(g_last_bt_mac));
-                pthread_mutex_unlock(&g_wlock);
+            }
+            pthread_mutex_unlock(&g_wlock);
+            if (wired) {
+                close_pty(st);
+                return;
             }
             if (!valid_pty_path(ev->pty_path)) return;
             close_pty(st);
-            if (!ensure_ap_and_push_info(dbus_conn, stop_fd, &st->ap)) return;
+            if (!ensure_ap_and_push_info(dbus_conn, stop_fd, &st->pushed_ap, &st->ap)) return;
 #ifdef OC_AA_WIRELESS_HOST_TEST
             st->pty_fd = mock_open_pty(ev->pty_path);
 #else
@@ -1100,9 +1139,15 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                 close_pty(st);
             }
         } else if (ev->service_id == OC_BDS_SVC_HFP || ev->service_id == OC_BDS_SVC_A2DP) {
+            uint32_t pbit = (ev->service_id == OC_BDS_SVC_HFP) ? 1u : 2u;
+            if (!st->has_peer || st->peer_dev_id != ev->device_id) {
+                st->peer_profiles = 0u;
+                st->connect_tries = 0;
+            }
             oc_aa_copy(st->peer_addr, ev->bd_addr, 6u);
             oc_aa_strlcpy(st->peer_str, ev->bd_addr_str, sizeof(st->peer_str));
             st->peer_dev_id = ev->device_id;
+            st->peer_profiles |= pbit;
             st->has_peer = 1;
             pthread_mutex_lock(&g_wlock);
             int busy = g_wired_active || g_wifi_active;
@@ -1121,7 +1166,11 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             close_pty(st);
         } else if ((ev->service_id == OC_BDS_SVC_HFP || ev->service_id == OC_BDS_SVC_A2DP) &&
                    st->has_peer && ev->device_id == st->peer_dev_id) {
-            st->connect_tries = 0;
+            uint32_t pbit = (ev->service_id == OC_BDS_SVC_HFP) ? 1u : 2u;
+            st->peer_profiles &= ~pbit;
+            if (st->peer_profiles == 0u) {
+                st->connect_tries = 0;
+            }
         }
     }
 }
@@ -1154,11 +1203,10 @@ static void maybe_send_outbound_connect(oc_sup_state_t *st, void *dbus_conn) {
 }
 
 static void *wireless_supervisor_main(void *arg) {
-    (void)arg;
-    pthread_mutex_lock(&g_wlock);
-    int stop_fd = g_wstop_pipe[0];
-    int wake_fd = g_wake_pipe[0];
-    pthread_mutex_unlock(&g_wlock);
+    const oc_sup_args_t *sa = (const oc_sup_args_t *)arg;
+    int stop_fd = sa ? sa->stop_fd : -1;
+    int wake_fd = sa ? sa->wake_fd : -1;
+    if (stop_fd < 0 || wake_fd < 0) return NULL;
 
     oc_sup_state_t st;
     oc_aa_zero(&st, sizeof(st));
@@ -1183,8 +1231,15 @@ static void *wireless_supervisor_main(void *arg) {
             if (conn && !dbus_error_is_set(&err) && dbus_bus_register(conn, &err)) {
                 dbus_bus_add_match(conn, kMatch, &err);
                 dbus_connection_flush(conn);
-                dbus_error_free(&err);
-                if (!dbus_connection_get_unix_fd(conn, &dbus_fd)) dbus_fd = -1;
+                if (dbus_error_is_set(&err) || !dbus_connection_get_unix_fd(conn, &dbus_fd)) {
+                    dbus_error_free(&err);
+                    dbus_connection_close(conn);
+                    dbus_connection_unref(conn);
+                    conn = NULL;
+                    dbus_fd = -1;
+                } else {
+                    dbus_error_free(&err);
+                }
             } else {
                 dbus_error_free(&err);
                 if (conn) {
@@ -1194,6 +1249,11 @@ static void *wireless_supervisor_main(void *arg) {
                 }
                 dbus_fd = -1;
             }
+        } else if (!dbus_connection_get_unix_fd(conn, &dbus_fd) || dbus_fd < 0) {
+            dbus_connection_close(conn);
+            dbus_connection_unref(conn);
+            conn = NULL;
+            dbus_fd = -1;
         }
 #else
         dbus_fd = mock_dbus_poll_fd();
@@ -1250,17 +1310,22 @@ static void *wireless_supervisor_main(void *arg) {
             drain_fd(wake_fd);
             handle_wake_events();
         }
-        if (pty_idx >= 0 && (pfds[pty_idx].revents & (OC_POLLIN | OC_POLLHUP | OC_POLLERR))) {
-            pump_pty_rx(&st, stop_fd);
+        if (pty_idx >= 0 && (pfds[pty_idx].revents & OC_WPOLL_STOP)) {
+            if (pfds[pty_idx].revents & OC_POLLNVAL) {
+                st.pty_fd = -1;
+                st.rx_len = 0;
+            } else {
+                pump_pty_rx(&st, stop_fd);
+            }
         }
-        if (dbus_idx >= 0 && (pfds[dbus_idx].revents & (OC_POLLIN | OC_POLLHUP | OC_POLLERR))) {
+        if (dbus_idx >= 0 && (pfds[dbus_idx].revents & OC_WPOLL_STOP)) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
             oc_bds_event_t ev;
             while (mock_dbus_pop_bds_event(&ev)) {
                 handle_bds_event(&st, conn, stop_fd, &ev);
             }
 #else
-            if (!dbus_connection_read_write(conn, 0)) {
+            if ((pfds[dbus_idx].revents & OC_POLLNVAL) || !dbus_connection_read_write(conn, 0)) {
                 dbus_connection_close(conn);
                 dbus_connection_unref(conn);
                 conn = NULL;
@@ -1290,41 +1355,52 @@ static void *wireless_supervisor_main(void *arg) {
     return NULL;
 }
 
-static void start_supervisor_locked(void) {
+/* Caller must hold g_sup_life_lock. */
+static void start_supervisor_life_locked(void) {
     if (g_sup_alive) return;
-    if (pipe(g_wstop_pipe) != 0) {
-        g_wstop_pipe[0] = g_wstop_pipe[1] = -1;
+    int sp[2] = {-1, -1};
+    int wp[2] = {-1, -1};
+    if (pipe(sp) != 0) return;
+    if (pipe(wp) != 0) {
+        close(sp[0]);
+        close(sp[1]);
         return;
     }
-    if (pipe(g_wake_pipe) != 0) {
-        close(g_wstop_pipe[0]);
-        close(g_wstop_pipe[1]);
-        g_wstop_pipe[0] = g_wstop_pipe[1] = -1;
-        g_wake_pipe[0] = g_wake_pipe[1] = -1;
-        return;
-    }
-    (void)fcntl(g_wstop_pipe[0], OC_F_SETFD, OC_FD_CLOEXEC);
-    (void)fcntl(g_wstop_pipe[1], OC_F_SETFD, OC_FD_CLOEXEC);
-    (void)fcntl(g_wake_pipe[0], OC_F_SETFD, OC_FD_CLOEXEC);
-    (void)fcntl(g_wake_pipe[1], OC_F_SETFD, OC_FD_CLOEXEC);
-    int fl = fcntl(g_wake_pipe[0], OC_F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(g_wake_pipe[0], OC_F_SETFL, fl | OC_O_NONBLOCK);
-    fl = fcntl(g_wake_pipe[1], OC_F_GETFL, 0);
-    if (fl >= 0) (void)fcntl(g_wake_pipe[1], OC_F_SETFL, fl | OC_O_NONBLOCK);
+    (void)fcntl(sp[0], OC_F_SETFD, OC_FD_CLOEXEC);
+    (void)fcntl(sp[1], OC_F_SETFD, OC_FD_CLOEXEC);
+    (void)fcntl(wp[0], OC_F_SETFD, OC_FD_CLOEXEC);
+    (void)fcntl(wp[1], OC_F_SETFD, OC_FD_CLOEXEC);
+    int fl = fcntl(wp[0], OC_F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(wp[0], OC_F_SETFL, fl | OC_O_NONBLOCK);
+    fl = fcntl(wp[1], OC_F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(wp[1], OC_F_SETFL, fl | OC_O_NONBLOCK);
 
-    if (pthread_create(&g_sup_thread, NULL, wireless_supervisor_main, NULL) != 0) {
-        close(g_wstop_pipe[0]);
-        close(g_wstop_pipe[1]);
-        close(g_wake_pipe[0]);
-        close(g_wake_pipe[1]);
+    pthread_mutex_lock(&g_wlock);
+    g_wstop_pipe[0] = sp[0];
+    g_wstop_pipe[1] = sp[1];
+    g_wake_pipe[0] = wp[0];
+    g_wake_pipe[1] = wp[1];
+    g_sup_args.stop_fd = sp[0];
+    g_sup_args.wake_fd = wp[0];
+    pthread_mutex_unlock(&g_wlock);
+
+    if (pthread_create(&g_sup_thread, NULL, wireless_supervisor_main, &g_sup_args) != 0) {
+        pthread_mutex_lock(&g_wlock);
         g_wstop_pipe[0] = g_wstop_pipe[1] = -1;
         g_wake_pipe[0] = g_wake_pipe[1] = -1;
+        g_sup_args.stop_fd = g_sup_args.wake_fd = -1;
+        pthread_mutex_unlock(&g_wlock);
+        close(sp[0]);
+        close(sp[1]);
+        close(wp[0]);
+        close(wp[1]);
         return;
     }
     g_sup_alive = 1;
 }
 
-static void stop_supervisor(void) {
+/* Caller must hold g_sup_life_lock. */
+static void stop_supervisor_life_locked(void) {
     oc_wthread_t tid = 0;
     int alive = 0;
     int sr = -1, sw = -1, wr = -1, ww = -1;
@@ -1344,7 +1420,7 @@ static void stop_supervisor(void) {
     g_aap_handle = NULL;
     g_wifi_active = 0;
     g_wifi_pending_start = 0;
-    g_pending_ev = 0;
+    g_pending_ev = OC_WEV_NONE;
     pthread_mutex_unlock(&g_wlock);
 
     if (alive) {
@@ -1359,7 +1435,6 @@ static void stop_supervisor(void) {
         close(wr);
         close(ww);
     }
-    oc_aa_zero(&g_pushed_ap, sizeof(g_pushed_ap));
 }
 
 /* ---------- Callback wrappers & internal hooks from touch.c ---------- */
@@ -1371,7 +1446,11 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
 
     if (info && info[0] == OC_AAP_STATUS_TCP_CONN) {
         pthread_mutex_lock(&g_wlock);
-        g_pending_ev |= OC_WEV_TCP_CONN;
+        if (g_pending_ev == OC_WEV_DISC) {
+            g_pending_ev = OC_WEV_RECONN;
+        } else {
+            g_pending_ev = OC_WEV_CONN;
+        }
         wake_supervisor_locked();
         pthread_mutex_unlock(&g_wlock);
         return;
@@ -1382,17 +1461,45 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
     if (info && info[0] == OC_AAP_STATUS_DISCONNECTED) {
         pthread_mutex_lock(&g_wlock);
         if (g_wifi_active) {
-            g_pending_ev |= OC_WEV_TCP_DISC;
+            g_pending_ev = OC_WEV_DISC;
             wake_supervisor_locked();
+        } else if (g_pending_ev == OC_WEV_CONN || g_pending_ev == OC_WEV_RECONN) {
+            g_pending_ev = OC_WEV_NONE;
         }
         pthread_mutex_unlock(&g_wlock);
     }
+}
+
+static void wired_add_locked(void *h) {
+    if (!h) return;
+    for (uint32_t i = 0; i < g_wired_count; ++i) {
+        if (g_wired_handles[i] == h) return;
+    }
+    if (g_wired_count < OC_MAX_WIRED_HANDLES) {
+        g_wired_handles[g_wired_count++] = h;
+    }
+    g_wired_active = 1;
+}
+
+static void wired_remove_locked(void *h) {
+    if (!h) return;
+    for (uint32_t i = 0; i < g_wired_count; ++i) {
+        if (g_wired_handles[i] == h) {
+            g_wired_handles[i] = g_wired_handles[g_wired_count - 1u];
+            g_wired_handles[g_wired_count - 1u] = NULL;
+            --g_wired_count;
+            break;
+        }
+    }
+    g_wired_active = (g_wired_count > 0u) ? 1 : 0;
 }
 
 static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx) {
     ensure_wsync();
     void *real_h = NULL;
     if (dev_info) oc_aa_copy(&real_h, (const uint8_t *)dev_info + 0x04, sizeof(real_h));
+
+    pthread_mutex_lock(&g_dm_cb_lock);
 
     oc_dm_enabled_cb_t en_cb = NULL;
     oc_dm_disabled_cb_t dis_cb = NULL;
@@ -1402,12 +1509,11 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
     en_cb = g_dm_enabled_cb;
     dis_cb = g_dm_disabled_cb;
     if (real_h != OC_WIFI_DEV_HANDLE) {
-        g_wired_active = 1;
-        g_wired_handle = real_h;
+        wired_add_locked(real_h);
         had_wifi = g_wifi_active;
         g_wifi_active = 0;
         g_wifi_pending_start = 0;
-        g_pending_ev &= ~OC_WEV_TCP_CONN;
+        g_pending_ev = OC_WEV_NONE;
     }
     pthread_mutex_unlock(&g_wlock);
 
@@ -1417,6 +1523,8 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
         dis_cb(dm_handle, g_wifi_dev_info, detach, ctx);
     }
     if (en_cb) en_cb(dm_handle, dev_info, ctx);
+
+    pthread_mutex_unlock(&g_dm_cb_lock);
 }
 
 static void oc_dm_disabled_wrap(void *dm_handle, const void *dev_info,
@@ -1425,37 +1533,52 @@ static void oc_dm_disabled_wrap(void *dm_handle, const void *dev_info,
     void *real_h = NULL;
     if (dev_info) oc_aa_copy(&real_h, (const uint8_t *)dev_info + 0x04, sizeof(real_h));
 
+    pthread_mutex_lock(&g_dm_cb_lock);
+
     oc_dm_disabled_cb_t dis_cb = NULL;
     pthread_mutex_lock(&g_wlock);
     dis_cb = g_dm_disabled_cb;
-    if (real_h != OC_WIFI_DEV_HANDLE && real_h == g_wired_handle) {
-        g_wired_active = 0;
-        g_wired_handle = NULL;
+    if (real_h != OC_WIFI_DEV_HANDLE) {
+        wired_remove_locked(real_h);
     }
     pthread_mutex_unlock(&g_wlock);
 
     if (dis_cb) dis_cb(dm_handle, dev_info, detach_cause, ctx);
+
+    pthread_mutex_unlock(&g_dm_cb_lock);
 }
 
-void *oc_aa_wireless_wrap_cbs(void *cbs, void *buf[OC_AAP_CBS_WORDS]) {
+void *oc_aa_wireless_wrap_cbs(void *cbs, void *buf[OC_AAP_CBS_WORDS], void **prev_cb_out) {
     ensure_wsync();
+    if (prev_cb_out) *prev_cb_out = NULL;
     if (!cbs || !wireless_enabled()) return cbs;
     oc_aa_copy(buf, cbs, OC_AAP_CBS_WORDS * sizeof(void *));
     pthread_mutex_lock(&g_wlock);
+    if (prev_cb_out) *prev_cb_out = (void *)g_orig_status_cb;
     g_orig_status_cb = (oc_session_status_cb_t)buf[1];
     pthread_mutex_unlock(&g_wlock);
     buf[1] = (void *)oc_session_status_wrap;
     return buf;
 }
 
+void oc_aa_wireless_restore_cb(void *prev_cb) {
+    ensure_wsync();
+    if (!wireless_enabled()) return;
+    pthread_mutex_lock(&g_wlock);
+    g_orig_status_cb = (oc_session_status_cb_t)prev_cb;
+    pthread_mutex_unlock(&g_wlock);
+}
+
 void oc_aa_wireless_after_create(void *handle) {
     ensure_wsync();
     if (!handle || !wireless_enabled()) return;
-    stop_supervisor();
+    pthread_mutex_lock(&g_sup_life_lock);
+    stop_supervisor_life_locked();
     pthread_mutex_lock(&g_wlock);
     g_aap_handle = handle;
-    start_supervisor_locked();
     pthread_mutex_unlock(&g_wlock);
+    start_supervisor_life_locked();
+    pthread_mutex_unlock(&g_sup_life_lock);
 }
 
 void oc_aa_wireless_on_stop(void *handle) {
@@ -1471,10 +1594,12 @@ void oc_aa_wireless_on_stop(void *handle) {
 void oc_aa_wireless_before_destroy(void *handle) {
     ensure_wsync();
     if (!handle || !wireless_enabled()) return;
+    pthread_mutex_lock(&g_sup_life_lock);
     pthread_mutex_lock(&g_wlock);
     int match = (g_aap_handle == handle);
     pthread_mutex_unlock(&g_wlock);
-    if (match) stop_supervisor();
+    if (match) stop_supervisor_life_locked();
+    pthread_mutex_unlock(&g_sup_life_lock);
 }
 
 /* ---------- Public interposed symbols for blmjciaapa.so ---------- */
@@ -1483,20 +1608,29 @@ int aap_start_session(void *handle, void *start_info) {
     ensure_wsync();
     oc_aap_start_fn fn = get_aap_start();
     if (!fn) return 0x103;
-    if (wireless_enabled() && start_info) {
+    int patched = 0;
+    uint32_t saved_transport = 0;
+    if (wireless_enabled() && handle && start_info) {
         int use_wifi = 0;
         pthread_mutex_lock(&g_wlock);
-        if (g_wifi_pending_start && !g_wired_active) {
+        if (handle == g_aap_handle &&
+            (g_wifi_active || g_wifi_pending_start) && !g_wired_active) {
             use_wifi = 1;
             g_wifi_pending_start = 0;
         }
         pthread_mutex_unlock(&g_wlock);
         if (use_wifi) {
             uint32_t transport = OC_AAP_TRANSPORT_WIFI;
+            oc_aa_copy(&saved_transport, (const uint8_t *)start_info + 20, sizeof(saved_transport));
             oc_aa_copy((uint8_t *)start_info + 20, &transport, sizeof(transport));
+            patched = 1;
         }
     }
-    return fn(handle, start_info);
+    int rc = fn(handle, start_info);
+    if (patched) {
+        oc_aa_copy((uint8_t *)start_info + 20, &saved_transport, sizeof(saved_transport));
+    }
+    return rc;
 }
 
 __attribute__((visibility("default")))
@@ -1508,26 +1642,28 @@ int eDevMgrRegisterProcess(void **out_handle, uint32_t cap, void *cb_struct, voi
         return fn(out_handle, cap, cb_struct, ctx);
     }
 
-    void *cb_copy[5];
-    void *tbl_copy[3];
-    oc_aa_copy(cb_copy, cb_struct, sizeof(cb_copy));
-    void *orig_tbl = cb_copy[3];
+    void *cb_local[5];
+    void *tbl_local[3];
+    oc_aa_copy(cb_local, cb_struct, sizeof(cb_local));
+    void *orig_tbl = cb_local[3];
     if (!orig_tbl) return fn(out_handle, cap, cb_struct, ctx);
-    oc_aa_copy(tbl_copy, orig_tbl, sizeof(tbl_copy));
+    oc_aa_copy(tbl_local, orig_tbl, sizeof(tbl_local));
 
-    oc_dm_enabled_cb_t orig_en = (oc_dm_enabled_cb_t)tbl_copy[0];
-    oc_dm_disabled_cb_t orig_dis = (oc_dm_disabled_cb_t)tbl_copy[1];
-    tbl_copy[0] = (void *)oc_dm_enabled_wrap;
-    tbl_copy[1] = (void *)oc_dm_disabled_wrap;
-    cb_copy[3] = tbl_copy;
+    oc_dm_enabled_cb_t orig_en = (oc_dm_enabled_cb_t)tbl_local[0];
+    oc_dm_disabled_cb_t orig_dis = (oc_dm_disabled_cb_t)tbl_local[1];
 
     pthread_mutex_lock(&g_wlock);
+    oc_aa_copy(g_dm_cb_copy, cb_local, sizeof(g_dm_cb_copy));
+    oc_aa_copy(g_dm_tbl_copy, tbl_local, sizeof(g_dm_tbl_copy));
+    g_dm_tbl_copy[0] = (void *)oc_dm_enabled_wrap;
+    g_dm_tbl_copy[1] = (void *)oc_dm_disabled_wrap;
+    g_dm_cb_copy[3] = g_dm_tbl_copy;
     g_dm_enabled_cb = orig_en;
     g_dm_disabled_cb = orig_dis;
     g_dm_ctx = ctx;
     pthread_mutex_unlock(&g_wlock);
 
-    int rc = fn(out_handle, cap, cb_copy, ctx);
+    int rc = fn(out_handle, cap, g_dm_cb_copy, ctx);
     if (rc == OC_DEVMGR_OK && out_handle) {
         pthread_mutex_lock(&g_wlock);
         g_dm_handle = *out_handle;

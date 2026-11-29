@@ -211,8 +211,10 @@ static void orig_status_cb(void *ctx, const uint32_t *info) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static int g_create_rc = 0;
 int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
     (void)xml; (void)a1;
+    if (g_create_rc != 0) return g_create_rc;
     void **arr = (void **)cbs;
     pthread_mutex_lock(&g_mu);
     g_captured_status_cb = arr ? (status_cb_t)arr[1] : NULL;
@@ -248,6 +250,8 @@ int mock_aap_update_info(void *handle, const test_aap_update_info_t *info) {
     return 0;
 }
 
+static void **g_retained_cb_struct = NULL;
+static void **g_retained_tbl = NULL;
 static dm_en_cb_t g_reg_en_cb = NULL;
 static dm_dis_cb_t g_reg_dis_cb = NULL;
 static void *g_reg_ctx = NULL;
@@ -258,6 +262,8 @@ int mock_dm_register_process(void **out_handle, uint32_t cap, void *cb_struct, v
     void **cb = (void **)cb_struct;
     void **tbl = (void **)cb[3];
     pthread_mutex_lock(&g_mu);
+    g_retained_cb_struct = cb;
+    g_retained_tbl = tbl;
     g_reg_en_cb = (dm_en_cb_t)tbl[0];
     g_reg_dis_cb = (dm_dis_cb_t)tbl[1];
     g_reg_ctx = ctx;
@@ -506,8 +512,15 @@ int main(int argc, char **argv) {
     }
 
     g_wireless_on = 1;
-    assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cbs, (void *)0x1234) == 1);
-    assert(g_reg_en_cb != blm_enabled_cb && g_reg_dis_cb != blm_disabled_cb);
+    {
+        void *dm_tbl_tmp[3] = {(void *)blm_enabled_cb, (void *)blm_disabled_cb, NULL};
+        void *dm_cbs_tmp[5] = {NULL, NULL, NULL, dm_tbl_tmp, NULL};
+        assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cbs_tmp, (void *)0x1234) == 1);
+    }
+    /* Verify pointer retention past caller stack scope (Major #7): retained pointers stay valid! */
+    assert(g_retained_cb_struct != NULL && g_retained_cb_struct[3] == g_retained_tbl);
+    assert((dm_en_cb_t)g_retained_tbl[0] == g_reg_en_cb && g_reg_en_cb != blm_enabled_cb);
+    assert((dm_dis_cb_t)g_retained_tbl[1] == g_reg_dis_cb && g_reg_dis_cb != blm_disabled_cb);
 
     void *aap_cbs[19] = {0};
     aap_cbs[1] = (void *)orig_status_cb;
@@ -515,7 +528,15 @@ int main(int argc, char **argv) {
     assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
     assert(g_captured_status_cb != NULL && g_captured_status_cb != orig_status_cb);
 
-    /* 1. HFP connect schedules outbound BDS_SIGIN_CONNECT after 1500 ms. */
+    /* Failed aap_create_session must restore prior status_cb (Minor #13). */
+    void *bad_cbs[19] = {0};
+    uintptr_t bad_h = 0;
+    g_create_rc = 0x101;
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, bad_cbs, &bad_h) == 0x101);
+    g_create_rc = 0;
+
+    /* 1. HFP connect schedules outbound BDS_SIGIN_CONNECT after 1500 ms;
+     *    cross-profile A2DP disconnect must NOT cancel HFP's pending connect (Nit #19). */
     test_bds_event_t hfp = {0};
     hfp.msg_type = 130u;
     uint8_t mac[6] = {0x74, 0x74, 0x46, 0xB0, 0xED, 0x51};
@@ -526,6 +547,10 @@ int main(int argc, char **argv) {
     hfp.service_type = 0x100u;
     hfp.status = 100u;
     push_bds_event(&hfp);
+    test_bds_event_t a2dp_disc = hfp;
+    a2dp_disc.msg_type = 131u;
+    a2dp_disc.service_id = 2u;
+    push_bds_event(&a2dp_disc);
     usleep(50000);
     pthread_mutex_lock(&g_mu);
     g_clock_ms = 3000u;
@@ -572,8 +597,12 @@ int main(int argc, char **argv) {
     assert(mid == 1u && plen > 0);
     assert(memmem(buf, plen, "192.168.100.1", 13) != NULL);
 
-    /* Send WifiVersionRequest (msg_id=4) -> expect WifiVersionResponse (msg_id=5). */
-    write_frame(phone_fd, 4u, NULL, 0);
+    /* Send WifiVersionRequest (msg_id=4) fragmented 1 byte at a time -> expect WifiVersionResponse. */
+    uint8_t vreq[4] = {0x00, 0x00, 0x00, 0x04};
+    for (int i = 0; i < 4; ++i) {
+        assert(write(phone_fd, &vreq[i], 1) == 1);
+        usleep(5000);
+    }
     assert(read_frame(phone_fd, &mid, buf, sizeof(buf), &plen));
     assert(mid == 5u && plen == 6u);
 
@@ -617,7 +646,18 @@ int main(int argc, char **argv) {
 
     uint8_t start_info[64] = {0};
     uint32_t usb_t = 1u;
+    uintptr_t bogus_aap = 0x9999u;
     memcpy(start_info + 20, &usb_t, 4);
+    /* Wrong handle must not rewrite transport (Major #9). */
+    assert(aap_start_session(&bogus_aap, start_info) == 0);
+    assert(g_last_start_transport == 1u);
+    /* Matching handle rewrites to Wi-Fi (2) AND restores caller buffer to 1! */
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 2u);
+    uint32_t restored_t = 0;
+    memcpy(&restored_t, start_info + 20, 4);
+    assert(restored_t == 1u);
+    /* Retry while wireless is still active continues to use Wi-Fi (2). */
     assert(aap_start_session(&aap_h, start_info) == 0);
     assert(g_last_start_transport == 2u);
 
@@ -628,8 +668,13 @@ int main(int argc, char **argv) {
     assert(g_orig_status_calls == 1 && g_orig_last_status == 0x0300u);
     assert(g_dis_handles[0] == (void *)(uintptr_t)0xaa02u);
 
-    /* 5. Wired USB precedence: plug USB while wireless is active -> wireless disabled first,
-     *    subsequent 0x303 ignored while wired active, wired unplug restores wireless. */
+    /* 4b. Rapid 0x0303 -> 0x0300 before wakeup must NOT emit a zombie en_cb (Blocker #3). */
+    g_captured_status_cb(NULL, tcp_conn);
+    g_captured_status_cb(NULL, tcp_disc);
+    usleep(80000);
+    assert(g_en_calls == 1 && g_dis_calls == 1);
+
+    /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12). */
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, 2, __LINE__);
     uint8_t wired_info[2184] = {0};
@@ -639,25 +684,43 @@ int main(int argc, char **argv) {
     assert(g_dis_calls == 2 && g_dis_handles[1] == (void *)(uintptr_t)0xaa02u);
     assert(g_en_calls == 3 && g_en_handles[2] == wired_h);
 
+    /* Second wired USB phone attaches and detaches; first phone keeps wired active! */
+    uint8_t wired_info2[2184] = {0};
+    void *wired_h2 = (void *)(uintptr_t)0x5678u;
+    memcpy(wired_info2 + 4, &wired_h2, sizeof(wired_h2));
+    g_reg_en_cb(dm_h, wired_info2, g_reg_ctx);
+    uint8_t cause[8] = {0};
+    g_reg_dis_cb(dm_h, wired_info2, cause, g_reg_ctx);
+    assert(g_en_calls == 4 && g_dis_calls == 3);
+
+    /* Inbound RFCOMM while wired is active must NOT open PTY or push AP (Minor #10). */
+    int pty_before = g_pty_open_calls;
+    push_bds_event(&spp);
+    usleep(50000);
+    assert(g_pty_open_calls == pty_before);
+
     /* TCP connect while wired is active must NOT fire wireless DevMgrEnabledCapCb. */
     g_captured_status_cb(NULL, tcp_conn);
     usleep(50000);
-    assert(g_en_calls == 3);
+    assert(g_en_calls == 4);
     memcpy(start_info + 20, &usb_t, 4);
     assert(aap_start_session(&aap_h, start_info) == 0);
     assert(g_last_start_transport == 1u);
 
-    /* Unplug wired -> wireless can connect again. */
-    uint8_t cause[8] = {0};
+    /* Unplug first wired phone -> wireless can connect again. */
     g_reg_dis_cb(dm_h, wired_info, cause, g_reg_ctx);
-    assert(g_dis_calls == 3 && g_dis_handles[2] == wired_h);
+    assert(g_dis_calls == 4 && g_dis_handles[3] == wired_h);
     g_captured_status_cb(NULL, tcp_conn);
-    wait_cond(&g_en_calls, 4, __LINE__);
-    assert(g_en_handles[3] == (void *)(uintptr_t)0xaa02u);
+    wait_cond(&g_en_calls, 5, __LINE__);
+    assert(g_en_handles[4] == (void *)(uintptr_t)0xaa02u);
 
-    /* 6. Clean stop + destroy teardown joins supervisor thread without leaks/races. */
+    /* 6. Clean stop + destroy teardown + rapid create/destroy stress loop (Blocker #1 & Major #4). */
     assert(aap_stop_session(&aap_h) == 0);
     assert(aap_destroy_session(&aap_h) == 0);
+    for (int i = 0; i < 20; ++i) {
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        assert(aap_destroy_session(&aap_h) == 0);
+    }
     close(g_dbus_pipe[0]);
     close(g_dbus_pipe[1]);
 

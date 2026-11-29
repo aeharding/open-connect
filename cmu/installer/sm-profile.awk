@@ -175,11 +175,11 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
 }
 aa_wireless && prefs["wireless"]!="1" && /^[ \t]*<service[ \t]/ && sm_name=="blm_nms_svc" {
     blm_nms_aa++
-    if(attribute("path")!="/jci/nms/blm_nms.so") refuse()
-    put_attribute("path","/tmp/open-connect/feature/aa-nms.so")
-    if(attribute_count("args")) {
-        if(attribute("args")!="wcp") refuse()
-    } else append_attribute("args","wcp")
+    if(!attribute_count("args")) {
+        if(attribute("path")!="/jci/nms/blm_nms.so") refuse()
+        put_attribute("path","/tmp/open-connect/feature/aa-nms.so")
+        append_attribute("args","wcp")
+    } else if(attribute("args")!="wcp") refuse()
 }
 prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ && sm_name=="bds" {
     bds++

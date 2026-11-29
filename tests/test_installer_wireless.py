@@ -754,3 +754,94 @@ class InstallerWireless(unittest.TestCase):
         )
         self.assertTrue(staged_bds.is_file())
         self.assertTrue(staged_fw.is_file())
+
+        def reset_aa_only():
+            for name in (
+                "wireless-ready",
+                "wireless-ack",
+                "wireless-go",
+                "wireless-original.xml",
+                "wireless.on",
+                "BdsConfiguration.xml",
+                "BdsConfiguration.xml.tmp",
+                "jci-fw.sh",
+                "jci-fw.sh.tmp",
+            ):
+                p = self.feature / name
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            if self.mount_log.exists():
+                self.mount_log.unlink()
+            (self.feature / "wireless-applied").write_text("0\n")
+            (self.feature / "aa-wireless.on").write_text("1\n")
+
+        # 3) Stock SHA-256 mismatch skips bind-mounts cleanly.
+        reset_aa_only()
+        self.bds_path.write_text(bds_xml + "<!-- drifted -->\n")
+        self.fw_path.write_text(jci_fw + "# drifted\n")
+        r_drift = self.run_helper()
+        self.assertEqual(r_drift.returncode, 0, r_drift.stderr)
+        self.assert_released(0)
+        self.assertFalse(staged_bds.exists())
+        self.assertFalse(staged_fw.exists())
+        self.assertFalse(self.mount_log.exists())
+
+        # 4) Symlink inputs are refused cleanly.
+        reset_aa_only()
+        bds_real = self.root / "bds_real.xml"
+        fw_real = self.root / "fw_real.sh"
+        bds_real.write_text(bds_xml)
+        fw_real.write_text(jci_fw)
+        self.bds_path.unlink()
+        self.fw_path.unlink()
+        self.bds_path.symlink_to(bds_real)
+        self.fw_path.symlink_to(fw_real)
+        r_sym = self.run_helper()
+        self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
+        self.assert_released(0)
+        self.assertFalse(staged_bds.exists())
+        self.assertFalse(staged_fw.exists())
+        self.assertFalse(self.mount_log.exists())
+
+        # 5) Pre-existing staged targets are preserved untouched.
+        reset_aa_only()
+        self.bds_path.unlink()
+        self.fw_path.unlink()
+        self.bds_path.write_text(bds_xml)
+        self.fw_path.write_text(jci_fw)
+        staged_bds.write_text("foreign-bds\n")
+        staged_fw.write_text("foreign-fw\n")
+        r_pre = self.run_helper()
+        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        self.assert_released(0)
+        self.assertEqual(staged_bds.read_text(), "foreign-bds\n")
+        self.assertEqual(staged_fw.read_text(), "foreign-fw\n")
+        self.assertFalse(self.mount_log.exists())
+
+        # 6) Post-transform hash mismatch cleans up .tmp and skips bind-mount.
+        reset_aa_only()
+        saved_src = self.script.read_text()
+        self.script.write_text(
+            saved_src.replace(hashlib.sha256(expected_bds.encode()).hexdigest(), "0" * 64).replace(
+                hashlib.sha256(expected_fw.encode()).hexdigest(), "0" * 64
+            )
+        )
+        r_bad = self.run_helper()
+        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        self.assert_released(0)
+        self.assertFalse(staged_bds.exists())
+        self.assertFalse((self.feature / "BdsConfiguration.xml.tmp").exists())
+        self.assertFalse(staged_fw.exists())
+        self.assertFalse((self.feature / "jci-fw.sh.tmp").exists())
+        self.assertFalse(self.mount_log.exists())
+        self.script.write_text(saved_src)
+
+        # 7) Mount failure rolls back staged files cleanly.
+        reset_aa_only()
+        self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
+        self.mount_stub.chmod(0o700)
+        r_mfail = self.run_helper()
+        self.assertEqual(r_mfail.returncode, 0, r_mfail.stderr)
+        self.assert_released(0)
+        self.assertFalse(staged_bds.exists())
+        self.assertFalse(staged_fw.exists())

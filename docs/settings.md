@@ -40,7 +40,7 @@ Change your preferences in Mazda’s own menus. Choices save automatically; use 
 
 Open Connect sits just above **About** in Mazda’s System menu:
 
-1. [**Touchscreen**](touchscreen.md): <span class="oc-default oc-default--on">Always enabled</span> by default; choose **Factory behavior** or **Always disabled**.
+1. [**Touchscreen**](touchscreen.md): <span class="oc-default oc-default--on">Always enabled</span> by default; choose **Factory behavior**, **Always disabled**, or **Always enabled (menus & nav)** (**Unrestricted**).
 2. [**Startup disclaimer**](disclaimer.md): <span class="oc-default oc-default--on">Skip</span> by default (also auto-accepts CarPlay and Android Auto connection disclaimers); **Show** restores Mazda’s warnings.
 3. [**Startup optimizations**](startup-optimizations.md): <span class="oc-default oc-default--off">Off</span> by default (includes turning off Mazda’s unused North American [DVD](dvd.md) service).
 4. **CarPlay & Android Auto**:

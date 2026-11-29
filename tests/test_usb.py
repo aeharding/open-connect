@@ -32,6 +32,7 @@ STATIC = (
     "startup-hook.sh",
     "startup-join.sh",
     "carplayd-wrap.sh",
+    "nng-speed.sh",
     "system-hook.js",
     "wireless.sh",
     "preferences.awk",

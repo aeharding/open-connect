@@ -20,7 +20,7 @@ static int oc_audit_load(OcBoot *b, const char *root_path, const char *expected_
     char nvram[16];
     if (!oc_nvram(b,nvram)||!oc_equal(nvram,b->flags[3])) return 0;
     if (candidate) {
-        const char *wanted=oc_equal(b->flags[1],"1")?"disable":b->base_flags[3];
+        const char *wanted=oc_touch_unlocks_lvds(b->flags[1])?"disable":b->base_flags[3];
         if (!oc_equal(wanted,b->flags[3])) return 0;
     }
     return oc_load(b) && !b->metadata_drift;
@@ -134,7 +134,7 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
             oc_prefix(oc_pub.new_cfg,"OC2\n") && oc_config(oc_pub.new_cfg,new_flags,1,new_svc) &&
             oc_equal(new_flags[0],b->record_fields[3]) && oc_equal(new_flags[4],b->flags[4]);
         if (ok) {
-            const char *wanted=oc_equal(new_flags[1],"1")?"disable":b->base_flags[3];
+            const char *wanted=oc_touch_unlocks_lvds(new_flags[1])?"disable":b->base_flags[3];
             const char *req_nv=expected_nvram?expected_nvram:b->flags[3];
             if (!oc_equal(wanted,new_flags[3])||!oc_equal(new_flags[3],req_nv)) ok=0;
         }
@@ -148,13 +148,14 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
     int same_b=ok&&oc_equal(b->flags[6],new_flags[6]);
     int same_wl=ok&&oc_equal(b->flags[7],new_flags[7]);
     int same_t2=ok&&(oc_equal(b->flags[1],"2")==oc_equal(new_flags[1],"2"));
+    int same_t3=ok&&(oc_equal(b->flags[1],"3")==oc_equal(new_flags[1],"3"));
     int same_cp=ok&&oc_equal(b->flags[12],new_flags[12])&&oc_equal(b->flags[13],new_flags[13]);
     int same_opt=ok;
     for (unsigned i=8; same_opt&&i<12; ++i) if (!oc_equal(b->flags[i],new_flags[i])) same_opt=0;
     int reuse[5]={
-        same_t2&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
-        same_t2&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
-        same_w&&same_b&&same_svc&&same_opt,
+        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
+        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
+        same_t3&&same_w&&same_b&&same_svc&&same_opt,
         same_w&&same_b&&same_svc,
         same_b&&same_svc
     };

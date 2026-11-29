@@ -75,14 +75,16 @@ class InstallerPreferences(unittest.TestCase):
 
     def test_touch_modes_are_oc2_only_and_devices_rewrite_is_exact(self):
         original = self.fresh()
-        for mode in ("0", "1", "2"):
+        for mode in ("0", "1", "2", "3"):
             changed = self.fresh(touch=mode)
             self.assertEqual(self.run_preferences("compose", changed).returncode, 0)
             for wcp in (False, True):
                 source = self.profile(wcp)
                 result = self.compose(source, changed)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                node = ET.fromstring(result.stdout).find("./service[@name='devices']")
+                parsed = ET.fromstring(result.stdout)
+                jobs = {n.get("name"): n for n in parsed}
+                node = jobs["devices"]
                 self.assertEqual(
                     node.attrib["path"],
                     "/tmp/open-connect/feature/touch-disable.so"
@@ -90,6 +92,25 @@ class InstallerPreferences(unittest.TestCase):
                     else "/jci/devices/svc-com-jci-cpp-devices.so",
                 )
                 self.assertEqual(node.attrib["reset_board"], "yes")
+                jcinavi_deps = [d.get("value") for d in jobs["jcinavi"]]
+                if mode == "3":
+                    self.assertIn("open_connect_nng", jobs)
+                    nng = jobs["open_connect_nng"]
+                    self.assertEqual(
+                        nng.get("args"),
+                        "timeout -t 5 /bin/busybox sh /tmp/open-connect/feature/nng-speed.sh",
+                    )
+                    self.assertEqual(nng.get("ready_flag"), "/tmp/open-connect/feature/nng-ready")
+                    self.assertEqual([d.get("value") for d in nng], ["stage_navi"])
+                    self.assertIn("open_connect_nng", jcinavi_deps)
+                    for bad in (
+                        source.replace('name="stage_navi"', 'name="stage_other"'),
+                        source.replace('name="peer"', 'name="open_connect_nng"'),
+                    ):
+                        self.assertNotEqual(self.compose(bad, changed).returncode, 0)
+                else:
+                    self.assertNotIn("open_connect_nng", jobs)
+                    self.assertNotIn("open_connect_nng", jcinavi_deps)
                 if mode == "2":
                     for bad in (
                         source.replace('name="devices"', 'name="foreign"'),
@@ -97,6 +118,16 @@ class InstallerPreferences(unittest.TestCase):
                         source.replace("/jci/devices/svc-com-jci-cpp-devices.so", "/wrong.so"),
                     ):
                         self.assertNotEqual(self.compose(bad, changed).returncode, 0)
+        # touch=3 combined with early_wireless (base=1, wireless=1) attaches both open_connect_nav and open_connect_nng to jcinavi.
+        both = self.fresh(touch="3", base="1", wireless="1")
+        both_res = self.compose(self.profile(), both)
+        self.assertEqual(both_res.returncode, 0, both_res.stderr)
+        both_jobs = {n.get("name"): n for n in ET.fromstring(both_res.stdout)}
+        self.assertIn("open_connect_nav", both_jobs)
+        self.assertIn("open_connect_nng", both_jobs)
+        self.assertIn("open_connect_nav", [d.get("value") for d in both_jobs["jcinavi"]])
+        self.assertIn("open_connect_nng", [d.get("value") for d in both_jobs["jcinavi"]])
+        self.assertNotEqual(self.run_preferences("compose", self.fresh(touch="4")).returncode, 0)
         for key in ("warning", "base", "wireless", "service.pandora", "carplay-autoshow"):
             self.assertNotEqual(
                 self.run_preferences("compose", self.fresh(**{key: "2"})).returncode, 0
@@ -211,6 +242,7 @@ class InstallerPreferences(unittest.TestCase):
             "devices",
             "stage_1",
             "stage_3",
+            "stage_navi",
             "stage_wifi",
             "stage_gap2",
             "jciVBS",

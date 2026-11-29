@@ -113,7 +113,8 @@ class NativePreferences(unittest.TestCase):
     def test_canonical_and_catalog_growth_past_old_buffer_boundary(self):
         self.assertEqual(self.decode(self.fresh()), 0)
         self.assertEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=2")), 0)
-        self.assertNotEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=3")), 0)
+        self.assertEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=3")), 0)
+        self.assertNotEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=4")), 0)
         for index in range(12):
             self.catalog += (
                 f"z{index:02d}-long-service-name|Service|1|leaf{index}|Load.|Stop.\n".encode()

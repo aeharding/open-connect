@@ -702,6 +702,60 @@ class NativeMaintenance(unittest.TestCase):
         self.assertEqual(runlogin.read_bytes(), stock_login)
         self.assertEqual(runlogin.stat().st_ino, login_inode)
 
+        # 5b) Native `set touch 1->3`, export/import open-connect.prefs with touch=3, then `3->0->1`:
+        #     verifies unlockSpeed injection, open_connect_nng SM job, lvds_speed_restriction=disable,
+        #     sealed boot.plan continuity, and clean removal on transition back to 0.
+        nv_key = f.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+        proc, r_t3 = call(u0_id, "set", "touch", "1", "3")
+        self.assertEqual(proc.returncode, 0, (r_t3, proc.stderr))
+        self.assertTrue(r_t3["ok"] and r_t3["touch"] == 3)
+        t3_id = r_t3["revision"]
+        t3_snap = f.data / "snapshots" / t3_id
+        self.assertEqual(nv_key.read_text(), "disable\n")
+        self.assertIn("function unlockSpeed()", (t3_snap / "index.html").read_text())
+        self.assertIn("open_connect_nng", (t3_snap / "sm-normal.conf").read_text())
+        self.assertIn("open_connect_nng", (t3_snap / "sm-wcp.conf").read_text())
+        self.assertEqual(f._run_helper("audit", str(f.root), t3_id).returncode, 0)
+
+        proc, r_exp = call(t3_id, "export", "prefs")
+        self.assertEqual(proc.returncode, 0, (r_exp, proc.stderr))
+        self.assertTrue(r_exp["ok"])
+        self.assertIn("\ntouch=3\n", (vol / "open-connect.prefs").read_text())
+
+        proc, r_t0 = call(t3_id, "set", "touch", "3", "0")
+        self.assertEqual(proc.returncode, 0, (r_t0, proc.stderr))
+        self.assertTrue(r_t0["ok"] and r_t0["touch"] == 0)
+        t0_id = r_t0["revision"]
+        t0_snap = f.data / "snapshots" / t0_id
+        self.assertFalse(nv_key.exists())
+        self.assertNotIn("unlockSpeed", (t0_snap / "index.html").read_text())
+        self.assertNotIn("open_connect_nng", (t0_snap / "sm-normal.conf").read_text())
+        self.assertNotIn("open_connect_nng", (t0_snap / "sm-wcp.conf").read_text())
+
+        proc, r_ip = call(t0_id, "import", "prefs")
+        self.assertEqual(proc.returncode, 0, (r_ip, proc.stderr))
+        self.assertTrue(r_ip["ok"] and r_ip["touch"] == 3)
+        ip_id = r_ip["revision"]
+        self.assertEqual(nv_key.read_text(), "disable\n")
+        self.assertIn(
+            "function unlockSpeed()", (f.data / "snapshots" / ip_id / "index.html").read_text()
+        )
+        self.assertIn(
+            "open_connect_nng", (f.data / "snapshots" / ip_id / "sm-normal.conf").read_text()
+        )
+        (vol / "open-connect.prefs").unlink()
+
+        proc, r_t1 = call(ip_id, "set", "touch", "3", "1")
+        self.assertEqual(proc.returncode, 0, (r_t1, proc.stderr))
+        self.assertTrue(r_t1["ok"] and r_t1["touch"] == 1)
+        u0_id = r_t1["revision"]
+        self.assertEqual(nv_key.read_text(), "disable\n")
+        self.assertNotIn("unlockSpeed", (f.data / "snapshots" / u0_id / "index.html").read_text())
+        self.assertNotIn(
+            "open_connect_nng", (f.data / "snapshots" / u0_id / "sm-normal.conf").read_text()
+        )
+        self.assertEqual(f._run_helper("audit", str(f.root), u0_id).returncode, 0)
+
         # 6) Native `restart`: writes reboot marker when clean, refuses on rw mount or drift
         proc, r_rb = call(u0_id, "restart")
         self.assertEqual(proc.returncode, 0, (r_rb, proc.stderr))

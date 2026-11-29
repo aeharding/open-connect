@@ -20,6 +20,7 @@ function append_attribute(name, value) {
 BEGIN {
     if(operation!="compose" || invalid) refuse()
     early_wireless=(prefs["base"]=="1" && prefs["wireless"]=="1")
+    nng_speed=(prefs["touch"]=="3")
     carplay_enh=(prefs["carplay-enhanced"]=="1")
     carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")
     carplay_prio=(prefs["wireless"]=="1" || carplay_enh)
@@ -34,7 +35,7 @@ BEGIN {
     split("jciUSBMGR jciCARPLAY jciBCA blm_nms_svc",wireless_names," ")
     for(i=1;i<=4;i++) wireless_hits[wireless_names[i]]=0
 }
-/[ \t](name|value)[ \t]*=[ \t]*["']open_connect_(settings|wireless|gap2|nav)["']/ {refuse()}
+/[ \t](name|value)[ \t]*=[ \t]*["']open_connect_(settings|wireless|gap2|nav|nng)["']/ {refuse()}
 omit_service {
     if(/^[ \t]*<\/service>[ \t]*$/) {omit_service=0;sm_name=""}
     else if(/<service[ \t]|<\/services>/) refuse()
@@ -76,6 +77,7 @@ omit_service {
     }
     if(sm_name=="stage_1") stage++
     if(sm_name=="stage_3") stage3++
+    if(sm_name=="stage_navi") navi_stage++
     if(sm_name=="stage_wifi") wifi_stage++
     if(sm_name=="jciVBS") vbs++
     if(sm_name=="jciMMUI" && prefs["base"]=="1" && prefs["warning"]!="1") {
@@ -108,11 +110,17 @@ omit_service {
         }
     }
 }
-early_wireless && /^[ \t]*<service[ \t]/ && sm_name=="jcinavi" {
-    nav++
+(early_wireless || nng_speed) && /^[ \t]*<service[ \t]/ && sm_name=="jcinavi" {
     if(attribute("autorun")!="yes") refuse()
     print
-    print "            <dependency type=\"service\" value=\"open_connect_nav\"/>"
+    if(early_wireless) {
+        nav++
+        print "            <dependency type=\"service\" value=\"open_connect_nav\"/>"
+    }
+    if(nng_speed) {
+        nng_dep++
+        print "            <dependency type=\"service\" value=\"open_connect_nng\"/>"
+    }
     next
 }
 early_wireless && /^[ \t]*<service[ \t]/ && sm_name=="stage_gap2" {
@@ -212,6 +220,11 @@ early_wireless && /^[ \t]*<dependency[ \t]/ && sm_name=="stage_wifi" {
         print "            <dependency type=\"service\" value=\"blm_nms_svc\"/>"
         print "        </service>"
     }
+    if(nng_speed) {
+        print "        <service type=\"process\" name=\"open_connect_nng\" path=\"/bin/busybox\" args=\"timeout -t 5 /bin/busybox sh /tmp/open-connect/feature/nng-speed.sh\" autorun=\"yes\" retry_count=\"0\" reset_board=\"no\" affinity_mask=\"0x02\" ready_flag=\"/tmp/open-connect/feature/nng-ready\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">"
+        print "            <dependency type=\"service\" value=\"stage_navi\"/>"
+        print "        </service>"
+    }
     print "        <service type=\"process\" name=\"open_connect_settings\" path=\"/bin/busybox\" args=\"timeout -t 20 sh /tmp/open-connect/feature/service.sh boot\" autorun=\"yes\" retry_count=\"0\" reset_board=\"no\" affinity_mask=\"0x02\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">"
     print "            <dependency type=\"service\" value=\"stage_3\"/>"
     print "        </service>"
@@ -221,6 +234,7 @@ early_wireless && /^[ \t]*<dependency[ \t]/ && sm_name=="stage_wifi" {
 {print}
 END {
     if(prefs["touch"]=="2" && devices!=1) exit 1
+    if(nng_speed && (navi_stage!=1 || nng_dep!=1)) exit 1
     if(invalid || omit_service || stage!=1 || stage3!=1 || end!=1) exit 1
     if(early_wireless && (bds_stage!=1 || bds_settings!=1 || bds_registry!=1 ||
        wifi_stage!=1 || wifi_parent!=1 || wifi_aha!=1 ||

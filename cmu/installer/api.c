@@ -152,8 +152,8 @@ static int run(int argc,char **argv) {
             if(++n>32||((*p<'a'||*p>'z')&&!(n>1&&((*p>='0'&&*p<='9')||*p=='-'))))goto bad;
         }
         int touch=oc_equal(fields[3],"touch");
-        if(!n||(!oc_equal(fields[4],"0")&&!oc_equal(fields[4],"1")&&!(touch&&oc_equal(fields[4],"2")))||
-           (!oc_equal(fields[5],"0")&&!oc_equal(fields[5],"1")&&!(touch&&oc_equal(fields[5],"2"))))goto bad;
+        if(!n||!(touch?oc_touch_mode(fields[4]):oc_bit(fields[4]))||
+           !(touch?oc_touch_mode(fields[5]):oc_bit(fields[5])))goto bad;
     }else{
         if(!oc_equal(op,"status")&&!oc_equal(op,"install")&&!oc_equal(op,"uninstall")&&
            !oc_equal(op,"restart")&&!oc_equal(op,"dismiss")&&!oc_equal(op,"recover")&&

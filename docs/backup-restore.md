@@ -106,7 +106,7 @@ wireless=0
 | `service.pandora` | `0`, `1` | [Pandora](pandora.md) (`0` Off, `1` On) |
 | `service.siriusxm` | `0`, `1` | [SiriusXM](siriusxm.md) (`0` Off, `1` On) |
 | `source-order` | `0`, `1` | [Source order](source-order.md) (`0` Factory order, `1` Phone & media first) |
-| `touch` | `0`, `1`, `2` | [Touchscreen](touchscreen.md) (`0` Factory, `1` Always enabled, `2` Always disabled) |
+| `touch` | `0`, `1`, `2`, `3` | [Touchscreen](touchscreen.md) (`0` Factory, `1` Always enabled, `2` Always disabled, `3` Always enabled (menus & nav)) |
 | `warning` | `0`, `1` | [Startup disclaimer](disclaimer.md) (`0` Show, `1` Skip) |
 | `wireless` | `0`, `1` | [Wireless CarPlay](wireless-carplay.md) (`0` Off, `1` On; refused if factory wireless is enabled) |
 

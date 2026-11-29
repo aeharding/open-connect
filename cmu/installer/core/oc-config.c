@@ -5,6 +5,8 @@
 #include "oc-core.h"
 
 int oc_bit(const char *p) { return oc_equal(p,"0")||oc_equal(p,"1"); }
+int oc_touch_mode(const char *p) { return oc_bit(p)||oc_equal(p,"2")||oc_equal(p,"3"); }
+int oc_touch_unlocks_lvds(const char *p) { return oc_equal(p,"1")||oc_equal(p,"3"); }
 int oc_nvram_value(const char *p) { return oc_equal(p,"absent")||oc_equal(p,"enable")||oc_equal(p,"disable"); }
 
 int oc_metadata_mode(const char *text, unsigned *mode, unsigned *uid, unsigned *gid) {
@@ -117,7 +119,7 @@ static int oc_oc2_decode(char *text, int active, OcPrefs *out, char svc_digest[6
     if (svc_digest) oc_hash_finish(&sh,svc_digest);
     out->svc_count=count;
     return seen==255 && service_seen==((1u<<count)-1) && oc_hex(out->package,64) &&
-        (oc_bit(out->touch)||oc_equal(out->touch,"2")) && oc_bit(out->warning) &&
+        oc_touch_mode(out->touch) && oc_bit(out->warning) &&
         oc_nvram_value(out->nvram) && oc_metadata_mode(out->metadata,&mode,&uid,&gid) &&
         oc_bit(out->base) && oc_bit(out->wireless);
 }

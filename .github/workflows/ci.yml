@@ -187,13 +187,17 @@ jobs:
         run: sudo OC_TEST_BUSYBOX="$OC_TEST_BUSYBOX" OC_LLD="$OC_LLD" "$(command -v python3)" -B tests/run_arm_qemu.py
 
   cmu-sim-e2e:
-    name: CMU simulator E2E (optional)
+    name: CMU simulator E2E (${{ matrix.suite }}, optional)
     if: >-
       github.repository == 'aeharding/open-connect' &&
       (github.event_name != 'pull_request' ||
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [lifecycle, features]
     steps:
       - name: Check firmware fixture access
         id: gate
@@ -216,7 +220,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: ee4a164e892c13c1730458de1415d2143ad8a9d2 # fix: raise SM retry_count for core HMI services under QEMU TCG
+          ref: ab707435a878b3a357ebdc6ae30ce29349a8b99e # feat: preserve NNG_debugging_OFF.ini, open_connect_nng, and /config-mfg/passwd
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -237,7 +241,7 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update -qq
           sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -y --no-install-recommends \
-            install bubblewrap clang lld llvm gcc zlib1g-dev xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0
+            install bubblewrap clang lld llvm gcc zlib1g-dev xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0 openssh-client
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
       - name: Prepare firmware rootfs and simulator binaries
         if: steps.gate.outputs.enabled == 'true'
@@ -289,15 +293,17 @@ jobs:
           state_dir="$HOME/.cache/open-connect-sim"
           trap 'rm -rf "$state_dir/runs" "$state_dir/firmware"' EXIT
           xvfb-run -a -s "-screen 0 800x480x24" python3 -B tests/run_cmu_sim.py \
+            --suite "${{ matrix.suite }}" \
+            --run-name "open-connect-e2e-${{ matrix.suite }}" \
             --sim-dir "$PWD/.cmu-sim" \
             --state-dir "$state_dir" \
-            --artifacts-dir runs/cmu-sim-e2e
+            --artifacts-dir "runs/cmu-sim-e2e-${{ matrix.suite }}"
       - name: Save simulator E2E summary
         if: always() && steps.gate.outputs.enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cmu-sim-e2e-summary
-          path: runs/cmu-sim-e2e/summary.json
+          name: cmu-sim-e2e-summary-${{ matrix.suite }}
+          path: runs/cmu-sim-e2e-${{ matrix.suite }}/summary.json
           if-no-files-found: ignore
           retention-days: 7
 

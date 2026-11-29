@@ -1,8 +1,9 @@
 # Use the host CLI
 
 For wiring, start with [bench setup](bench-setup.md).
-The CLI runs on your computer. Profile commands use UART; resource sampling uses
-an existing trusted SSH connection. It does not install a daemon or package on the CMU.
+The CLI runs on your computer. Profile commands use UART; resource sampling, RAM clock sync,
+and watchdog flight recording use an existing trusted SSH connection; ACC relay control uses
+the LCUS-1 USB serial relay. It does not install a daemon or package on the CMU.
 
 ## Install and preview
 
@@ -145,6 +146,11 @@ saved bundle:
   nonzero status.
 - `oc bench sample` reports `incomplete_preserved` (exit 1) when SSH sampling
   fails, is interrupted, or returns an incomplete trace while retaining raw output.
+- `oc bench acc` reports `ok` (exit 0), `failed` (exit 1), or `unknown` (exit 2)
+  with `acc_left_off: true` if a `cycle` is interrupted after turning ACC off.
+- `oc bench sync-time` reports `synced` (exit 0) or `failed` (exit 1).
+- `oc bench watch` reports `recorded` (exit 0) when at least one boot or UART byte
+  is captured, or `no_boot_observed` (exit 1) when no boot or UART data is observed.
 
 Never infer “nothing changed” from an error or blindly retry.
 
@@ -195,19 +201,25 @@ oc bench watch --host my-cmu --ssh-config /path/to/config \
   --bundle runs/bench-logs/session1 --sync-time --live
 ~~~
 
-Per boot (`boot-NNN-<boot_id>/`), `oc bench watch` saves:
+At the bundle root (`<bundle>/`), `oc bench watch` saves `events.jsonl`, `summary.json`,
+and (when `--uart-port` is passed) `uart.log` (read-only `115200 8N1`, exclusive open with
+`AdapterLock` serialization and RTS/DTR inactive before open).
 
-- `running_log.log`: continuous stream of `/var/log/running_log/log` from line 1 across reboots.
+Per boot (`boot-NNN-<boot_id[:8]>/`), `oc bench watch` saves:
+
+- `running_log.log`: continuous stream of `/var/log/running_log/log` from line 1 across reboots
+  (resuming from `lines_seen + 1` on same-boot SSH reattach; note BusyBox `tail -f` follows the
+  open file descriptor rather than filename if `/var/log/running_log/log` rotates mid-boot).
+- `tail_ssh.stderr`: SSH stderr diagnostics from the log stream.
 - `early_snap0.txt` and `early_snap1.txt`: boot-connect and `+10 s` snapshots of watched
-  processes (default `L_jciAAPA`, `aap_service`, `bds`, `L_jciBCA`) with every thread's `comm`,
+  processes (default `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`) with every thread's `comm`,
   `wchan`, `stat` (user PC/SP), `status`, `stack`, `fd/*`, `maps`, `ipcs -q`, and feature MD5s.
 - `watchdog_snap_NN.txt`: immediate forensic dump triggered in real time when Service Manager
   logs a heartbeat timeout, `SM_StopServiceWithKillTimeout`, `reset_board="yes"`, or signal kill,
-  including the named service and PID before `SIGKILL`.
+  prioritizing the named service and PID before `SIGKILL`.
 - `post_reboot/`: any newly created `/data_persist/log/saved_logs/*.tar.bz2` tarballs and
   `/data_persist/log/error_logs/log` lines appended since the prior boot.
-- `uart.log` (optional, when `--uart-port` is passed): read-only `115200 8N1` serial log
-  (RTS/DTR inactive) captured in parallel with SSH.
+- `boot_summary.json`: per-boot metadata, snapshot results, and recorded watchdog triggers.
 
 ## Capture the CMU screen over SSH
 

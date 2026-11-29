@@ -84,11 +84,12 @@ alias/config, serial ports, power supply, and attached test phones.
   immediately on ACC OFF, returns ~32–36 s after ACC ON). Cold ACC boots reset the bench
   CMU clock to `1970-01-01` (no GPS antenna); use `oc bench sync-time --live` (zero flash
   writes) when testing Android Auto TLS.
-- **Watchdog flight recorder (`oc bench watch --live`):** Run during live bench debugging
-  and boot testing so tmpfs `/var/log/running_log/log` is streamed continuously to
-  `runs/bench-logs/`, early-boot and pre-`SIGKILL` watchdog thread/PC/FD/maps/`ipcs -q`
-  forensics are captured automatically, and post-reboot `/data_persist/log/saved_logs/*`
-  tarballs + `error_logs/log` deltas are harvested automatically.
+- **Watchdog flight recorder (`oc bench watch --bundle runs/bench-logs/<name> --live`):**
+  Run during live bench debugging and boot testing so tmpfs `/var/log/running_log/log` is
+  streamed continuously into `<bundle>/boot-NNN-<boot_id[:8]>/`, early-boot and pre-`SIGKILL`
+  watchdog thread/PC/FD/maps/`ipcs -q` forensics are captured automatically (defaulting to
+  `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`), and post-reboot
+  `/data_persist/log/saved_logs/*` tarballs + `error_logs/log` deltas are harvested automatically.
 - **Test phones & display:** Check `.bench-state/hardware.md` for attached ADB/iOS test
   devices and Wayland screenshot / camera options.
 

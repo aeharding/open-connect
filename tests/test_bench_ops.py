@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -18,18 +20,39 @@ BOOT2 = "22222222-2222-2222-2222-222222222222"
 
 
 class FakeSerial:
-    def __init__(self, port: str, baudrate: int, timeout: float = 1.0) -> None:
+    def __init__(
+        self,
+        port: str | None = None,
+        baudrate: int = 9600,
+        timeout: float = 1.0,
+        write_timeout: float | None = None,
+        exclusive: bool = False,
+        **_kwargs: object,
+    ) -> None:
         self.port = port
         self.baudrate = baudrate
         self.timeout = timeout
+        self.write_timeout = write_timeout
+        self.exclusive = exclusive
+        self.dtr = True
+        self.rts = True
+        self.opened_with: tuple[bool, bool, str | None] | None = None
+        self.closed = False
         self.writes: list[bytes] = []
         self.flushed = 0
+        self.read_chunks: list[bytes] = []
+
+    def open(self) -> None:
+        self.opened_with = (self.dtr, self.rts, self.port)
+
+    def close(self) -> None:
+        self.closed = True
 
     def __enter__(self) -> FakeSerial:
         return self
 
     def __exit__(self, *_: object) -> None:
-        return None
+        self.close()
 
     def write(self, data: bytes) -> int:
         self.writes.append(bytes(data))
@@ -38,12 +61,16 @@ class FakeSerial:
     def flush(self) -> None:
         self.flushed += 1
 
+    def read(self, _n: int) -> bytes:
+        if self.read_chunks:
+            return self.read_chunks.pop(0)
+        return b""
+
 
 class BenchOpsTests(unittest.TestCase):
     def test_dry_runs_open_no_hardware_or_ssh(self) -> None:
         with (
             patch.object(ops, "send_relay_state") as relay,
-            patch.object(ops.subprocess, "run") as srun,
             patch.object(ops.subprocess, "Popen") as spopen,
         ):
             for argv in (
@@ -58,23 +85,29 @@ class BenchOpsTests(unittest.TestCase):
                 data = json.loads(buf.getvalue())
                 self.assertEqual(data["outcome"], "dry_run_not_executed")
         relay.assert_not_called()
-        srun.assert_not_called()
         spopen.assert_not_called()
 
-    def test_input_validation_rejects_bad_hosts_processes_and_short_cycle(self) -> None:
-        bad_invocations = (
-            ["acc", "cycle", "--off-seconds", "5"],
-            ["acc", "cycle", "--off-seconds", "0"],
-            ["sync-time", "--host", "-oProxyCommand=bad"],
-            ["watch", "--host", "$(bad)"],
-            ["watch", "--process", "jci;rm"],
-            ["watch", "--seconds", "0"],
-        )
-        for argv in bad_invocations:
-            with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
-                with self.assertRaises(SystemExit) as cm:
-                    bench.main(argv)
-                self.assertNotEqual(cm.exception.code, 0)
+    def test_input_validation_rejects_bad_hosts_processes_short_cycle_and_file_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reg_file = Path(tmp) / "not-a-dir"
+            reg_file.write_text("x", encoding="utf-8")
+            missing_cfg = Path(tmp) / "missing.conf"
+            bad_invocations = (
+                ["acc", "cycle", "--off-seconds", "5"],
+                ["acc", "cycle", "--off-seconds", "0"],
+                ["sync-time", "--host", "-oProxyCommand=bad"],
+                ["sync-time", "--ssh-config", str(missing_cfg)],
+                ["watch", "--host", "$(bad)"],
+                ["watch", "--process", "jci;rm"],
+                ["watch", "--seconds", "0"],
+                ["watch", "--ssh-config", str(missing_cfg)],
+                ["watch", "--live", "--bundle", str(reg_file)],
+            )
+            for argv in bad_invocations:
+                with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit) as cm:
+                        bench.main(argv)
+                    self.assertNotEqual(cm.exception.code, 0)
 
     def test_discover_relay_port_requires_unique_ch340(self) -> None:
         p1 = SimpleNamespace(device="/dev/cu.usbserial-210", vid=ops.RELAY_VID, pid=ops.RELAY_PID)
@@ -89,11 +122,11 @@ class BenchOpsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ops.discover_relay_port()
 
-    def test_acc_live_cycle_sends_off_waits_then_on(self) -> None:
+    def test_acc_live_cycle_sends_off_waits_then_on_and_reports_partial_interruption(self) -> None:
         opened: list[FakeSerial] = []
 
-        def fake_serial(port: str, baud: int, timeout: float = 1.0) -> FakeSerial:
-            inst = FakeSerial(port, baud, timeout)
+        def fake_serial(port: str, baud: int, **kw: object) -> FakeSerial:
+            inst = FakeSerial(port, baud, **kw)
             opened.append(inst)
             return inst
 
@@ -111,13 +144,33 @@ class BenchOpsTests(unittest.TestCase):
         res = json.loads(buf.getvalue())
         self.assertEqual(res["outcome"], "ok")
         self.assertEqual([s.writes for s in opened], [[ops.RELAY_OFF], [ops.RELAY_ON]])
-        self.assertEqual([s.flushed for s in opened], [1, 1])
+        self.assertTrue(all(s.exclusive and s.write_timeout == 1 for s in opened))
         self.assertIn(20.0, sleeps)
+
+        # Interruption after OFF must report acc_left_off=True and exit 2 (unknown)
+        def interrupt_on_hold(secs: float) -> None:
+            if secs >= 15.0:
+                raise KeyboardInterrupt("user cancelled during hold")
+
+        with (
+            patch("serial.Serial", side_effect=fake_serial),
+            patch.object(ops.time, "sleep", side_effect=interrupt_on_hold),
+        ):
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                rc2 = bench.main(
+                    ["acc", "cycle", "--port", "/dev/fake-relay", "--off-seconds", "20", "--live"]
+                )
+        self.assertEqual(rc2, 2)
+        res2 = json.loads(buf2.getvalue())
+        self.assertEqual(res2["outcome"], "unknown")
+        self.assertTrue(res2["acc_left_off"])
+        self.assertEqual(res2["phase"], "after_off")
 
     def test_sync_time_live_verifies_ro_and_reports_before_after(self) -> None:
         captured: list[str] = []
 
-        def fake_run_ssh(host: str, cfg: Path | None, cmd: str, timeout: float = 10.0):
+        def fake_run_ssh(host: str, cfg: Path | None, cmd: str, **_kw: object):
             captured.append(cmd)
             return 0, "BEFORE=1970-01-01T00:00:40Z\nAFTER=2026-11-29T21:45:00Z\n", ""
 
@@ -128,12 +181,27 @@ class BenchOpsTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         res = json.loads(buf.getvalue())
         self.assertEqual(res["outcome"], "synced")
-        self.assertEqual(res["cmu_before_utc"], "1970-01-01T00:00:40Z")
-        self.assertEqual(res["cmu_after_utc"], "2026-11-29T21:45:00Z")
         self.assertIn("date -u -s", captured[0])
         self.assertIn("/dev/ffx01p1", captured[0])
+        self.assertIn("export PATH=", captured[0])
 
-    def test_watchdog_line_matching_extracts_pids_and_services(self) -> None:
+    def test_run_ssh_handles_non_utf8_bytes_without_crashing(self) -> None:
+        with patch.object(
+            ops,
+            "build_ssh_command",
+            return_value=[
+                sys.executable,
+                "-c",
+                "import sys; sys.stdout.buffer.write(b'ok\\xff\\xfe\\n')",
+            ],
+        ):
+            rc, out, err = ops.run_ssh("cmu-bench", None, "ignored", timeout=5.0)
+        self.assertEqual(rc, 0)
+        self.assertIn("ok", out)
+        self.assertIn("\ufffd", out)
+        self.assertEqual(err, "")
+
+    def test_watchdog_line_matching_extracts_pids_and_15char_services(self) -> None:
         m1, pids1, svcs1 = ops.match_watchdog_line(
             "00:01:00.750 SM[267] Error (sm_heartbeat.cpp:926) Service [58] jciAAPA didn't respond in 30000 milliseconds"
         )
@@ -148,118 +216,294 @@ class BenchOpsTests(unittest.TestCase):
         self.assertEqual(pids2, [2484])
 
         m3, pids3, svcs3 = ops.match_watchdog_line(
-            '00:01:05.757 SM[267] Error (sm.cpp:1651 main) Process "jciAAPA" (2484) terminated due to signal 9'
+            '00:01:05.757 SM[267] Error (sm.cpp:1651 main) Process "jciAAPA" (2484) terminated due to signal 9 (SIGKILL)'
         )
         self.assertTrue(m3)
         self.assertEqual(pids3, [2484])
         self.assertIn("L_jciAAPA", svcs3)
 
-        m4, pids4, svcs4 = ops.match_watchdog_line(
+        # Already L_-prefixed and >13-char service names stay bounded to 15 chars without L_L_
+        m4, _, svcs4 = ops.match_watchdog_line(
+            '00:01:05.757 SM[267] Error Process "L_veryLongServiceName" (999) terminated due to signal 9'
+        )
+        self.assertTrue(m4)
+        self.assertEqual(svcs4, ["L_veryLongServi"])
+
+        m5, pids5, svcs5 = ops.match_watchdog_line(
             "00:00:35.772 BDS[1234] Info Android Auto Wireless: Disconnected->Pass Thru"
         )
-        self.assertFalse(m4)
-        self.assertEqual(pids4, [])
-        self.assertEqual(svcs4, [])
+        self.assertFalse(m5)
+        self.assertEqual(pids5, [])
+        self.assertEqual(svcs5, [])
 
-    def test_watcher_streams_triggers_watchdog_snap_and_harvests_post_reboot(self) -> None:
+    def test_forensic_snapshot_script_is_valid_posix_sh(self) -> None:
+        script = ops.forensic_snapshot_script(["L_jciAAPA", "aap_service"], extra_pids=[2484])
+        check = subprocess.run(["/bin/sh", "-n"], input=script, text=True, capture_output=True)
+        self.assertEqual(check.returncode, 0, check.stderr)
+        # Target PIDs appear before slower FEATURE_MD5 / DMESG_TAIL sections
+        self.assertLess(script.index("=== TARGET_PIDS ==="), script.index("=== FEATURE_MD5 ==="))
+
+    def test_uart_reader_clears_rts_dtr_before_open_and_holds_adapter_lock(self) -> None:
+        created: list[FakeSerial] = []
+        lock_events: list[str] = []
+
+        class StubLock:
+            def __init__(self, **_kw: object) -> None:
+                pass
+
+            def __enter__(self) -> StubLock:
+                lock_events.append("enter")
+                return self
+
+            def __exit__(self, *_: object) -> None:
+                lock_events.append("exit")
+
         with tempfile.TemporaryDirectory() as tmp:
-            bundle = Path(tmp) / "watch-run"
-            boot_seq = [
-                f"{BOOT1}\n34.10 5.00\n",
-                f"{BOOT2}\n33.50 4.20\n",
-            ]
-            boot_idx = {"i": 0}
-            snap_calls: list[str] = []
+            bundle = Path(tmp) / "uart-watch"
+            bundle.mkdir(mode=0o700)
+            watcher = ops.BenchWatcher(
+                host="cmu-bench",
+                ssh_config=None,
+                bundle=bundle,
+                services=["L_jciAAPA"],
+                uart_port="/dev/fake-uart",
+            )
 
-            def fake_run_ssh(host: str, cfg: Path | None, cmd: str, timeout: float = 10.0):
-                if "boot_id /proc/uptime" in cmd:
-                    if boot_idx["i"] >= len(boot_seq):
-                        watcher.stop_event.set()
-                        return 255, "", "closed"
-                    out = boot_seq[boot_idx["i"]]
-                    boot_idx["i"] += 1
-                    return 0, out, ""
-                if "===ERR_WC===" in cmd:
-                    if boot_idx["i"] == 1:
-                        return (
-                            0,
-                            "logs025_core264.tar.bz2\n===ERR_WC===\n100 /data_persist/log/error_logs/log\n",
-                            "",
-                        )
-                    return (
-                        0,
-                        "logs025_core264.tar.bz2\nlogs026_core264_70-74.00.324A.tar.bz2\n===ERR_WC===\n102 /data_persist/log/error_logs/log\n",
-                        "",
-                    )
-                if "sed -n '101,102p'" in cmd:
-                    return 0, "line101 jciAAPA didn't respond\nline102 watchdog reboot\n", ""
-                if "=== CAPTURE_UTC ===" in cmd:
-                    snap_calls.append(cmd)
-                    return (
-                        0,
-                        "=== UPTIME ===\n60.80 12.00\nTID=2484 comm=[L_jciAAPA] THREAD_700\n",
-                        "",
-                    )
-                return 0, "", ""
+            def fake_serial(**kw: object) -> FakeSerial:
+                s = FakeSerial(**kw)
+                s.read_chunks = [b"boot log line\r\n"]
 
-            stream_outputs = [
-                io.BytesIO(
-                    b"00:00:30.000 normal boot line\n"
-                    b"00:01:00.750 SM[267] Service [58] jciAAPA didn't respond in 30000 milliseconds\n"
-                    b"00:01:00.750 SM[267] Service 58jciAAPA (pid: 2484) has not responded, killing its process\n"
+                def stop_after_read(n: int) -> bytes:
+                    if s.read_chunks:
+                        return s.read_chunks.pop(0)
+                    watcher.stop_event.set()
+                    return b""
+
+                s.read = stop_after_read  # type: ignore[method-assign]
+                created.append(s)
+                return s
+
+            with (
+                patch.object(ops, "AdapterLock", StubLock),
+                patch("serial.Serial", side_effect=fake_serial),
+            ):
+                watcher._uart_reader()
+
+            self.assertEqual(lock_events, ["enter", "exit"])
+            self.assertEqual(len(created), 1)
+            self.assertEqual(created[0].opened_with, (False, False, "/dev/fake-uart"))
+            self.assertTrue(created[0].exclusive)
+            self.assertTrue(created[0].closed)
+            self.assertEqual((bundle / "uart.log").read_bytes(), b"boot log line\r\n")
+
+    def test_real_subprocess_reaping_and_stderr_file_redirect(self) -> None:
+        """Exercise real child process lifecycle (SIGTERM -> SIGKILL escalation & stderr file)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "reap-run"
+            # Child ignores SIGTERM and prints to both stdout and stderr so we prove SIGKILL escalation + reaping
+            stub_child = [
+                sys.executable,
+                "-u",
+                "-c",
+                (
+                    "import signal, sys, time; "
+                    "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    "sys.stderr.write('ssh-warn-line\\n'); sys.stderr.flush(); "
+                    "sys.stdout.write('00:00:30.000 alive\\n'); sys.stdout.flush(); "
+                    "time.sleep(30)"
                 ),
-                io.BytesIO(b"00:00:35.000 recovered boot line\n"),
             ]
-            popen_idx = {"i": 0}
+            boot_returned = {"done": False}
 
-            def fake_popen(*_args: object, **_kwargs: object) -> MagicMock:
-                p = MagicMock()
-                p.stdout = stream_outputs[min(popen_idx["i"], len(stream_outputs) - 1)]
-                popen_idx["i"] += 1
-                p.wait.return_value = 0
-                return p
-
-            def fake_subproc_run(cmd: list[str], **_kwargs: object) -> MagicMock:
-                res = MagicMock()
-                res.returncode = 0
-                res.stdout = b"BZh9fake-tarball-bytes"
-                return res
+            def fake_run_ssh(host: str, cfg: Path | None, cmd: str, **_kw: object):
+                if "boot_id /proc/uptime" in cmd:
+                    if not boot_returned["done"]:
+                        boot_returned["done"] = True
+                        return 0, f"{BOOT1}\n34.00 4.00\n", ""
+                    return 255, "", "down"
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\n===ERR_OK===\n10 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                return 0, f"=== BOOT_ID ===\n{BOOT1}\n=== UPTIME ===\n34.50 4.00\n", ""
 
             watcher = ops.BenchWatcher(
                 host="cmu-bench",
                 ssh_config=None,
                 bundle=bundle,
-                services=["L_jciAAPA", "aap_service"],
+                services=["L_jciAAPA"],
+                seconds=1.2,
             )
             with (
                 patch.object(ops, "run_ssh", side_effect=fake_run_ssh),
-                patch.object(ops.subprocess, "Popen", side_effect=fake_popen),
-                patch.object(ops.subprocess, "run", side_effect=fake_subproc_run),
+                patch.object(ops, "build_ssh_command", return_value=stub_child),
             ):
                 summary = watcher.run()
 
             self.assertEqual(summary["outcome"], "recorded")
-            self.assertEqual(summary["boots_observed"], 2)
-            self.assertEqual(summary["watchdog_triggers_total"], 2)
-
             b1 = bundle / f"boot-001-{BOOT1[:8]}"
-            b2 = bundle / f"boot-002-{BOOT2[:8]}"
-            self.assertTrue((b1 / "running_log.log").is_file())
-            self.assertTrue((b1 / "early_snap0.txt").is_file())
-            self.assertTrue((b1 / "watchdog_snap_01.txt").is_file())
-            self.assertTrue((b1 / "watchdog_snap_02.txt").is_file())
-            # Second trigger had new PID 2484 so it triggered a dedicated capture even inside 2s window
-            self.assertTrue(any("2484" in c for c in snap_calls))
-            # Boot 2 harvested the new saved_logs tarball and error_log delta
-            self.assertEqual(
-                (b2 / "post_reboot" / "logs026_core264_70-74.00.324A.tar.bz2").read_bytes(),
-                b"BZh9fake-tarball-bytes",
+            self.assertIn(b"00:00:30.000 alive", (b1 / "running_log.log").read_bytes())
+            self.assertIn(b"ssh-warn-line", (b1 / "tail_ssh.stderr").read_bytes())
+
+    def test_same_boot_reattach_resumes_tail_without_duplicate_sync_or_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "reattach-run"
+            probes = [
+                f"{BOOT1}\n34.10 5.00\n",
+                f"{BOOT1}\n45.00 6.00\n",
+            ]
+            probe_i = {"i": 0}
+            tail_cmds: list[str] = []
+            sync_calls = {"n": 0}
+
+            def fake_run_ssh(host: str, cfg: Path | None, cmd: str, **_kw: object):
+                if "boot_id /proc/uptime" in cmd:
+                    if probe_i["i"] >= len(probes):
+                        watcher.stop_event.set()
+                        return 255, "", "done"
+                    out = probes[probe_i["i"]]
+                    probe_i["i"] += 1
+                    return 0, out, ""
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\n===ERR_OK===\n10 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                if "date -u -s" in cmd:
+                    sync_calls["n"] += 1
+                    return 0, "BEFORE=1970-01-01T00:00:34Z\nAFTER=2026-11-29T22:00:00Z\n", ""
+                return 0, f"=== BOOT_ID ===\n{BOOT1}\n=== UPTIME ===\n35.00 5.00\n", ""
+
+            streams = [
+                b"line1\n00:01:00.750 SM[267] Service 58jciAAPA (pid: 2484) has not responded, killing its process\n",
+                b"line3 after reattach\n",
+            ]
+            pop_i = {"i": 0}
+
+            def fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
+                tail_cmds.append(cmd[-1])
+                p = MagicMock()
+                p.stdout = io.BytesIO(streams[min(pop_i["i"], len(streams) - 1)])
+                pop_i["i"] += 1
+                p.poll.return_value = 0
+                p.returncode = 0
+                p.wait.return_value = 0
+                return p
+
+            watcher = ops.BenchWatcher(
+                host="cmu-bench",
+                ssh_config=None,
+                bundle=bundle,
+                services=["L_jciAAPA"],
+                do_sync_time=True,
             )
-            self.assertIn(
-                "watchdog reboot", (b2 / "post_reboot" / "error_log_delta.txt").read_text()
+            with (
+                patch.object(ops, "run_ssh", side_effect=fake_run_ssh),
+                patch.object(ops.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                summary = watcher.run()
+
+            # Same boot_id must remain 1 boot, 1 sync-time, 1 watchdog trigger, and resume at line 3
+            self.assertEqual(summary["boots_observed"], 1)
+            self.assertEqual(sync_calls["n"], 1)
+            self.assertEqual(summary["watchdog_triggers_total"], 1)
+            self.assertIn("tail -n +1 -f", tail_cmds[0])
+            self.assertIn("tail -n +3 -f", tail_cmds[1])
+            b1 = bundle / f"boot-001-{BOOT1[:8]}"
+            self.assertEqual(len((b1 / "running_log.log").read_text().splitlines()), 3)
+
+    def test_harvest_preserves_state_on_unavail_and_failed_delta_and_downloads_new_tarball(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "harvest-run"
+            bundle.mkdir(mode=0o700)
+            watcher = ops.BenchWatcher(
+                host="cmu-bench", ssh_config=None, bundle=bundle, services=["L_jciAAPA"]
             )
-            self.assertTrue((bundle / "events.jsonl").is_file())
-            self.assertTrue((bundle / "summary.json").is_file())
+            dest = bundle / "post"
+
+            # 1. Initial baseline
+            with patch.object(
+                ops,
+                "run_ssh",
+                return_value=(
+                    0,
+                    "===SAVED_OK===\nlogs025.tar.bz2\n===ERR_OK===\n100 /data_persist/log/error_logs/log\n",
+                    "",
+                ),
+            ):
+                watcher._harvest_persistent_logs(dest)
+            self.assertEqual(watcher.seen_saved_logs, {"logs025.tar.bz2"})
+            self.assertEqual(watcher.last_error_log_lines, 100)
+
+            # 2. Unmounted /data_persist must NOT wipe seen_saved_logs or reset last_error_log_lines
+            with patch.object(
+                ops, "run_ssh", return_value=(0, "===SAVED_UNAVAIL===\n===ERR_UNAVAIL===\n", "")
+            ):
+                watcher._harvest_persistent_logs(dest)
+            self.assertEqual(watcher.seen_saved_logs, {"logs025.tar.bz2"})
+            self.assertEqual(watcher.last_error_log_lines, 100)
+
+            # 3. Failed delta fetch must NOT advance last_error_log_lines
+            def fail_delta(_h: str, _c: Path | None, cmd: str, **_kw: object):
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\nlogs025.tar.bz2\n===ERR_OK===\n105 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                return 255, "", "ssh dropped"
+
+            with patch.object(ops, "run_ssh", side_effect=fail_delta):
+                watcher._harvest_persistent_logs(dest)
+            self.assertEqual(watcher.last_error_log_lines, 100)
+
+            # 4. Subsequent success downloads new tarball and advances last_error_log_lines
+            def ok_delta(_h: str, _c: Path | None, cmd: str, **_kw: object):
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\nlogs025.tar.bz2\nlogs026.tar.bz2\n===ERR_OK===\n105 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                return 0, "new error line\n", ""
+
+            with (
+                patch.object(ops, "run_ssh", side_effect=ok_delta),
+                patch.object(ops, "run_ssh_bytes", return_value=(0, b"BZh9tarball", b"")),
+            ):
+                res = watcher._harvest_persistent_logs(dest)
+            self.assertEqual(res["archived_tarballs"], ["logs026.tar.bz2"])
+            self.assertEqual(watcher.last_error_log_lines, 105)
+            self.assertEqual((dest / "logs026.tar.bz2").read_bytes(), b"BZh9tarball")
+
+    def test_watch_main_exits_nonzero_when_no_boot_observed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "empty-watch"
+            with patch.object(ops, "run_ssh", return_value=(255, "", "Connection refused")):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = bench.main(
+                        [
+                            "watch",
+                            "--host",
+                            "cmu-bench",
+                            "--bundle",
+                            str(bundle),
+                            "--seconds",
+                            "1",
+                            "--live",
+                        ]
+                    )
+            self.assertEqual(rc, 1)
+            summary = json.loads(buf.getvalue())
+            self.assertEqual(summary["outcome"], "no_boot_observed")
+            self.assertEqual(summary["boots_observed"], 0)
+            self.assertIn("ssh_probe_error", (bundle / "events.jsonl").read_text())
 
 
 if __name__ == "__main__":

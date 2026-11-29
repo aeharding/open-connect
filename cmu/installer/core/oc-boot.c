@@ -160,7 +160,7 @@ static int oc_budget_policy(OcBoot *b) {
     if (!oc_equal(b->record_fields[10],"-") && !oc_equal(b->record_fields[10],b->boot)) budget=3;
     b->selected=budget>0;
     const char *wanted=b->base_flags[3];
-    if (b->selected && oc_equal(b->flags[1],"1")) wanted="disable";
+    if (b->selected && oc_touch_unlocks_lvds(b->flags[1])) wanted="disable";
     if (!oc_equal(wanted,nvram)) return 0;
     b->record_fields[9]=budget?(budget==3?"2":budget==2?"1":"0"):"0";
     b->record_fields[10]="-";
@@ -191,6 +191,7 @@ static int oc_stage(OcBoot *b) {
     if (b->stage<0||!oc_copy_input(b,"current/sm-normal.conf",b->stage,"sm.conf",0600)||
         !oc_copy_input(b,"current/sm-wcp.conf",b->stage,"sm_WCP.conf",0600)) return 0;
     if (oc_equal(b->flags[1],"2") && !oc_package_copy(b,"touch-disable.so",b->stage,"touch-disable.so",0755)) return 0;
+    if (oc_equal(b->flags[1],"3") && !oc_package_copy(b,"nng-speed.sh",b->stage,"nng-speed.sh",0600)) return 0;
     if (!oc_ui_stage(b)) return 0;
     int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
     if (cp_e||cp_h) {

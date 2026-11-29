@@ -170,7 +170,8 @@ class InstallerApi(unittest.TestCase):
                 )
                 for pair in ("0|2", "2|1")
             ),
-            self.request((TOKEN + "|-|set|touch|2|3").encode()),
+            self.request((TOKEN + "|-|set|touch|2|4").encode()),
+            self.request((TOKEN + "|-|set|touch|4|1").encode()),
             self.request((TOKEN + "|-|restart|settings|-|-").encode()),
             self.request((TOKEN + "|-|status|settings|0|-").encode()),
             self.request((TOKEN + "|-|status|unknown|-|-").encode()),
@@ -473,6 +474,8 @@ class InstallerApiNative(unittest.TestCase):
                 '  if (oc_text(pdir, "files.sha256", pmf_buf, sizeof pmf_buf, 0) <= 0 || !oc_manifest(pmf_buf, &pmf, 0)) return 2;\n'
                 '  if (oc_text(cdir, "files.sha256", cmf_buf, sizeof cmf_buf, 0) <= 0 || !oc_manifest(cmf_buf, &cmf, 0)) return 3;\n'
                 "  OcPrefs p = {0};\n"
+                '  p.touch = getenv("OC_TOUCH");\n'
+                '  if (!p.touch) p.touch = "1";\n'
                 "  p.warning = argv[4]; p.base = argv[5]; p.autoshow = argv[6];\n"
                 '  p.source_order = getenv("OC_SO");\n'
                 '  p.menu_loop = getenv("OC_ML");\n'
@@ -561,12 +564,53 @@ class InstallerApiNative(unittest.TestCase):
                     "OPEN_CONNECT_AA_CALL",
                     "OPEN_CONNECT_SO_CALL",
                     "OPEN_CONNECT_NAV_CALL",
+                    "OPEN_CONNECT_SPEED_CALL",
                     "OPEN_CONNECT_AA_BEGIN",
                     "OPEN_CONNECT_AA_END",
                     "OPEN_CONNECT_SO_BEGIN",
                     "OPEN_CONNECT_SO_END",
                     "OPEN_CONNECT_NAV_BEGIN",
                     "OPEN_CONNECT_NAV_END",
+                    "OPEN_CONNECT_SPEED_BEGIN",
+                    "OPEN_CONNECT_SPEED_END",
+                ):
+                    self.assertNotIn(marker, rendered)
+                self.assertNotIn("unlockSpeed", rendered)
+
+            # Verify touch=3 injects unlockSpeed cleanly even when warning=0/base=0/no hidden apps,
+            # and leaves zero leaked markers in all combinations.
+            for w, so, ml, hs in (
+                ("0", "0", "0", "0"),
+                ("1", "0", "0", "0"),
+                ("0", "1", "0", "0"),
+                ("0", "0", "1", "1"),
+                ("1", "1", "1", "1"),
+            ):
+                wdir = tdir / f"sp_{w}{so}{ml}{hs}"
+                wdir.mkdir(mode=0o700)
+                c_res = subprocess.run(
+                    [str(bin_path), str(pdir), str(cdir), str(wdir), w, "0", "0", "1", "1"],
+                    env={
+                        **os.environ,
+                        "OC_TOUCH": "3",
+                        "OC_SXM": "1",
+                        "OC_SO": so,
+                        "OC_ML": ml,
+                        "OC_HS": hs,
+                    },
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertEqual(c_res.returncode, 0, (w, so, ml, hs, c_res.stderr))
+                rendered = (wdir / "index.html").read_text()
+                self.assertIn("function unlockSpeed()", rendered)
+                self.assertIn("if (applied[5]) { unlockSpeed(); }", rendered)
+                self.assertIn(f'[{w},"",{so},{ml},{hs},1]', rendered)
+                for marker in (
+                    "OPEN_CONNECT_SPEED_BEGIN",
+                    "OPEN_CONNECT_SPEED_END",
+                    "OPEN_CONNECT_SPEED_CALL",
+                    "OPEN_CONNECT_APPLIED",
                 ):
                     self.assertNotIn(marker, rendered)
 

@@ -587,4 +587,77 @@ for (const skip of [0, 1]) {
     assert.deepEqual(tOn.sent[8], ["common", "Global.Yes"]);
     assert.equal(tOn.sent.length, 9);
 }
+
+// Speed-restriction unlock (touch=3, applied[5] === 1):
+// suppresses Common Global.AtSpeed while keeping Global.NoSpeed intact.
+{
+    function makeCommon() {
+        const calls = [];
+        const common = {
+            _atSpeed: false,
+            _AtSpeedMsgHandler(msg) { this._atSpeed = true; calls.push(["atSpeed", msg]); },
+            _NoSpeedMsgHandler(msg) { this._atSpeed = false; calls.push(["noSpeed", msg]); },
+            getAtSpeedValue() { return this._atSpeed; },
+            calls
+        };
+        common._messageTable = {
+            "Global.AtSpeed": common._AtSpeedMsgHandler.bind(common),
+            "Global.NoSpeed": common._NoSpeedMsgHandler.bind(common)
+        };
+        return common;
+    }
+
+    // 1. Disabled (applied[5] omitted/0): Common is untouched.
+    {
+        const fw = {
+            _appInstances: {},
+            common: null,
+            _initApp() {},
+            _commonFinishedLoading() { this.common = makeCommon(); return "loaded"; }
+        };
+        const box = {framework: fw};
+        vm.createContext(box);
+        vm.runInContext(source.replace("/*OPEN_CONNECT_APPLIED*/", '0,"",0,0,0,0'), box);
+        assert.equal(fw._commonFinishedLoading(), "loaded");
+        assert.equal(typeof fw.common._messageTable["Global.AtSpeed"], "function");
+        fw.common._messageTable["Global.AtSpeed"]({msgId: "Global.AtSpeed"});
+        assert.equal(fw.common.getAtSpeedValue(), true);
+        assert.equal(fw.common.calls.length, 1);
+    }
+
+    // 2. Enabled (applied[5] === 1): patches Common created via _commonFinishedLoading.
+    {
+        const fw = {
+            _appInstances: {},
+            common: null,
+            _initApp() {},
+            _commonFinishedLoading() { this.common = makeCommon(); return "loaded"; }
+        };
+        const box = {framework: fw};
+        vm.createContext(box);
+        vm.runInContext(source.replace("/*OPEN_CONNECT_APPLIED*/", '0,"",0,0,0,1'), box);
+        assert.equal(fw._commonFinishedLoading(), "loaded");
+        assert.equal("Global.AtSpeed" in fw.common._messageTable, false);
+        assert.equal(typeof fw.common._messageTable["Global.NoSpeed"], "function");
+        fw.common._AtSpeedMsgHandler({msgId: "Global.AtSpeed"});
+        assert.equal(fw.common.getAtSpeedValue(), false);
+        fw.common._messageTable["Global.NoSpeed"]({msgId: "Global.NoSpeed"});
+        assert.deepEqual(fw.common.calls, [["noSpeed", {msgId: "Global.NoSpeed"}]]);
+    }
+
+    // 3. Enabled when fw.common already exists before hook runs: patches immediately and clears _atSpeed.
+    {
+        const existing = makeCommon();
+        existing._atSpeed = true;
+        const fw = {_appInstances: {}, common: existing, _initApp() {}};
+        const box = {framework: fw};
+        vm.createContext(box);
+        vm.runInContext(source.replace("/*OPEN_CONNECT_APPLIED*/", '0,"",0,0,0,1'), box);
+        assert.equal(existing.getAtSpeedValue(), false);
+        assert.equal("Global.AtSpeed" in existing._messageTable, false);
+        assert.equal(typeof existing._messageTable["Global.NoSpeed"], "function");
+        existing._AtSpeedMsgHandler({msgId: "Global.AtSpeed"});
+        assert.equal(existing.getAtSpeedValue(), false);
+    }
+}
 console.log("System hook preserves source indices, applied policy, late visibility, source order, nav conveniences, reload, app disclaimers and factory Intro");

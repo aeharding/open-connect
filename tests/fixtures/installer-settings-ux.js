@@ -204,14 +204,17 @@ assert.deepEqual(slidingTouch.events,["acceptFocusInit","controllerActive"]);
 f.ack({...f.value,touch:1,restart:true});f.fw.sendEventToMmui("common","Global.IntentHome");assert.equal(f.timers.size,0);
 console.log("Settings UX: offscreen slides, Mazda focus order, immediate drafting and queued actions passed");
 
-// Commander selects the third touch mode, then reverses it without touch input.
+// Commander selects the third and fourth touch modes, then reverses without touch input.
 f=fixture();f.open();assert.equal(f.row(0).text1,"Touchscreen");f.pick(0);f.end();
 assert.deepEqual(Array.from(f.page().list2Ctrl.dataList.items,r=>r.text1),
-    ["Factory behavior","Always enabled","Always disabled"]);
+    ["Factory behavior","Always enabled","Always disabled","Always enabled (menus & nav)"]);
 f.pick(2);assert.deepEqual(f.writes,[["touch",0,2]]);
 f.ack({...f.value,touch:2,restart:true});f.back();f.end();
-assert.equal(f.row(0).label1,"Always disabled");f.pick(0);f.end();f.pick(0);
-assert.deepEqual(f.writes,[["touch",0,2],["touch",2,0]]);
+assert.equal(f.row(0).label1,"Always disabled");f.pick(0);f.end();f.pick(3);
+assert.deepEqual(f.writes,[["touch",0,2],["touch",2,3]]);
+f.ack({...f.value,touch:3,restart:true});f.back();f.end();
+assert.equal(f.row(0).label1,"Unrestricted");f.pick(0);f.end();f.pick(0);
+assert.deepEqual(f.writes,[["touch",0,2],["touch",2,3],["touch",3,0]]);
 f.ack({...f.value,touch:0,restart:true});f.fw.sendEventToMmui("common","Global.IntentHome");
 // The error page has a numeric Commander appData, not an entries[] index.
 f=fixture();f.open();f.pick(0);f.pick(2);f.ack(null);

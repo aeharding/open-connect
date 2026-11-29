@@ -3,7 +3,7 @@
 # Canonical OC2 parsing, mutation, and writing live in core/oc-config.c.
 function refuse() { invalid=1; print "invalid_preferences" > "/dev/stderr"; exit 1 }
 function bit(v) { return v=="0" || v=="1" }
-function touch_mode(v) { return bit(v) || v=="2" }
+function touch_mode(v) { return bit(v) || v=="2" || v=="3" }
 function service_id(v) {
   return length(v)<=32 && v~/^[a-z][a-z0-9-]*$/ &&
     v!~/^(touch|warning|base|wireless|uart|ssh|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/

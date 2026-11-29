@@ -978,7 +978,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
                 return cerr(err_out,"invalid_preferences_preset");
         }
     }
-    out_prefs->nvram=oc_equal(out_prefs->touch,"1") ? "disable" : (char *)base_nvram;
+    out_prefs->nvram=oc_touch_unlocks_lvds(out_prefs->touch) ? "disable" : (char *)base_nvram;
     return oc_prefs_write(&cat,out_prefs,out_cfg,1024) ? 1 : cerr(err_out,"plan_failed");
 }
 

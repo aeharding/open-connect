@@ -232,7 +232,7 @@ int oc_uninstall_owned(int data_fd, const char *snap_id, const char *base_snap) 
     int ok=fd>=0 && oc_hash_copy((int)fd,-1,33554432,cdig,&cm)==OC_COPY_OK && oc_equal(cdig,cur->auto_dig);
     if (fd>=0 && oc_close((int)fd)<0) ok=0;
     if (!ok || !oc_equal(cur->meta,base->meta)) return 0;
-    return oc_equal(cur->nvram,base->nvram) || (oc_equal(cur->touch,"1") && oc_equal(cur->nvram,"disable"));
+    return oc_equal(cur->nvram,base->nvram) || (oc_touch_unlocks_lvds(cur->touch) && oc_equal(cur->nvram,"disable"));
 }
 
 static int oc_txn_copy_sync(int src_dir, const char *src_name, int dst_dir, const char *dst_name, char digest[65]) {
@@ -976,10 +976,10 @@ int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
     char boot[37];
     if (!oc_boot_id_ensure(root,ram,rec,owner,group,boot) || oc_equal(rec[11],boot)) goto done;
 
-    /* 3. Reconcile touch=1 NVRAM policy against current boot budget (revert on 0, re-apply on >0). */
+    /* 3. Reconcile touch=1/3 NVRAM policy against current boot budget (revert on 0, re-apply on >0). */
     int bud=rec[9][0]-'0';
     if (!oc_equal(rec[10],"-") && !oc_equal(rec[10],boot)) bud=3;
-    const char *want_nv=(bud>0 && oc_equal(cur->touch,"1")) ? "disable" : base->nvram;
+    const char *want_nv=(bud>0 && oc_touch_unlocks_lvds(cur->touch)) ? "disable" : base->nvram;
     if (!oc_equal(cur->nvram,want_nv)) {
         int cdir=oc_open_sub(data,"snapshots",rec[5]);
         char cfg[1024], new_cfg[1024], after_id[65], prep_nonce[33];

@@ -823,7 +823,7 @@ static __attribute__((noinline)) int oc_apply_prefs_change(
     const char *old_so, const char *old_ml, const char *old_hs,
     const char *cur_nvram, int svc_changed) {
     if (!oc_snap_read(c->data,c->rec[4],&api_snap_b,0,0,0,0,0)) return api_err(c,"originals_changed");
-    const char *new_nvram=oc_equal(api_snap_a.prefs.touch,"1")?"disable":api_snap_b.prefs.nvram;
+    const char *new_nvram=oc_touch_unlocks_lvds(api_snap_a.prefs.touch)?"disable":api_snap_b.prefs.nvram;
     api_snap_a.prefs.nvram=(char *)new_nvram;
 
     int w_chg=!oc_equal(old_w,api_snap_a.prefs.warning), b_chg=!oc_equal(old_b,api_snap_a.prefs.base);
@@ -835,9 +835,10 @@ static __attribute__((noinline)) int oc_apply_prefs_change(
     }
     int so_chg=!oc_equal(old_so,api_snap_a.prefs.source_order);
     int ml_chg=!oc_equal(old_ml,api_snap_a.prefs.menu_loop), hs_chg=!oc_equal(old_hs,api_snap_a.prefs.hold_scroll);
+    int t3_chg=oc_equal(old_t,"3")!=oc_equal(api_snap_a.prefs.touch,"3");
     int need_mmui=w_chg||b_chg||svc_changed, need_plugins=b_chg||svc_changed;
-    int need_sm=(oc_equal(old_t,"2")!=oc_equal(api_snap_a.prefs.touch,"2"))||w_chg||b_chg||wl_chg||ce_chg||ch_chg||svc_changed;
-    int need_index=w_chg||b_chg||svc_changed||as_chg||so_chg||ml_chg||hs_chg;
+    int need_sm=(oc_equal(old_t,"2")!=oc_equal(api_snap_a.prefs.touch,"2"))||t3_chg||w_chg||b_chg||wl_chg||ce_chg||ch_chg||svc_changed;
+    int need_index=t3_chg||w_chg||b_chg||svc_changed||as_chg||so_chg||ml_chg||hs_chg;
 
     char new_cfg[1024], wnonce[33], work_leaf[48];
     if (!oc_prefs_write(cat,&api_snap_a.prefs,new_cfg,sizeof new_cfg) ||
@@ -948,8 +949,8 @@ static __attribute__((noinline)) int oc_handle_fast_set(OcApiCtx *c) {
         for (unsigned i=0; i<api_snap_a.prefs.svc_count; ++i)
             if (oc_equal(api_snap_a.prefs.svc_ids[i],c->arg)) { slot=&api_snap_a.prefs.svc_vals[i]; break; }
     }
-    if (!slot || !(is_touch?(oc_bit(c->exp)||oc_equal(c->exp,"2")):oc_bit(c->exp)) ||
-        !(is_touch?(oc_bit(c->des)||oc_equal(c->des,"2")):oc_bit(c->des))) return api_err(c,"invalid_setting");
+    if (!slot || !(is_touch?oc_touch_mode(c->exp):oc_bit(c->exp)) ||
+        !(is_touch?oc_touch_mode(c->des):oc_bit(c->des))) return api_err(c,"invalid_setting");
     if (!oc_equal(*slot,c->exp)) return api_err(c,"stale_setting");
 
     if (oc_equal(c->exp,c->des)) {

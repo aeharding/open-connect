@@ -383,7 +383,36 @@
     }
   }
 
+  /* OPEN_CONNECT_SPEED_BEGIN */
+  function unlockSpeed() {
+    var commonLoaded = fw._commonFinishedLoading;
+
+    function patchCommon(common) {
+      if (!common) {
+        return;
+      }
+      common._atSpeed = false;
+      common._AtSpeedMsgHandler = keepHidden;
+      if (common._messageTable) {
+        delete common._messageTable["Global.AtSpeed"];
+      }
+    }
+
+    if (fw.common) {
+      patchCommon(fw.common);
+    }
+    if (typeof commonLoaded === "function") {
+      fw._commonFinishedLoading = function () {
+        var result = commonLoaded.apply(this, arguments);
+        patchCommon(this.common);
+        return result;
+      };
+    }
+  }
+  /* OPEN_CONNECT_SPEED_END */
+
   if (applied[3] || applied[4]) { installNav(); } /* OPEN_CONNECT_NAV_CALL */
+  if (applied[5]) { unlockSpeed(); } /* OPEN_CONNECT_SPEED_CALL */
   fw._initApp = function (id) {
     var result = initialize.apply(this, arguments);
     var app;

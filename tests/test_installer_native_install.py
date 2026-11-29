@@ -243,6 +243,7 @@ class NativeInstall(unittest.TestCase):
             "startup-hook.sh",
             "startup-join.sh",
             "carplayd-wrap.sh",
+            "nng-speed.sh",
             "system-hook.js",
             "base-logging.js",
             "defer-gap2.sh",

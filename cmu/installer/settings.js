@@ -7,7 +7,7 @@ var OpenConnectSettings = (function () {
   var dialogs = OpenConnectInstaller;
 
   var entries = [
-    {key: "touch", title: "Touchscreen", choices: ["Factory behavior", "Always enabled", "Always disabled"]},
+    {key: "touch", title: "Touchscreen", choices: ["Factory behavior", "Always enabled", "Always disabled", "Always enabled (menus & nav)"]},
     {key: "warning", title: "Startup disclaimer", choices: ["Show", "Skip"]},
     {key: "carplayAutoshow", title: "Show CarPlay on connection", choices: ["Factory behavior", "Automatically show"]},
     {key: "sourceOrder", title: "Source order", choices: ["Factory order", "Phone & media first"]}
@@ -72,7 +72,7 @@ var OpenConnectSettings = (function () {
     return (
       values &&
       validServices(values.services) &&
-      (isBit(values.touch) || values.touch === 2) &&
+      (isBit(values.touch) || values.touch === 2 || values.touch === 3) &&
       isBit(values.warning) &&
       optBit(values.pandora) &&
       optBit(values.base) &&
@@ -601,11 +601,13 @@ var OpenConnectSettings = (function () {
         var entry = entries[entryIndex];
         if (has(values, entry.key)) {
           var summary =
-            entryIndex === 2
-              ? ["Factory", "Auto"][values.carplayAutoshow]
-              : entryIndex === 3
-                ? ["Factory", "Phone first"][values.sourceOrder]
-                : entry.choices[values[entry.key]];
+            entryIndex === 0 && values.touch === 3
+              ? "Unrestricted"
+              : entryIndex === 2
+                ? ["Factory", "Auto"][values.carplayAutoshow]
+                : entryIndex === 3
+                  ? ["Factory", "Phone first"][values.sourceOrder]
+                  : entry.choices[values[entry.key]];
           rows.push({
             text1: entry.title,
             label1: summary,

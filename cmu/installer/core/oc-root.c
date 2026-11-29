@@ -643,10 +643,11 @@ int oc_factory_wireless(int root, const char *root_path) {
     return (wrc<0 || wrc>=126) ? 2 : (wrc==2 ? 0 : 1);
 }
 
-static char *oc_static_val(const char *v, int allow_two) {
+static char *oc_static_val(const char *v, int allow_touch) {
     if (oc_equal(v,"0")) return "0";
     if (oc_equal(v,"1")) return "1";
-    if (allow_two && oc_equal(v,"2")) return "2";
+    if (allow_touch && oc_equal(v,"2")) return "2";
+    if (allow_touch && oc_equal(v,"3")) return "3";
     return 0;
 }
 

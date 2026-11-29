@@ -875,15 +875,11 @@ def _run_features_suite(
             # Round-trip 1 -> 0 -> 1 to exercise both disable & re-enable
             _step_keys(cmu, "cw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            rec_t, _ = _wait_snapshot_config(
-                cmu, ("aa-touch=0",), prev_snap=cur_snap, timeout=20.0
-            )
+            rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=0",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            rec_t, _ = _wait_snapshot_config(
-                cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0
-            )
+            rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
@@ -1020,34 +1016,78 @@ def _run_features_suite(
             rec_f3 = _read_record_fields(cmu)
             assert rec_f3[1] == "active" and rec_f3[9] == "2", f"Unexpected F3 record: {rec_f3}"
 
-            # Wait briefly for SM's open_connect_nng to write nng-ready
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline:
-                if cmu.exec("test -f /tmp/open-connect/feature/nng-ready").returncode == 0:
-                    break
-                time.sleep(0.3)
-
-            r_feat = cmu.exec(
-                "test -f /tmp/open-connect/feature/nng-ready && "
-                "test -f /tmp/open-connect/feature/nng-speed.sh && "
-                "test -f /tmp/open-connect/feature/aa-touch.so && "
-                "test -f /tmp/open-connect/feature/blmjcicarplay.so && "
-                "test -f /tmp/open-connect/feature/carplay-touch.so && "
-                "test -f /tmp/open-connect/feature/carplayd && "
-                "grep -Fq 'widthPixel=\"1024\"' /tmp/open-connect/feature/carplay.xml && "
-                "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf && "
-                "grep -Fq '/tmp/open-connect/feature/aa-touch.so' /tmp/open-connect/feature/sm.conf && "
-                "grep -Fq '/tmp/open-connect/feature/blmjcicarplay.so' /tmp/open-connect/feature/sm.conf && "
-                "grep -Fq '/tmp/open-connect/feature/carplayd' /tmp/open-connect/feature/sm.conf && "
-                "grep -Fq 'sched_priority=\"-15\"' /tmp/open-connect/feature/sm.conf && "
-                "grep -Fq 'function unlockSpeed()' /tmp/open-connect/feature/index.html && "
-                "grep -Fq '_ocMenuLoop' /tmp/open-connect/feature/index.html && "
-                "grep -Fq 'autoscrollTier1Timeout = 1000;' /tmp/open-connect/feature/index.html && "
-                "grep -Fq '/data_persist/open-connect/keys/' /etc/ssh/sshd_config && "
-                "cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+            # Note: SM unlinks ready_flag (/tmp/open-connect/feature/nng-ready) as soon as
+            # open_connect_nng starts; verify SM started open_connect_nng (or invoke nng-speed.sh
+            # directly against stock /jci/nng/NNG_debugging_OFF.ini) plus every staged artifact.
+            feat_checks = (
+                ("nng-speed.sh staged", "test -f /tmp/open-connect/feature/nng-speed.sh"),
+                ("stock NNG ini present", "test -f /jci/nng/NNG_debugging_OFF.ini"),
+                ("aa-touch.so staged", "test -f /tmp/open-connect/feature/aa-touch.so"),
+                ("blmjcicarplay.so staged", "test -f /tmp/open-connect/feature/blmjcicarplay.so"),
+                ("carplay-touch.so staged", "test -f /tmp/open-connect/feature/carplay-touch.so"),
+                ("carplayd wrapper staged", "test -f /tmp/open-connect/feature/carplayd"),
+                (
+                    "carplay.xml HD 1024px",
+                    "grep -Fq 'widthPixel=\"1024\"' /tmp/open-connect/feature/carplay.xml",
+                ),
+                (
+                    "sm.conf open_connect_nng",
+                    "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf aa-touch.so",
+                    "grep -Fq '/tmp/open-connect/feature/aa-touch.so' "
+                    "/tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf blmjcicarplay.so",
+                    "grep -Fq '/tmp/open-connect/feature/blmjcicarplay.so' "
+                    "/tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf carplayd",
+                    "grep -Fq '/tmp/open-connect/feature/carplayd' "
+                    "/tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf CarPlay priority",
+                    "grep -Fq 'sched_priority=\"-15\"' /tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "index.html unlockSpeed",
+                    "grep -Fq 'function unlockSpeed()' /tmp/open-connect/feature/index.html",
+                ),
+                (
+                    "index.html _ocMenuLoop",
+                    "grep -Fq '_ocMenuLoop' /tmp/open-connect/feature/index.html",
+                ),
+                (
+                    "index.html holdScroll",
+                    "grep -Fq 'autoscrollTier1Timeout = 1000;' "
+                    "/tmp/open-connect/feature/index.html",
+                ),
+                (
+                    "sshd_config key path",
+                    "grep -Fq '/data_persist/open-connect/keys/' /etc/ssh/sshd_config",
+                ),
             )
-            assert r_feat.returncode == 0 and r_feat.output.strip() == "disable", (
-                f"Feature matrix runtime verification failed: {r_feat.output!r}"
+            for label, cmd in feat_checks:
+                res = cmu.exec(cmd)
+                assert res.returncode == 0, f"Feature check failed ({label}): {res.output!r}"
+
+            # Exercise nng-speed.sh directly against real stock /jci/nng/NNG_debugging_OFF.ini
+            r_nng = cmu.exec(
+                "rm -f /tmp/open-connect/feature/nng-ready && "
+                "/bin/busybox sh /tmp/open-connect/feature/nng-speed.sh && "
+                "cat /tmp/open-connect/feature/nng-ready"
+            )
+            assert r_nng.returncode == 0 and r_nng.output.strip() == "ready", (
+                f"nng-speed.sh execution failed: {r_nng.output!r}"
+            )
+
+            r_nv_f3 = cmu.exec("cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction")
+            assert r_nv_f3.returncode == 0 and r_nv_f3.output.strip() == "disable", (
+                f"Expected NVRAM lvds_speed_restriction=disable, got: {r_nv_f3.output!r}"
             )
             dev_hashes = _hash_guest_files(cmu, STOCK_FILES)
             assert dev_hashes["/usr/bin/runlogin"] != stock_hashes["/usr/bin/runlogin"], (

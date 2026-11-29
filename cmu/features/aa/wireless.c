@@ -240,8 +240,9 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_BDS_FILTER_SVC_A2DP     16u
 #define OC_BDS_STATUS_OK           100u
 
-#define OC_SPP_COOLDOWN_MS         15000u
+#define OC_SPP_COOLDOWN_MS          15000u
 #define OC_A2DP_REAPPLY_COOLDOWN_MS 500u
+#define OC_A2DP_ACK_TTL_MS          3000u
 
 /* AA Wireless RFCOMM message IDs. */
 enum {
@@ -645,6 +646,7 @@ static void bds_build_connect_req(uint8_t out[44], const uint8_t bd_addr[6],
     write_le32(out + 0x28, OC_BDS_SVCTYPE_SPP);
 }
 
+/* v74 bds matches BDS_SIGIN_DISCONNECT solely by device_id + service_id (matching jciBCA). */
 static void bds_build_disconnect_req(uint8_t out[44], uint32_t device_id,
                                      uint32_t service_id) {
     oc_aa_zero(out, 44u);
@@ -1088,15 +1090,29 @@ typedef struct {
     uint32_t peer_profiles; /* bit 0 = HFP, bit 1 = A2DP */
     int has_last_spp;
     uint32_t last_spp_dev_id;
-    uint32_t last_spp_ms;
+    uint32_t last_spp_until_ms;
     int a2dp_blocked;
     int a2dp_need_reapply;
+    int a2dp_cooldown_armed;
     uint8_t a2dp_blocked_addr[6];
     uint32_t a2dp_filter_acks;
+    uint32_t a2dp_ack_expire_ms;
     uint32_t a2dp_reapply_ms;
     int connect_tries;
     uint32_t connect_at_ms;
 } oc_sup_state_t;
+
+static void expire_timers(oc_sup_state_t *st, uint32_t now) {
+    if (st->has_last_spp && time_reached(now, st->last_spp_until_ms)) {
+        st->has_last_spp = 0;
+    }
+    if (st->a2dp_cooldown_armed && time_reached(now, st->a2dp_reapply_ms)) {
+        st->a2dp_cooldown_armed = 0;
+    }
+    if (st->a2dp_filter_acks > 0u && time_reached(now, st->a2dp_ack_expire_ms)) {
+        st->a2dp_filter_acks = 0u;
+    }
+}
 
 static int addr_equal(const uint8_t a[6], const uint8_t b[6]) {
     for (int i = 0; i < 6; ++i) {
@@ -1134,37 +1150,45 @@ static void send_bds_a2dp_disconnect(void *dbus_conn, uint32_t device_id) {
  * "Bluetooth Audio Connected" and saturating the shared 2.4 GHz radio.
  */
 static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
+    uint32_t now = now_ms();
+    expire_timers(st, now);
+
     pthread_mutex_lock(&g_wlock);
     int want_block = g_wifi_active && !g_wired_active && st->has_peer;
     pthread_mutex_unlock(&g_wlock);
 
     if (want_block) {
         int peer_changed = st->a2dp_blocked && !addr_equal(st->a2dp_blocked_addr, st->peer_addr);
-        uint32_t now = now_ms();
         if (!st->a2dp_blocked || peer_changed) {
             if (send_bds_a2dp_filter(dbus_conn, st->peer_addr, 1)) {
                 st->a2dp_blocked = 1;
                 st->a2dp_need_reapply = 0;
                 oc_aa_copy(st->a2dp_blocked_addr, st->peer_addr, 6u);
                 if (st->a2dp_filter_acks < 16u) ++st->a2dp_filter_acks;
+                st->a2dp_ack_expire_ms = now + OC_A2DP_ACK_TTL_MS;
+                st->a2dp_cooldown_armed = 1;
                 st->a2dp_reapply_ms = now + OC_A2DP_REAPPLY_COOLDOWN_MS;
                 if (st->peer_profiles & 2u) {
                     send_bds_a2dp_disconnect(dbus_conn, st->peer_dev_id);
                 }
             }
-        } else if (st->a2dp_need_reapply && time_reached(now, st->a2dp_reapply_ms)) {
+        } else if (st->a2dp_need_reapply && !st->a2dp_cooldown_armed) {
+            st->a2dp_cooldown_armed = 1;
+            st->a2dp_reapply_ms = now + OC_A2DP_REAPPLY_COOLDOWN_MS;
             if (send_bds_a2dp_filter(dbus_conn, st->peer_addr, 1)) {
                 st->a2dp_need_reapply = 0;
                 oc_aa_copy(st->a2dp_blocked_addr, st->peer_addr, 6u);
                 if (st->a2dp_filter_acks < 16u) ++st->a2dp_filter_acks;
-                st->a2dp_reapply_ms = now + OC_A2DP_REAPPLY_COOLDOWN_MS;
+                st->a2dp_ack_expire_ms = now + OC_A2DP_ACK_TTL_MS;
             }
         }
     } else if (st->a2dp_blocked) {
         if (send_bds_a2dp_filter(dbus_conn, NULL, 0)) {
             st->a2dp_blocked = 0;
             st->a2dp_need_reapply = 0;
+            st->a2dp_cooldown_armed = 0;
             if (st->a2dp_filter_acks < 16u) ++st->a2dp_filter_acks;
+            st->a2dp_ack_expire_ms = now + OC_A2DP_ACK_TTL_MS;
         }
     }
 }
@@ -1246,6 +1270,7 @@ static void pump_pty_rx(oc_sup_state_t *st, int stop_fd) {
 
 static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                              const oc_bds_event_t *ev) {
+    expire_timers(st, now_ms());
     if (ev->msg_type == OC_BDS_SIG_SET_FILTER) {
         if (st->a2dp_filter_acks > 0u) {
             --st->a2dp_filter_acks;
@@ -1257,31 +1282,27 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     if (ev->msg_type == OC_BDS_SIG_CONNECTED && ev->status == OC_BDS_STATUS_OK) {
         if (ev->service_id == OC_BDS_SVC_AA_WIRELESS &&
             ev->service_type == OC_BDS_SVCTYPE_SPP) {
-            st->connect_tries = 0;
             pthread_mutex_lock(&g_wlock);
             int wired = g_wired_active;
             int wifi = g_wifi_active;
-            if (!wired && !(wifi && st->has_peer && st->peer_dev_id != ev->device_id) &&
-                ev->bd_addr_str[0]) {
+            int foreign_active = wifi && !wired && st->has_peer && st->peer_dev_id != ev->device_id;
+            if (!wired && !foreign_active && ev->bd_addr_str[0]) {
                 oc_aa_strlcpy(g_last_bt_mac, ev->bd_addr_str, sizeof(g_last_bt_mac));
             }
             pthread_mutex_unlock(&g_wlock);
+            if (foreign_active) return;
+            st->connect_tries = 0;
             if (wired) {
                 close_pty(st);
                 return;
             }
-            if (!(wifi && st->has_peer && st->peer_dev_id != ev->device_id)) {
-                if (!st->has_peer || st->peer_dev_id != ev->device_id) {
-                    st->peer_profiles = 0u;
-                }
-                oc_aa_copy(st->peer_addr, ev->bd_addr, 6u);
-                oc_aa_strlcpy(st->peer_str, ev->bd_addr_str, sizeof(st->peer_str));
-                st->peer_dev_id = ev->device_id;
-                st->has_peer = 1;
-                st->has_last_spp = 1;
-                st->last_spp_dev_id = ev->device_id;
-                st->last_spp_ms = now_ms();
+            if (!st->has_peer || st->peer_dev_id != ev->device_id) {
+                st->peer_profiles = 0u;
             }
+            oc_aa_copy(st->peer_addr, ev->bd_addr, 6u);
+            oc_aa_strlcpy(st->peer_str, ev->bd_addr_str, sizeof(st->peer_str));
+            st->peer_dev_id = ev->device_id;
+            st->has_peer = 1;
             if (!valid_pty_path(ev->pty_path)) return;
             close_pty(st);
             if (!ensure_ap_and_push_info(dbus_conn, stop_fd, &st->pushed_ap, &st->ap)) return;
@@ -1299,7 +1320,11 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             size_t n = waa_build_start_req(frame, sizeof(frame));
             if (n == 0 || !write_pty_all(st->pty_fd, stop_fd, frame, n)) {
                 close_pty(st);
+                return;
             }
+            st->has_last_spp = 1;
+            st->last_spp_dev_id = ev->device_id;
+            st->last_spp_until_ms = now_ms() + OC_SPP_COOLDOWN_MS;
         } else if (ev->service_id == OC_BDS_SVC_HFP || ev->service_id == OC_BDS_SVC_A2DP) {
             pthread_mutex_lock(&g_wlock);
             int wired = g_wired_active;
@@ -1323,15 +1348,15 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             st->has_peer = 1;
 
             if (wifi && !wired && ev->service_id == OC_BDS_SVC_A2DP) {
-                send_bds_a2dp_disconnect(dbus_conn, st->peer_dev_id);
-                if (st->a2dp_blocked) st->a2dp_need_reapply = 1;
+                if (st->a2dp_blocked) {
+                    send_bds_a2dp_disconnect(dbus_conn, st->peer_dev_id);
+                    st->a2dp_need_reapply = 1;
+                }
             } else if (!wired && !wifi && st->pty_fd < 0 && st->connect_tries == 0) {
-                uint32_t now = now_ms();
-                int cooling = st->has_last_spp && st->last_spp_dev_id == ev->device_id &&
-                              !time_reached(now, st->last_spp_ms + OC_SPP_COOLDOWN_MS);
+                int cooling = st->has_last_spp && st->last_spp_dev_id == ev->device_id;
                 if (!cooling) {
                     st->connect_tries = 2;
-                    st->connect_at_ms = now + 1500u;
+                    st->connect_at_ms = now_ms() + 1500u;
                 }
             }
         }
@@ -1478,7 +1503,7 @@ static void *wireless_supervisor_main(void *arg) {
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
         }
-        if (st.a2dp_blocked && st.a2dp_need_reapply) {
+        if (dbus_fd >= 0 && st.a2dp_blocked && st.a2dp_need_reapply && st.a2dp_cooldown_armed) {
             uint32_t now = now_ms();
             int32_t diff = (int32_t)(st.a2dp_reapply_ms - now);
             if (diff <= 0) timeout_ms = 0;

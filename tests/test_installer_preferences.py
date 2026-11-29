@@ -780,6 +780,8 @@ class InstallerPreferences(unittest.TestCase):
                     if (aa_touch and aa_svc)
                     else "/jci/aapa/blmjciaapa.so",
                 )
+                self.assertIsNone(jobs["jciAAPA"].get("sched_priority"))
+                self.assertIsNone(jobs["aap_service"].get("sched_priority"))
         # Wrong stock jciAAPA path must fail closed when aa-touch is active.
         cfg_on = self.fresh(**{"aa-touch": "1", "service.android-auto": "1"})
         self.assertNotEqual(
@@ -830,6 +832,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_fwcp.returncode, 0, res_fwcp.stderr)
         jobs_fw = {n.get("name"): n for n in ET.fromstring(res_fwcp.stdout)}
         self.assertEqual(jobs_fw["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_fw["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_fw["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("args"), "wcp")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["bds"]])
@@ -844,6 +848,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_early.returncode, 0, res_early.stderr)
         jobs_e = {n.get("name"): n for n in ET.fromstring(res_early.stdout)}
         self.assertEqual(jobs_e["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_e["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_e["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_e["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_e["bds"]])
         self.assertIn("jciUSBMGR", [d.get("value") for d in jobs_e["bds"]])

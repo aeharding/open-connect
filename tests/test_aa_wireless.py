@@ -339,9 +339,16 @@ int mock_bds_send_disconnect(const uint8_t payload[44]) {
 static int g_bds_filter_calls = 0;
 static int g_bds_filter_enable_calls = 0;
 static int g_bds_filter_clear_calls = 0;
+static int g_bds_filter_fail = 0;
+static int g_bds_filter_fail_calls = 0;
 static uint8_t g_last_bds_filter[184];
 int mock_bds_send_connect_filter(const uint8_t payload[184]) {
     pthread_mutex_lock(&g_mu);
+    if (g_bds_filter_fail) {
+        ++g_bds_filter_fail_calls;
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
     ++g_bds_filter_calls;
     memcpy(g_last_bds_filter, payload, 184);
     if (payload[0x0c] > 0) ++g_bds_filter_enable_calls;
@@ -772,32 +779,59 @@ int main(int argc, char **argv) {
     test_bds_event_t flt_sig = {0};
     flt_sig.msg_type = 127u;
     push_bds_event(&flt_sig);
-    pthread_mutex_lock(&g_mu);
-    g_clock_ms = 4000u;
-    pthread_mutex_unlock(&g_mu);
     usleep(40000);
     assert(g_bds_filter_enable_calls == 1);
 
-    /* External SignalDeviceSetConnectFilter_cb (e.g., jciBCA BootReconnect clear) reapplies blocklist! */
+    /* External SignalDeviceSetConnectFilter_cb within 500 ms cooldown must wait until +500 ms. */
     push_bds_event(&flt_sig);
+    usleep(40000);
+    assert(g_bds_filter_enable_calls == 1);
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 3600u;
+    pthread_mutex_unlock(&g_mu);
     wait_cond(&g_bds_filter_enable_calls, 2, __LINE__);
-    /* Consume our own echo ack for the reapply. */
+
+    /* Pending self-ack expires after 3000 ms TTL so a dropped BDS echo cannot swallow a later
+     * external filter clear; also verify failed reapply backs off instead of busy-spinning. */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 7000u; /* > 3600 + 3000 ms ack TTL */
+    g_bds_filter_fail = 1;
+    g_bds_filter_fail_calls = 0;
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&flt_sig);
+    wait_cond(&g_bds_filter_fail_calls, 1, __LINE__);
+    usleep(60000);
+    /* Must NOT spin-loop while failing within 500 ms cooldown! */
+    assert(g_bds_filter_fail_calls == 1);
+    pthread_mutex_lock(&g_mu);
+    g_bds_filter_fail = 0;
+    g_clock_ms = 7600u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bds_filter_enable_calls, 3, __LINE__);
     push_bds_event(&flt_sig);
     usleep(30000);
-    assert(g_bds_filter_enable_calls == 2);
+    assert(g_bds_filter_enable_calls == 3);
 
     /* Late inbound A2DP connect for active peer while Wireless AA is active immediately disconnects A2DP. */
     push_bds_event(&a2dp_conn);
     wait_cond(&g_bds_disconnect_calls, 2, __LINE__);
 
-    /* Foreign phone HFP/A2DP connect while Wireless AA is active must NOT clobber active peer. */
+    /* Foreign phone HFP/A2DP and SPP connects while Wireless AA is active must NOT clobber
+     * active peer or open a foreign PTY. */
     test_bds_event_t foreign_hfp = hfp;
     foreign_hfp.device_id = 7u;
     uint8_t foreign_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
     memcpy(foreign_hfp.bd_addr, foreign_mac, 6);
     snprintf(foreign_hfp.bd_addr_str, sizeof(foreign_hfp.bd_addr_str), "AA:BB:CC:DD:EE:FF");
     push_bds_event(&foreign_hfp);
-    usleep(30000);
+    test_bds_event_t foreign_spp = foreign_hfp;
+    foreign_spp.service_id = 15u;
+    foreign_spp.service_type = 0x4000u;
+    snprintf(foreign_spp.pty_path, sizeof(foreign_spp.pty_path), "/dev/pts/9");
+    int pty_before_foreign = g_pty_open_calls;
+    push_bds_event(&foreign_spp);
+    usleep(40000);
+    assert(g_pty_open_calls == pty_before_foreign);
     assert(memcmp(g_last_bds_filter + 0x10, mac, 6) == 0);
 
     assert(g_en_handles[0] == (void *)(uintptr_t)0xaa02u);
@@ -847,6 +881,17 @@ int main(int argc, char **argv) {
     g_captured_status_cb(NULL, tcp_disc);
     usleep(80000);
     assert(g_en_calls == 1 && g_dis_calls == 1);
+
+    /* 4c. After 15 s SPP cooldown expires, HFP connect schedules outbound BDS_SIGIN_CONNECT again. */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 25000u; /* > 3000 + 15000 ms SPP cooldown */
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&hfp);
+    usleep(40000);
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 27000u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bds_connect_calls, 2, __LINE__);
 
     /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12) + A2DP filter clear. */
     int flt_en_wired = g_bds_filter_enable_calls;

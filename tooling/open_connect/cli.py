@@ -8,7 +8,7 @@ def main(argv=None):
     if not argv or argv[0] in ("-h", "--help"):
         print("""usage: oc {bench,uart} [options]
 
-  bench   development profile setup/status/teardown, or read-only resource samples
+  bench   development profile setup/status/teardown, SSH sample/sync-time/watch, or ACC relay
   uart    low-level receive, identity, command or exact-file transfer
 
 Device operations default to a dry run. Release builds use make release.

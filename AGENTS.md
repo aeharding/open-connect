@@ -60,11 +60,38 @@ Do not change historical manifests to claim old evidence used new code.
 
 Current source baseline is exactly 74.00.324A NA/cmu150_NA; release qualification is in progress.
 Confirm actual identity before operations; remembered paths/PIDs/inodes are not authority.
-UART is 115200/8N1, no flow control, RTS/DTR inactive. The adapter is presently
-pinned to FT232R VID:PID 0403:6001, serial A9048JM0 by default. Other benches
-explicitly set OC_UART_SERIAL before launching a process; that same identity binds
-the lock and every re-enumeration. Re-enumerate before opening.
-A shell can persist after port closure; establish its actual state before commands.
+Read `.bench-state/hardware.md` (local, gitignored) if present for this lab's exact SSH
+alias/config, serial ports, power supply, and attached test phones.
+
+### Bench hardware and forensic tooling
+
+- **UART:** 115200/8N1, no flow control, RTS/DTR inactive. The adapter is presently
+  pinned to FT232R VID:PID 0403:6001, serial A9048JM0 by default. Other benches
+  explicitly set OC_UART_SERIAL before launching a process; that same identity binds
+  the lock and every re-enumeration. Re-enumerate before opening.
+  A shell can persist after port closure; establish its actual state before commands.
+- **ACC relay (LCUS-1 USB-C, CH340 VID:PID 1A86:7523):** Controls switched 12 V ACC
+  while B+ stays powered (`9600 8N1` via `pyserial`, `ON=A0 01 01 A2`, `OFF=A0 01 00 A1`).
+  Use `oc bench acc {on,off,cycle} --live` (auto-discovers unique `1A86:7523` or uses
+  `OC_ACC_RELAY_PORT`/`--port`). Always hold ACC OFF at least **15 s** (default **40 s**)
+  so the CMU shuts down completely instead of QuickStart-resuming and so `ignition` observes
+  `>= 3 s` ACC OFF to replenish `oc-boot`'s 3-boot trial budget. Do not rely on repeated
+  software `reboot`s for multi-boot testing — 3 software reboots without ACC OFF trip
+  3-strike stock fallback.
+- **12 V power supply (FNIRSI DPS-150):** Supplies constant B+ (leave its verified voltage
+  setting unchanged; use the ACC relay for normal power cycles).
+- **Ethernet SSH & RAM clock sync:** Bench USB Ethernet is powered by the ACC rail (drops
+  immediately on ACC OFF, returns ~32–36 s after ACC ON). Cold ACC boots reset the bench
+  CMU clock to `1970-01-01` (no GPS antenna); use `oc bench sync-time --live` (zero flash
+  writes) when testing Android Auto TLS.
+- **Watchdog flight recorder (`oc bench watch --bundle runs/bench-logs/<name> --live`):**
+  Run during live bench debugging and boot testing so tmpfs `/var/log/running_log/log` is
+  streamed continuously into `<bundle>/boot-NNN-<boot_id[:8]>/`, early-boot and pre-`SIGKILL`
+  watchdog thread/PC/FD/maps/`ipcs -q` forensics are captured automatically (defaulting to
+  `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`), and post-reboot
+  `/data_persist/log/saved_logs/*` tarballs + `error_logs/log` deltas are harvested automatically.
+- **Test phones & display:** Check `.bench-state/hardware.md` for attached ADB/iOS test
+  devices and Wayland screenshot / camera options.
 
 Use finite operations, exact-base checks, preserved originals and independent undo.
 Uncertain transmission is not permission to resend. Preserve raw failures and

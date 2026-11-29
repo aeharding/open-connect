@@ -321,6 +321,13 @@ int main(int argc, char **argv) {
     assert(g_events[1].action == 3 && g_events[1].finger_count == 1);
     assert(g_events[1].x[0] == 799 && g_events[1].y[0] == 0 && g_events[1].pointer_id[0] == 0);
 
+    /* Duplicate PROJECTED (1 -> 1) focus notification mid-drag must NOT stall MOVE or orphan UP! */
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 1) == 0);
+    emit(fifo_fd, 3, 0x35, 3000);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(3);
+    assert(g_events[2].action == 3 && g_events[2].finger_count == 1);
+
     /* Second finger (slot 1, tracking_id 41) lands at (0, 4099) + simultaneous move on slot 0! */
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x35, 2049);
@@ -329,22 +336,22 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 0);
     emit(fifo_fd, 3, 0x36, 4099);
     emit(fifo_fd, 0, 0, 0);
-    wait_events(4); /* PTR_DOWN + MOVE */
-    assert(g_events[2].action == 4 && g_events[2].finger_count == 2 && g_events[2].action_index == 1);
-    assert(g_events[2].x[1] == 0 && g_events[2].y[1] == 479 && g_events[2].pointer_id[1] == 1);
-    assert(g_events[3].action == 3 && g_events[3].finger_count == 2 && g_events[3].x[0] == 399);
+    wait_events(5); /* PTR_DOWN + MOVE */
+    assert(g_events[3].action == 4 && g_events[3].finger_count == 2 && g_events[3].action_index == 1);
+    assert(g_events[3].x[1] == 0 && g_events[3].y[1] == 479 && g_events[3].pointer_id[1] == 1);
+    assert(g_events[4].action == 3 && g_events[4].finger_count == 2 && g_events[4].x[0] == 399);
 
     /* Stale/mismatched handle cannot drop focus or release active pointers. */
     assert(aap_send_stream_focus_state(&bogus_handle, 0x0a00u, 0x0908u, 0) == 0);
     assert(aap_stop_session(&bogus_handle) == 0);
     assert(aap_destroy_session(&bogus_handle) == 0);
-    assert(g_ev_count == 4);
+    assert(g_ev_count == 5);
 
     /* 5. Focus loss mid-gesture (2 fingers down) immediately synthesizes PTR_UP + UP before returning! */
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0908u, 0) == 0);
-    wait_events(6);
-    assert(g_events[4].action == 5 && g_events[4].finger_count == 2 && g_events[4].action_index == 1);
-    assert(g_events[5].action == 2 && g_events[5].finger_count == 1 && g_events[5].action_index == 0);
+    wait_events(7);
+    assert(g_events[5].action == 5 && g_events[5].finger_count == 2 && g_events[5].action_index == 1);
+    assert(g_events[6].action == 2 && g_events[6].finger_count == 1 && g_events[6].action_index == 0);
 
     /* Lift both fingers while unfocused, then regain focus (0 -> 1 -> 0 -> 1 idle bounce).
      * Next fresh tap MUST NOT be swallowed! */

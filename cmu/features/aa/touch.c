@@ -549,9 +549,9 @@ static void mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot,
                      abs_slot.minimum == 0 && abs_slot.maximum >= 0);
     if (have_slot) {
         *seen_mt = 1;
-        if (abs_slot.value >= 0 && abs_slot.value < OC_MAX_FINGERS) {
-            *active_slot = abs_slot.value;
-        }
+        *active_slot = (abs_slot.value >= 0 && abs_slot.value < OC_MAX_FINGERS)
+                           ? abs_slot.value
+                           : -1;
         oc_mt_state_t cur;
         mt_init(&cur);
         static const int32_t codes[3] = {
@@ -699,8 +699,9 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
 
     if (gen != *seen_gen) {
         *seen_gen = gen;
-        /* Suppress only if a finger was already down BEFORE this frame arrived. */
-        if (prev_kernel_active > 0) {
+        /* Suppress only if a finger was already down BEFORE this frame arrived
+         * and no gesture is already live in g_sent. */
+        if (prev.n_active == 0 && prev_kernel_active > 0) {
             *wait_release = 1;
         }
     }
@@ -1025,6 +1026,12 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
     aap_create_fn fn = get_create();
     if (!fn) return 0x103;
 
+    /* If caller is re-creating into the same handle slot without destroy, stop
+     * any active reader first so OEM create cannot race on *handle_out. */
+    if (handle_out && release_sent_pointers(handle_out, 1, 1)) {
+        stop_reader();
+    }
+
     const char *use_xml = prepare_touch_xml(xml_path);
     int rc = fn(use_xml, arg1, cbs, handle_out);
     if (rc == 0 && handle_out) {
@@ -1077,7 +1084,7 @@ int aap_send_stream_focus_state(void *handle, uint32_t stream_type, uint32_t str
     if (rc == 0 && handle && stream_type == OC_AAP_STREAM_VIDEO &&
         stream_state == OC_AAP_VIDEO_PROJECTED) {
         pthread_mutex_lock(&g_lock);
-        if (g_session == handle) {
+        if (g_session == handle && !g_video_focus) {
             g_video_focus = 1;
             ++g_focus_gen;
         }

@@ -326,6 +326,37 @@ int mock_bds_send_connect(const uint8_t payload[44]) {
     return 1;
 }
 
+static int g_bds_disconnect_calls = 0;
+static uint8_t g_last_bds_disc[44];
+int mock_bds_send_disconnect(const uint8_t payload[44]) {
+    pthread_mutex_lock(&g_mu);
+    ++g_bds_disconnect_calls;
+    memcpy(g_last_bds_disc, payload, 44);
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
+static int g_bds_filter_calls = 0;
+static int g_bds_filter_enable_calls = 0;
+static int g_bds_filter_clear_calls = 0;
+static int g_bds_filter_fail = 0;
+static int g_bds_filter_fail_calls = 0;
+static uint8_t g_last_bds_filter[184];
+int mock_bds_send_connect_filter(const uint8_t payload[184]) {
+    pthread_mutex_lock(&g_mu);
+    if (g_bds_filter_fail) {
+        ++g_bds_filter_fail_calls;
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    ++g_bds_filter_calls;
+    memcpy(g_last_bds_filter, payload, 184);
+    if (payload[0x0c] > 0) ++g_bds_filter_enable_calls;
+    else ++g_bds_filter_clear_calls;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
 static int g_pty_pair[2] = {-1, -1};
 static int g_pty_open_calls = 0;
 int mock_open_pty(const char *path) {
@@ -709,10 +740,100 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_mu);
 
     /* 3. TCP connect (0x303) triggers synthetic DevMgrEnabledCapCb(0xaa02) +
-     *    known-allowed eDevMgrGetDeviceSettings + AAP_TRANSPORT_WIFI rewrite. */
+     *    known-allowed eDevMgrGetDeviceSettings + AAP_TRANSPORT_WIFI rewrite +
+     *    BlueGo AVDTP (A2DP) blocklist for the active peer + A2DP disconnect if active. */
+    test_bds_event_t a2dp_conn = hfp;
+    a2dp_conn.service_id = 2u;
+    a2dp_conn.service_type = 0x10u;
+    push_bds_event(&a2dp_conn);
+    usleep(30000);
+    /* SPP happened at t=3000ms -> HFP/A2DP within 15s cooldown must NOT trigger extra outbound connect! */
+    assert(g_bds_connect_calls == 1);
+
     uint32_t tcp_conn[2] = {0x0303u, 0u};
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, 1, __LINE__);
+    wait_cond(&g_bds_filter_enable_calls, 1, __LINE__);
+    wait_cond(&g_bds_disconnect_calls, 1, __LINE__);
+    {
+        uint32_t f_cmd = 0, f_len = 0, f_mode = 99, f_svctype = 0;
+        memcpy(&f_cmd, g_last_bds_filter + 0x00, 4);
+        memcpy(&f_len, g_last_bds_filter + 0x04, 4);
+        memcpy(&f_mode, g_last_bds_filter + 0x08, 4);
+        memcpy(&f_svctype, g_last_bds_filter + 0x1c, 4);
+        assert(f_cmd == 26u && f_len == 184u && f_mode == 0u);
+        assert(g_last_bds_filter[0x0c] == 1u);
+        assert(memcmp(g_last_bds_filter + 0x10, mac, 6) == 0);
+        assert(g_last_bds_filter[0x16] == 1u && g_last_bds_filter[0x18] == 2u);
+        assert(f_svctype == 16u);
+
+        uint32_t d_cmd = 0, d_len = 0, d_dev = 0, d_svc = 0;
+        memcpy(&d_cmd, g_last_bds_disc + 0x00, 4);
+        memcpy(&d_len, g_last_bds_disc + 0x04, 4);
+        memcpy(&d_dev, g_last_bds_disc + 0x20, 4);
+        memcpy(&d_svc, g_last_bds_disc + 0x24, 4);
+        assert(d_cmd == 31u && d_len == 44u && d_dev == 3u && d_svc == 2u);
+    }
+
+    /* Own SignalDeviceSetConnectFilter_cb (127) echo must NOT trigger a reapply loop. */
+    test_bds_event_t flt_sig = {0};
+    flt_sig.msg_type = 127u;
+    push_bds_event(&flt_sig);
+    usleep(40000);
+    assert(g_bds_filter_enable_calls == 1);
+
+    /* External SignalDeviceSetConnectFilter_cb within 500 ms cooldown must wait until +500 ms. */
+    push_bds_event(&flt_sig);
+    usleep(40000);
+    assert(g_bds_filter_enable_calls == 1);
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 3600u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bds_filter_enable_calls, 2, __LINE__);
+
+    /* Pending self-ack expires after 3000 ms TTL so a dropped BDS echo cannot swallow a later
+     * external filter clear; also verify failed reapply backs off instead of busy-spinning. */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 7000u; /* > 3600 + 3000 ms ack TTL */
+    g_bds_filter_fail = 1;
+    g_bds_filter_fail_calls = 0;
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&flt_sig);
+    wait_cond(&g_bds_filter_fail_calls, 1, __LINE__);
+    usleep(60000);
+    /* Must NOT spin-loop while failing within 500 ms cooldown! */
+    assert(g_bds_filter_fail_calls == 1);
+    pthread_mutex_lock(&g_mu);
+    g_bds_filter_fail = 0;
+    g_clock_ms = 7600u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bds_filter_enable_calls, 3, __LINE__);
+    push_bds_event(&flt_sig);
+    usleep(30000);
+    assert(g_bds_filter_enable_calls == 3);
+
+    /* Late inbound A2DP connect for active peer while Wireless AA is active immediately disconnects A2DP. */
+    push_bds_event(&a2dp_conn);
+    wait_cond(&g_bds_disconnect_calls, 2, __LINE__);
+
+    /* Foreign phone HFP/A2DP and SPP connects while Wireless AA is active must NOT clobber
+     * active peer or open a foreign PTY. */
+    test_bds_event_t foreign_hfp = hfp;
+    foreign_hfp.device_id = 7u;
+    uint8_t foreign_mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF};
+    memcpy(foreign_hfp.bd_addr, foreign_mac, 6);
+    snprintf(foreign_hfp.bd_addr_str, sizeof(foreign_hfp.bd_addr_str), "AA:BB:CC:DD:EE:FF");
+    push_bds_event(&foreign_hfp);
+    test_bds_event_t foreign_spp = foreign_hfp;
+    foreign_spp.service_id = 15u;
+    foreign_spp.service_type = 0x4000u;
+    snprintf(foreign_spp.pty_path, sizeof(foreign_spp.pty_path), "/dev/pts/9");
+    int pty_before_foreign = g_pty_open_calls;
+    push_bds_event(&foreign_spp);
+    usleep(40000);
+    assert(g_pty_open_calls == pty_before_foreign);
+    assert(memcmp(g_last_bds_filter + 0x10, mac, 6) == 0);
+
     assert(g_en_handles[0] == (void *)(uintptr_t)0xaa02u);
     uint32_t dtype = 0, vid = 0, pid = 0;
     memcpy(&dtype, g_last_en_info + 0x00, 4);
@@ -744,10 +865,14 @@ int main(int argc, char **argv) {
     assert(aap_start_session(&aap_h, start_info) == 0);
     assert(g_last_start_transport == 2u);
 
-    /* 4. TCP disconnect (0x300) forwards to orig_status_cb AND emits DevMgrDisabledCapCb(0xaa02). */
+    /* 4. TCP disconnect (0x300) forwards to orig_status_cb, emits DevMgrDisabledCapCb(0xaa02),
+     *    and clears the BlueGo AVDTP connect filter (filterDeviceNumber == 0). */
+    int flt_clears_before = g_bds_filter_clear_calls;
     uint32_t tcp_disc[2] = {0x0300u, 0u};
     g_captured_status_cb(NULL, tcp_disc);
     wait_cond(&g_dis_calls, 1, __LINE__);
+    wait_cond(&g_bds_filter_clear_calls, flt_clears_before + 1, __LINE__);
+    assert(g_last_bds_filter[0x0c] == 0u);
     assert(g_orig_status_calls == 1 && g_orig_last_status == 0x0300u);
     assert(g_dis_handles[0] == (void *)(uintptr_t)0xaa02u);
 
@@ -757,15 +882,31 @@ int main(int argc, char **argv) {
     usleep(80000);
     assert(g_en_calls == 1 && g_dis_calls == 1);
 
-    /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12). */
+    /* 4c. After 15 s SPP cooldown expires, HFP connect schedules outbound BDS_SIGIN_CONNECT again. */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 25000u; /* > 3000 + 15000 ms SPP cooldown */
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&hfp);
+    usleep(40000);
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms = 27000u;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bds_connect_calls, 2, __LINE__);
+
+    /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12) + A2DP filter clear. */
+    int flt_en_wired = g_bds_filter_enable_calls;
+    int flt_clr_wired = g_bds_filter_clear_calls;
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, 2, __LINE__);
+    wait_cond(&g_bds_filter_enable_calls, flt_en_wired + 1, __LINE__);
     uint8_t wired_info[2184] = {0};
     void *wired_h = (void *)(uintptr_t)0x1234u;
     memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
     g_reg_en_cb(dm_h, wired_info, g_reg_ctx);
     assert(g_dis_calls == 2 && g_dis_handles[1] == (void *)(uintptr_t)0xaa02u);
     assert(g_en_calls == 3 && g_en_handles[2] == wired_h);
+    wait_cond(&g_bds_filter_clear_calls, flt_clr_wired + 1, __LINE__);
+    assert(g_last_bds_filter[0x0c] == 0u);
 
     /* Second wired USB phone attaches and detaches; first phone keeps wired active! */
     uint8_t wired_info2[2184] = {0};
@@ -856,15 +997,22 @@ int main(int argc, char **argv) {
     assert(g_dis_calls == dis_before_destroy + 1);
     assert(g_en_calls == en_before_destroy);
 
-    /* Re-create session and verify no stale g_wifi_active survived teardown. */
+    /* Re-create session, establish peer + active wireless, and verify teardown clears A2DP filter. */
     assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    int flt_en_td = g_bds_filter_enable_calls;
+    int flt_clr_td = g_bds_filter_clear_calls;
+    push_bds_event(&hfp);
+    usleep(30000);
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, en_before_destroy + 1, __LINE__);
+    wait_cond(&g_bds_filter_enable_calls, flt_en_td + 1, __LINE__);
     assert(g_dis_calls == dis_before_destroy + 1);
 
-    /* 6. Clean stop + destroy teardown + rapid create/destroy stress loop (Blocker #1 & Major #4). */
+    /* 6. Clean stop + destroy teardown clears AVDTP filter + rapid create/destroy stress loop. */
     assert(aap_stop_session(&aap_h) == 0);
     assert(aap_destroy_session(&aap_h) == 0);
+    assert(g_bds_filter_clear_calls == flt_clr_td + 1);
+    assert(g_last_bds_filter[0x0c] == 0u);
     for (int i = 0; i < 20; ++i) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         assert(aap_destroy_session(&aap_h) == 0);

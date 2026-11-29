@@ -780,6 +780,8 @@ class InstallerPreferences(unittest.TestCase):
                     if (aa_touch and aa_svc)
                     else "/jci/aapa/blmjciaapa.so",
                 )
+                self.assertIsNone(jobs["jciAAPA"].get("sched_priority"))
+                self.assertIsNone(jobs["aap_service"].get("sched_priority"))
         # Wrong stock jciAAPA path must fail closed when aa-touch is active.
         cfg_on = self.fresh(**{"aa-touch": "1", "service.android-auto": "1"})
         self.assertNotEqual(
@@ -796,6 +798,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_indep.returncode, 0, res_indep.stderr)
         jobs = {n.get("name"): n for n in ET.fromstring(res_indep.stdout)}
         self.assertEqual(jobs["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs["blm_nms_svc"].get("path"), "/tmp/open-connect/feature/aa-nms.so")
         self.assertEqual(jobs["blm_nms_svc"].get("args"), "wcp")
         self.assertEqual(jobs["bds"].get("args"), "-interface dbus")
@@ -813,6 +817,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_coex.returncode, 0, res_coex.stderr)
         jobs_c = {n.get("name"): n for n in ET.fromstring(res_coex.stdout)}
         self.assertEqual(jobs_c["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_c["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_c["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_c["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_c["blm_nms_svc"].get("args"), "wcp")
         self.assertEqual(jobs_c["bds"].get("args"), "-interface dbus -wcp")
@@ -826,6 +832,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_fwcp.returncode, 0, res_fwcp.stderr)
         jobs_fw = {n.get("name"): n for n in ET.fromstring(res_fwcp.stdout)}
         self.assertEqual(jobs_fw["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_fw["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_fw["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("args"), "wcp")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["bds"]])
@@ -840,6 +848,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_early.returncode, 0, res_early.stderr)
         jobs_e = {n.get("name"): n for n in ET.fromstring(res_early.stdout)}
         self.assertEqual(jobs_e["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_e["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_e["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_e["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_e["bds"]])
         self.assertIn("jciUSBMGR", [d.get("value") for d in jobs_e["bds"]])
@@ -852,16 +862,28 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(res_off.returncode, 0, res_off.stderr)
         jobs_o = {n.get("name"): n for n in ET.fromstring(res_off.stdout)}
         self.assertEqual(jobs_o["jciAAPA"].get("path"), "/jci/aapa/blmjciaapa.so")
+        self.assertIsNone(jobs_o["jciAAPA"].get("sched_priority"))
+        self.assertIsNone(jobs_o["aap_service"].get("sched_priority"))
         self.assertEqual(jobs_o["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertNotIn("open_connect_wireless", jobs_o)
 
-        # Fail closed when blm_nms_svc path is unexpected in independent aa-wireless mode.
+        # Fail closed when blm_nms_svc path is unexpected or sched_priority is already claimed.
         self.assertNotEqual(
             self.compose(
                 self.profile(False).replace("/jci/nms/blm_nms.so", "/wrong/nms.so"), cfg_indep
             ).returncode,
             0,
         )
+        for name in ("jciAAPA", "aap_service"):
+            self.assertNotEqual(
+                self.compose(
+                    self.profile(False).replace(
+                        f'name="{name}"', f'name="{name}" sched_priority="-5"'
+                    ),
+                    cfg_indep,
+                ).returncode,
+                0,
+            )
 
     def test_adding_a_service_requires_only_a_catalog_row(self):
         with self.catalog.open("a") as stream:

@@ -453,7 +453,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             f"ignition exceeded 2-page (8 KiB) budget: {ig_kb} KiB"
         )
 
-        # 1d. Per-binary tmpfs anti-bloat guardrails for all 6 compiled ARMv7 ELF artifacts.
+        # 1d. Per-binary tmpfs anti-bloat guardrails for all compiled ARMv7 ELF artifacts.
         bin_budgets = (
             ("boot-select", 65536, 64),
             ("api", 131072, 128),
@@ -462,7 +462,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
-            ("aa.so", 24576, 24),
+            ("aa.so", 32768, 32),
             ("aa-nms.so", 8192, 8),
         )
         for name, max_bytes, max_kb in bin_budgets:

@@ -183,7 +183,7 @@ $(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/touch-stubs/blmjciaa
 	    --no-as-needed "$(OUT)/touch-stubs/blmjciaapa.so" "$(OUT)/touch-stubs/libaap_interface.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
-	test "$$(wc -c < "$@.tmp")" -le 24576; \
+	test "$$(wc -c < "$@.tmp")" -le 32768; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/aa-nms.o: cmu/features/aa/nms.c | $(OUT)

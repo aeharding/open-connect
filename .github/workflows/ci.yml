@@ -220,7 +220,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: ab707435a878b3a357ebdc6ae30ce29349a8b99e # feat: preserve NNG_debugging_OFF.ini, open_connect_nng, and /config-mfg/passwd
+          ref: b3ca757ab67336d0c14dec963997bb5916e69452 # fix: block quicktranlogo Warn-only fallback when auto_agree or Info logs are active
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

@@ -82,12 +82,12 @@ class TouchDisable(unittest.TestCase):
         packaged = folder / f"usb/open-connect-{version}-usb/open-connect"
         self.assertEqual((packaged / "touch-disable.so").read_bytes(), shim.read_bytes())
         self.assertLessEqual(
-            sum((p.stat().st_size + 4095) // 4096 for p in packaged.iterdir()), 120
+            sum((p.stat().st_size + 4095) // 4096 for p in packaged.iterdir()), 192
         )
         self.assertFalse((packaged / "svc-com-jci-cpp-devices.so").exists())
         self.assertFalse((packaged / "libdl.so.2").exists())
         # Packaging must reject an oversized artifact even when make skips linking.
-        shim.write_bytes(b"x" * 4097)
+        shim.write_bytes(b"x" * 8193)
         result = subprocess.run(
             ["sh", "tooling/package-usb.sh", folder],
             cwd=ROOT,

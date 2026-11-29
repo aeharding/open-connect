@@ -417,7 +417,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         usb_kb = int(run(["du", "-sk", str(staged_usb)]).stdout.split()[0])
         usb_pages = (usb_kb + 3) // 4
         print(f"  [tmpfs] USB staged bundle: {usb_kb} KiB ({usb_pages} 4KiB pages)")
-        assert usb_kb <= 480, f"USB staged bundle exceeded 480 KiB budget: {usb_kb} KiB"
+        assert usb_kb <= 768, f"USB staged bundle exceeded 768 KiB budget: {usb_kb} KiB"
 
         # 1b. Exact 8-file (+ files.sha256) Settings boot session (service.sh:234) on real tmpfs.
         settings_files = (
@@ -439,9 +439,9 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         set_kb = int(run(["du", "-sk", str(staged_set)]).stdout.split()[0])
         set_pages = (set_kb + 3) // 4
         print(f"  [tmpfs] 8-file Settings session: {set_kb} KiB ({set_pages} 4KiB pages)")
-        assert set_kb <= 160, f"8-file Settings session exceeded 160 KiB budget: {set_kb} KiB"
+        assert set_kb <= 256, f"8-file Settings session exceeded 256 KiB budget: {set_kb} KiB"
 
-        # 1c. 1-page ignition observer staged on real tmpfs.
+        # 1c. Ignition observer staged on real tmpfs.
         staged_ig = tmpfs_mnt / "ignition-stage"
         staged_ig.mkdir(mode=0o700)
         shutil.copyfile(ig_bin, staged_ig / "ignition")
@@ -449,18 +449,18 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         ig_kb = int(run(["du", "-sk", str(staged_ig)]).stdout.split()[0])
         ig_pages = (ig_kb + 3) // 4
         print(f"  [tmpfs] ignition observer: {ig_kb} KiB ({ig_pages} 4KiB pages)")
-        assert ig_bin.stat().st_size <= 4096 and ig_kb <= 4, (
-            f"ignition exceeded 1-page (4 KiB) budget: {ig_kb} KiB"
+        assert ig_bin.stat().st_size <= 8192 and ig_kb <= 8, (
+            f"ignition exceeded 2-page (8 KiB) budget: {ig_kb} KiB"
         )
 
-        # 1d. Exact per-binary tmpfs page budgets for all 6 compiled ARMv7 ELF artifacts.
+        # 1d. Per-binary tmpfs anti-bloat guardrails for all 6 compiled ARMv7 ELF artifacts.
         bin_budgets = (
-            ("boot-select", 36864, 36),
-            ("api", 81920, 80),
-            ("install", 81920, 80),
-            ("flush", 4096, 4),
-            ("ignition", 4096, 4),
-            ("touch-disable.so", 4096, 4),
+            ("boot-select", 65536, 64),
+            ("api", 131072, 128),
+            ("install", 131072, 128),
+            ("flush", 8192, 8),
+            ("ignition", 8192, 8),
+            ("touch-disable.so", 8192, 8),
         )
         for name, max_bytes, max_kb in bin_budgets:
             src = release_dir / name

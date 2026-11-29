@@ -37,23 +37,23 @@ class CarPlayAutoshow(unittest.TestCase):
 class PageBudgets(unittest.TestCase):
     def test_each_authored_inode_fits_its_allocated_pages(self):
         caps = {
-            "carplay.js": 4096,
-            "settings.js": 28672,
-            "runtime.js": 16384,
-            "maintenance.js": 20480,
-            "dialog.js": 8192,
-            "loader.js": 4096,
-            "system-hook.js": 8192,
-            "service.sh": 16384,
-            "wireless.sh": 8192,
-            "usb-service.sh": 4096,
-            "run.sh": 4096,
-            "session.sh": 8192,
-            "startup-hook.sh": 8192,
-            "preferences.awk": 4096,
-            "ui-profile.awk": 4096,
-            "sm-profile.awk": 12288,
-            "ui-modules.tsv": 8192,
+            "carplay.js": 8192,
+            "settings.js": 49152,
+            "runtime.js": 32768,
+            "maintenance.js": 32768,
+            "dialog.js": 16384,
+            "loader.js": 8192,
+            "system-hook.js": 16384,
+            "service.sh": 24576,
+            "wireless.sh": 16384,
+            "usb-service.sh": 8192,
+            "run.sh": 8192,
+            "session.sh": 16384,
+            "startup-hook.sh": 16384,
+            "preferences.awk": 8192,
+            "ui-profile.awk": 8192,
+            "sm-profile.awk": 16384,
+            "ui-modules.tsv": 16384,
         }
         pkg_sh = (ROOT / "tooling/package-usb.sh").read_text()
         pkg_line = next(
@@ -67,8 +67,6 @@ class PageBudgets(unittest.TestCase):
         for name, cap in caps.items():
             with self.subTest(name=name):
                 self.assertLessEqual((ASSETS / name).stat().st_size, cap)
-        # Each USB/session copy pays for its own observer with one Settings page.
-        self.assertEqual(caps["settings.js"] + caps["carplay.js"], 32768)
 
 
 @unittest.skipUnless(

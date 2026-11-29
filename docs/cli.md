@@ -156,6 +156,59 @@ Raw UART evidence is private under the requested runs/ bundle.
 The [v74 qualification record](installer-development.md#qualification) describes
 the silent bench fixture and its limits.
 
+## Control the LCUS-1 ACC relay
+
+On benches wired with a USB-C LCUS-1 CH340 relay (`VID:PID 1A86:7523`, `9600 8N1`),
+use `oc bench acc` to switch ACC while B+ stays powered:
+
+~~~sh
+oc bench acc cycle                         # dry run
+oc bench acc cycle --off-seconds 40 --live # full cold shutdown + restart
+oc bench acc off --live
+oc bench acc on --live
+~~~
+
+`cycle` requires `--off-seconds >= 15` by default (pass `--allow-short` only when
+intentionally testing QuickStart resume) so the CMU shuts down completely and the
+ignition observer records sustained ACC OFF. Pass `--port` or set `OC_ACC_RELAY_PORT`
+when multiple `1A86:7523` adapters are connected.
+
+## Sync the bench CMU RAM clock
+
+Cold bench boots without a GPS antenna start at `1970-01-01`, which causes Android Auto
+TLS certificate checks to fail. Sync the RAM clock from host UTC over a trusted SSH alias
+(zero flash writes; verifies `/dev/ffx01p1` stays read-only):
+
+~~~sh
+oc bench sync-time --host my-cmu --ssh-config /path/to/config
+oc bench sync-time --host my-cmu --ssh-config /path/to/config --live
+~~~
+
+## Record continuous logs and watchdog forensics
+
+`/var/log/running_log/log` lives on tmpfs and is lost on reboot, while Service Manager's
+watchdog gives an unresponsive service only 5 seconds between `SIGTERM` and `SIGKILL`.
+Run `oc bench watch` during live bench work to keep full forensic evidence across reboots:
+
+~~~sh
+oc bench watch --host my-cmu --ssh-config /path/to/config \
+  --bundle runs/bench-logs/session1 --sync-time --live
+~~~
+
+Per boot (`boot-NNN-<boot_id>/`), `oc bench watch` saves:
+
+- `running_log.log`: continuous stream of `/var/log/running_log/log` from line 1 across reboots.
+- `early_snap0.txt` and `early_snap1.txt`: boot-connect and `+10 s` snapshots of watched
+  processes (default `L_jciAAPA`, `aap_service`, `bds`, `L_jciBCA`) with every thread's `comm`,
+  `wchan`, `stat` (user PC/SP), `status`, `stack`, `fd/*`, `maps`, `ipcs -q`, and feature MD5s.
+- `watchdog_snap_NN.txt`: immediate forensic dump triggered in real time when Service Manager
+  logs a heartbeat timeout, `SM_StopServiceWithKillTimeout`, `reset_board="yes"`, or signal kill,
+  including the named service and PID before `SIGKILL`.
+- `post_reboot/`: any newly created `/data_persist/log/saved_logs/*.tar.bz2` tarballs and
+  `/data_persist/log/error_logs/log` lines appended since the prior boot.
+- `uart.log` (optional, when `--uart-port` is passed): read-only `115200 8N1` serial log
+  (RTS/DTR inactive) captured in parallel with SSH.
+
 ## Capture the CMU screen over SSH
 
 With authenticated SSH on the v74 bench, Mazda’s Wayland screenshot utility

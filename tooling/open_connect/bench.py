@@ -445,9 +445,25 @@ def main(argv=None):
         from open_connect.metrics import main as sample
 
         return sample(argv[1:])
+    if argv and argv[0] == "acc":
+        from open_connect.ops import acc_main
+
+        return acc_main(argv[1:])
+    if argv and argv[0] == "sync-time":
+        from open_connect.ops import sync_time_main
+
+        return sync_time_main(argv[1:])
+    if argv and argv[0] == "watch":
+        from open_connect.ops import watch_main
+
+        return watch_main(argv[1:])
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Use oc bench sample --help for read-only resource traces over SSH.",
+        epilog=(
+            "Additional bench commands: oc bench sample --help (SSH resource traces), "
+            "oc bench acc --help (LCUS-1 ACC relay), oc bench sync-time --help (RAM UTC sync), "
+            "oc bench watch --help (continuous running_log & watchdog forensic recorder)."
+        ),
     )
     parser.add_argument("action", choices=("setup", "status", "teardown"))
     parser.add_argument("--live", action="store_true")

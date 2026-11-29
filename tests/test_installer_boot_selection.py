@@ -200,6 +200,8 @@ class NativeBootSelection(unittest.TestCase):
         for name in (
             "flush",
             "touch-disable.so",
+            "carplay-touch.so",
+            "carplayd-wrap.sh",
             "api",
             "install",
             "wireless.sh",
@@ -252,7 +254,6 @@ class NativeBootSelection(unittest.TestCase):
             "vui.so",
             "vui.xml",
             "blmjcicarplay.so",
-            "carplayd",
             "carplay-e.xml",
             "carplay-h.xml",
             "carplay-eh.xml",
@@ -2689,7 +2690,6 @@ class NativeBootSelection(unittest.TestCase):
             "vui.so",
             "vui.xml",
             "blmjcicarplay.so",
-            "carplayd",
             "carplay-e.xml",
             "carplay-h.xml",
             "carplay-eh.xml",
@@ -2953,10 +2953,12 @@ class NativeBootSelection(unittest.TestCase):
                 so_p = feat / "blmjcicarplay.so"
                 xml_p = feat / "carplay.xml"
                 cpd_p = feat / "carplayd"
+                cpts_p = feat / "carplay-touch.so"
                 if want_xml is None:
                     self.assertFalse(so_p.exists() or so_p.is_symlink())
                     self.assertFalse(xml_p.exists())
                     self.assertFalse(cpd_p.exists())
+                    self.assertFalse(cpts_p.exists())
                 else:
                     self.assertTrue(so_p.is_symlink())
                     self.assertEqual(
@@ -2969,8 +2971,46 @@ class NativeBootSelection(unittest.TestCase):
                     if want_d:
                         self.assertTrue(cpd_p.is_file() and not cpd_p.is_symlink())
                         self.assertEqual(cpd_p.stat().st_mode & 0o777, 0o700)
+                        self.assertEqual(
+                            cpd_p.read_bytes(), (self.package / "carplayd-wrap.sh").read_bytes()
+                        )
+                        self.assertTrue(cpts_p.is_file() and not cpts_p.is_symlink())
+                        self.assertEqual(cpts_p.stat().st_mode & 0o777, 0o755)
+                        self.assertEqual(
+                            cpts_p.read_bytes(), (self.package / "carplay-touch.so").read_bytes()
+                        )
                     else:
                         self.assertFalse(cpd_p.exists())
+                        self.assertFalse(cpts_p.exists())
+
+        # wireless=1 with carplay-enhanced=0 still stages carplayd wrapper + carplay-touch.so.
+        self.setUp()
+        cfg_wl = (
+            (self.snapshot / "config")
+            .read_text()
+            .replace("base=0\n", "base=0\ncarplay-enhanced=0\ncarplay-hd=0\n")
+        )
+        self.change_current("config", cfg_wl)
+        res_wl = self.invoke()
+        self.assertEqual(res_wl.returncode, 0, res_wl.stderr)
+        feat = self.ram / "feature"
+        self.assertFalse(
+            (feat / "blmjcicarplay.so").exists() or (feat / "blmjcicarplay.so").is_symlink()
+        )
+        self.assertFalse((feat / "carplay.xml").exists())
+        self.assertTrue((feat / "carplayd").is_file())
+        self.assertEqual((feat / "carplayd").stat().st_mode & 0o777, 0o700)
+        self.assertTrue((feat / "carplay-touch.so").is_file())
+        self.assertEqual((feat / "carplay-touch.so").stat().st_mode & 0o777, 0o755)
+        # Restore enhanced=1 for the GC symlink pin test below.
+        self.setUp()
+        cfg_ce = (
+            (self.snapshot / "config")
+            .read_text()
+            .replace("base=0\n", "base=0\ncarplay-enhanced=1\ncarplay-hd=0\n")
+        )
+        self.change_current("config", cfg_ce)
+        self.assertEqual(self.invoke().returncode, 0)
 
         # GC must pin a live feature/blmjcicarplay.so symlink to an older composed package.
         old_pid, old_pdir, old_cdir = self._make_dummy_pkg_and_comp("cp-pin")
@@ -2990,3 +3030,14 @@ class NativeBootSelection(unittest.TestCase):
             gc_res2 = self._run_gc(lock_fd=lf.fileno())
             self.assertEqual(gc_res2.returncode, 0, gc_res2.stderr)
             self.assertFalse(old_cdir.exists())
+
+            # Legacy v0.3.0-dev.31 17-file composed/<pkg> containing "carplayd" must also be pruned cleanly.
+            leg_pid, _, leg_cdir = self._make_dummy_pkg_and_comp("cp-legacy-17")
+            leg_cpd = b"composed-cp-legacy-17-carplayd\n"
+            (leg_cdir / "carplayd").write_bytes(leg_cpd)
+            (leg_cdir / "carplayd").chmod(0o600)
+            with (leg_cdir / "files.sha256").open("a") as mf:
+                mf.write(f"{sha(leg_cpd)}  carplayd\n")
+            gc_res3 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_res3.returncode, 0, gc_res3.stderr)
+            self.assertFalse(leg_cdir.exists(), f"legacy 17-file composed/{leg_pid} leaked in GC")

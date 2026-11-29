@@ -461,6 +461,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("flush", 4096, 4),
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
+            ("carplay-touch.so", 16384, 16),
         )
         for name, max_bytes, max_kb in bin_budgets:
             src = release_dir / name
@@ -888,8 +889,6 @@ def part_b_full_lifecycle(
         ):
             cp_so_exp[off : off + len(rep)] = rep
         cp_d_bytes = bytes(0xE620)
-        cp_d_exp = bytearray(cp_d_bytes)
-        cp_d_exp[0xE5F4 : 0xE5F4 + 20] = bytes.fromhex("d331d5e5000053e32400000a0130a0e30a30cde5")
         cp_xml_bytes = (
             b'<carplay><hid lowFidelity="TRUE" multiTouch="FALSE"/>'
             b'<screen heightPixel="480" widthPixel="800"/></carplay>\n'
@@ -963,7 +962,6 @@ def part_b_full_lifecycle(
         pin_lines.append(f"originals/mmui.xml={sha(mmui_xml)}\n")
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
-        pin_lines.append(f"composed/carplayd={sha(bytes(cp_d_exp))}\n")
         (chroot / "etc/oc-test-pins").write_text("".join(pin_lines))
         (chroot / "etc/oc-test-pins").chmod(0o644)
         orig_runlogin_ino = (chroot / "usr/bin/runlogin").stat().st_ino
@@ -1060,6 +1058,14 @@ def part_b_full_lifecycle(
         assert (ram / "selected").read_text().strip() == snap1
         assert (ram / "feature/index.html").is_file()
         assert (ram / "feature/sm.conf").is_file()
+        assert (ram / "feature/carplay-touch.so").is_file()
+        assert ((ram / "feature/carplay-touch.so").stat().st_mode & 0o777) == 0o755
+        assert (ram / "feature/carplayd").is_file()
+        assert ((ram / "feature/carplayd").stat().st_mode & 0o777) == 0o700
+        assert (
+            "LD_PRELOAD=/tmp/open-connect/feature/carplay-touch.so"
+            in (ram / "feature/carplayd").read_text()
+        )
         assert (ram / "ignition/ignition").is_file()
         rec_b1 = (data / "record").read_text().strip().split("|")
         assert rec_b1[9] == "2", f"expected budget 3->2, got {rec_b1[9]}"

@@ -242,7 +242,7 @@ extern const char *const oc_root_paths[19];
 extern const char oc_manager_digest[];
 extern const char *const oc_root_digests[19];
 extern const char *const oc_orig_autostart_digest;
-extern const char *const oc_composed_names[17];
+extern const char *const oc_composed_names[16];
 extern const OcPin oc_touch_pins[2];
 extern const OcPin oc_base_pins[5];
 extern const OcPin oc_carplay_pins[3];

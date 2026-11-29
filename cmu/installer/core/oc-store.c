@@ -296,6 +296,7 @@ static int oc_gc_leaf_allowed(int kind, const char *name) {
         return 0;
     }
     if (kind==OC_GC_COMP) {
+        if (oc_equal(name,"carplayd")) return 1; /* legacy v0.3.0-dev.31 17-file composed dir */
         for (unsigned i=0; i<sizeof oc_composed_names/sizeof *oc_composed_names; ++i)
             if (oc_equal(name,oc_composed_names[i])) return 1;
         return 0;

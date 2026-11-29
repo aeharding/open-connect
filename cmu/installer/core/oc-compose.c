@@ -496,7 +496,7 @@ static int oc_patch_mem_at(int out_fd, unsigned out_size, unsigned offset, const
         oc_seek_set(out_fd,offset)==(long)offset && oc_write_all(out_fd,data,len);
 }
 
-static int oc_open_verified_carplay(int root, int *cdir_out, int *udir_out) {
+static int oc_open_verified_carplay(int root, int *cdir_out) {
     long cdir=oc_beneath(root,"jci/carplay",OC_DIRECTORY,0);
     long udir=oc_beneath(root,"usr/bin",OC_DIRECTORY,0);
     const char *so_pin=oc_pin_digest(oc_carplay_pins[0].key,oc_carplay_pins[0].digest);
@@ -506,17 +506,17 @@ static int oc_open_verified_carplay(int root, int *cdir_out, int *udir_out) {
     if (cdir<0 || !oc_verify_file_sha((int)cdir,"blmjcicarplay.so",so_pin,33554432)) bad=oc_carplay_pins[0].path;
     else if (udir<0 || !oc_verify_file_sha((int)udir,"carplayd",d_pin,33554432)) bad=oc_carplay_pins[1].path;
     else if (!oc_verify_file_sha((int)cdir,"carplay_config_create.xml",x_pin,262144)) bad=oc_carplay_pins[2].path;
+    if (udir>=0) (void)oc_close((int)udir);
     if (!bad) {
-        *cdir_out=(int)cdir; *udir_out=(int)udir;
+        *cdir_out=(int)cdir;
         return 1;
     }
     if (cdir>=0) (void)oc_close((int)cdir);
-    if (udir>=0) (void)oc_close((int)udir);
     oc_diag_set("compose",bad,"carplay_inputs_changed",0,0);
     return 0;
 }
 
-static int oc_compose_carplay(int cdir, int udir, int work_fd, const char *so_pin, const char *d_pin) {
+static int oc_compose_carplay(int cdir, int work_fd, const char *so_pin) {
     static const oc_u8 p_poll[4]={0x27,0x0c,0xa0,0xe3};
     static const oc_u8 p_nop[8]={0x00,0x00,0xa0,0xe1,0x00,0x00,0xa0,0xe1};
     static const oc_u8 p_mt2[4]={0x02,0x30,0xa0,0xe3};
@@ -540,21 +540,6 @@ static int oc_compose_carplay(int cdir, int udir, int work_fd, const char *so_pi
     if (ok) ok=oc_verify_file_sha(work_fd,"blmjcicarplay.so",so_pin,33554432);
     if (!ok) return 0;
 
-    static const oc_u8 cpd_p[20]={
-        0xd3,0x31,0xd5,0xe5,0x00,0x00,0x53,0xe3,0x24,0x00,0x00,0x0a,
-        0x01,0x30,0xa0,0xe3,0x0a,0x30,0xcd,0xe5
-    };
-    sfd=oc_openat(udir,"carplayd",OC_READ,0);
-    ofd=sfd>=0 ? oc_openat(work_fd,"carplayd",OC_RW|OC_CREATE|OC_EXCLUSIVE,0600) : -1;
-    ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
-        sm.size<=33554432 && oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size) &&
-        oc_patch_mem_at((int)ofd,(unsigned)sm.size,0xe5f4u,cpd_p,20u) &&
-        oc_mode((int)ofd,0600)>=0 && oc_sync((int)ofd)>=0;
-    if (sfd>=0 && oc_close((int)sfd)<0) ok=0;
-    if (ofd>=0 && oc_close((int)ofd)<0) ok=0;
-    if (ok) ok=oc_verify_file_sha(work_fd,"carplayd",d_pin,33554432);
-    if (!ok) return 0;
-
     return oc_replace_file(cdir,"carplay_config_create.xml",work_fd,"carplay-e.xml",
             "lowFidelity=\"TRUE\"","lowFidelity=\"FALSE\"",
             "multiTouch=\"FALSE\"","multiTouch=\"TRUE\"") &&
@@ -570,7 +555,7 @@ static int oc_try_reuse_composed(int data_fd, const char *root_path,
                                  const char *wleaf, int wfd, const OcManifest *pmf,
                                  const char *pkg_id, const char *old_pkg,
                                  const char *old_snap, const char *vout_pin,
-                                 const char *cp_so_pin, const char *cp_d_pin,
+                                 const char *cp_so_pin,
                                  OcManifest *reused_mf) {
     if (!old_pkg || !old_snap || !oc_hex(old_pkg,64) || !oc_hex(old_snap,64) || oc_equal(old_pkg,pkg_id))
         return 0;
@@ -601,8 +586,7 @@ static int oc_try_reuse_composed(int data_fd, const char *root_path,
     if (ok) {
         const char *vd=oc_digest(reused_mf,"vui.so");
         const char *cd=oc_digest(reused_mf,"blmjcicarplay.so");
-        const char *dd=oc_digest(reused_mf,"carplayd");
-        if (!vd || !oc_equal(vd,vout_pin) || !cd || !oc_equal(cd,cp_so_pin) || !dd || !oc_equal(dd,cp_d_pin)) ok=0;
+        if (!vd || !oc_equal(vd,vout_pin) || !cd || !oc_equal(cd,cp_so_pin)) ok=0;
     }
     unsigned linked=0;
     for (unsigned i=0; ok && i<comp_n; ++i) {
@@ -665,7 +649,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     }
     int wfd=oc_open_private(comp_root,wleaf);
     int orig=oc_open_private(data_fd,"originals");
-    long vdir=-1; int cp_cdir=-1, cp_udir=-1;
+    long vdir=-1; int cp_cdir=-1;
     const char *ferr=0;
     if (wfd<0 || orig<0) { ferr="compose_create_failed"; goto out; }
 
@@ -674,19 +658,17 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     const char *vout_pin=oc_pin_digest("composed/vui.so",
         "6cc31cd92167624093f95924a15a27536aec2e40cecc170b47cce72d703ba18f");
     if (vdir<0) { ferr="vui_inputs_changed"; goto out; }
-    if (!oc_open_verified_carplay(root,&cp_cdir,&cp_udir)) { ferr="carplay_inputs_changed"; goto out; }
+    if (!oc_open_verified_carplay(root,&cp_cdir)) { ferr="carplay_inputs_changed"; goto out; }
     const char *cp_so_pin=oc_pin_digest("composed/blmjcicarplay.so",
         "fba1cd3d179160f9920b5a1fb398d43aa0d05bb14d913eabb5d3674809aad8c3");
-    const char *cp_d_pin=oc_pin_digest("composed/carplayd",
-        "54277bd8e870dbc3a0aa2a9185bbbea9b99bf8eb154f65e35bddb6f8af8a76cc");
 
     OcManifest reused_mf;
     int reused=oc_try_reuse_composed(data_fd,root_path,wleaf,wfd,&pmf,
-                                     pkg_id,old_pkg,old_snap,vout_pin,cp_so_pin,cp_d_pin,&reused_mf);
+                                     pkg_id,old_pkg,old_snap,vout_pin,cp_so_pin,&reused_mf);
     if (!reused) {
         if (!oc_compose_uia(pdir,orig,wfd)) { oc_diag_set("compose","uia.so","patch_failed",0,0); ferr="compose_patch_failed"; goto out; }
         if (!oc_compose_mmui(pdir,orig,wfd)) { oc_diag_set("compose","mmui.so","patch_failed",0,0); ferr="compose_patch_failed"; goto out; }
-        if (!oc_compose_carplay(cp_cdir,cp_udir,wfd,cp_so_pin,cp_d_pin)) {
+        if (!oc_compose_carplay(cp_cdir,wfd,cp_so_pin)) {
             oc_diag_set("compose","carplay","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
         }
 
@@ -754,7 +736,6 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (oc_rename(comp_root,wleaf,pkg_id)<0 || oc_sync(comp_root)<0) ferr="compose_publish_failed";
 
 out:
-    if (cp_udir>=0) (void)oc_close(cp_udir);
     if (cp_cdir>=0) (void)oc_close(cp_cdir);
     if (vdir>=0) (void)oc_close((int)vdir);
     if (orig>=0) (void)oc_close(orig);
@@ -1060,12 +1041,11 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
             return cerr(err_out,"vui_inputs_changed");
         }
         (void)oc_close(vdir);
-        int cdir=-1, udir=-1;
-        if (!oc_open_verified_carplay(root,&cdir,&udir)) {
+        int cdir=-1;
+        if (!oc_open_verified_carplay(root,&cdir)) {
             if (data_fd>=0) (void)oc_close(data_fd);
             return cerr(err_out,"carplay_inputs_changed");
         }
-        (void)oc_close(udir);
         (void)oc_close(cdir);
     }
 

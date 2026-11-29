@@ -1,0 +1,441 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
+/*
+ * Cross-region LD_PRELOAD interposer for CarPlay touchscreen HID reports.
+ *
+ * Interposes public CoreUtils / AirPlayReceiver dynamic symbols on stock
+ * /usr/bin/carplayd without binary patching or hardcoded binary/struct offsets:
+ *
+ * 1. HIDDeviceSetProperty / HIDDeregisterDevice:
+ *    Identifies the virtual touchscreen HIDDeviceRef from its standard USB HID
+ *    Report Descriptor (Usage Page 0x0D Digitizers, Usage 0x04 Touch Screen)
+ *    and whether it uses 12-byte multi-touch (Usage 0x38 Transducer Index) or
+ *    5-byte single-touch reports.
+ *
+ * 2. HIDDevicePostReport:
+ *    - Repairs stock carplayd's 1-finger multi-touch bug (when multi-touch is
+ *      active and count==1, stock carplayd emits a 5-byte single-touch report;
+ *      expand it to the 12-byte multi-touch report with finger-1 ID = 1).
+ *    - Coalesces pure finger-move reports whenever an earlier touch command is
+ *      still in flight over the stop-and-wait reverse HTTP/1.1 channel, while
+ *      never dropping finger-down, finger-up, or finger-count transitions.
+ *
+ * 3. AirPlayReceiverSessionSendCommand / AirPlayReceiverSessionSetDelegate:
+ *    - Attaches a lightweight completion callback to touch hidSendReport
+ *      commands. libAirPlay.so retains the session until completion and
+ *      libCoreUtils.so guarantees the completion fires once on HTTP 200 OK or
+ *      disconnect/invalidation.
+ *    - When the link drains to idle, a background flusher thread immediately
+ *      drains any held latest move (serialized behind g_post_lock so an UP
+ *      transition can never reorder ahead of a flushed MOVE).
+ *    - Resets coalescer state and bumps the session generation on every new
+ *      session delegate registration so reconnects (even at a recycled session
+ *      pointer) start clean and ignore stale completions.
+ *
+ * ELF constraint for Mazda v74 glibc 2.13:
+ *    Do NOT use __attribute__((constructor)) / .init_array here. Combined with
+ *    -z now (BIND_NOW), glibc 2.13's ELF_DYNAMIC_DO_REL misapplies DT_RELCOUNT
+ *    across DT_JMPREL and skips binding rel.plt[0]. Keep DT_RELCOUNT == 0 and
+ *    initialize synchronization primitives lazily via atomics instead.
+ */
+#include <stddef.h>
+#include <stdint.h>
+
+#define RTLD_NEXT ((void *)-1)
+
+/* Opaque 128-byte aligned storage fits glibc ARMv7, Linux x86_64, and macOS. */
+typedef struct {
+    long long opaque[16];
+} oc_mutex_t;
+
+typedef struct {
+    long long opaque[16];
+} oc_cond_t;
+
+typedef unsigned long oc_thread_t;
+
+extern void *dlsym(void *handle, const char *symbol);
+
+extern int pthread_mutex_init(oc_mutex_t *m, const void *attr);
+extern int pthread_mutex_lock(oc_mutex_t *m);
+extern int pthread_mutex_unlock(oc_mutex_t *m);
+extern int pthread_cond_init(oc_cond_t *c, const void *attr);
+extern int pthread_cond_wait(oc_cond_t *c, oc_mutex_t *m);
+extern int pthread_cond_signal(oc_cond_t *c);
+extern int pthread_create(oc_thread_t *t, const void *attr, void *(*fn)(void *), void *arg);
+extern int pthread_detach(oc_thread_t t);
+extern oc_thread_t pthread_self(void);
+extern int pthread_equal(oc_thread_t a, oc_thread_t b);
+
+extern unsigned long CFGetTypeID(const void *cf);
+extern unsigned long CFDataGetTypeID(void);
+extern const uint8_t *CFDataGetBytePtr(const void *data);
+extern long CFDataGetLength(const void *data);
+
+typedef int (*hid_set_prop_fn)(void *dev, void *prop, void *qual, void *val);
+typedef int (*hid_deregister_fn)(void *dev);
+typedef int (*hid_post_report_fn)(void *dev, const void *report, size_t len);
+typedef void (*ap_cmd_completion_fn)(int status, void *resp, void *ctx);
+typedef int (*ap_send_cmd_fn)(void *session, void *cmd, ap_cmd_completion_fn done, void *ctx);
+typedef void (*ap_set_delegate_fn)(void *session, const void *delegate);
+
+static hid_set_prop_fn real_hid_set_prop;
+static hid_deregister_fn real_hid_deregister;
+static hid_post_report_fn real_hid_post_report;
+static ap_send_cmd_fn real_ap_send_cmd;
+static ap_set_delegate_fn real_ap_set_delegate;
+
+/*
+ * Strict lock hierarchy (acyclic):
+ *   1. g_post_lock  (serializes touch HIDDevicePostReport & HIDDeregisterDevice)
+ *   2. libAirPlay httpQueue (entered inside real_ap_send_cmd)
+ *   3. g_lock       (leaf mutex: state updates & condvar only; never calls AirPlay)
+ */
+static oc_mutex_t g_post_lock;
+static oc_mutex_t g_lock;
+static oc_cond_t g_cond;
+static int g_sync_state; /* 0 = uninit, 1 = initializing, 2 = ready */
+
+static void *g_touch_dev;
+static int g_touch_is_mt;
+static uint32_t g_generation;
+static uint32_t g_inflight;
+static uint8_t g_prev_tip_mask;
+static uint8_t g_has_pending;
+static uint8_t g_pending_len;
+static uint8_t g_pending_report[12];
+static int g_flusher_started;
+
+static int g_posting_active;
+static oc_thread_t g_posting_tid;
+
+static void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = src[i];
+}
+
+static void zero_bytes(uint8_t *dst, size_t n) {
+    for (size_t i = 0; i < n; ++i) dst[i] = 0;
+}
+
+static void *resolve_next(void **slot, const char *name) {
+    void *fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!fn) {
+        fn = dlsym(RTLD_NEXT, name);
+        __atomic_store_n(slot, fn, __ATOMIC_RELEASE);
+    }
+    if (!fn) __builtin_trap();
+    return fn;
+}
+
+static void oc_carplay_touch_init(void) {
+    if (__atomic_load_n(&g_sync_state, __ATOMIC_ACQUIRE) == 2) return;
+    int expected = 0;
+    if (__atomic_compare_exchange_n(&g_sync_state, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        (void)pthread_mutex_init(&g_post_lock, NULL);
+        (void)pthread_mutex_init(&g_lock, NULL);
+        (void)pthread_cond_init(&g_cond, NULL);
+        __atomic_store_n(&g_sync_state, 2, __ATOMIC_RELEASE);
+    } else {
+        while (__atomic_load_n(&g_sync_state, __ATOMIC_ACQUIRE) != 2) {
+            __asm__ volatile("" ::: "memory");
+        }
+    }
+}
+
+/*
+ * Standard USB HID Touch Screen descriptor check:
+ *   05 0D       Usage Page (Digitizers)
+ *   09 04       Usage (Touch Screen)
+ * Walks USB HID short/long item boundaries tracking the active Usage Page,
+ * and classifies as 12-byte multi-touch only when Usage (Transducer Index = 0x38)
+ * appears under Usage Page 0x0D (Digitizers).
+ */
+static int classify_touch_descriptor(const uint8_t *desc, long len, int *is_mt) {
+    if (!desc || len < 16) return 0;
+    if (desc[0] != 0x05u || desc[1] != 0x0Du || desc[2] != 0x09u || desc[3] != 0x04u) {
+        return 0;
+    }
+    uint16_t usage_page = 0x0Du;
+    int mt = 0;
+    long i = 4;
+    while (i < len) {
+        uint8_t tag = desc[i];
+        long step;
+        if (tag == 0xFEu) {
+            if (i + 2 >= len) break;
+            step = 3 + (long)desc[i + 1];
+        } else {
+            uint8_t sz = (tag & 3u) == 3u ? 4u : (uint8_t)(tag & 3u);
+            step = 1 + (long)sz;
+            if (i + step > len) break;
+            uint8_t prefix = (uint8_t)(tag & 0xFCu);
+            if (prefix == 0x04u) {
+                /* Global item: Usage Page */
+                if (sz == 1u) {
+                    usage_page = desc[i + 1];
+                } else if (sz == 2u) {
+                    usage_page = (uint16_t)(desc[i + 1] | ((uint16_t)desc[i + 2] << 8));
+                }
+            } else if (prefix == 0x08u && sz == 1u && usage_page == 0x0Du && desc[i + 1] == 0x38u) {
+                /* Local item: Usage (Transducer Index) under Digitizers */
+                mt = 1;
+                break;
+            }
+        }
+        i += step;
+    }
+    *is_mt = mt;
+    return 1;
+}
+
+static int post_touch_report_serialized(hid_post_report_fn post_fn, void *dev,
+                                        const uint8_t *buf, size_t len) {
+    oc_thread_t self = pthread_self();
+    (void)pthread_mutex_lock(&g_lock);
+    g_posting_tid = self;
+    g_posting_active = 1;
+    (void)pthread_mutex_unlock(&g_lock);
+
+    int rc = post_fn(dev, buf, len);
+
+    (void)pthread_mutex_lock(&g_lock);
+    g_posting_active = 0;
+    (void)pthread_mutex_unlock(&g_lock);
+    return rc;
+}
+
+static void *flusher_main(void *arg) {
+    (void)arg;
+    for (;;) {
+        (void)pthread_mutex_lock(&g_lock);
+        while (!(g_has_pending && g_inflight == 0u && g_touch_dev != NULL)) {
+            (void)pthread_cond_wait(&g_cond, &g_lock);
+        }
+        (void)pthread_mutex_unlock(&g_lock);
+
+        /* Acquire g_post_lock first to preserve strict lock order and FIFO delivery. */
+        (void)pthread_mutex_lock(&g_post_lock);
+        void *dev = NULL;
+        uint8_t flush_buf[12];
+        size_t flush_len = 0;
+        (void)pthread_mutex_lock(&g_lock);
+        if (g_has_pending && g_inflight == 0u && g_touch_dev != NULL) {
+            dev = g_touch_dev;
+            flush_len = g_pending_len;
+            copy_bytes(flush_buf, g_pending_report, flush_len);
+            g_has_pending = 0;
+        }
+        (void)pthread_mutex_unlock(&g_lock);
+
+        if (dev != NULL) {
+            hid_post_report_fn post_fn = (hid_post_report_fn)resolve_next(
+                (void **)&real_hid_post_report, "HIDDevicePostReport");
+            (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len);
+        }
+        (void)pthread_mutex_unlock(&g_post_lock);
+    }
+    return NULL;
+}
+
+/* Called under g_post_lock only (never under leaf mutex g_lock). */
+static void ensure_flusher_under_post_lock(void) {
+    if (g_flusher_started) return;
+    oc_thread_t tid = 0;
+    if (pthread_create(&tid, NULL, flusher_main, NULL) == 0) {
+        (void)pthread_detach(tid);
+        g_flusher_started = 1;
+    }
+}
+
+static void on_touch_command_done(int status, void *resp, void *ctx) {
+    (void)resp;
+    uint32_t gen = (uint32_t)(uintptr_t)ctx;
+    (void)pthread_mutex_lock(&g_lock);
+    if (gen == g_generation) {
+        if (g_inflight > 0u) g_inflight--;
+        if (status != 0) {
+            /* Drop held move on disconnect/error; transitions remain unaffected. */
+            g_has_pending = 0;
+        } else if (g_inflight == 0u && g_has_pending && g_touch_dev != NULL) {
+            (void)pthread_cond_signal(&g_cond);
+        }
+    }
+    (void)pthread_mutex_unlock(&g_lock);
+}
+
+__attribute__((visibility("default")))
+int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
+    oc_carplay_touch_init();
+    hid_set_prop_fn fn = (hid_set_prop_fn)resolve_next(
+        (void **)&real_hid_set_prop, "HIDDeviceSetProperty");
+    int rc = fn(dev, prop, qual, val);
+    if (rc == 0 && dev != NULL && prop != NULL && val != NULL &&
+        CFGetTypeID(val) == CFDataGetTypeID()) {
+        int is_mt = 0;
+        if (classify_touch_descriptor(CFDataGetBytePtr(val), CFDataGetLength(val), &is_mt)) {
+            (void)pthread_mutex_lock(&g_post_lock);
+            ensure_flusher_under_post_lock();
+            (void)pthread_mutex_lock(&g_lock);
+            __atomic_store_n(&g_touch_dev, dev, __ATOMIC_RELEASE);
+            g_touch_is_mt = is_mt;
+            g_prev_tip_mask = 0;
+            g_has_pending = 0;
+            (void)pthread_mutex_unlock(&g_lock);
+            (void)pthread_mutex_unlock(&g_post_lock);
+        }
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int HIDDeregisterDevice(void *dev) {
+    oc_carplay_touch_init();
+    hid_deregister_fn fn = (hid_deregister_fn)resolve_next(
+        (void **)&real_hid_deregister, "HIDDeregisterDevice");
+    if (dev != NULL && dev == __atomic_load_n(&g_touch_dev, __ATOMIC_ACQUIRE)) {
+        (void)pthread_mutex_lock(&g_post_lock);
+        (void)pthread_mutex_lock(&g_lock);
+        if (g_touch_dev == dev) {
+            __atomic_store_n(&g_touch_dev, (void *)NULL, __ATOMIC_RELEASE);
+            g_touch_is_mt = 0;
+            g_prev_tip_mask = 0;
+            g_has_pending = 0;
+            g_generation++;
+            g_inflight = 0;
+        }
+        (void)pthread_mutex_unlock(&g_lock);
+        (void)pthread_mutex_unlock(&g_post_lock);
+    }
+    return fn(dev);
+}
+
+__attribute__((visibility("default")))
+void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
+    oc_carplay_touch_init();
+    ap_set_delegate_fn fn = (ap_set_delegate_fn)resolve_next(
+        (void **)&real_ap_set_delegate, "AirPlayReceiverSessionSetDelegate");
+    (void)pthread_mutex_lock(&g_lock);
+    g_generation++;
+    g_inflight = 0;
+    g_prev_tip_mask = 0;
+    g_has_pending = 0;
+    (void)pthread_mutex_unlock(&g_lock);
+    fn(session, delegate);
+}
+
+__attribute__((visibility("default")))
+int AirPlayReceiverSessionSendCommand(void *session, void *cmd,
+                                      ap_cmd_completion_fn done, void *ctx) {
+    oc_carplay_touch_init();
+    ap_send_cmd_fn fn = (ap_send_cmd_fn)resolve_next(
+        (void **)&real_ap_send_cmd, "AirPlayReceiverSessionSendCommand");
+    if (done == NULL) {
+        int attach = 0;
+        uint32_t gen = 0;
+        oc_thread_t self = pthread_self();
+        (void)pthread_mutex_lock(&g_lock);
+        if (g_posting_active && pthread_equal(self, g_posting_tid)) {
+            attach = 1;
+            gen = g_generation;
+            g_inflight++;
+        }
+        (void)pthread_mutex_unlock(&g_lock);
+        if (attach) {
+            int rc = fn(session, cmd, on_touch_command_done, (void *)(uintptr_t)gen);
+            if (rc != 0) {
+                (void)pthread_mutex_lock(&g_lock);
+                if (g_generation == gen && g_inflight > 0u) g_inflight--;
+                (void)pthread_mutex_unlock(&g_lock);
+            }
+            return rc;
+        }
+    }
+    return fn(session, cmd, done, ctx);
+}
+
+__attribute__((visibility("default")))
+int HIDDevicePostReport(void *dev, const void *report, size_t len) {
+    oc_carplay_touch_init();
+    hid_post_report_fn post_fn = (hid_post_report_fn)resolve_next(
+        (void **)&real_hid_post_report, "HIDDevicePostReport");
+
+    if (dev == NULL || report == NULL ||
+        dev != __atomic_load_n(&g_touch_dev, __ATOMIC_ACQUIRE)) {
+        return post_fn(dev, report, len);
+    }
+
+    (void)pthread_mutex_lock(&g_post_lock);
+    (void)pthread_mutex_lock(&g_lock);
+    if (dev != g_touch_dev) {
+        (void)pthread_mutex_unlock(&g_lock);
+        (void)pthread_mutex_unlock(&g_post_lock);
+        return post_fn(dev, report, len);
+    }
+
+    const uint8_t *in = (const uint8_t *)report;
+    uint8_t buf[12];
+    size_t out_len = 0;
+    zero_bytes(buf, sizeof(buf));
+    if (g_touch_is_mt && len == 5u) {
+        /* Stock carplayd emits 5-byte single-touch on count==1 even in MT mode. */
+        buf[0] = 0u;
+        copy_bytes(buf + 1, in, 5u);
+        buf[6] = 1u;
+        out_len = 12u;
+    } else if (g_touch_is_mt && len == 12u) {
+        copy_bytes(buf, in, 12u);
+        if (buf[0] == 0u && buf[6] == 0u) buf[6] = 1u;
+        out_len = 12u;
+    } else if (!g_touch_is_mt && len == 5u) {
+        copy_bytes(buf, in, 5u);
+        out_len = 5u;
+    } else {
+        (void)pthread_mutex_unlock(&g_lock);
+        (void)pthread_mutex_unlock(&g_post_lock);
+        return post_fn(dev, report, len);
+    }
+
+    uint8_t tip_mask = (out_len == 12u)
+        ? (uint8_t)((buf[1] & 1u) | ((buf[7] & 1u) << 1))
+        : (uint8_t)(buf[0] & 1u);
+
+    int is_pure_move = (tip_mask != 0u && tip_mask == g_prev_tip_mask);
+
+    /* Pure MOVE while an earlier touch report is in flight -> coalesce to latest. */
+    if (is_pure_move && g_inflight > 0u) {
+        copy_bytes(g_pending_report, buf, out_len);
+        g_pending_len = (uint8_t)out_len;
+        g_has_pending = 1u;
+        (void)pthread_mutex_unlock(&g_lock);
+        (void)pthread_mutex_unlock(&g_post_lock);
+        return 0;
+    }
+
+    /*
+     * Transition (DOWN / UP / finger-count change): flush any pending MOVE
+     * strictly ahead of the transition.
+     * Idle pure MOVE (g_inflight == 0): buf strictly supersedes any unconsumed
+     * pending MOVE (e.g. if we acquired g_post_lock ahead of flusher_main), so
+     * discard g_has_pending and send only buf.
+     */
+    int do_flush = 0;
+    uint8_t flush_buf[12];
+    size_t flush_len = 0;
+    if (g_has_pending) {
+        if (!is_pure_move) {
+            flush_len = g_pending_len;
+            copy_bytes(flush_buf, g_pending_report, flush_len);
+            do_flush = 1;
+        }
+        g_has_pending = 0u;
+    }
+    g_prev_tip_mask = tip_mask;
+    (void)pthread_mutex_unlock(&g_lock);
+
+    if (do_flush) {
+        (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len);
+    }
+    int rc = post_touch_report_serialized(post_fn, dev, buf, out_len);
+    (void)pthread_mutex_unlock(&g_post_lock);
+    return rc;
+}

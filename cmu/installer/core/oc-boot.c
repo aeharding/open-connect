@@ -192,12 +192,15 @@ static int oc_stage(OcBoot *b) {
         !oc_copy_input(b,"current/sm-wcp.conf",b->stage,"sm_WCP.conf",0600)) return 0;
     if (oc_equal(b->flags[1],"2") && !oc_package_copy(b,"touch-disable.so",b->stage,"touch-disable.so",0755)) return 0;
     if (!oc_ui_stage(b)) return 0;
-    int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1");
+    int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
     if (cp_e||cp_h) {
         const char *cpx=cp_e?(cp_h?"carplay-eh.xml":"carplay-e.xml"):"carplay-h.xml";
         if (!oc_composed_link(b,"blmjcicarplay.so")||
-            !oc_store_copy(b,"composed-",cpx,b->stage,"carplay.xml",0600)||
-            (cp_e&&!oc_composed_copy(b,"carplayd",b->stage,0700))) return 0;
+            !oc_store_copy(b,"composed-",cpx,b->stage,"carplay.xml",0600)) return 0;
+    }
+    if (cp_e||cp_w) {
+        if (!oc_package_copy(b,"carplay-touch.so",b->stage,"carplay-touch.so",0755)||
+            !oc_package_copy(b,"carplayd-wrap.sh",b->stage,"carplayd",0700)) return 0;
     }
     if (oc_equal(b->flags[6],"1") && oc_equal(b->flags[7],"1") &&
         (!oc_package_copy(b,"defer-gap2.sh",b->stage,"defer-gap2.sh",0600)||

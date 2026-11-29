@@ -399,6 +399,8 @@ class InstallerPreferences(unittest.TestCase):
                             expected.set("args", "wcp")
                         if name in ("jciCARPLAY", "carplayd"):
                             expected.set("sched_priority", "-15")
+                        if name == "carplayd":
+                            expected.set("path", "/tmp/open-connect/feature/carplayd")
                         if name == "bds":
                             expected.set("args", "-interface dbus -wcp")
                         if name == "start_network":
@@ -690,7 +692,7 @@ class InstallerPreferences(unittest.TestCase):
                 )
                 self.assertEqual(
                     jobs["carplayd"].get("path"),
-                    "/tmp/open-connect/feature/carplayd" if ce else "/usr/bin/carplayd",
+                    "/tmp/open-connect/feature/carplayd" if (wl or ce) else "/usr/bin/carplayd",
                 )
                 want_prio = "-15" if (wl or ce) else None
                 self.assertEqual(jobs["jciCARPLAY"].get("sched_priority"), want_prio)

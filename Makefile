@@ -41,7 +41,7 @@ NATIVE_FLAGS = --target=armv7-none-eabi -march=armv7-a -marm -mfloat-abi=hard \
 ifeq ($(origin VERSION),command line)
 release: export OC_VERSION := $(VERSION)
 endif
-release: native $(OUT)/touch-disable.so $(OUT)/api $(OUT)/install $(OUT)/flush $(OUT)/boot-select $(OUT)/ignition $(OUT)/vui-path.bin $(addprefix $(OUT)/mmui-,path.bin sizes.bin length.bin pointer.bin count-pointer.bin)
+release: native $(OUT)/touch-disable.so $(OUT)/carplay-touch.so $(OUT)/api $(OUT)/install $(OUT)/flush $(OUT)/boot-select $(OUT)/ignition $(OUT)/vui-path.bin $(addprefix $(OUT)/mmui-,path.bin sizes.bin length.bin pointer.bin count-pointer.bin)
 	sh tooling/package-usb.sh "$(OUT)"
 
 native: $(OUT)/native.bin $(OUT)/branch.bin $(OUT)/sizes.bin $(OUT)/layout.bin
@@ -140,7 +140,8 @@ $(OUT)/touch-stubs/empty.o:
 	mkdir -p "$(OUT)/touch-stubs"
 	$(CLANG) --target=armv7-linux-gnueabihf -x c -c /dev/null -o "$@"
 
-$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so $(OUT)/touch-stubs/libdl.so.2: $(OUT)/touch-stubs/empty.o
+$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so $(OUT)/touch-stubs/libdl.so.2 \
+$(OUT)/touch-stubs/libCoreUtils.so $(OUT)/touch-stubs/libAirPlay.so $(OUT)/touch-stubs/libpthread.so.0: $(OUT)/touch-stubs/empty.o
 	$(LLD) -shared --soname=$(@F) -o "$@" "$<"
 
 # Unwind tables are required: OEM getDevice can throw through this C frame.
@@ -153,4 +154,16 @@ $(OUT)/touch-disable.so: $(OUT)/touch-disable.o $(OUT)/touch-stubs/svc-com-jci-c
 	    --disable-new-dtags -rpath /jci/devices:/jci/lib -o "$@.tmp" "$<" \
 	    --no-as-needed "$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so" "$(OUT)/touch-stubs/libdl.so.2"; \
 	test "$$(wc -c < "$@.tmp")" -le 8192; \
+	mv "$@.tmp" "$@"
+
+$(OUT)/carplay-touch.o: cmu/features/carplay/touch.c | $(OUT)
+	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
+
+$(OUT)/carplay-touch.so: $(OUT)/carplay-touch.o $(OUT)/touch-stubs/libCoreUtils.so $(OUT)/touch-stubs/libAirPlay.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0
+	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
+	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
+	    --disable-new-dtags -o "$@.tmp" "$<" \
+	    --no-as-needed "$(OUT)/touch-stubs/libCoreUtils.so" "$(OUT)/touch-stubs/libAirPlay.so" \
+	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0"; \
+	test "$$(wc -c < "$@.tmp")" -le 16384; \
 	mv "$@.tmp" "$@"

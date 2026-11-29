@@ -265,14 +265,15 @@ Animation ownership is local to the elements; framework context, focus and nativ
 transition ownership stay intact. Offline fixtures cover interrupted transitions
 and missing/late animation events; they do not establish native timing or RAM.
 
-Packaging enforces per-file tmpfs anti-bloat guardrails (23 caps in `tooling/package-usb.sh`,
+Packaging enforces per-file tmpfs anti-bloat guardrails (25 caps in `tooling/package-usb.sh`,
 under the 768 KiB / 192-page USB staged bundle cap and 256 KiB / 64-page Settings session cap):
 `dialog.js` 16,384 B, `runtime.js` 32,768 B, `maintenance.js` 32,768 B,
 `settings.js` 49,152 B, `carplay.js` 8,192 B, `loader.js` 8,192 B,
 `system-hook.js` 12,288 B, `service.sh` 24,576 B, `wireless.sh` 16,384 B,
 `usb-service.sh` 8,192 B, `run.sh` 8,192 B, `session.sh` 16,384 B,
-`startup-hook.sh` 16,384 B, `preferences.awk` 8,192 B, `ui-profile.awk` 8,192 B,
-`sm-profile.awk` 16,384 B, `ui-modules.tsv` 12,288 B, `touch-disable.so` 8,192 B,
+`startup-hook.sh` 16,384 B, `carplayd-wrap.sh` 4,096 B, `preferences.awk` 8,192 B,
+`ui-profile.awk` 8,192 B, `sm-profile.awk` 16,384 B, `ui-modules.tsv` 12,288 B,
+`touch-disable.so` 8,192 B, `carplay-touch.so` 16,384 B,
 `flush` 4,096 B, `ignition` 8,192 B, `boot-select` 65,536 B, `api` 131,072 B,
 and `install` 131,072 B. These are per-file anti-bloat bounds,
 not proof of unchanged Opera memory or timings. The
@@ -285,7 +286,7 @@ measurements. Guide images retain their individual build provenance.
 With Base enabled, one authenticated renderer selects MMUI Config blocks and
 VUI plugins from the applied Services choices. Retained native IDs and attributes
 stay unchanged. The stock System UIA path remains in use when disclaimer bypass
-is off. The composed set has 17 payload members; snapshots additionally pin
+is off. The composed set has 16 payload members; snapshots additionally pin
 the rendered MMUI XML and retained plugin list before transaction preparation.
 Selected stock plugin hashes are checked before preparation and again at sealing.
 VUI inputs must reside on the verified OEM root filesystem even when another

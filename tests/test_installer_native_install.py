@@ -153,8 +153,6 @@ class NativeInstall(unittest.TestCase):
         ):
             cp_so_exp[off : off + len(rep)] = rep
         cp_d_bytes = bytes(0xE620)
-        cp_d_exp = bytearray(cp_d_bytes)
-        cp_d_exp[0xE5F4 : 0xE5F4 + 20] = bytes.fromhex("d331d5e5000053e32400000a0130a0e30a30cde5")
         cp_xml_bytes = (
             b'<carplay><hid lowFidelity="TRUE" multiTouch="FALSE"/>'
             b'<screen heightPixel="480" widthPixel="800"/></carplay>\n'
@@ -226,7 +224,6 @@ class NativeInstall(unittest.TestCase):
         pin_lines.append(f"originals/mmui.xml={sha(mmui_xml)}\n")
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
-        pin_lines.append(f"composed/carplayd={sha(bytes(cp_d_exp))}\n")
         pins_file = root / "pins.txt"
         pins_file.write_text("".join(pin_lines))
 
@@ -245,6 +242,7 @@ class NativeInstall(unittest.TestCase):
             "console.sh",
             "startup-hook.sh",
             "startup-join.sh",
+            "carplayd-wrap.sh",
             "system-hook.js",
             "base-logging.js",
             "defer-gap2.sh",
@@ -268,6 +266,8 @@ class NativeInstall(unittest.TestCase):
         copy_host_ignition(usb_sess / "ignition")
         (usb_sess / "touch-disable.so").write_bytes(b"touch-shim\n")
         (usb_sess / "touch-disable.so").chmod(0o600)
+        (usb_sess / "carplay-touch.so").write_bytes(b"carplay-touch-shim\n")
+        (usb_sess / "carplay-touch.so").chmod(0o600)
         (usb_sess / "native.bin").write_bytes(b"\x01\x02\x03\x04" * 16)
         (usb_sess / "branch.bin").write_bytes(b"\xeb\x00\x00\x00")
         (usb_sess / "sizes.bin").write_bytes(struct.pack("<II", 0x6F79C + 64, 0x6F79C + 64))

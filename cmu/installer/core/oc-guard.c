@@ -45,10 +45,10 @@ const char *const oc_root_digests[19]={
     "19a56b9e7b9f7399b152dbc7e8bd8de3fa01f154e45e8981becec6e96d3f70eb"
 };
 const char *const oc_orig_autostart_digest="a8d019650c2a17a50b5ff39435f916c2cbeb3556af128fd913b9714b380e06bd";
-const char *const oc_composed_names[17]={
+const char *const oc_composed_names[16]={
     "autostart","uia.so","mmui.so","mmui.xml","index-on.html","index-off.html",
     "sm-normal-on.conf","sm-normal-off.conf","sm-wcp-on.conf","sm-wcp-off.conf","vui.so","vui.xml",
-    "blmjcicarplay.so","carplayd","carplay-e.xml","carplay-h.xml","carplay-eh.xml"
+    "blmjcicarplay.so","carplay-e.xml","carplay-h.xml","carplay-eh.xml"
 };
 const OcPin oc_touch_pins[2]={
     {"touch/devices/svc","/jci/devices/svc-com-jci-cpp-devices.so","e438bef5acb59c65c810df905488c7b1230cce88b20a295dc2da182f78da2695",1},

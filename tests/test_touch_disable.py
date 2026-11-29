@@ -38,6 +38,7 @@ class TouchDisable(unittest.TestCase):
         shim = folder / "touch-disable.so"
         bin_caps = {
             "touch-disable.so": 8192,
+            "carplay-touch.so": 16384,
             "flush": 4096,
             "api": 131072,
             "install": 131072,

@@ -50,6 +50,7 @@ class PageBudgets(unittest.TestCase):
             "run.sh": 8192,
             "session.sh": 16384,
             "startup-hook.sh": 16384,
+            "carplayd-wrap.sh": 4096,
             "preferences.awk": 8192,
             "ui-profile.awk": 8192,
             "sm-profile.awk": 16384,

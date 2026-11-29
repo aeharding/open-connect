@@ -100,13 +100,10 @@ omit_service {
         }
     }
     if(sm_name=="carplayd") {
-        if(carplay_enh) {
-            cp_d++
-            if(attribute("path")!="/usr/bin/carplayd") refuse()
-            put_attribute("path","/tmp/open-connect/feature/carplayd")
-        }
         if(carplay_prio) {
             carplayd++
+            if(attribute("path")!="/usr/bin/carplayd") refuse()
+            put_attribute("path","/tmp/open-connect/feature/carplayd")
             append_attribute("sched_priority","-15")
         }
     }
@@ -238,7 +235,6 @@ END {
         if(prefs["service.pandora"]=="0" && irs!=1) exit 1
     }
     if(carplay_any && cp_so!=1) exit 1
-    if(carplay_enh && cp_d!=1) exit 1
     if(carplay_prio && (carplayd!=1 || cp_so_prio!=1)) exit 1
     if(prefs["wireless"]=="1") {
         if(mmui!=1 || bds!=1 || network!=1 || manager!=1 || vbs!=1 || start_wifi!=1) exit 1

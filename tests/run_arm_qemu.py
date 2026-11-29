@@ -458,7 +458,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("boot-select", 65536, 64),
             ("api", 131072, 128),
             ("install", 131072, 128),
-            ("flush", 8192, 8),
+            ("flush", 4096, 4),
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
         )
@@ -686,7 +686,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         assert not tomb_dir.exists()
         print("  [ARMv7 boot-select gc] real ARMv7 tombstone & unpinned snapshot pruning verified")
 
-        # 3c. Unmodified 1-page Thumb-2 `ignition` detects sustained ACC_Sense 1->0 (3 samples),
+        # 3c. Unmodified Thumb-2 `ignition` detects sustained ACC_Sense 1->0 (3 samples),
         #     writes rec[10]=BOOT1, clears rec[10] back to "-" on QuickStart ACC=1, and exits 0
         #     cleanly when boot-id is unlinked!
         (data / "record").write_text(
@@ -763,7 +763,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             assert r_bad_acc.returncode == 1, r_bad_acc.returncode
             (ram / "boot-id").unlink()
             print(
-                "  [ARMv7 ignition] 1-page Thumb-2 ACC_Sense 1->0->1, single-instance lock & fail-closed guards verified"
+                "  [ARMv7 ignition] Thumb-2 ACC_Sense 1->0->1, single-instance lock & fail-closed guards verified"
             )
         finally:
             stop_proc(ig_proc)

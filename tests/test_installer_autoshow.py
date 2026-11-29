@@ -43,7 +43,7 @@ class PageBudgets(unittest.TestCase):
             "maintenance.js": 32768,
             "dialog.js": 16384,
             "loader.js": 8192,
-            "system-hook.js": 16384,
+            "system-hook.js": 12288,
             "service.sh": 24576,
             "wireless.sh": 16384,
             "usb-service.sh": 8192,
@@ -53,7 +53,7 @@ class PageBudgets(unittest.TestCase):
             "preferences.awk": 8192,
             "ui-profile.awk": 8192,
             "sm-profile.awk": 16384,
-            "ui-modules.tsv": 16384,
+            "ui-modules.tsv": 12288,
         }
         pkg_sh = (ROOT / "tooling/package-usb.sh").read_text()
         pkg_line = next(

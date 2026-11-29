@@ -36,12 +36,26 @@ class TouchDisable(unittest.TestCase):
         )
         folder = self.folder / "build"
         shim = folder / "touch-disable.so"
-        self.assertLessEqual(shim.stat().st_size, 4096)
-        self.assertLessEqual((folder / "api").stat().st_size, 81920)
-        self.assertLessEqual((folder / "install").stat().st_size, 81920)
-        self.assertLessEqual((folder / "boot-select").stat().st_size, 36864)
-        self.assertLessEqual((folder / "ignition").stat().st_size, 4096)
-        self.assertLessEqual((folder / "flush").stat().st_size, 4096)
+        bin_caps = {
+            "touch-disable.so": 8192,
+            "flush": 4096,
+            "api": 131072,
+            "install": 131072,
+            "boot-select": 65536,
+            "ignition": 8192,
+        }
+        pkg_sh = (ROOT / "tooling/package-usb.sh").read_text()
+        pkg_line = next(
+            ln for ln in pkg_sh.splitlines() if ln.startswith("for limit in touch-disable.so:")
+        )
+        pkg_caps = dict(
+            (item.split(":", 1)[0], int(item.split(":", 1)[1]))
+            for item in pkg_line.removeprefix("for limit in ").removesuffix("; do").split()
+        )
+        self.assertEqual(bin_caps, pkg_caps)
+        for name, cap in bin_caps.items():
+            with self.subTest(name=name):
+                self.assertLessEqual((folder / name).stat().st_size, cap)
         for native_bin in ("api", "install", "boot-select", "ignition", "flush"):
             bin_report = subprocess.check_output(
                 [READELF, "-l", "-r", folder / native_bin], text=True

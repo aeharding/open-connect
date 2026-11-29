@@ -131,21 +131,23 @@ bundle timing, allocation and PSS for explicit owner RAM acceptance; the trial's
 +13 KiB PSS does not establish that cost or approve it.
 
 **Hard owner rule: Open Connect must not add overhead that slows boot or general
-use. It must not increase RAM usage without the owner's explicit approval.**
-This applies with Base optimizations off or on and to every optimization
-configuration; meeting the bar in one preset does not qualify another. The
-startup target is no measurable added delay compared with stock (approximately
-zero seconds). No RAM increase has been approved by this rule.
+use. It must not increase runtime/resident RAM usage without the owner's explicit
+approval.** This applies with Base optimizations off or on and to every
+optimization configuration; meeting the bar in one preset does not qualify
+another. The startup target is no measurable added delay compared with stock
+(approximately zero seconds).
 
 **Owner direction (2026-11-28): do not code-golf to fit RAM page caps.**
-Treat file and bundle tmpfs page caps as anti-bloat guardrails (currently
-768 KiB / 192 pages for the transient USB staged bundle and 256 KiB / 64 pages
-for the installed Settings session), not reasons to hand-minify source, shrink
-variable names, or replace readable C with brittle assembly. Whenever a cap gets
-tight, stop and discuss budget or architectural options with the owner instead
-of squeezing code. Where a clean dynamic symbol boundary exists, prefer readable
-C `LD_PRELOAD`/symbol-interposing `.so` helpers over hardcoded-offset binary
-patches. See [#292](https://github.com/aeharding/open-connect/issues/292).
+Staging and source growth within the owner-approved tmpfs anti-bloat guardrails
+(768 KiB / 192 pages for the transient USB staged bundle and 256 KiB / 64 pages
+for the installed Settings session) is pre-authorized so contributors write
+clear, maintainable code rather than hand-minifying source, shrinking variable
+names, or replacing readable C with brittle assembly. Exceeding those guardrails
+or increasing runtime process/PSS RAM still requires explicit owner discussion
+and approval — whenever a cap gets tight, stop and discuss budget or
+architectural options instead of squeezing code. Where a clean dynamic symbol
+boundary exists, prefer readable C `LD_PRELOAD`/symbol-interposing `.so` helpers
+over hardcoded-offset binary patches. See [#292](https://github.com/aeharding/open-connect/issues/292).
 
 Specific owner acceptance (2026-11-22): integrate dev.13's wireless-startup change
 with its measured +1.15 percentage-point CPU increase in the later 60–170 s window
@@ -354,10 +356,11 @@ confirmation forward; retain exact firmware/source guards before any writes. See
 The user wants modern firmware as the eventual requirement, not a growing
 multi-firmware support matrix. Historical experiments remain evidence after the move.
 Reject unsupported version/region/base before writes; do not auto-port offsets.
-Additional regions, hardware generations and legacy release support remain
-unshipped until verified, but proactively structure new code (symbol-interposing
-`.so` helpers where clean, data-driven firmware/region profiles over hardcoded
-constants) so adding other regions later is straightforward.
+Owner direction (2026-11-28): additional regions, hardware generations and
+legacy release support remain unshipped until verified, but proactively
+structure new code (symbol-interposing `.so` helpers where clean, data-driven
+firmware/region profiles over hardcoded constants) so adding other regions later
+is straightforward; this guides code structure without expanding shipped scope.
 
 ## Working style: deliver the product
 

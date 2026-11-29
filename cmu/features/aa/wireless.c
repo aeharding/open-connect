@@ -191,6 +191,8 @@ extern DBusMessage *dbus_connection_pop_message(DBusConnection *conn);
 extern uint32_t dbus_connection_get_unix_fd(DBusConnection *conn, int *fd);
 extern DBusMessage *dbus_message_new_method_call(
     const char *dest, const char *path, const char *iface, const char *method);
+extern DBusMessage *dbus_message_new_signal(
+    const char *path, const char *iface, const char *name);
 extern void dbus_message_unref(DBusMessage *msg);
 extern uint32_t dbus_message_is_signal(DBusMessage *msg, const char *iface, const char *name);
 extern uint32_t dbus_message_iter_init(DBusMessage *msg, oc_dbus_iter_t *iter);
@@ -319,6 +321,7 @@ extern int mock_nms_start_ap(void);
 extern int mock_bds_send_connect(const uint8_t payload[44]);
 extern int mock_bds_send_disconnect(const uint8_t payload[44]);
 extern int mock_bds_send_connect_filter(const uint8_t payload[184]);
+extern int mock_bca_set_add_lock(int lock);
 extern int mock_open_pty(const char *path);
 extern int mock_dbus_poll_fd(void);
 extern int mock_dbus_pop_bds_event(oc_bds_event_t *out);
@@ -854,6 +857,29 @@ static int dbus_bds_send_cmd(DBusConnection *conn, uint32_t cmd,
     return ok;
 }
 
+/*
+ * Pause/resume jciBCA background auto-connect polling (ADD) for other paired
+ * devices via its stock /com/jci/carplay LockAddSignal / UnlockAddSignal
+ * subscription on /tmp/dbus_service_socket (gs_isADDLock in svcjcibca.so).
+ * Keeps existing HFP calls and manual Settings connections intact while
+ * eliminating periodic BLUEGO_ServiceConnectEx paging and surprise foreign
+ * "Bluetooth Audio Connected" banners during active Wireless AA.
+ */
+static int dbus_bca_set_add_lock(DBusConnection *conn, int lock) {
+    static const char kPath[] = "/com/jci/carplay";
+    static const char kIface[] = "com.jci.carplay";
+    static const char kLock[] = "LockAddSignal";
+    static const char kUnlock[] = "UnlockAddSignal";
+
+    if (!conn) return 0;
+    DBusMessage *msg = dbus_message_new_signal(kPath, kIface, lock ? kLock : kUnlock);
+    if (!msg) return 0;
+    int ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;
+    if (ok) dbus_connection_flush(conn);
+    dbus_message_unref(msg);
+    return ok;
+}
+
 static int dbus_parse_bds_signal(DBusMessage *msg, oc_bds_event_t *out) {
     static const char kIface[] = "com.jci.bds";
     static const char kConn[] = "SignalConnected_cb";
@@ -1098,6 +1124,8 @@ typedef struct {
     uint32_t a2dp_filter_acks;
     uint32_t a2dp_ack_expire_ms;
     uint32_t a2dp_reapply_ms;
+    int bt_add_locked;
+    int bt_add_need_reapply;
     int connect_tries;
     uint32_t connect_at_ms;
 } oc_sup_state_t;
@@ -1143,19 +1171,34 @@ static void send_bds_a2dp_disconnect(void *dbus_conn, uint32_t device_id) {
 #endif
 }
 
+static int send_bca_add_lock(void *dbus_conn, int lock) {
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    (void)dbus_conn;
+    return mock_bca_set_add_lock(lock);
+#else
+    return dbus_bca_set_add_lock((DBusConnection *)dbus_conn, lock);
+#endif
+}
+
 /*
- * Keep BlueGo's inbound AVDTP (A2DP) blocklist aligned with active Wireless AA.
- * Blocks only inbound A2DP for the active peer while leaving HFP/PBAP/MAP/SPP
- * open, preventing Android's PhonePolicy A2DP auto-reconnect from popping up
- * "Bluetooth Audio Connected" and saturating the shared 2.4 GHz radio.
+ * Keep BlueGo's inbound AVDTP (A2DP) blocklist and jciBCA's background ADD
+ * auto-connect lock aligned with active Wireless AA.
+ *  - Blocks only inbound A2DP for the active peer while leaving HFP/PBAP/MAP/SPP
+ *    open, preventing Android's PhonePolicy A2DP auto-reconnect from popping up
+ *    "Bluetooth Audio Connected" and saturating the shared 2.4 GHz radio.
+ *  - Pauses jciBCA's background auto-connect polling of other paired devices so
+ *    absent or nearby passenger phones are not paged every ~10 s and cannot
+ *    unexpectedly auto-connect A2DP/Wireless iAP during Wireless AA.
  */
 static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
     uint32_t now = now_ms();
     expire_timers(st, now);
 
     pthread_mutex_lock(&g_wlock);
-    int want_block = g_wifi_active && !g_wired_active && st->has_peer;
+    int wifi_only = g_wifi_active && !g_wired_active;
     pthread_mutex_unlock(&g_wlock);
+
+    int want_block = wifi_only && st->has_peer;
 
     if (want_block) {
         int peer_changed = st->a2dp_blocked && !addr_equal(st->a2dp_blocked_addr, st->peer_addr);
@@ -1189,6 +1232,20 @@ static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
             st->a2dp_cooldown_armed = 0;
             if (st->a2dp_filter_acks < 16u) ++st->a2dp_filter_acks;
             st->a2dp_ack_expire_ms = now + OC_A2DP_ACK_TTL_MS;
+        }
+    }
+
+    if (wifi_only) {
+        if (!st->bt_add_locked || st->bt_add_need_reapply) {
+            if (send_bca_add_lock(dbus_conn, 1)) {
+                st->bt_add_locked = 1;
+                st->bt_add_need_reapply = 0;
+            }
+        }
+    } else if (st->bt_add_locked) {
+        if (send_bca_add_lock(dbus_conn, 0)) {
+            st->bt_add_locked = 0;
+            st->bt_add_need_reapply = 0;
         }
     }
 }
@@ -1442,6 +1499,7 @@ static void *wireless_supervisor_main(void *arg) {
                     dbus_error_free(&err);
                     st.a2dp_filter_acks = 0u;
                     if (st.a2dp_blocked) st.a2dp_need_reapply = 1;
+                    if (st.bt_add_locked) st.bt_add_need_reapply = 1;
                 }
             } else {
                 dbus_error_free(&err);
@@ -1561,6 +1619,10 @@ static void *wireless_supervisor_main(void *arg) {
     if (st.a2dp_blocked) {
         (void)send_bds_a2dp_filter(conn, NULL, 0);
         st.a2dp_blocked = 0;
+    }
+    if (st.bt_add_locked) {
+        (void)send_bca_add_lock(conn, 0);
+        st.bt_add_locked = 0;
     }
 #ifndef OC_AA_WIRELESS_HOST_TEST
     if (conn) {

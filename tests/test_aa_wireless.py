@@ -357,6 +357,25 @@ int mock_bds_send_connect_filter(const uint8_t payload[184]) {
     return 1;
 }
 
+static int g_bca_lock_calls = 0;
+static int g_bca_unlock_calls = 0;
+static int g_bca_lock_state = 0;
+static int g_bca_lock_fail = 0;
+static int g_bca_lock_fail_calls = 0;
+int mock_bca_set_add_lock(int lock) {
+    pthread_mutex_lock(&g_mu);
+    if (g_bca_lock_fail) {
+        ++g_bca_lock_fail_calls;
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    if (lock) ++g_bca_lock_calls;
+    else ++g_bca_unlock_calls;
+    g_bca_lock_state = lock ? 1 : 0;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
 static int g_pty_pair[2] = {-1, -1};
 static int g_pty_open_calls = 0;
 int mock_open_pty(const char *path) {
@@ -749,12 +768,16 @@ int main(int argc, char **argv) {
     usleep(30000);
     /* SPP happened at t=3000ms -> HFP/A2DP within 15s cooldown must NOT trigger extra outbound connect! */
     assert(g_bds_connect_calls == 1);
+    /* jciBCA ADD lock must NOT fire before Wireless AA TCP session is active (boot HFP needs it). */
+    assert(g_bca_lock_calls == 0 && g_bca_unlock_calls == 0 && g_bca_lock_state == 0);
 
     uint32_t tcp_conn[2] = {0x0303u, 0u};
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, 1, __LINE__);
     wait_cond(&g_bds_filter_enable_calls, 1, __LINE__);
     wait_cond(&g_bds_disconnect_calls, 1, __LINE__);
+    wait_cond(&g_bca_lock_calls, 1, __LINE__);
+    assert(g_bca_lock_state == 1 && g_bca_unlock_calls == 0);
     {
         uint32_t f_cmd = 0, f_len = 0, f_mode = 99, f_svctype = 0;
         memcpy(&f_cmd, g_last_bds_filter + 0x00, 4);
@@ -866,13 +889,17 @@ int main(int argc, char **argv) {
     assert(g_last_start_transport == 2u);
 
     /* 4. TCP disconnect (0x300) forwards to orig_status_cb, emits DevMgrDisabledCapCb(0xaa02),
-     *    and clears the BlueGo AVDTP connect filter (filterDeviceNumber == 0). */
+     *    clears the BlueGo AVDTP connect filter (filterDeviceNumber == 0), and unlocks jciBCA ADD. */
     int flt_clears_before = g_bds_filter_clear_calls;
+    int bca_unlocks_before = g_bca_unlock_calls;
+    assert(g_bca_lock_calls == 1 && g_bca_lock_state == 1);
     uint32_t tcp_disc[2] = {0x0300u, 0u};
     g_captured_status_cb(NULL, tcp_disc);
     wait_cond(&g_dis_calls, 1, __LINE__);
     wait_cond(&g_bds_filter_clear_calls, flt_clears_before + 1, __LINE__);
+    wait_cond(&g_bca_unlock_calls, bca_unlocks_before + 1, __LINE__);
     assert(g_last_bds_filter[0x0c] == 0u);
+    assert(g_bca_lock_state == 0);
     assert(g_orig_status_calls == 1 && g_orig_last_status == 0x0300u);
     assert(g_dis_handles[0] == (void *)(uintptr_t)0xaa02u);
 
@@ -893,12 +920,16 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_mu);
     wait_cond(&g_bds_connect_calls, 2, __LINE__);
 
-    /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12) + A2DP filter clear. */
+    /* 5. Wired USB precedence + dual-port USB tracking (Minor #10 & #12) + A2DP filter clear + ADD unlock. */
     int flt_en_wired = g_bds_filter_enable_calls;
     int flt_clr_wired = g_bds_filter_clear_calls;
+    int bca_lk_wired = g_bca_lock_calls;
+    int bca_unlk_wired = g_bca_unlock_calls;
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, 2, __LINE__);
     wait_cond(&g_bds_filter_enable_calls, flt_en_wired + 1, __LINE__);
+    wait_cond(&g_bca_lock_calls, bca_lk_wired + 1, __LINE__);
+    assert(g_bca_lock_state == 1);
     uint8_t wired_info[2184] = {0};
     void *wired_h = (void *)(uintptr_t)0x1234u;
     memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
@@ -906,7 +937,9 @@ int main(int argc, char **argv) {
     assert(g_dis_calls == 2 && g_dis_handles[1] == (void *)(uintptr_t)0xaa02u);
     assert(g_en_calls == 3 && g_en_handles[2] == wired_h);
     wait_cond(&g_bds_filter_clear_calls, flt_clr_wired + 1, __LINE__);
+    wait_cond(&g_bca_unlock_calls, bca_unlk_wired + 1, __LINE__);
     assert(g_last_bds_filter[0x0c] == 0u);
+    assert(g_bca_lock_state == 0);
 
     /* Second wired USB phone attaches and detaches; first phone keeps wired active! */
     uint8_t wired_info2[2184] = {0};
@@ -997,22 +1030,38 @@ int main(int argc, char **argv) {
     assert(g_dis_calls == dis_before_destroy + 1);
     assert(g_en_calls == en_before_destroy);
 
-    /* Re-create session, establish peer + active wireless, and verify teardown clears A2DP filter. */
+    /* Re-create session, establish peer + active wireless (with transient ADD lock failure retry),
+     * and verify teardown clears A2DP filter + unlocks jciBCA ADD. */
     assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
     int flt_en_td = g_bds_filter_enable_calls;
     int flt_clr_td = g_bds_filter_clear_calls;
+    int bca_lk_td = g_bca_lock_calls;
+    int bca_unlk_td = g_bca_unlock_calls;
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_fail = 1;
+    g_bca_lock_fail_calls = 0;
+    pthread_mutex_unlock(&g_mu);
     push_bds_event(&hfp);
     usleep(30000);
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, en_before_destroy + 1, __LINE__);
     wait_cond(&g_bds_filter_enable_calls, flt_en_td + 1, __LINE__);
+    wait_cond(&g_bca_lock_fail_calls, 1, __LINE__);
+    assert(g_bca_lock_state == 0);
+    pthread_mutex_lock(&g_mu);
+    g_bca_lock_fail = 0;
+    pthread_mutex_unlock(&g_mu);
+    wait_cond(&g_bca_lock_calls, bca_lk_td + 1, __LINE__);
+    assert(g_bca_lock_state == 1);
     assert(g_dis_calls == dis_before_destroy + 1);
 
-    /* 6. Clean stop + destroy teardown clears AVDTP filter + rapid create/destroy stress loop. */
+    /* 6. Clean stop + destroy teardown clears AVDTP filter + unlocks jciBCA ADD + stress loop. */
     assert(aap_stop_session(&aap_h) == 0);
     assert(aap_destroy_session(&aap_h) == 0);
     assert(g_bds_filter_clear_calls == flt_clr_td + 1);
     assert(g_last_bds_filter[0x0c] == 0u);
+    assert(g_bca_unlock_calls == bca_unlk_td + 1);
+    assert(g_bca_lock_state == 0);
     for (int i = 0; i < 20; ++i) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         assert(aap_destroy_session(&aap_h) == 0);

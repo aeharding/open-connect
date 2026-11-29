@@ -124,6 +124,7 @@ class AATouchInterposer(unittest.TestCase):
                 "dbus_message_iter_open_container",
                 "dbus_message_iter_recurse",
                 "dbus_message_new_method_call",
+                "dbus_message_new_signal",
                 "dbus_message_unref",
                 "dlsym",
                 "fcntl",

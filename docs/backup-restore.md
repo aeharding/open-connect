@@ -79,6 +79,7 @@ Open Connect validates `open-connect.prefs` before changing system storage and a
 ```ini
 OCPREFS1
 # Optional comments start with #
+aa-touch=1
 base=0
 carplay-autoshow=0
 carplay-enhanced=1
@@ -96,6 +97,7 @@ wireless=0
 
 | Key | Allowed values | Meaning |
 | --- | --- | --- |
+| `aa-touch` | `0`, `1` | [Android Auto touchscreen](android-auto.md#android-auto-touchscreen) (`0` Off, `1` On; capacitive single- and multi-touch input inside Android Auto) |
 | `base` | `0`, `1` | [Startup optimizations](startup-optimizations.md) (`0` Off, `1` On) |
 | `carplay-autoshow` | `0`, `1` | [Show CarPlay on connection](carplay-on-connection.md) (`0` Factory, `1` Auto) |
 | `carplay-enhanced` | `0`, `1` | Enhanced CarPlay (`0` Off, `1` On; direct touch drag, pinch-to-zoom, and CarPlay CPU/priority fix) |

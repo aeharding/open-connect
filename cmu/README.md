@@ -109,7 +109,10 @@ remain in the same immutable snapshot and authoritative durable record.
 
 `core/oc-root.c` (`oc_nvram_change`) compares the expected NVRAM value before changing and
 committing it. It preserves the distinction between absent, enable and disable.
-`features/disclaimer/` contains the independently authored native bypass.
+`features/disclaimer/` contains the independently authored native bypass,
+`features/aa/touch.c` (`aa-touch.so`) interposes stock `blmjciaapa.so` to
+forward filtered capacitive multi-touch input into Android Auto while it has
+video focus, and `features/carplay/` holds the CarPlay multi-touch shim.
 `startup/flush.c` provides checked file/directory durability. Its generic
 publication template is bench instrumentation for native file trials.
 

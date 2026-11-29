@@ -941,6 +941,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         *out_prefs=old_p;
         out_prefs->package=(char *)pkg_id;
         out_prefs->metadata=(char *)meta;
+        if (!out_prefs->has_aa_touch) { out_prefs->aa_touch="1"; out_prefs->has_aa_touch=1; }
         if (!out_prefs->has_autoshow) { out_prefs->autoshow="0"; out_prefs->has_autoshow=1; }
         if (!out_prefs->has_carplay_enhanced) { out_prefs->carplay_enhanced="1"; out_prefs->has_carplay_enhanced=1; }
         if (!out_prefs->has_carplay_hd) { out_prefs->carplay_hd="0"; out_prefs->has_carplay_hd=1; }
@@ -948,6 +949,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         if (!out_prefs->has_menu_loop) { out_prefs->menu_loop="0"; out_prefs->has_menu_loop=1; }
         if (!out_prefs->has_hold_scroll) { out_prefs->hold_scroll="0"; out_prefs->has_hold_scroll=1; }
         out_prefs->svc_count=cat.count;
+        out_prefs->aa_svc="1";
         for (unsigned i=0; i<cat.count; ++i) {
             char *val=cat.rows[i].def;
             for (unsigned j=0; j<old_p.svc_count; ++j)
@@ -955,23 +957,26 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
             out_prefs->svc_ids[i]=cat.rows[i].id;
             out_prefs->svc_vals[i]=val;
             if (oc_equal(cat.rows[i].id,"pandora")) out_prefs->pandora=val;
+            if (oc_equal(cat.rows[i].id,"android-auto")) out_prefs->aa_svc=val;
         }
     } else {
         out_prefs->is_oc2=1;
         out_prefs->package=(char *)pkg_id;
         out_prefs->metadata=(char *)meta;
         out_prefs->touch="1"; out_prefs->warning="1"; out_prefs->base="0";
-        out_prefs->wireless="0"; out_prefs->autoshow="0"; out_prefs->has_autoshow=1;
+        out_prefs->wireless="0"; out_prefs->aa_touch="1"; out_prefs->has_aa_touch=1;
+        out_prefs->autoshow="0"; out_prefs->has_autoshow=1;
         out_prefs->carplay_enhanced="1"; out_prefs->has_carplay_enhanced=1;
         out_prefs->carplay_hd="0"; out_prefs->has_carplay_hd=1;
         out_prefs->source_order="0"; out_prefs->has_source_order=1;
         out_prefs->menu_loop="0"; out_prefs->has_menu_loop=1;
         out_prefs->hold_scroll="0"; out_prefs->has_hold_scroll=1;
-        out_prefs->pandora="1"; out_prefs->svc_count=cat.count;
+        out_prefs->pandora="1"; out_prefs->aa_svc="1"; out_prefs->svc_count=cat.count;
         for (unsigned i=0; i<cat.count; ++i) {
             out_prefs->svc_ids[i]=cat.rows[i].id;
             out_prefs->svc_vals[i]=cat.rows[i].def;
             if (oc_equal(cat.rows[i].id,"pandora")) out_prefs->pandora=cat.rows[i].def;
+            if (oc_equal(cat.rows[i].id,"android-auto")) out_prefs->aa_svc=cat.rows[i].def;
         }
         if (preset_text && preset_len) {
             if (!oc_prefs_preset_apply(preset_text,preset_len,&cat,out_prefs,0))
@@ -1083,11 +1088,13 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
                 preset_len=(unsigned)pn;
                 char pcopy[1024]; OcPrefs chk={0};
                 chk.touch="1"; chk.warning="1"; chk.base="0"; chk.wireless="0";
-                chk.autoshow="0"; chk.carplay_enhanced="1"; chk.carplay_hd="0";
+                chk.aa_touch="1"; chk.aa_svc="1"; chk.pandora="1"; chk.autoshow="0"; chk.carplay_enhanced="1"; chk.carplay_hd="0";
                 chk.source_order="0"; chk.menu_loop="0"; chk.hold_scroll="0";
                 chk.svc_count=pre_cat.count;
                 for (unsigned i=0; i<pre_cat.count; ++i) {
                     chk.svc_ids[i]=pre_cat.rows[i].id; chk.svc_vals[i]=pre_cat.rows[i].def;
+                    if (oc_equal(pre_cat.rows[i].id,"pandora")) chk.pandora=pre_cat.rows[i].def;
+                    if (oc_equal(pre_cat.rows[i].id,"android-auto")) chk.aa_svc=pre_cat.rows[i].def;
                 }
                 if (!oc_join(pcopy,sizeof pcopy,"",preset_raw) ||
                     !oc_prefs_preset_apply(pcopy,preset_len,&pre_cat,&chk,0)) {

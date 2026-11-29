@@ -127,7 +127,7 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
         work_allowed.rows[i+1].digest=(char *)"";
     }
     if (ok) ok=oc_members((int)work,&work_allowed,2);
-    char *new_flags[14]={0}, new_svc[65];
+    char *new_flags[16]={0}, new_svc[65];
     if (ok) ok=oc_hash_sync_owned((int)work,"config",b->owner,b->group,oc_pub.m_digest[1],&oc_pub.m_meta[1]);
     if (ok) {
         ok=oc_verified_text((int)work,"config",oc_pub.m_digest[1],oc_pub.new_cfg,sizeof oc_pub.new_cfg) &&
@@ -150,11 +150,12 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
     int same_t2=ok&&(oc_equal(b->flags[1],"2")==oc_equal(new_flags[1],"2"));
     int same_t3=ok&&(oc_equal(b->flags[1],"3")==oc_equal(new_flags[1],"3"));
     int same_cp=ok&&oc_equal(b->flags[12],new_flags[12])&&oc_equal(b->flags[13],new_flags[13]);
+    int same_aa=ok&&oc_equal(b->flags[14],new_flags[14]);
     int same_opt=ok;
     for (unsigned i=8; same_opt&&i<12; ++i) if (!oc_equal(b->flags[i],new_flags[i])) same_opt=0;
     int reuse[5]={
-        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
-        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_svc,
+        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_aa&&same_svc,
+        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_aa&&same_svc,
         same_t3&&same_w&&same_b&&same_svc&&same_opt,
         same_w&&same_b&&same_svc,
         same_b&&same_svc

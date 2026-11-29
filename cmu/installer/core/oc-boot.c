@@ -192,6 +192,8 @@ static int oc_stage(OcBoot *b) {
         !oc_copy_input(b,"current/sm-wcp.conf",b->stage,"sm_WCP.conf",0600)) return 0;
     if (oc_equal(b->flags[1],"2") && !oc_package_copy(b,"touch-disable.so",b->stage,"touch-disable.so",0755)) return 0;
     if (oc_equal(b->flags[1],"3") && !oc_package_copy(b,"nng-speed.sh",b->stage,"nng-speed.sh",0600)) return 0;
+    if (oc_equal(b->flags[14],"1") && oc_equal(b->flags[15],"1") &&
+        !oc_package_copy(b,"aa-touch.so",b->stage,"aa-touch.so",0755)) return 0;
     if (!oc_ui_stage(b)) return 0;
     int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
     if (cp_e||cp_h) {

@@ -45,7 +45,7 @@ typedef struct {
     char current_manifest[4096], base_manifest[4096], package_manifest[8192], composed_manifest[4096], composed_digest[65];
     char dependencies[24576], plan_text[OC_PLAN_LIMIT+1], scratch[32768];
     char *plugins; /* Reuse parsed dependency storage after coverage checks. */
-    char *record_fields[13], *flags[14], *access_fields[6], *base_flags[14], *base_access_fields[6];
+    char *record_fields[13], *flags[16], *access_fields[6], *base_flags[16], *base_access_fields[6];
     OcManifest current, base, pkg, composition;
     OcInput inputs[OC_PLAN_ROWS];
     unsigned input_count;
@@ -197,13 +197,14 @@ typedef struct {
 } OcCatalog;
 typedef struct {
     int is_oc2;
+    int has_aa_touch;
     int has_autoshow;
     int has_carplay_enhanced;
     int has_carplay_hd;
     int has_source_order;
     int has_menu_loop;
     int has_hold_scroll;
-    char *package, *touch, *warning, *nvram, *metadata, *base, *wireless, *autoshow, *carplay_enhanced, *carplay_hd, *source_order, *menu_loop, *hold_scroll, *pandora;
+    char *package, *touch, *warning, *nvram, *metadata, *base, *wireless, *aa_touch, *aa_svc, *autoshow, *carplay_enhanced, *carplay_hd, *source_order, *menu_loop, *hold_scroll, *pandora;
     char *svc_ids[16];
     char *svc_vals[16];
     unsigned svc_count;

@@ -71,6 +71,7 @@ class NativePreferences(unittest.TestCase):
             if line and not line.startswith("#")
         ]
         entries = {
+            "aa-touch": "0",
             "base": "0",
             "carplay-autoshow": "0",
             "carplay-enhanced": "0",
@@ -128,10 +129,13 @@ class NativePreferences(unittest.TestCase):
 
     def test_malformed_config_refuses_before_selection(self):
         config = self.fresh()
-        for opt_k in (b"carplay-autoshow", b"carplay-enhanced", b"carplay-hd"):
+        for opt_k in (b"aa-touch", b"carplay-autoshow", b"carplay-enhanced", b"carplay-hd"):
             self.assertEqual(self.decode(config.replace(opt_k + b"=0", opt_k + b"=1")), 0)
             self.assertEqual(self.decode(config.replace(opt_k + b"=0\n", b"")), 0)
         for changed in (
+            config.replace(b"aa-touch=0", b"aa-touch=2"),
+            config.replace(b"aa-touch=0", b"aa-touch=01"),
+            config.replace(b"aa-touch=0", b"aa-touch=0\naa-touch=1"),
             config.replace(b"carplay-autoshow=0", b"carplay-autoshow=2"),
             config.replace(b"carplay-autoshow=0", b"carplay-autoshow=01"),
             config.replace(b"carplay-autoshow=0", b"carplay-autoshow=0\ncarplay-autoshow=1"),

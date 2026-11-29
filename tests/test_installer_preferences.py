@@ -53,6 +53,7 @@ class InstallerPreferences(unittest.TestCase):
             if line and not line.startswith("#")
         ]
         entries = {
+            "aa-touch": "0",
             "base": "0",
             "carplay-autoshow": "0",
             "carplay-enhanced": "0",
@@ -140,6 +141,7 @@ class InstallerPreferences(unittest.TestCase):
     def test_optional_keys_and_malformed_values_validated_in_compose(self):
         current = self.fresh()
         for key in (
+            "aa-touch",
             "carplay-autoshow",
             "carplay-enhanced",
             "carplay-hd",
@@ -306,6 +308,8 @@ class InstallerPreferences(unittest.TestCase):
                     attributes["args"] = "wcp"
             elif name == "carplayd":
                 attributes["path"] = "/usr/bin/carplayd"
+            elif name == "jciAAPA":
+                attributes["path"] = "/jci/aapa/blmjciaapa.so"
             elif name in ("jciUSBMGR", "jciBCA", "blm_nms_svc") and wcp:
                 attributes["args"] = "wcp"
             elif name == "bds":
@@ -748,6 +752,33 @@ class InstallerPreferences(unittest.TestCase):
             self.compose(
                 self.profile().replace('name="carplayd"', 'name="carplayd" sched_priority="-5"'),
                 cfg_ce,
+            ).returncode,
+            0,
+        )
+
+    def test_aa_touch_rewrites_jciaapa_path_and_respects_android_auto_service(self):
+        for wcp, aa_touch, aa_svc in itertools.product((False, True), (0, 1), (0, 1)):
+            with self.subTest(wcp=wcp, aa_touch=aa_touch, aa_svc=aa_svc):
+                cfg = self.fresh(
+                    **{
+                        "aa-touch": str(aa_touch),
+                        "service.android-auto": str(aa_svc),
+                    }
+                )
+                result = self.compose(self.profile(wcp), cfg)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                jobs = {n.get("name"): n for n in ET.fromstring(result.stdout)}
+                self.assertEqual(
+                    jobs["jciAAPA"].get("path"),
+                    "/tmp/open-connect/feature/aa-touch.so"
+                    if (aa_touch and aa_svc)
+                    else "/jci/aapa/blmjciaapa.so",
+                )
+        # Wrong stock jciAAPA path must fail closed when aa-touch is active.
+        cfg_on = self.fresh(**{"aa-touch": "1", "service.android-auto": "1"})
+        self.assertNotEqual(
+            self.compose(
+                self.profile().replace("/jci/aapa/blmjciaapa.so", "/wrong.so"), cfg_on
             ).returncode,
             0,
         )

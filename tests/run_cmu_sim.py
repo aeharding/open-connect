@@ -29,21 +29,25 @@ Suites (``--suite lifecycle|features|all``):
   ``features``:
     Phase F1: Cold USB install with USB kept across reboot (verifying ``OCUSB1`` same-boot
               suppression), completion ``Done`` dismissal, fresh USB re-plug ``Reinstall``.
-    Phase F2: Live Settings UI feature matrix (``touch=3`` menus & nav, ``wireless``
-              round-trip ``0 -> 1 -> 0`` verifying ``sm-normal.conf`` WCP composition,
-              ``carplayEnhanced=1``, ``carplayHd=1``, ``aaTouch=1``, ``aaWireless=1``,
-              ``menuLoop=1``, ``holdScroll=1``), USB ``Backup & restore`` (``Export
-              preferences`` -> mutate -> ``Import preferences``), and ``Developer options``
-              (ephemeral ECDSA ``open-connect.pub`` import via guest ``ssh-keygen``, ``SSH``
-              validating ``/etc/passwd -> /config-mfg/passwd``, and ``UART``) followed by
-              ``Apply changes`` -> ``Restart``.
+    Phase F2: Live Settings UI feature matrix (``touch=2`` ``touch-disable.so`` composition
+              -> ``touch=3`` menus & nav, ``wireless`` round-trip ``0 -> 1 -> 0`` verifying
+              ``sm-normal.conf`` WCP composition, ``carplayAutoshow=1``, ``carplayEnhanced=1``,
+              ``carplayHd=1``, ``aaTouch=1``, ``aaWireless=1``, ``Audio sources``
+              (``sourceOrder=1``, ``Pandora=0``, ``SiriusXM=0``), ``menuLoop=1``,
+              ``holdScroll=1``), USB ``Backup & restore`` (``Export preferences`` -> mutate ->
+              ``Import preferences``), and ``Developer options`` (ephemeral ECDSA
+              ``open-connect.pub`` import via guest ``ssh-keygen``, ``SSH`` validating
+              ``/etc/passwd -> /config-mfg/passwd``, and ``UART``) followed by ``Apply
+              changes`` -> ``Restart``.
     Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
               ``nng-ready``, ``aa.so``, ``aa-touch.on``, ``aa-wireless.on``, ``aa-nms.so``,
-              ``open_connect_wireless`` / ``wireless.sh`` execution, ``blmjcicarplay.so``,
-              ``carplay-touch.so``, ``carplayd`` wrapper, glibc 2.13 dynamic-link checks,
-              ``unlockSpeed()``, ``installNav()``, ``sshd_config``, ``runlogin``), plus
-              simulated power-loss interrupted transaction recovery (``startup-hook.sh``
-              -> ``install --boot-recover``).
+              ``open_connect_wireless`` / ``wireless.sh`` execution, ``carplay.js`` +
+              ``data-boot`` UUID, ``blmjcicarplay.so``, ``carplay-touch.so``, ``carplayd``
+              wrapper, ``blm_ira_pandora`` disabled, SiriusXM omitted, ``reorderSources``,
+              glibc 2.13 dynamic-link checks including ``touch-disable.so``, ``unlockSpeed()``,
+              ``installNav()``, ``sshd_config``, ``runlogin``), plus simulated power-loss
+              interrupted transaction recovery (``startup-hook.sh`` ->
+              ``install --boot-recover``).
     Phase F4: Manual Home -> Settings -> ``SystemTab`` -> ``Open Connect`` navigation using
               live ``menuLoop=1`` wrap-around and in-UI Settings ``Uninstall`` (no USB)
               restoring exact stock SHA-256s.
@@ -837,11 +841,15 @@ def _run_features_suite(
             )
             init_lines = set(init_cfg.splitlines())
             assert {
+                "carplay-autoshow=0",
                 "carplay-enhanced=1",
                 "aa-touch=1",
                 "carplay-hd=0",
                 "wireless=0",
                 "aa-wireless=0",
+                "source-order=0",
+                "service.pandora=1",
+                "service.siriusxm=1",
             }.issubset(init_lines), f"Unexpected post-install defaults: {init_cfg!r}"
             cur_snap = rec_reinst[5]
 
@@ -851,10 +859,22 @@ def _run_features_suite(
             _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list, timeout=20.0)
             cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
 
-            # Row 0: Touchscreen -> touch=3 ("Always enabled (menus & nav)", #297)
+            # Row 0: Touchscreen -> touch=2 (verify touch-disable.so wiring) -> touch=3 (#297)
             _open_submenu(cmu, poll_frame)
-            # Default touch=1 is focused; cw x2 moves 1 -> 2 -> 3
-            _step_keys(cmu, "cw", 2, delay=0.3)
+            # Default touch=1 is focused; cw x1 moves 1 -> 2 ("Always disabled")
+            _step_keys(cmu, "cw", 1, delay=0.3)
+            cmu.key("select")
+            rec_t, _ = _wait_snapshot_config(cmu, ("touch=2",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
+            _, td_sm = _read_active_snapshot_file(cmu, "sm-normal.conf")
+            dev_lines = [line for line in td_sm.splitlines() if 'name="devices"' in line]
+            assert (
+                len(dev_lines) == 1
+                and 'path="/tmp/open-connect/feature/touch-disable.so"' in dev_lines[0]
+            ), f"Unexpected devices entry for touch=2: {dev_lines!r}"
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # cw x1 moves 2 -> 3 ("Always enabled (menus & nav)")
+            _step_keys(cmu, "cw", 1, delay=0.3)
             cmu.key("select")
             rec_t, _ = _wait_snapshot_config(cmu, ("touch=3",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
@@ -891,8 +911,19 @@ def _run_features_suite(
             rec_t, _ = _wait_snapshot_config(cmu, ("wireless=0",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 2: Enhanced CarPlay defaults to 1; round-trip 1 -> 0 -> 1
-            _step_keys(cmu, "cw", 2, delay=0.25)
+            # Row 1: Show CarPlay on connection (cw x1 from row 0) -> Automatically show (confirm)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("carplay-autoshow=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+            # Row 2: Enhanced CarPlay defaults to 1 (cw x1 from row 1); round-trip 1 -> 0 -> 1
+            _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_t, _ = _wait_snapshot_config(
                 cmu, ("carplay-enhanced=0",), prev_snap=cur_snap, timeout=20.0
@@ -934,8 +965,39 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
-            # Row 5: Commander Dial (cw x2 from row 3)
-            _step_keys(cmu, "cw", 2, delay=0.25)
+            # Row 4: Audio sources (cw x1 from row 3)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            # Row 0: Source order -> Phone & media first (no confirm dialog)
+            _open_submenu(cmu, poll_frame)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            cmu.key("select")
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("source-order=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+            # Row 1: Pandora (defaults to 1; cw x1 from row 0 -> disable)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("service.pandora=0",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 2: SiriusXM (defaults to 1; cw x1 from row 1 -> disable)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("service.siriusxm=0",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 5: Commander Dial (cw x1 from row 4)
+            _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
             # Row 0: Wrap-around menus & lists (menuLoop=1)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
@@ -973,10 +1035,14 @@ def _run_features_suite(
             for expected_pref in (
                 "touch=3",
                 "wireless=0",
+                "carplay-autoshow=1",
                 "carplay-enhanced=1",
                 "carplay-hd=1",
                 "aa-touch=1",
                 "aa-wireless=1",
+                "source-order=1",
+                "service.pandora=0",
+                "service.siriusxm=0",
                 "menu-loop=1",
                 "hold-scroll=1",
                 "base=0",
@@ -1006,10 +1072,14 @@ def _run_features_suite(
                     "base=0",
                     "touch=3",
                     "wireless=0",
+                    "carplay-autoshow=1",
                     "carplay-enhanced=1",
                     "carplay-hd=1",
                     "aa-touch=1",
                     "aa-wireless=1",
+                    "source-order=1",
+                    "service.pandora=0",
+                    "service.siriusxm=0",
                     "menu-loop=1",
                     "hold-scroll=1",
                 ),
@@ -1059,9 +1129,9 @@ def _run_features_suite(
             )
             phases["feature_matrix_backup_and_dev_options"] = "ok"
             print(
-                "[phase F2] Verified touch=3, Wireless CarPlay WCP composition, CarPlay "
-                "Enhanced/HD, aaTouch=1, aaWireless=1, Commander Dial, Backup & restore, "
-                "& Developer options (ECDSA key + SSH + UART)",
+                "[phase F2] Verified touch=2/3, Wireless CarPlay WCP composition, CarPlay "
+                "auto-show/Enhanced/HD, aaTouch=1, aaWireless=1, Audio sources (sourceOrder, "
+                "Pandora=0, SiriusXM=0), Commander Dial, Backup & restore, & Developer options",
                 flush=True,
             )
 
@@ -1083,6 +1153,7 @@ def _run_features_suite(
                 ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
                 ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
                 ("wireless.on absent", "test ! -e /tmp/open-connect/feature/wireless.on"),
+                ("carplay.js staged", "test -f /tmp/open-connect/feature/carplay.js"),
                 ("blmjcicarplay.so staged", "test -f /tmp/open-connect/feature/blmjcicarplay.so"),
                 ("carplay-touch.so staged", "test -f /tmp/open-connect/feature/carplay-touch.so"),
                 ("carplayd wrapper staged", "test -f /tmp/open-connect/feature/carplayd"),
@@ -1121,6 +1192,31 @@ def _run_features_suite(
                 (
                     "sm.conf CarPlay priority",
                     "grep -Fq 'sched_priority=\"-15\"' /tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf blm_ira_pandora disabled",
+                    "grep -F 'name=\"blm_ira_pandora\"' /tmp/open-connect/feature/sm.conf | "
+                    "grep -Fq 'autorun=\"no\"'",
+                ),
+                (
+                    "sm.conf siriusxm omitted",
+                    "! grep -Eq 'name=\"(jciSXMS|jciXMMGR|jcixm|jcixmad|jciXMDATA)\"' "
+                    "/tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "index.html carplay.js tag",
+                    "grep -Fq 'file:///tmp/open-connect/feature/carplay.js' "
+                    "/tmp/open-connect/feature/index.html",
+                ),
+                (
+                    "index.html data-boot UUID",
+                    "grep -Eq "
+                    "'data-boot=\"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\"' "
+                    "/tmp/open-connect/feature/index.html",
+                ),
+                (
+                    "index.html reorderSources",
+                    "grep -Fq 'function reorderSources(app)' /tmp/open-connect/feature/index.html",
                 ),
                 (
                     "index.html unlockSpeed",
@@ -1205,6 +1301,13 @@ def _run_features_suite(
                     "/tmp/open-connect/feature/blmjcicarplay.so",
                     ("libc.so.6",),
                 ),
+                (
+                    "touch-disable.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    f"/tmp/mnt/data_persist/open-connect/packages/{rec_f3[3]}/touch-disable.so",
+                    ("svc-com-jci-cpp-devices.so", "libdl.so.2"),
+                ),
             )
             for label, cmd, expected_libs in ld_checks:
                 r_ld = cmu.exec(cmd)
@@ -1272,9 +1375,10 @@ def _run_features_suite(
             )
             phases["staged_features_and_boot_recover"] = "ok"
             print(
-                "[phase F3] Verified staged feature matrix (nng-ready, aa-touch, aa-wireless, "
-                "aa-nms, wireless.sh, CarPlay, glibc 2.13 dynamic link, menuLoop, SSH/UART) & "
-                "real --boot-recover recovery",
+                "[phase F3] Verified staged feature matrix (nng-ready, touch-disable.so, "
+                "aa-touch, aa-wireless, aa-nms, wireless.sh, carplay.js, CarPlay Enhanced/HD, "
+                "Audio sources, glibc 2.13 dynamic link, menuLoop, SSH/UART) & real "
+                "--boot-recover recovery",
                 flush=True,
             )
 

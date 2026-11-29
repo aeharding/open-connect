@@ -14,7 +14,7 @@ var OpenConnectSettings = (function () {
   ];
 
   var own = Object.prototype.hasOwnProperty;
-  var optKeys = ["aaTouch", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll"];
+  var optKeys = ["aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll"];
   var verRE = /^[0-9]+(?:\.[0-9]+){1,3}(?:[-.][a-zA-Z0-9.-]+)?$/;
 
   function isBit(value) {
@@ -46,7 +46,7 @@ var OpenConnectSettings = (function () {
         !row ||
         !/^[a-z][a-z0-9-]{0,31}$/.test(row.id) ||
         row.id <= prev ||
-        /^(touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
+        /^(aa-(?:touch|wireless)|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
         !isBit(row.saved) ||
         (row.current !== null && !isBit(row.current))
       ) {
@@ -644,6 +644,7 @@ var OpenConnectSettings = (function () {
         if (
           has(values, "wireless") ||
           has(values, "aaTouch") ||
+          has(values, "aaWireless") ||
           has(values, "carplayAutoshow") ||
           has(values, "carplayEnhanced") ||
           has(values, "carplayHd") ||
@@ -683,6 +684,7 @@ var OpenConnectSettings = (function () {
         addToggle("High-resolution CarPlay", "carplayHd");
         addIntegrations(true);
         addToggle("Android Auto touchscreen", "aaTouch");
+        addToggle("Wireless Android Auto", "aaWireless");
       } else if (index === "unknown") {
         title = prefs.failure === "restart" ? "Restart Mazda Connect" : "Change could not be confirmed";
         addAction("Return to Mazda Settings", 0);
@@ -988,14 +990,19 @@ var OpenConnectSettings = (function () {
             ? "Changes apply after restarting Mazda Connect. Then select Apple CarPlay in Mazda's Wi-Fi settings and pair your iPhone over Bluetooth." +
               (values.base ? " Delays Mazda Navigation about 20 s." : "")
             : "Restores the original CarPlay behavior after restarting Mazda Connect.";
-        } else if (item === "aaTouch") {
+        } else if (item === "aaTouch" || item === "aaWireless") {
           if (!has(values, item) || values[item] === desired) {
             return;
           }
-          label = "Android Auto touchscreen";
-          text = enabling
-            ? "Enables tap, drag and pinch-to-zoom in Android Auto (follows Touchscreen mode). Applies after restarting Mazda Connect."
-            : "Restores stock Commander-only Android Auto input after restarting Mazda Connect.";
+          label = item === "aaTouch" ? "Android Auto touchscreen" : "Wireless Android Auto";
+          text =
+            item === "aaTouch"
+              ? enabling
+                ? "Enables tap, drag and pinch-to-zoom in Android Auto (follows Touchscreen mode). Applies after restarting Mazda Connect."
+                : "Restores stock Commander-only Android Auto input after restarting Mazda Connect."
+              : enabling
+                ? "Enables Wireless Android Auto over Bluetooth and Wi-Fi after restarting Mazda Connect."
+                : "Restores wired-only Android Auto after restarting Mazda Connect.";
         } else if (item === "carplayEnhanced" || item === "carplayHd") {
           if (!has(values, item) || values[item] === desired) {
             return;

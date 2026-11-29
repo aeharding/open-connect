@@ -110,9 +110,12 @@ remain in the same immutable snapshot and authoritative durable record.
 `core/oc-root.c` (`oc_nvram_change`) compares the expected NVRAM value before changing and
 committing it. It preserves the distinction between absent, enable and disable.
 `features/disclaimer/` contains the independently authored native bypass,
-`features/aa/touch.c` (`aa-touch.so`) interposes stock `blmjciaapa.so` to
-forward filtered capacitive multi-touch input into Android Auto while it has
-video focus, and `features/carplay/` holds the CarPlay multi-touch shim.
+`features/aa/` builds the unified `aa.so` (`jciAAPA` interposer for capacitive
+multi-touch via `touch.c` and Wireless Android Auto via `wireless.c`, gated
+independently by `aa-touch.on` and `aa-wireless.on`) plus `aa-nms.so`
+(`blm_nms_svc` interposer used only when `aa-wireless=1` with `wireless=0` so
+stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and
+`features/carplay/` holds the CarPlay multi-touch shim.
 `startup/flush.c` provides checked file/directory durability. Its generic
 publication template is bench instrumentation for native file trials.
 

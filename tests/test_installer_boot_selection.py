@@ -201,7 +201,8 @@ class NativeBootSelection(unittest.TestCase):
             "flush",
             "touch-disable.so",
             "carplay-touch.so",
-            "aa-touch.so",
+            "aa.so",
+            "aa-nms.so",
             "carplayd-wrap.sh",
             "nng-speed.sh",
             "api",
@@ -3213,12 +3214,58 @@ class NativeBootSelection(unittest.TestCase):
                 self.change_current("config", cfg)
                 res = self.invoke()
                 self.assertEqual(res.returncode, 0, res.stderr)
-                aa_so = self.ram / "feature/aa-touch.so"
+                aa_so = self.ram / "feature/aa.so"
+                aa_touch_on = self.ram / "feature/aa-touch.on"
                 if aa_touch and aa_svc:
                     self.assertTrue(aa_so.is_file())
                     self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)
-                    self.assertEqual(
-                        aa_so.read_bytes(), (self.package / "aa-touch.so").read_bytes()
-                    )
+                    self.assertEqual(aa_so.read_bytes(), (self.package / "aa.so").read_bytes())
+                    self.assertTrue(aa_touch_on.is_file())
                 else:
                     self.assertFalse(aa_so.exists())
+                    self.assertFalse(aa_touch_on.exists())
+                self.assertFalse((self.ram / "feature/aa-wireless.on").exists())
+                self.assertFalse((self.ram / "feature/aa-nms.so").exists())
+
+    def test_aa_wireless_stages_aa_nms_and_wireless_helper_by_mode(self):
+        for wireless, aa_wireless, aa_touch, aa_svc in (
+            (0, 1, 1, 1),
+            (0, 1, 0, 1),
+            (1, 1, 1, 1),
+            (0, 1, 1, 0),
+            (0, 0, 0, 1),
+        ):
+            with self.subTest(
+                wireless=wireless, aa_wireless=aa_wireless, aa_touch=aa_touch, aa_svc=aa_svc
+            ):
+                self.setUp()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("OC2\n", f"OC2\naa-touch={aa_touch}\naa-wireless={aa_wireless}\n", 1)
+                    .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                    .replace("\nwireless=1\n", f"\nwireless={wireless}\n", 1)
+                    .replace("\nwireless=0\n", f"\nwireless={wireless}\n", 1)
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                aa_t = bool(aa_touch and aa_svc)
+                aa_w = bool(aa_wireless and aa_svc)
+                self.assertEqual((self.ram / "feature/aa.so").is_file(), aa_t or aa_w)
+                self.assertEqual((self.ram / "feature/aa-touch.on").is_file(), aa_t)
+                self.assertEqual((self.ram / "feature/aa-wireless.on").is_file(), aa_w)
+                nms_so = self.ram / "feature/aa-nms.so"
+                if aa_w and not wireless:
+                    self.assertTrue(nms_so.is_file())
+                    self.assertEqual(nms_so.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(nms_so.read_bytes(), (self.package / "aa-nms.so").read_bytes())
+                else:
+                    self.assertFalse(nms_so.exists())
+                self.assertEqual(
+                    (self.ram / "feature/wireless.sh").is_file(), bool(wireless or aa_w)
+                )
+                self.assertEqual((self.ram / "feature/wireless.on").is_file(), bool(wireless))
+                self.assertEqual(
+                    (self.ram / "feature/wireless-device.awk").is_file(), bool(wireless)
+                )

@@ -43,8 +43,8 @@ class AATouchInterposer(unittest.TestCase):
             timeout=45,
         )
         folder = self.folder / "build"
-        shim = folder / "aa-touch.so"
-        self.assertLessEqual(shim.stat().st_size, 16384)
+        shim = folder / "aa.so"
+        self.assertLessEqual(shim.stat().st_size, 24576)
         report = subprocess.check_output(
             [READELF, "-l", "-S", "-d", "-r", "--dyn-syms", shim],
             text=True,
@@ -64,6 +64,9 @@ class AATouchInterposer(unittest.TestCase):
             [
                 "blmjciaapa.so",
                 "libaap_interface.so",
+                "libdevmgr_interface.so",
+                "libdbus-1.so.3",
+                "librt.so.1",
                 "libdl.so.2",
                 "libpthread.so.0",
                 "libc.so.6",
@@ -76,9 +79,12 @@ class AATouchInterposer(unittest.TestCase):
             exports,
             {
                 "aap_create_session",
+                "aap_start_session",
                 "aap_stop_session",
                 "aap_destroy_session",
                 "aap_send_stream_focus_state",
+                "eDevMgrRegisterProcess",
+                "eDevMgrGetDeviceSettings",
             },
         )
         undefs = set(
@@ -88,7 +94,36 @@ class AATouchInterposer(unittest.TestCase):
             undefs,
             {
                 "__errno_location",
+                "clock_gettime",
                 "close",
+                "dbus_bus_add_match",
+                "dbus_bus_register",
+                "dbus_connection_close",
+                "dbus_connection_flush",
+                "dbus_connection_get_unix_fd",
+                "dbus_connection_open_private",
+                "dbus_connection_pop_message",
+                "dbus_connection_read_write",
+                "dbus_connection_send",
+                "dbus_connection_send_with_reply_and_block",
+                "dbus_connection_unref",
+                "dbus_error_free",
+                "dbus_error_init",
+                "dbus_error_is_set",
+                "dbus_message_is_signal",
+                "dbus_message_iter_append_basic",
+                "dbus_message_iter_append_fixed_array",
+                "dbus_message_iter_close_container",
+                "dbus_message_iter_get_arg_type",
+                "dbus_message_iter_get_basic",
+                "dbus_message_iter_get_fixed_array",
+                "dbus_message_iter_init",
+                "dbus_message_iter_init_append",
+                "dbus_message_iter_next",
+                "dbus_message_iter_open_container",
+                "dbus_message_iter_recurse",
+                "dbus_message_new_method_call",
+                "dbus_message_unref",
                 "dlsym",
                 "fcntl",
                 "ioctl",

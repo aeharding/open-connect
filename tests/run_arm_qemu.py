@@ -462,7 +462,8 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
-            ("aa-touch.so", 16384, 16),
+            ("aa.so", 24576, 24),
+            ("aa-nms.so", 8192, 8),
         )
         for name, max_bytes, max_kb in bin_budgets:
             src = release_dir / name
@@ -1061,9 +1062,12 @@ def part_b_full_lifecycle(
         assert (ram / "feature/sm.conf").is_file()
         assert (ram / "feature/carplay-touch.so").is_file()
         assert ((ram / "feature/carplay-touch.so").stat().st_mode & 0o777) == 0o755
-        assert (ram / "feature/aa-touch.so").is_file()
-        assert ((ram / "feature/aa-touch.so").stat().st_mode & 0o777) == 0o755
-        assert "/tmp/open-connect/feature/aa-touch.so" in (ram / "feature/sm.conf").read_text()
+        assert (ram / "feature/aa.so").is_file()
+        assert ((ram / "feature/aa.so").stat().st_mode & 0o777) == 0o755
+        assert (ram / "feature/aa-touch.on").is_file()
+        assert not (ram / "feature/aa-wireless.on").exists()
+        assert not (ram / "feature/aa-nms.so").exists()
+        assert "/tmp/open-connect/feature/aa.so" in (ram / "feature/sm.conf").read_text()
         assert (ram / "feature/carplayd").is_file()
         assert ((ram / "feature/carplayd").stat().st_mode & 0o777) == 0o700
         assert (

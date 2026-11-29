@@ -54,6 +54,7 @@ class InstallerPreferences(unittest.TestCase):
         ]
         entries = {
             "aa-touch": "0",
+            "aa-wireless": "0",
             "base": "0",
             "carplay-autoshow": "0",
             "carplay-enhanced": "0",
@@ -142,6 +143,7 @@ class InstallerPreferences(unittest.TestCase):
         current = self.fresh()
         for key in (
             "aa-touch",
+            "aa-wireless",
             "carplay-autoshow",
             "carplay-enhanced",
             "carplay-hd",
@@ -310,7 +312,11 @@ class InstallerPreferences(unittest.TestCase):
                 attributes["path"] = "/usr/bin/carplayd"
             elif name == "jciAAPA":
                 attributes["path"] = "/jci/aapa/blmjciaapa.so"
-            elif name in ("jciUSBMGR", "jciBCA", "blm_nms_svc") and wcp:
+            elif name == "blm_nms_svc":
+                attributes["path"] = "/jci/nms/blm_nms.so"
+                if wcp:
+                    attributes["args"] = "wcp"
+            elif name in ("jciUSBMGR", "jciBCA") and wcp:
                 attributes["args"] = "wcp"
             elif name == "bds":
                 attributes["args"] = "-interface dbus" + (" -wcp" if wcp else "")
@@ -369,8 +375,8 @@ class InstallerPreferences(unittest.TestCase):
             ):
                 source = self.profile(bool(wcp))
                 config = (
-                    original.replace(b"base=0", f"base={base}".encode())
-                    .replace(b"wireless=0", f"wireless={wireless}".encode())
+                    original.replace(b"\nbase=0\n", f"\nbase={base}\n".encode())
+                    .replace(b"\nwireless=0\n", f"\nwireless={wireless}\n".encode())
                     .replace(b"service.android-auto=1", f"service.android-auto={android}".encode())
                     .replace(b"service.pandora=1", f"service.pandora={pandora}".encode())
                     .replace(b"service.siriusxm=1", f"service.siriusxm={satellite}".encode())
@@ -770,7 +776,7 @@ class InstallerPreferences(unittest.TestCase):
                 jobs = {n.get("name"): n for n in ET.fromstring(result.stdout)}
                 self.assertEqual(
                     jobs["jciAAPA"].get("path"),
-                    "/tmp/open-connect/feature/aa-touch.so"
+                    "/tmp/open-connect/feature/aa.so"
                     if (aa_touch and aa_svc)
                     else "/jci/aapa/blmjciaapa.so",
                 )
@@ -779,6 +785,55 @@ class InstallerPreferences(unittest.TestCase):
         self.assertNotEqual(
             self.compose(
                 self.profile().replace("/jci/aapa/blmjciaapa.so", "/wrong.so"), cfg_on
+            ).returncode,
+            0,
+        )
+
+    def test_aa_wireless_rewrites_sm_profile_independent_and_coexisting(self):
+        # Independent mode: wireless=0, aa-wireless=1, service.android-auto=1
+        cfg_indep = self.fresh(**{"aa-wireless": "1", "wireless": "0", "service.android-auto": "1"})
+        res_indep = self.compose(self.profile(False), cfg_indep)
+        self.assertEqual(res_indep.returncode, 0, res_indep.stderr)
+        jobs = {n.get("name"): n for n in ET.fromstring(res_indep.stdout)}
+        self.assertEqual(jobs["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs["blm_nms_svc"].get("path"), "/tmp/open-connect/feature/aa-nms.so")
+        self.assertEqual(jobs["blm_nms_svc"].get("args"), "wcp")
+        self.assertEqual(jobs["bds"].get("args"), "-interface dbus")
+        self.assertNotIn("wcp", jobs["jciMMUI"].get("args") or "")
+        self.assertIsNone(jobs["jciCARPLAY"].get("args"))
+        self.assertIn("open_connect_wireless", jobs)
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["bds"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["start_network"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["start_wifi"]])
+        self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs["devicemanager"]])
+
+        # Coexistence mode: wireless=1, aa-wireless=1, service.android-auto=1
+        cfg_coex = self.fresh(**{"aa-wireless": "1", "wireless": "1", "service.android-auto": "1"})
+        res_coex = self.compose(self.profile(False), cfg_coex)
+        self.assertEqual(res_coex.returncode, 0, res_coex.stderr)
+        jobs_c = {n.get("name"): n for n in ET.fromstring(res_coex.stdout)}
+        self.assertEqual(jobs_c["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
+        self.assertEqual(jobs_c["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
+        self.assertEqual(jobs_c["blm_nms_svc"].get("args"), "wcp")
+        self.assertEqual(jobs_c["bds"].get("args"), "-interface dbus -wcp")
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["devicemanager"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["bds"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["start_network"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["start_wifi"]])
+
+        # Disabled Android Auto service disables aa-wireless completely.
+        cfg_off = self.fresh(**{"aa-wireless": "1", "wireless": "0", "service.android-auto": "0"})
+        res_off = self.compose(self.profile(False), cfg_off)
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        jobs_o = {n.get("name"): n for n in ET.fromstring(res_off.stdout)}
+        self.assertEqual(jobs_o["jciAAPA"].get("path"), "/jci/aapa/blmjciaapa.so")
+        self.assertEqual(jobs_o["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
+        self.assertNotIn("open_connect_wireless", jobs_o)
+
+        # Fail closed when blm_nms_svc path is unexpected in independent aa-wireless mode.
+        self.assertNotEqual(
+            self.compose(
+                self.profile(False).replace("/jci/nms/blm_nms.so", "/wrong/nms.so"), cfg_indep
             ).returncode,
             0,
         )

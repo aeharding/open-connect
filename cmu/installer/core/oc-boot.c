@@ -192,10 +192,17 @@ static int oc_stage(OcBoot *b) {
         !oc_copy_input(b,"current/sm-wcp.conf",b->stage,"sm_WCP.conf",0600)) return 0;
     if (oc_equal(b->flags[1],"2") && !oc_package_copy(b,"touch-disable.so",b->stage,"touch-disable.so",0755)) return 0;
     if (oc_equal(b->flags[1],"3") && !oc_package_copy(b,"nng-speed.sh",b->stage,"nng-speed.sh",0600)) return 0;
-    if (oc_equal(b->flags[14],"1") && oc_equal(b->flags[15],"1") &&
-        !oc_package_copy(b,"aa-touch.so",b->stage,"aa-touch.so",0755)) return 0;
+    int aa_svc=oc_equal(b->flags[15],"1");
+    int aa_t=oc_equal(b->flags[14],"1") && aa_svc;
+    int aa_w=oc_equal(b->flags[16],"1") && aa_svc;
+    if (aa_t||aa_w) {
+        if (!oc_package_copy(b,"aa.so",b->stage,"aa.so",0755)) return 0;
+        if (aa_t && !oc_new_text(b->stage,"aa-touch.on","1\n",0600)) return 0;
+        if (aa_w && !oc_new_text(b->stage,"aa-wireless.on","1\n",0600)) return 0;
+    }
     if (!oc_ui_stage(b)) return 0;
     int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
+    if (aa_w && !cp_w && !oc_package_copy(b,"aa-nms.so",b->stage,"aa-nms.so",0755)) return 0;
     if (cp_e||cp_h) {
         const char *cpx=cp_e?(cp_h?"carplay-eh.xml":"carplay-e.xml"):"carplay-h.xml";
         if (!oc_composed_link(b,"blmjcicarplay.so")||
@@ -218,11 +225,12 @@ static int oc_stage(OcBoot *b) {
     }
     if (oc_equal(b->flags[8],"1") && !oc_package_copy(b,"carplay.js",b->stage,"carplay.js",0600)) return 0;
     if (!oc_package_copy(b,"service.sh",b->stage,"service.sh",0600)) return 0;
-    if (oc_equal(b->flags[7],"1")) {
+    if (cp_w||aa_w) {
         if (!oc_package_copy(b,"wireless.sh",b->stage,"wireless.sh",0600)||
-            !oc_package_copy(b,"wireless-device.awk",b->stage,"wireless-device.awk",0600)||
             !oc_join(b->scratch,sizeof b->scratch,b->boot,"\n")||
             !oc_new_text(b->stage,"boot-id",b->scratch,0600)||!oc_new_text(b->stage,"wireless-applied","0\n",0600)) return 0;
+        if (cp_w && (!oc_package_copy(b,"wireless-device.awk",b->stage,"wireless-device.awk",0600)||
+                     !oc_new_text(b->stage,"wireless.on","1\n",0600))) return 0;
     }
     char version[64];
     if (!oc_saved_text(b->package,&b->pkg,"VERSION",version,sizeof version)||!oc_one_line(version)||!*version) { b->input_failure=1; return 0; }

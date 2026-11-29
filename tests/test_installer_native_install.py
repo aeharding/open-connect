@@ -2539,3 +2539,87 @@ class NativeInstall(unittest.TestCase):
             auto.write_bytes(orig_auto)
             self.assertNotEqual(p_us.returncode, 0)
             self.assertEqual(r_us["error"], "backup_failed")
+
+    def test_touch_mode_3_boot_recover_budget_fallback_and_replenish(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ram, data, usb_sess, env = self._build_fixture(root)
+            api_bin = usb_sess / "api"
+            bs_bin = root / "usr/bin/open-connect-boot-select"
+            vol = root / "tmp/mnt/sda1"
+            (vol / "open-connect").mkdir(parents=True, mode=0o700)
+            shutil.copyfile(usb_sess / "files.sha256", vol / "open-connect/files.sha256")
+            (vol / "open-connect/run.sh").write_text("#!/bin/sh\n")
+            (root / "proc/self/mounts").write_text(
+                (root / "proc/self/mounts").read_text()
+                + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+            )
+            (vol / "open-connect.prefs").write_text("OCPREFS1\ntouch=3\n")
+
+            proc, res = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+            self.assertEqual(proc.returncode, 0, (res, proc.stderr))
+            self.assertEqual(res["touch"], 3)
+            nv_key = root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+            self.assertEqual(nv_key.read_text(), "disable\n")
+
+            rec = (data / "record").read_text().strip().split("|")
+            pkg_dir = data / "packages" / rec[3]
+            rec_exec = ram / ".recover-t3"
+            rec_exec.mkdir(mode=0o700)
+            inst_ram = rec_exec / "install"
+            shutil.copyfile(pkg_dir / "install", inst_ram)
+            inst_ram.chmod(0o700)
+
+            def cold_ram():
+                for child in ram.iterdir():
+                    if child.name in ("lock", ".recover-t3"):
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+
+            # Budget=0 with touch=3: boot-select exits 95 -> --boot-recover reverts NVRAM
+            # to baseline (absent) -> boot-select exits 2 (OC_STOCK) with no feature staged.
+            cold_ram()
+            rec[9] = "0"
+            (data / "record").write_text("|".join(rec) + "\n")
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+            )
+            br0 = subprocess.run(
+                [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(br0.returncode, 0, br0.stdout + br0.stderr)
+            self.assertFalse(nv_key.exists())
+            bs_stock = subprocess.run(
+                [str(bs_bin), "select", str(root)], env=env, capture_output=True
+            )
+            self.assertEqual(bs_stock.returncode, 2, bs_stock.stderr)
+            self.assertFalse((ram / "feature").exists())
+
+            # Clean ACC-off replenishes budget -> --boot-recover restores NVRAM=disable ->
+            # boot-select exits 0 and stages nng-speed.sh.
+            rec2 = (data / "record").read_text().strip().split("|")
+            rec2[10] = rec2[11]
+            (data / "record").write_text("|".join(rec2) + "\n")
+            cold_ram()
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+            )
+            br1 = subprocess.run(
+                [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(br1.returncode, 0, br1.stdout + br1.stderr)
+            self.assertEqual(nv_key.read_text(), "disable\n")
+            bs_ok = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
+            self.assertEqual(bs_ok.returncode, 0, bs_ok.stderr)
+            self.assertTrue((ram / "feature/nng-speed.sh").is_file())

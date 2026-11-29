@@ -221,7 +221,7 @@ early_wireless && /^[ \t]*<dependency[ \t]/ && sm_name=="stage_wifi" {
         print "        </service>"
     }
     if(nng_speed) {
-        print "        <service type=\"process\" name=\"open_connect_nng\" path=\"/bin/busybox\" args=\"timeout -t 5 sh /tmp/open-connect/feature/nng-speed.sh\" autorun=\"yes\" retry_count=\"0\" reset_board=\"no\" affinity_mask=\"0x02\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">"
+        print "        <service type=\"process\" name=\"open_connect_nng\" path=\"/bin/busybox\" args=\"timeout -t 5 /bin/busybox sh /tmp/open-connect/feature/nng-speed.sh\" autorun=\"yes\" retry_count=\"0\" reset_board=\"no\" affinity_mask=\"0x02\" ready_flag=\"/tmp/open-connect/feature/nng-ready\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">"
         print "            <dependency type=\"service\" value=\"stage_navi\"/>"
         print "        </service>"
     }

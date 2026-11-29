@@ -3086,9 +3086,14 @@ class NativeBootSelection(unittest.TestCase):
             shutil.copyfile(Path(self.build.name) / "flush", flush_bin)
             flush_bin.chmod(0o700)
             mount_log = root / "mount.log"
+            ready_file = feat_dir / "nng-ready"
             fake_bb = root / "busybox"
             fake_bb.write_text(
-                f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(mount_log))}\nexit 0\n"
+                "#!/bin/sh\n"
+                f"test ! -e {shlex.quote(str(ready_file))} || exit 99\n"
+                "sleep 0.1\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(mount_log))}\n"
+                "exit 0\n"
             )
             fake_bb.chmod(0o700)
 
@@ -3097,6 +3102,7 @@ class NativeBootSelection(unittest.TestCase):
                 .read_text()
                 .replace("/jci/nng/NNG_debugging_OFF.ini", str(stock_ini))
                 .replace("/tmp/open-connect/feature/nng-speed.ini", str(feat_dir / "nng-speed.ini"))
+                .replace("/tmp/open-connect/feature/nng-ready", str(ready_file))
                 .replace("/tmp/open-connect/ignition/flush", str(flush_bin))
                 .replace("/bin/busybox", str(fake_bb))
             )
@@ -3114,19 +3120,24 @@ class NativeBootSelection(unittest.TestCase):
             self.assertEqual(
                 mount_log.read_text().strip(), f"mount -n -o bind {ini_out} {stock_ini}"
             )
+            self.assertEqual(ready_file.read_text(), "ready\n")
 
             r_dup = subprocess.run(["sh", str(script)], capture_output=True, text=True, timeout=5)
             self.assertEqual(r_dup.returncode, 0)
             self.assertEqual(len(mount_log.read_text().splitlines()), 1)
+            self.assertEqual(ready_file.read_text(), "ready\n")
 
             ini_out.unlink()
+            ready_file.unlink()
             stock_ini.write_bytes(b"!version:0\n[debug]\nlog_1=bad\n")
             r_bad = subprocess.run(["sh", str(script)], capture_output=True, text=True, timeout=5)
             self.assertEqual(r_bad.returncode, 0)
             self.assertFalse(ini_out.exists())
+            self.assertEqual(ready_file.read_text(), "ready\n")
             self.assertEqual(len(mount_log.read_text().splitlines()), 1)
 
-            # Symlinked stock_ini is refused cleanly without writing or mounting.
+            # Symlinked stock_ini is refused cleanly without writing or mounting, still signals ready.
+            ready_file.unlink()
             sym_target = root / "real.ini"
             sym_target.write_bytes(b"!version:0 \n")
             stock_ini.unlink()
@@ -3134,9 +3145,11 @@ class NativeBootSelection(unittest.TestCase):
             r_sym = subprocess.run(["sh", str(script)], capture_output=True, text=True, timeout=5)
             self.assertEqual(r_sym.returncode, 0)
             self.assertFalse(ini_out.exists())
+            self.assertEqual(ready_file.read_text(), "ready\n")
             self.assertEqual(len(mount_log.read_text().splitlines()), 1)
 
-            # Failed bind-mount cleans up nng-speed.ini and still exits 0.
+            # Failed bind-mount cleans up nng-speed.ini, signals ready, and still exits 0.
+            ready_file.unlink()
             stock_ini.unlink()
             stock_ini.write_bytes(b"!version:0 \n")
             fake_bb.write_text("#!/bin/sh\nexit 1\n")
@@ -3144,15 +3157,44 @@ class NativeBootSelection(unittest.TestCase):
             self.assertEqual(r_mf.returncode, 0)
             self.assertFalse(ini_out.exists())
             self.assertFalse((feat_dir / "nng-speed.ini.tmp").exists())
+            self.assertEqual(ready_file.read_text(), "ready\n")
 
-        # 4. Budget exhaustion with touch=3 falls back to baseline NVRAM policy.
+        # 4. Fresh-boot NVRAM mismatch with touch=3 refuses (OC_SLOW=95) without staging.
         self.setUp()
         cfg_t3 = (self.snapshot / "config").read_text().replace("touch=1\n", "touch=3\n")
         self.change_current("config", cfg_t3)
-        self.assertEqual(self.invoke().returncode, 0)
-        # Re-run with NVRAM mismatched (enable instead of disable): boot-select refuses selection.
-        (self.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").write_text("enable\n")
-        (self.ram / "boot-id").unlink()
-        (self.ram / "boot-id").symlink_to("99999999-1234-1234-1234-123456789abc")
+        nv_key = self.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+        nv_key.write_text("enable\n")
         res_bad_nv = self.invoke()
-        self.assertNotEqual(res_bad_nv.returncode, 0)
+        self.assertEqual(res_bad_nv.returncode, 95, res_bad_nv.stderr)
+        self.assertFalse((self.ram / "feature/nng-speed.sh").exists())
+        self.assertFalse((self.ram / "selected").exists())
+
+        # 5. Budget exhaustion (budget=0) with touch=3 requires baseline NVRAM (absent):
+        #    while NVRAM is still disable -> OC_SLOW (95) triggers --boot-recover;
+        #    once NVRAM matches baseline (absent) -> OC_STOCK (96) with zero nng-speed.sh staged.
+        self.setUp()
+        cfg_t3 = (self.snapshot / "config").read_text().replace("touch=1\n", "touch=3\n")
+        self.change_current("config", cfg_t3)
+        self.record[9] = "0"
+        self.save_record()
+        res_b0_dis = self.invoke()
+        self.assertEqual(res_b0_dis.returncode, 95, res_b0_dis.stderr)
+        self.assertFalse((self.ram / "feature/nng-speed.sh").exists())
+
+        self.setUp()
+        cfg_t3_abs = (
+            (self.snapshot / "config")
+            .read_text()
+            .replace("touch=1\n", "touch=3\n")
+            .replace("nvram=disable\n", "nvram=absent\n")
+        )
+        self.change_current("config", cfg_t3_abs)
+        self.record[9] = "0"
+        self.save_record()
+        (self.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").unlink()
+        res_b0_ok = self.invoke()
+        self.assertEqual(res_b0_ok.returncode, 2, res_b0_ok.stderr)
+        self.assertFalse((self.ram / "feature").exists())
+        self.assertFalse((self.ram / "selected").exists())
+        self.assertTrue((self.ram / "access-selected").is_file())

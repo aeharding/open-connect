@@ -97,8 +97,10 @@ class InstallerPreferences(unittest.TestCase):
                     self.assertIn("open_connect_nng", jobs)
                     nng = jobs["open_connect_nng"]
                     self.assertEqual(
-                        nng.get("args"), "timeout -t 5 sh /tmp/open-connect/feature/nng-speed.sh"
+                        nng.get("args"),
+                        "timeout -t 5 /bin/busybox sh /tmp/open-connect/feature/nng-speed.sh",
                     )
+                    self.assertEqual(nng.get("ready_flag"), "/tmp/open-connect/feature/nng-ready")
                     self.assertEqual([d.get("value") for d in nng], ["stage_navi"])
                     self.assertIn("open_connect_nng", jcinavi_deps)
                     for bad in (

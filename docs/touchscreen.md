@@ -53,6 +53,6 @@ Choose how Mazda Connect handles touch input. The Commander knob and normal Mazd
 
 Earlier prereleases (such as **0.3.0-dev.23**) called this setting **Touchscreen While Driving** with only **Allow** and **Factory Default**. Your saved choice migrates automatically when you update to **0.3.0-dev.27**.
 
-To remove **0.3.0-dev.27** while **Always disabled** or **Always enabled (menus & nav)** is saved, use the installed **Uninstall** menu or a matching USB drive. Older USB drives refuse maintenance while those modes are saved — switch to **Factory behavior** or **Always enabled** first if you need to use an older USB drive.
+To remove or update Open Connect while **Always disabled** is saved, use the installed **Uninstall** menu or a **0.3.0-dev.24** (or newer) USB drive. **Always enabled (menus & nav)** requires a build that supports mode 3 — older USB drives (including **0.3.0-dev.27** and earlier) refuse maintenance while it is saved. Switch to **Factory behavior** or **Always enabled** first if you need to use an older USB drive.
 
 [Back to Settings](settings.md)

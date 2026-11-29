@@ -83,6 +83,7 @@ class AATouchInterposer(unittest.TestCase):
                 "aap_stop_session",
                 "aap_destroy_session",
                 "aap_send_stream_focus_state",
+                "aap_send_touch_input",
                 "eDevMgrRegisterProcess",
                 "eDevMgrGetDeviceSettings",
             },
@@ -186,6 +187,7 @@ extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle
 extern int aap_stop_session(void *handle);
 extern int aap_destroy_session(void *handle);
 extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
+extern int aap_send_touch_input(void *handle, const test_aap_touch_t *evt);
 
 static char g_xml_in[256];
 static char g_xml_out[256];
@@ -475,10 +477,65 @@ int main(int argc, char **argv) {
     wait_events(5);
     assert(g_events[4].action == 1);
 
-    /* 9. Clean stop + destroy teardown releases active pointer and joins reader thread. */
+    /* 9. Duplicate blmjciaapa.so TUI aap_send_touch_input calls for active session are suppressed;
+     *    non-owned handles pass through cleanly. */
+    {
+        test_aap_touch_t dup = {0};
+        dup.device_type = 1;
+        dup.finger_count = 1;
+        dup.action = 1;
+        int before = g_ev_count;
+        assert(aap_send_touch_input(&handle, &dup) == 0);
+        assert(g_ev_count == before);
+        uintptr_t other_handle = 0x9999u;
+        assert(aap_send_touch_input(&other_handle, &dup) == 0);
+        assert(g_ev_count == before + 1);
+    }
+
+    /* 9b. Gesture starting on slot 1 -> adding slot 0 allocates pointer_id 0 then 1 (never 1 then 0),
+     *     preventing aap_service's pointer_id[i] - g_first_pointer_id underflow! */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(7); /* UP for slot 0 from step 8 */
+    reset_events();
+    /* Press slot 1 first -> must get pointer_id[0] == 0 on ACTION_DOWN. */
+    emit(fifo_fd, 3, 0x2f, 1);
+    emit(fifo_fd, 3, 0x39, 71);
+    emit(fifo_fd, 3, 0x35, 1000);
+    emit(fifo_fd, 3, 0x36, 1000);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    assert(g_events[0].action == 1 && g_events[0].finger_count == 1 && g_events[0].pointer_id[0] == 0);
+    /* Press slot 0 second -> must get pointer_id == 1 on ACTION_POINTER_DOWN (with slot 1 still 0). */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 72);
+    emit(fifo_fd, 3, 0x35, 3000);
+    emit(fifo_fd, 3, 0x36, 3000);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(2);
+    assert(g_events[1].action == 4 && g_events[1].finger_count == 2);
+    assert(g_events[1].pointer_id[0] == 0 && g_events[1].pointer_id[1] == 1);
+    assert(g_events[1].action_index == 1);
+    /* Move slot 0 -> slot 0 keeps pid 1, slot 1 keeps pid 0 (sorted by slot). */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x35, 3200);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(3);
+    assert(g_events[2].action == 3 && g_events[2].finger_count == 2);
+    assert(g_events[2].pointer_id[0] == 1 && g_events[2].pointer_id[1] == 0);
+    /* Lift slot 1 -> PTR_UP at index 1 (pid 0), leaving slot 0 (pid 1). */
+    emit(fifo_fd, 3, 0x2f, 1);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(4);
+    assert(g_events[3].action == 5 && g_events[3].finger_count == 2);
+    assert(g_events[3].action_index == 1 && g_events[3].pointer_id[1] == 0);
+
+    /* 9c. Clean stop + destroy teardown releases remaining active pointer (pid 1) and joins reader thread. */
     assert(aap_stop_session(&handle) == 0);
-    wait_events(6);
-    assert(g_events[5].action == 2);
+    wait_events(5);
+    assert(g_events[4].action == 2 && g_events[4].finger_count == 1 && g_events[4].pointer_id[0] == 1);
     assert(aap_destroy_session(&handle) == 0);
     close(fifo_fd);
 

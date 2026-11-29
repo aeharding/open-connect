@@ -189,6 +189,7 @@ extern int eDevMgrGetDeviceSettings(void *dm_handle, void *dev_handle, uint32_t 
 extern int oc_test_bds_parse_event(uint32_t expected_type, const uint8_t *buf, size_t len,
                                    test_bds_event_t *out);
 extern uint32_t oc_test_channel_to_freq_mhz(uint32_t ch);
+extern void oc_test_handle_rfcomm_not_ready(int pty_fd);
 
 static int g_wireless_on = 1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -284,12 +285,21 @@ int mock_dm_get_device_settings(void *dm_h, void *dev_h, uint32_t *settings) {
 
 static int g_ap_started = 0;
 static int g_ap_start_calls = 0;
+static int g_ap_start_fail = 0;
+static int g_ap_start_attach_wired = 0;
+static uint8_t g_ap_hook_wired_info[2184];
 int mock_nms_start_ap(void) {
     pthread_mutex_lock(&g_mu);
     ++g_ap_start_calls;
-    g_ap_started = 1;
+    int fail = g_ap_start_fail;
+    int attach = g_ap_start_attach_wired;
+    g_ap_start_attach_wired = 0;
+    if (!fail) g_ap_started = 1;
     pthread_mutex_unlock(&g_mu);
-    return 1;
+    if (attach) {
+        g_reg_en_cb(g_dm_fake_handle, g_ap_hook_wired_info, g_reg_ctx);
+    }
+    return fail ? 0 : 1;
 }
 
 int mock_nms_get_ap_creds(test_ap_creds_t *out) {
@@ -372,19 +382,34 @@ int mock_aa_wireless_enabled(void) { return g_wireless_on; }
 /* Captured DevMgr callbacks delivered to blmjciaapa. */
 static int g_en_calls = 0;
 static int g_dis_calls = 0;
-static void *g_en_handles[8];
-static void *g_dis_handles[8];
+static void *g_en_handles[16];
+static void *g_dis_handles[16];
 static uint8_t g_last_en_info[2184];
+
+/* Synchronization hooks for deterministic concurrency tests (R2 Findings #1 & #2). */
+static pthread_cond_t g_cb_cv = PTHREAD_COND_INITIALIZER;
+static int g_en_pause = 0;
+static int g_en_in_flight = 0;
+static int g_dis_hook_mode = 0; /* 1 = inject 0x0300, 2 = signal & wait for destroy */
+static int g_dis_in_flight = 0;
 
 static void blm_enabled_cb(void *dm_h, const void *dev_info, void *ctx) {
     assert(dm_h == g_dm_fake_handle);
     (void)ctx;
     void *h = NULL;
-    memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
+    if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
     pthread_mutex_lock(&g_mu);
-    assert(g_en_calls < 8);
+    assert(g_en_calls < 16);
     g_en_handles[g_en_calls++] = h;
-    memcpy(g_last_en_info, dev_info, sizeof(g_last_en_info));
+    if (dev_info) memcpy(g_last_en_info, dev_info, sizeof(g_last_en_info));
+    if (g_en_pause) {
+        g_en_in_flight = 1;
+        pthread_cond_broadcast(&g_cb_cv);
+        while (g_en_pause) {
+            pthread_cond_wait(&g_cb_cv, &g_mu);
+        }
+        g_en_in_flight = 0;
+    }
     pthread_mutex_unlock(&g_mu);
 }
 
@@ -392,11 +417,24 @@ static void blm_disabled_cb(void *dm_h, const void *dev_info, const void *cause,
     assert(dm_h == g_dm_fake_handle);
     (void)cause; (void)ctx;
     void *h = NULL;
-    memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
+    if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
     pthread_mutex_lock(&g_mu);
-    assert(g_dis_calls < 8);
+    assert(g_dis_calls < 16);
     g_dis_handles[g_dis_calls++] = h;
+    int hook = g_dis_hook_mode;
+    g_dis_hook_mode = 0;
+    if (hook == 2) {
+        g_dis_in_flight = 1;
+        pthread_cond_broadcast(&g_cb_cv);
+    }
     pthread_mutex_unlock(&g_mu);
+    if (hook == 1) {
+        uint32_t tcp_disc[2] = {0x0300u, 0u};
+        g_captured_status_cb(NULL, tcp_disc);
+    } else if (hook == 2) {
+        /* Give main thread time to enter stop_supervisor_life_locked() and wait in join. */
+        usleep(60000);
+    }
 }
 
 static int read_frame(int fd, uint16_t *msg_id, uint8_t *payload, size_t cap, size_t *plen_out) {
@@ -507,6 +545,16 @@ int main(int argc, char **argv) {
         assert(oc_test_bds_parse_event(131u, bds_raw, 52u, &parsed) == 1);
         assert(parsed.msg_type == 131u && parsed.service_id == 15u && parsed.pty_path[0] == '\0');
 
+        /* WifiInfoRequest arriving before AP creds are ready writes nothing (R2 Finding #6). */
+        int sp_nr[2] = {-1, -1};
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sp_nr) == 0);
+        assert(fcntl(sp_nr[1], F_SETFL, O_NONBLOCK) == 0);
+        oc_test_handle_rfcomm_not_ready(sp_nr[0]);
+        uint8_t nr_byte = 0;
+        assert(read(sp_nr[1], &nr_byte, 1) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+        close(sp_nr[0]);
+        close(sp_nr[1]);
+
         puts("AA_WIRELESS_DISABLED_OK");
         return 0;
     }
@@ -564,6 +612,23 @@ int main(int argc, char **argv) {
     memcpy(&req_type, g_last_bds_req + 0x28, 4);
     assert(req_dev == 3u && req_svc == 15u && req_type == 0x4000u);
 
+    /* 2a. AP start failure aborts cleanly without opening PTY or calling aap_update_info. */
+    test_bds_event_t spp = hfp;
+    spp.service_id = 15u;
+    spp.service_type = 0x4000u;
+    snprintf(spp.pty_path, sizeof(spp.pty_path), "/dev/pts/0");
+    pthread_mutex_lock(&g_mu);
+    g_ap_start_fail = 1;
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&spp);
+    wait_cond(&g_ap_start_calls, 1, __LINE__);
+    usleep(30000);
+    assert(g_update_calls == 0 && g_pty_open_calls == 0);
+    pthread_mutex_lock(&g_mu);
+    g_ap_start_fail = 0;
+    g_ap_start_calls = 0;
+    pthread_mutex_unlock(&g_mu);
+
     /* 2. BDS_SIGOUT_CONNECTED(service=15, /dev/pts/0) starts AP, pushes aap_update_info,
      *    and runs WPP handshake (WifiStartRequest, WifiVersionResponse, WifiInfoResponse). */
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
@@ -571,10 +636,6 @@ int main(int argc, char **argv) {
     assert(fcntl(g_pty_pair[1], F_SETFL, O_NONBLOCK) == 0);
     int phone_fd = g_pty_pair[1];
 
-    test_bds_event_t spp = hfp;
-    spp.service_id = 15u;
-    spp.service_type = 0x4000u;
-    snprintf(spp.pty_path, sizeof(spp.pty_path), "/dev/pts/0");
     push_bds_event(&spp);
 
     wait_cond(&g_update_calls, 1, __LINE__);
@@ -624,6 +685,28 @@ int main(int argc, char **argv) {
         usleep(10000);
     }
     close(phone_fd);
+
+    /* 2b. Wired USB attaching during ensure_ap_and_push_info suppresses PTY open (R2 Finding #4). */
+    void *hook_wired_h = (void *)(uintptr_t)0x2468u;
+    memset(g_ap_hook_wired_info, 0, sizeof(g_ap_hook_wired_info));
+    memcpy(g_ap_hook_wired_info + 4, &hook_wired_h, sizeof(hook_wired_h));
+    int pty_before_hook = g_pty_open_calls;
+    pthread_mutex_lock(&g_mu);
+    g_ap_started = 0;
+    g_ap_start_attach_wired = 1;
+    pthread_mutex_unlock(&g_mu);
+    push_bds_event(&spp);
+    wait_cond(&g_ap_start_calls, 2, __LINE__);
+    usleep(30000);
+    assert(g_pty_open_calls == pty_before_hook);
+    assert(g_en_calls == 1 && g_en_handles[0] == hook_wired_h);
+    uint8_t hook_cause[8] = {0};
+    g_reg_dis_cb(dm_h, g_ap_hook_wired_info, hook_cause, g_reg_ctx);
+    assert(g_dis_calls == 1 && g_dis_handles[0] == hook_wired_h);
+    pthread_mutex_lock(&g_mu);
+    g_en_calls = 0;
+    g_dis_calls = 0;
+    pthread_mutex_unlock(&g_mu);
 
     /* 3. TCP connect (0x303) triggers synthetic DevMgrEnabledCapCb(0xaa02) +
      *    known-allowed eDevMgrGetDeviceSettings + AAP_TRANSPORT_WIFI rewrite. */
@@ -713,6 +796,71 @@ int main(int argc, char **argv) {
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, 5, __LINE__);
     assert(g_en_handles[4] == (void *)(uintptr_t)0xaa02u);
+
+    /* 5b. Null dev_info must NOT preempt active wireless (R2 Finding #3). */
+    g_reg_en_cb(dm_h, NULL, g_reg_ctx);
+    g_reg_dis_cb(dm_h, NULL, cause, g_reg_ctx);
+    assert(g_en_calls == 6 && g_en_handles[5] == NULL);
+    assert(g_dis_calls == 5 && g_dis_handles[4] == NULL);
+    memcpy(start_info + 20, &usb_t, 4);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 2u);
+
+    /* 5c. OC_WEV_RECONN with 0x0300 arriving in-flight during dis_cb must NOT emit a zombie
+     *     en_cb (R2 Finding #1). First pause inside blm_enabled_cb on a reconnect, queue
+     *     0x0300 -> 0x0303 (upgrading g_pending_ev to OC_WEV_RECONN), then inject 0x0300
+     *     inside blm_disabled_cb while dis_cb runs. */
+    int en_base = g_en_calls;
+    int dis_base = g_dis_calls;
+    pthread_mutex_lock(&g_mu);
+    g_en_pause = 1;
+    g_en_in_flight = 0;
+    pthread_mutex_unlock(&g_mu);
+    g_captured_status_cb(NULL, tcp_conn);
+    pthread_mutex_lock(&g_mu);
+    while (!g_en_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    /* Supervisor is inside en_cb holding g_dm_cb_lock with g_wifi_active == 1.
+     * Queue 0x0300 (OC_WEV_DISC) then 0x0303 (OC_WEV_RECONN), and arm dis_cb hook. */
+    g_captured_status_cb(NULL, tcp_disc);
+    g_captured_status_cb(NULL, tcp_conn);
+    pthread_mutex_lock(&g_mu);
+    g_dis_hook_mode = 1;
+    g_en_pause = 0;
+    pthread_cond_broadcast(&g_cb_cv);
+    pthread_mutex_unlock(&g_mu);
+    /* Expect 1 dis_cb for the first back-to-back reconnect + 1 dis_cb for OC_WEV_RECONN,
+     * and only 1 en_cb (the paused one), NEVER a zombie second en_cb after 0x0300! */
+    wait_cond(&g_dis_calls, dis_base + 2, __LINE__);
+    usleep(60000);
+    assert(g_en_calls == en_base + 1);
+    assert(g_dis_calls == dis_base + 2);
+
+    /* 5d. aap_destroy_session racing in-flight handle_wake_events must suppress en_cb and
+     *     leave zero stale g_wifi_active (R2 Finding #2). */
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, en_base + 2, __LINE__);
+    int en_before_destroy = g_en_calls;
+    int dis_before_destroy = g_dis_calls;
+    pthread_mutex_lock(&g_mu);
+    g_dis_hook_mode = 2;
+    g_dis_in_flight = 0;
+    pthread_mutex_unlock(&g_mu);
+    /* Back-to-back 0x0303 enters dis_cb with want_en == 1 and g_tcp_connected == 1. */
+    g_captured_status_cb(NULL, tcp_conn);
+    pthread_mutex_lock(&g_mu);
+    while (!g_dis_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
+    /* Call aap_destroy_session while supervisor is inside dis_cb! */
+    assert(aap_destroy_session(&aap_h) == 0);
+    assert(g_dis_calls == dis_before_destroy + 1);
+    assert(g_en_calls == en_before_destroy);
+
+    /* Re-create session and verify no stale g_wifi_active survived teardown. */
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    g_captured_status_cb(NULL, tcp_conn);
+    wait_cond(&g_en_calls, en_before_destroy + 1, __LINE__);
+    assert(g_dis_calls == dis_before_destroy + 1);
 
     /* 6. Clean stop + destroy teardown + rapid create/destroy stress loop (Blocker #1 & Major #4). */
     assert(aap_stop_session(&aap_h) == 0);

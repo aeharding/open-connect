@@ -342,6 +342,7 @@ static void *g_dm_tbl_copy[3];
 static int g_wired_active;
 static void *g_wired_handles[OC_MAX_WIRED_HANDLES];
 static uint32_t g_wired_count;
+static int g_tcp_connected;
 static int g_wifi_active;
 static int g_wifi_pending_start;
 static uint32_t g_pending_ev;
@@ -974,6 +975,8 @@ static void handle_wake_events(void) {
         oc_dm_disabled_cb_t dis_cb = NULL;
         int wired = 0;
         int was_wifi = 0;
+        int want_en = 0;
+        int need_dis = 0;
         char mac[18];
 
         pthread_mutex_lock(&g_wlock);
@@ -986,7 +989,11 @@ static void handle_wake_events(void) {
         wired = g_wired_active;
         was_wifi = g_wifi_active;
         oc_aa_strlcpy(mac, g_last_bt_mac, sizeof(mac));
-        if (ev == OC_WEV_DISC || ev == OC_WEV_RECONN) {
+        want_en = (ev == OC_WEV_CONN || ev == OC_WEV_RECONN) && !wired &&
+                  g_aap_handle && g_tcp_connected && en_cb && dm_h;
+        need_dis = was_wifi && dis_cb && dm_h &&
+                   (ev == OC_WEV_DISC || ev == OC_WEV_RECONN || (ev == OC_WEV_CONN && want_en));
+        if (need_dis || ev == OC_WEV_DISC || ev == OC_WEV_RECONN) {
             g_wifi_active = 0;
             g_wifi_pending_start = 0;
         }
@@ -997,22 +1004,16 @@ static void handle_wake_events(void) {
             break;
         }
 
-        if ((ev == OC_WEV_DISC || ev == OC_WEV_RECONN) && was_wifi && dis_cb && dm_h) {
+        if (need_dis) {
             uint8_t detach[8];
             oc_aa_zero(detach, sizeof(detach));
             dis_cb(dm_h, g_wifi_dev_info, detach, dm_ctx);
-            was_wifi = 0;
         }
 
-        if ((ev == OC_WEV_CONN || ev == OC_WEV_RECONN) && !wired && en_cb && dm_h) {
-            if (was_wifi && dis_cb) {
-                uint8_t detach[8];
-                oc_aa_zero(detach, sizeof(detach));
-                dis_cb(dm_h, g_wifi_dev_info, detach, dm_ctx);
-            }
+        if (want_en) {
             build_wifi_dev_info(mac);
             pthread_mutex_lock(&g_wlock);
-            if (!g_wired_active) {
+            if (!g_wired_active && g_aap_handle && g_tcp_connected) {
                 g_wifi_pending_start = 1;
                 g_wifi_active = 1;
             } else {
@@ -1065,6 +1066,16 @@ static void handle_rfcomm_frame(oc_sup_state_t *st, int stop_fd, uint16_t msg_id
         }
     }
 }
+
+#ifdef OC_AA_WIRELESS_HOST_TEST
+void oc_test_handle_rfcomm_not_ready(int pty_fd) {
+    oc_sup_state_t st;
+    oc_aa_zero(&st, sizeof(st));
+    st.pty_fd = pty_fd;
+    st.ap.ready = 0;
+    handle_rfcomm_frame(&st, -1, OC_WAA_MSG_WIFI_INFO_REQ);
+}
+#endif
 
 static void pump_pty_rx(oc_sup_state_t *st, int stop_fd) {
     for (;;) {
@@ -1127,6 +1138,10 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             if (!valid_pty_path(ev->pty_path)) return;
             close_pty(st);
             if (!ensure_ap_and_push_info(dbus_conn, stop_fd, &st->pushed_ap, &st->ap)) return;
+            pthread_mutex_lock(&g_wlock);
+            wired = g_wired_active;
+            pthread_mutex_unlock(&g_wlock);
+            if (wired || wstop_requested(stop_fd)) return;
 #ifdef OC_AA_WIRELESS_HOST_TEST
             st->pty_fd = mock_open_pty(ev->pty_path);
 #else
@@ -1231,7 +1246,8 @@ static void *wireless_supervisor_main(void *arg) {
             if (conn && !dbus_error_is_set(&err) && dbus_bus_register(conn, &err)) {
                 dbus_bus_add_match(conn, kMatch, &err);
                 dbus_connection_flush(conn);
-                if (dbus_error_is_set(&err) || !dbus_connection_get_unix_fd(conn, &dbus_fd)) {
+                if (dbus_error_is_set(&err) || !dbus_connection_get_unix_fd(conn, &dbus_fd) ||
+                    dbus_fd < 0) {
                     dbus_error_free(&err);
                     dbus_connection_close(conn);
                     dbus_connection_unref(conn);
@@ -1321,7 +1337,7 @@ static void *wireless_supervisor_main(void *arg) {
         if (dbus_idx >= 0 && (pfds[dbus_idx].revents & OC_WPOLL_STOP)) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
             oc_bds_event_t ev;
-            while (mock_dbus_pop_bds_event(&ev)) {
+            while (!wstop_requested(stop_fd) && mock_dbus_pop_bds_event(&ev)) {
                 handle_bds_event(&st, conn, stop_fd, &ev);
             }
 #else
@@ -1333,6 +1349,7 @@ static void *wireless_supervisor_main(void *arg) {
                 continue;
             }
             for (;;) {
+                if (wstop_requested(stop_fd)) break;
                 DBusMessage *msg = dbus_connection_pop_message(conn);
                 if (!msg) break;
                 oc_bds_event_t ev;
@@ -1418,6 +1435,7 @@ static void stop_supervisor_life_locked(void) {
         g_wake_pipe[0] = g_wake_pipe[1] = -1;
     }
     g_aap_handle = NULL;
+    g_tcp_connected = 0;
     g_wifi_active = 0;
     g_wifi_pending_start = 0;
     g_pending_ev = OC_WEV_NONE;
@@ -1446,6 +1464,7 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
 
     if (info && info[0] == OC_AAP_STATUS_TCP_CONN) {
         pthread_mutex_lock(&g_wlock);
+        g_tcp_connected = 1;
         if (g_pending_ev == OC_WEV_DISC) {
             g_pending_ev = OC_WEV_RECONN;
         } else {
@@ -1460,6 +1479,7 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
 
     if (info && info[0] == OC_AAP_STATUS_DISCONNECTED) {
         pthread_mutex_lock(&g_wlock);
+        g_tcp_connected = 0;
         if (g_wifi_active) {
             g_pending_ev = OC_WEV_DISC;
             wake_supervisor_locked();
@@ -1508,7 +1528,7 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
     pthread_mutex_lock(&g_wlock);
     en_cb = g_dm_enabled_cb;
     dis_cb = g_dm_disabled_cb;
-    if (real_h != OC_WIFI_DEV_HANDLE) {
+    if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
         wired_add_locked(real_h);
         had_wifi = g_wifi_active;
         g_wifi_active = 0;
@@ -1538,7 +1558,7 @@ static void oc_dm_disabled_wrap(void *dm_handle, const void *dev_info,
     oc_dm_disabled_cb_t dis_cb = NULL;
     pthread_mutex_lock(&g_wlock);
     dis_cb = g_dm_disabled_cb;
-    if (real_h != OC_WIFI_DEV_HANDLE) {
+    if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
         wired_remove_locked(real_h);
     }
     pthread_mutex_unlock(&g_wlock);

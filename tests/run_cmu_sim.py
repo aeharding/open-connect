@@ -36,7 +36,7 @@ Suites (``--suite lifecycle|features|all``):
               guest ``ssh-keygen``, ``SSH`` validating ``/etc/passwd -> /config-mfg/passwd``,
               and ``UART``) followed by ``Apply changes`` -> ``Restart``.
     Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
-              ``nng-ready``, ``aa-touch.so``, ``blmjcicarplay.so``, ``carplay-touch.so``,
+              ``nng-ready``, ``aa.so``, ``blmjcicarplay.so``, ``carplay-touch.so``,
               ``carplayd`` wrapper, ``unlockSpeed()``, ``installNav()``, ``sshd_config``,
               ``runlogin``), plus simulated power-loss interrupted transaction recovery
               (``startup-hook.sh`` -> ``install --boot-recover``).

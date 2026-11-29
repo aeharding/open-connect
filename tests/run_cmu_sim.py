@@ -29,17 +29,21 @@ Suites (``--suite lifecycle|features|all``):
   ``features``:
     Phase F1: Cold USB install with USB kept across reboot (verifying ``OCUSB1`` same-boot
               suppression), completion ``Done`` dismissal, fresh USB re-plug ``Reinstall``.
-    Phase F2: Live Settings UI feature matrix (``touch=3`` menus & nav, ``carplayEnhanced=1``,
-              ``carplayHd=1``, ``aaTouch=1``, ``menuLoop=1``, ``holdScroll=1``), USB
-              ``Backup & restore`` (``Export preferences`` -> mutate -> ``Import preferences``),
-              and ``Developer options`` (ephemeral ECDSA ``open-connect.pub`` import via
-              guest ``ssh-keygen``, ``SSH`` validating ``/etc/passwd -> /config-mfg/passwd``,
-              and ``UART``) followed by ``Apply changes`` -> ``Restart``.
+    Phase F2: Live Settings UI feature matrix (``touch=3`` menus & nav, ``wireless``
+              round-trip ``0 -> 1 -> 0`` verifying ``sm-normal.conf`` WCP composition,
+              ``carplayEnhanced=1``, ``carplayHd=1``, ``aaTouch=1``, ``aaWireless=1``,
+              ``menuLoop=1``, ``holdScroll=1``), USB ``Backup & restore`` (``Export
+              preferences`` -> mutate -> ``Import preferences``), and ``Developer options``
+              (ephemeral ECDSA ``open-connect.pub`` import via guest ``ssh-keygen``, ``SSH``
+              validating ``/etc/passwd -> /config-mfg/passwd``, and ``UART``) followed by
+              ``Apply changes`` -> ``Restart``.
     Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
-              ``nng-ready``, ``aa.so``, ``blmjcicarplay.so``, ``carplay-touch.so``,
-              ``carplayd`` wrapper, ``unlockSpeed()``, ``installNav()``, ``sshd_config``,
-              ``runlogin``), plus simulated power-loss interrupted transaction recovery
-              (``startup-hook.sh`` -> ``install --boot-recover``).
+              ``nng-ready``, ``aa.so``, ``aa-touch.on``, ``aa-wireless.on``, ``aa-nms.so``,
+              ``open_connect_wireless`` / ``wireless.sh`` execution, ``blmjcicarplay.so``,
+              ``carplay-touch.so``, ``carplayd`` wrapper, glibc 2.13 dynamic-link checks,
+              ``unlockSpeed()``, ``installNav()``, ``sshd_config``, ``runlogin``), plus
+              simulated power-loss interrupted transaction recovery (``startup-hook.sh``
+              -> ``install --boot-recover``).
     Phase F4: Manual Home -> Settings -> ``SystemTab`` -> ``Open Connect`` navigation using
               live ``menuLoop=1`` wrap-around and in-UI Settings ``Uninstall`` (no USB)
               restoring exact stock SHA-256s.
@@ -248,6 +252,12 @@ def _dump_open_connect_diag(cmu) -> None:
         "/tmp/open-connect/usb-runtime/offer; do "
         'echo "=== $f ==="; '
         'if [ -f "$f" ]; then cat "$f"; else echo ABSENT; fi; '
+        "done; "
+        "for f in "
+        "/tmp/open-connect/runtime/service.log "
+        "/tmp/open-connect/usb-runtime/service.log; do "
+        'echo "=== $f (tail -n 40) ==="; '
+        'if [ -f "$f" ]; then tail -n 40 "$f"; else echo ABSENT; fi; '
         "done"
     )
     try:
@@ -826,9 +836,13 @@ def _run_features_suite(
                 f"Expected fresh 'installed' notice after Reinstall, got {rec_reinst}"
             )
             init_lines = set(init_cfg.splitlines())
-            assert {"carplay-enhanced=1", "aa-touch=1", "carplay-hd=0"}.issubset(init_lines), (
-                f"Unexpected post-install defaults: {init_cfg!r}"
-            )
+            assert {
+                "carplay-enhanced=1",
+                "aa-touch=1",
+                "carplay-hd=0",
+                "wireless=0",
+                "aa-wireless=0",
+            }.issubset(init_lines), f"Unexpected post-install defaults: {init_cfg!r}"
             cur_snap = rec_reinst[5]
 
             # Open Settings from post-reinstall completion dialog ("Open settings" = button2)
@@ -849,6 +863,34 @@ def _run_features_suite(
             # Row 3: CarPlay & Android Auto (cw x3 from row 0)
             _step_keys(cmu, "cw", 3, delay=0.25)
             _open_submenu(cmu, poll_frame)
+            # Row 0: Wireless CarPlay (defaults to 0; round-trip 0 -> 1 -> 0 and inspect
+            # the composed sm-normal.conf for WCP flags without extra reboots)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(cmu, ("wireless=1",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
+            _, wl_sm = _read_active_snapshot_file(cmu, "sm-normal.conf")
+            for wl_needle in (
+                'name="open_connect_wireless"',
+                'display=filtered-touchscreen0, wcp"',
+                'args="-interface dbus -wcp"',
+            ):
+                assert wl_needle in wl_sm, (
+                    f"Missing {wl_needle!r} in wireless=1 composed sm-normal.conf"
+                )
+            blm_nms_lines = [line for line in wl_sm.splitlines() if 'name="blm_nms_svc"' in line]
+            assert (
+                len(blm_nms_lines) == 1
+                and 'path="/jci/nms/blm_nms.so"' in blm_nms_lines[0]
+                and 'args="wcp"' in blm_nms_lines[0]
+            ), f"Unexpected blm_nms_svc entry for wireless=1: {blm_nms_lines!r}"
+            assert "/tmp/open-connect/feature/aa-nms.so" not in wl_sm, (
+                "aa-nms.so should not be wired when wireless=1"
+            )
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(cmu, ("wireless=0",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             # Row 2: Enhanced CarPlay defaults to 1; round-trip 1 -> 0 -> 1
             _step_keys(cmu, "cw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
@@ -880,6 +922,14 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 6: Wireless Android Auto (defaults to 0; cw x1 from row 5 -> enable)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("aa-wireless=1",), prev_snap=cur_snap, timeout=20.0
+            )
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
@@ -922,9 +972,11 @@ def _run_features_suite(
             assert prefs_txt, "Export preferences did not write /tmp/mnt/sda1/open-connect.prefs"
             for expected_pref in (
                 "touch=3",
+                "wireless=0",
                 "carplay-enhanced=1",
                 "carplay-hd=1",
                 "aa-touch=1",
+                "aa-wireless=1",
                 "menu-loop=1",
                 "hold-scroll=1",
                 "base=0",
@@ -953,9 +1005,11 @@ def _run_features_suite(
                 (
                     "base=0",
                     "touch=3",
+                    "wireless=0",
                     "carplay-enhanced=1",
                     "carplay-hd=1",
                     "aa-touch=1",
+                    "aa-wireless=1",
                     "menu-loop=1",
                     "hold-scroll=1",
                 ),
@@ -1005,8 +1059,9 @@ def _run_features_suite(
             )
             phases["feature_matrix_backup_and_dev_options"] = "ok"
             print(
-                "[phase F2] Verified touch=3, CarPlay Enhanced/HD, aaTouch=1, Commander Dial, "
-                "Backup & restore, & Developer options (ECDSA key + SSH + UART)",
+                "[phase F2] Verified touch=3, Wireless CarPlay WCP composition, CarPlay "
+                "Enhanced/HD, aaTouch=1, aaWireless=1, Commander Dial, Backup & restore, "
+                "& Developer options (ECDSA key + SSH + UART)",
                 flush=True,
             )
 
@@ -1024,6 +1079,10 @@ def _run_features_suite(
                 ("stock NNG ini present", "test -f /jci/nng/NNG_debugging_OFF.ini"),
                 ("aa.so staged", "test -f /tmp/open-connect/feature/aa.so"),
                 ("aa-touch.on staged", "test -f /tmp/open-connect/feature/aa-touch.on"),
+                ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
+                ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
+                ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
+                ("wireless.on absent", "test ! -e /tmp/open-connect/feature/wireless.on"),
                 ("blmjcicarplay.so staged", "test -f /tmp/open-connect/feature/blmjcicarplay.so"),
                 ("carplay-touch.so staged", "test -f /tmp/open-connect/feature/carplay-touch.so"),
                 ("carplayd wrapper staged", "test -f /tmp/open-connect/feature/carplayd"),
@@ -1036,8 +1095,18 @@ def _run_features_suite(
                     "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf",
                 ),
                 (
+                    "sm.conf open_connect_wireless",
+                    "grep -Fq 'name=\"open_connect_wireless\"' /tmp/open-connect/feature/sm.conf",
+                ),
+                (
                     "sm.conf aa.so",
                     "grep -Fq '/tmp/open-connect/feature/aa.so' /tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf blm_nms_svc aa-nms.so + wcp",
+                    "grep -F 'name=\"blm_nms_svc\"' /tmp/open-connect/feature/sm.conf | "
+                    "grep -F 'path=\"/tmp/open-connect/feature/aa-nms.so\"' | "
+                    "grep -Fq 'args=\"wcp\"'",
                 ),
                 (
                     "sm.conf blmjcicarplay.so",
@@ -1084,6 +1153,72 @@ def _run_features_suite(
             assert r_nng.returncode == 0 and r_nng.output.strip() == "ready", (
                 f"nng-speed.sh execution failed: {r_nng.output!r}"
             )
+
+            # Exercise wireless.sh directly in aa-wireless=1, wireless=0 mode (verifies pre-trap
+            # security guards including boot-id UUID match, clean exit, wireless-ready, and the
+            # wireless-applied=0 contract; setsid/stat internals are unit-tested separately).
+            r_wl = cmu.exec(
+                "rm -f /tmp/open-connect/feature/wireless-ready "
+                "/tmp/open-connect/feature/wireless-ack "
+                "/tmp/open-connect/feature/wireless-go && "
+                "/bin/busybox sh /tmp/open-connect/feature/wireless.sh && "
+                "test -f /tmp/open-connect/feature/wireless-ready && "
+                "cat /tmp/open-connect/feature/wireless-applied"
+            )
+            assert r_wl.returncode == 0 and r_wl.output.strip() == "0", (
+                f"wireless.sh execution failed: {r_wl.output!r}"
+            )
+
+            # Verify real Mazda v74 glibc 2.13 dynamic-linker resolution (including -rpath)
+            # on every staged ARMv7 shared library and the carplayd LD_PRELOAD wrapper target.
+            ld_checks = (
+                (
+                    "aa.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/aa.so",
+                    ("blmjciaapa.so", "libaap_interface.so", "libdevmgr_interface.so"),
+                ),
+                (
+                    "aa-nms.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/aa-nms.so",
+                    ("blm_nms.so",),
+                ),
+                (
+                    "carplay-touch.so + carplayd",
+                    "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_PRELOAD=/tmp/open-connect/feature/carplay-touch.so "
+                    "LD_TRACE_LOADED_OBJECTS=1 LD_WARN=1 LD_BIND_NOW=1 "
+                    "/usr/bin/carplayd",
+                    (
+                        "/tmp/open-connect/feature/carplay-touch.so (0x",
+                        "libCoreUtils.so",
+                        "libAirPlay.so",
+                    ),
+                ),
+                (
+                    "blmjcicarplay.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/blmjcicarplay.so",
+                    ("libc.so.6",),
+                ),
+            )
+            for label, cmd, expected_libs in ld_checks:
+                r_ld = cmu.exec(cmd)
+                assert (
+                    r_ld.returncode == 0
+                    and "not found" not in r_ld.output
+                    and "ERROR:" not in r_ld.output
+                    and "cannot be preloaded" not in r_ld.output
+                    and "undefined symbol" not in r_ld.output
+                ), f"Dynamic link check failed ({label}): {r_ld.output!r}"
+                for lib in expected_libs:
+                    assert lib in r_ld.output, (
+                        f"Expected {lib!r} in ld-linux.so.3 output for {label}: {r_ld.output!r}"
+                    )
 
             r_nv_f3 = cmu.exec("cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction")
             assert r_nv_f3.returncode == 0 and r_nv_f3.output.strip() == "disable", (
@@ -1137,8 +1272,9 @@ def _run_features_suite(
             )
             phases["staged_features_and_boot_recover"] = "ok"
             print(
-                "[phase F3] Verified staged feature matrix (nng-ready, aa-touch, CarPlay, "
-                "menuLoop, SSH/UART) & real --boot-recover recovery",
+                "[phase F3] Verified staged feature matrix (nng-ready, aa-touch, aa-wireless, "
+                "aa-nms, wireless.sh, CarPlay, glibc 2.13 dynamic link, menuLoop, SSH/UART) & "
+                "real --boot-recover recovery",
                 flush=True,
             )
 

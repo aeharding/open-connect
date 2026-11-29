@@ -10,11 +10,13 @@ ELFs) inside the native ``open-connect-sim`` simulator:
   Phase 1: Stock boot & cold USB install (exact 19 OEM SHA-256 pins + Opera dialog).
   Phase 2: Post-install boot, NVRAM & listener verification, Settings UI toggle
            (Opera -> BusyBox tcpsvd -> ARMv7 ``api`` saving ``base=1``).
-  Phase 3: ``Startup optimizations`` activation on reboot (``ffx01`` read-ahead 4 KiB
-           + ``vui-hold.so`` staging) and real ARMv7 ``ignition`` ACC-off / QuickStart
-           resume state transitions.
-  Phase 4: Installed USB re-plug (``OC_USB_OFFER_V1`` maintenance dialog) & clean
-           uninstall back to exact stock ``/usr/bin/autostart`` SHA-256.
+  Phase 3: ``Startup optimizations`` activation on reboot (exact ``ffx01``
+           ``read_ahead_kb == "4"`` without ``base_read_ahead_unavailable``,
+           ``vui-hold.so`` / ``v.xml`` / ``COMMON_LOG_LEVEL=Warn`` staging) and real
+           ARMv7 ``ignition`` ACC-off / QuickStart resume state transitions.
+  Phase 4: Installed USB re-plug (``OC_USB_OFFER_V1`` maintenance dialog without
+           Open Connect ``Opera.Navigate``) & clean uninstall back to exact stock
+           ``/usr/bin/autostart``, ``/usr/bin/runlogin``, and ``/etc/ssh/sshd_config``.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import tempfile
@@ -34,6 +37,12 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
+OFFER_RE = re.compile(r"^(session-[a-zA-Z0-9]{6})\|([a-f0-9]{32})$")
+STOCK_FILES = (
+    "/usr/bin/autostart",
+    "/usr/bin/runlogin",
+    "/etc/ssh/sshd_config",
+)
 
 
 def _resolve_usb_bundle(explicit: str | None) -> Path:
@@ -89,18 +98,16 @@ def _png_body_hash(png_bytes: bytes, *, skip_rows: int = 80) -> str:
     return hashlib.blake2b(raw[offset:], digest_size=8).hexdigest()
 
 
-def _body_hash(cmu) -> str:
+def _body_hash(cmu, frame_path: Path) -> str:
     """Hash framebuffer pixels below the 80px status bar (ignores clock ticks & SBN toasts)."""
-    with tempfile.TemporaryDirectory(prefix="oc-sim-body-") as td:
-        frame = Path(td) / "frame.png"
-        cmu.screenshot(frame)
-        return _png_body_hash(frame.read_bytes())
+    cmu.screenshot(frame_path)
+    return _png_body_hash(frame_path.read_bytes())
 
 
-def _wait_for_body_change(cmu, prev_hash: str, *, timeout: float = 25.0) -> str:
+def _wait_for_body_change(cmu, prev_hash: str, frame_path: Path, *, timeout: float = 25.0) -> str:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        cur = _body_hash(cmu)
+        cur = _body_hash(cmu, frame_path)
         if cur != prev_hash:
             return cur
         time.sleep(0.2)
@@ -117,6 +124,30 @@ def _read_record_fields(cmu) -> list[str]:
     return fields
 
 
+def _hash_guest_files(cmu, paths: tuple[str, ...]) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for p in paths:
+        res = cmu.exec(f"if [ -f {p} ]; then openssl dgst -sha256 < {p}; else echo ABSENT; fi")
+        assert res.returncode == 0, f"Failed to inspect {p}: {res.output!r}"
+        digests[p] = res.output.strip()
+    return digests
+
+
+def _wait_listener(cmu, *, timeout: float = 25.0) -> str:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        res = cmu.exec("test -f /tmp/open-connect/listener && cat /tmp/open-connect/listener")
+        if res.returncode == 0 and res.output.strip():
+            return res.output.strip()
+        time.sleep(0.5)
+    raise AssertionError("Settings listener /tmp/open-connect/listener did not start")
+
+
+def _maybe_shot(cmu, save_screenshots: bool, path: Path) -> None:
+    if save_screenshots:
+        cmu.screenshot(path)
+
+
 def run_suite(
     *,
     sim_dir: Path,
@@ -125,43 +156,49 @@ def run_suite(
     artifacts_dir: Path,
     run_name: str,
     boot_timeout: float,
+    save_screenshots: bool,
 ) -> dict[str, object]:
     if str(sim_dir) not in sys.path:
         sys.path.insert(0, str(sim_dir))
 
-    from cmu_sim.harness import SimHarness  # noqa: PLC0415
+    from cmu_sim.harness import SimHarness
 
     artifacts_dir.mkdir(parents=True, exist_ok=True)
     t_start = time.monotonic()
     summary: dict[str, object] = {
-        "usb_bundle": str(usb_bundle),
-        "state_dir": str(state_dir),
+        "usb_bundle": usb_bundle.name,
         "phases": {},
     }
 
-    with SimHarness.native(
-        state_dir=str(state_dir),
-        run_name=run_name,
-        headless=True,
-        auto_agree=True,
-        writable_rootfs=True,
-        ready_timeout=boot_timeout,
-        failure_artifact_dir=artifacts_dir / "failures",
-    ) as cmu:
+    with (
+        tempfile.TemporaryDirectory(prefix="oc-sim-poll-") as poll_td,
+        SimHarness.native(
+            state_dir=str(state_dir),
+            run_name=run_name,
+            headless=True,
+            auto_agree=True,
+            writable_rootfs=True,
+            ready_timeout=boot_timeout,
+            failure_artifact_dir=(artifacts_dir / "failures") if save_screenshots else None,
+        ) as cmu,
+    ):
+        poll_frame = Path(poll_td) / "frame.png"
+
         # Phase 1: Stock boot + Cold USB Install
         assert cmu.disclaimer_seen, "Expected stock Disclaimer screen on initial boot"
-        r_stock_sha = cmu.exec("openssl dgst -sha256 < /usr/bin/autostart")
-        assert r_stock_sha.returncode == 0, f"Failed to hash stock autostart: {r_stock_sha.output}"
-        stock_autostart_sha = r_stock_sha.output.strip()
-        print(f"[phase 1] Stock boot OK (autostart={stock_autostart_sha})", flush=True)
+        stock_hashes = _hash_guest_files(cmu, STOCK_FILES)
+        assert stock_hashes["/usr/bin/autostart"] != "ABSENT", "Missing stock /usr/bin/autostart"
+        print(
+            f"[phase 1] Stock boot OK (autostart={stock_hashes['/usr/bin/autostart']})", flush=True
+        )
 
         cmu.insert_usb(usb_bundle, slot="sda1")
-        h0 = _body_hash(cmu)
+        h0 = _body_hash(cmu, poll_frame)
         r_usb = cmu.trigger_usb_autoupdate("sda1")
         assert r_usb.returncode == 0, f"USB autoupdate failed: {r_usb.output}"
-        _wait_for_body_change(cmu, h0, timeout=25.0)
+        _wait_for_body_change(cmu, h0, poll_frame, timeout=25.0)
         cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
-        cmu.screenshot(artifacts_dir / "01-install-dialog.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "01-install-dialog.png")
 
         # Select "Install" (button2: cw + select)
         cmu.key("cw")
@@ -181,16 +218,7 @@ def run_suite(
         )
         rec1 = _read_record_fields(cmu)
         assert rec1[1] == "active" and rec1[9] == "2", f"Unexpected post-install record: {rec1}"
-
-        deadline = time.monotonic() + 25.0
-        listener_info = ""
-        while time.monotonic() < deadline:
-            r_l = cmu.exec("test -f /tmp/open-connect/listener && cat /tmp/open-connect/listener")
-            if r_l.returncode == 0 and r_l.output.strip():
-                listener_info = r_l.output.strip()
-                break
-            time.sleep(0.5)
-        assert listener_info, "Settings listener /tmp/open-connect/listener did not start"
+        listener_info = _wait_listener(cmu, timeout=25.0)
         print(
             f"[phase 2] Installed boot OK (NVRAM=disable, budget={rec1[9]}, "
             f"listener={listener_info})",
@@ -199,7 +227,7 @@ def run_suite(
 
         # Wait for "Open Connect installed" completion dialog and open Settings
         time.sleep(3.5)
-        cmu.screenshot(artifacts_dir / "02-installed-complete.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "02-installed-complete.png")
 
         n_list = _count_log(cmu, "template transition complete for List2Tmplt")
         cmu.key("cw")
@@ -207,50 +235,71 @@ def run_suite(
         cmu.key("select")
         _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list, timeout=20.0)
         cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
-        cmu.screenshot(artifacts_dir / "03-settings-open.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "03-settings-open.png")
 
         # Toggle "Startup optimizations" (row 2: cw, cw, select) and confirm "Enable" (cw, select)
-        h_pre = _body_hash(cmu)
+        h_pre = _body_hash(cmu, poll_frame)
         cmu.key("cw")
         time.sleep(0.3)
         cmu.key("cw")
         time.sleep(0.3)
         cmu.key("select")
-        _wait_for_body_change(cmu, h_pre, timeout=10.0)
+        _wait_for_body_change(cmu, h_pre, poll_frame, timeout=10.0)
         cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
-        cmu.screenshot(artifacts_dir / "04-enable-startup-opt.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "04-enable-startup-opt.png")
         cmu.key("cw")
         time.sleep(0.3)
         cmu.key("select")
 
         deadline = time.monotonic() + 20.0
-        saved_cfg = ""
+        rec_after: list[str] = []
+        active_cfg = ""
         while time.monotonic() < deadline:
-            r_cfg = cmu.exec(
-                "cat /tmp/mnt/data_persist/open-connect/snapshots/*/config 2>/dev/null || true"
-            )
-            if "base=1" in r_cfg.output:
-                saved_cfg = r_cfg.output.strip()
-                break
+            rec_cur = _read_record_fields(cmu)
+            snap_id = rec_cur[5]
+            if snap_id != rec1[5] and rec_cur[12] == "restart":
+                r_cfg = cmu.exec(
+                    f"cat /tmp/mnt/data_persist/open-connect/snapshots/{snap_id}/config"
+                )
+                if r_cfg.returncode == 0 and "base=1" in r_cfg.output:
+                    rec_after = rec_cur
+                    active_cfg = r_cfg.output
+                    break
             time.sleep(0.5)
-        assert "base=1" in saved_cfg, (
-            f"Expected base=1 after enabling Startup optimizations, got: {saved_cfg!r}"
+        assert rec_after and "base=1" in active_cfg, (
+            f"Expected active snapshot config base=1 with restart notice, "
+            f"got rec={_read_record_fields(cmu)!r}"
         )
+        assert rec_after[9] == "3", f"Expected Settings save to refresh budget=3, got {rec_after}"
         cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=5.0)
-        cmu.screenshot(artifacts_dir / "05-settings-toggled.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "05-settings-toggled.png")
         summary["phases"]["settings_ui_and_api"] = "ok"
         print("[phase 2] Verified live Settings UI -> tcpsvd -> ARMv7 api saved base=1", flush=True)
 
-        # Phase 3: Reboot into base=1 + verify ignition ACC-off & QuickStart resume
+        # Phase 3: Reboot into base=1 + verify exact read_ahead_kb, logging, & ignition
         cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
         rec2 = _read_record_fields(cmu)
         assert rec2[1] == "active" and rec2[9] == "2", f"Unexpected base=1 boot record: {rec2}"
-        r_base = cmu.exec(
-            "head -n 1 /sys/devices/virtual/block/ffx01/queue/read_ahead_kb && "
-            "test -e /tmp/open-connect/vui-hold.so"
+        assert rec2[11] != rec1[11], f"Expected distinct boot_id after reboot: {rec2[11]}"
+        assert rec2[10] == "-", f"Expected clean initial rec[10]='-', got {rec2[10]!r}"
+
+        r_ra = cmu.exec("cat /sys/devices/virtual/block/ffx01/queue/read_ahead_kb")
+        assert r_ra.returncode == 0 and r_ra.output.splitlines() == ["4"], (
+            f"Expected exact single-line read_ahead_kb='4', got: {r_ra.output!r}"
         )
-        assert r_base.returncode == 0 and r_base.output.strip() == "4", (
-            f"Expected base=1 read_ahead_kb=4 + vui-hold.so, got: {r_base.output!r}"
+        r_times = cmu.exec("cat /tmp/open-connect/startup-times")
+        assert r_times.returncode == 0 and "base_read_ahead_unavailable" not in r_times.output, (
+            f"boot-select reported base_read_ahead_unavailable: {r_times.output!r}"
+        )
+        r_stage = cmu.exec(
+            "test -e /tmp/open-connect/vui-hold.so && "
+            "test -e /tmp/open-connect/v.xml && "
+            "test -L /tmp/open-connect/vui-plugins && "
+            "grep -Fq 'base-logging.js' /tmp/open-connect/feature/index.html && "
+            "cat /tmp/common/log/settings.txt"
+        )
+        assert r_stage.returncode == 0 and r_stage.output.strip() == "COMMON_LOG_LEVEL=Warn", (
+            f"Expected base=1 staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
         )
 
         # Hold ACC=0 >= 3s -> verify real ARMv7 ignition records rec[10] == boot_id
@@ -281,31 +330,37 @@ def run_suite(
             )
         summary["phases"]["base_opt_and_ignition"] = "ok"
         print(
-            "[phase 3] Verified base=1 (read_ahead_kb=4, vui-hold.so) & ignition ACC-off/resume",
+            "[phase 3] Verified base=1 (exact read_ahead_kb=4, Warn log, vui-hold.so) "
+            "& ignition ACC-off/resume",
             flush=True,
         )
 
         # Phase 4: Installed USB re-plug (OC_USB_OFFER_V1) -> Uninstall -> Stock restored
-        deadline = time.monotonic() + 25.0
-        while time.monotonic() < deadline:
-            r_l2 = cmu.exec("test -f /tmp/open-connect/listener && cat /tmp/open-connect/listener")
-            if r_l2.returncode == 0 and r_l2.output.strip():
-                break
-            time.sleep(0.5)
-        else:
-            raise AssertionError("Settings listener did not start after base=1 reboot")
-
+        _wait_listener(cmu, timeout=25.0)
+        nav_before = _count_log(cmu, "__ocUSBLoading")
         cmu.insert_usb(usb_bundle, slot="sda1")
-        h3 = _body_hash(cmu)
+        h3 = _body_hash(cmu, poll_frame)
         r_usb2 = cmu.trigger_usb_autoupdate("sda1")
         assert r_usb2.returncode == 0, f"Installed USB re-plug failed: {r_usb2.output}"
-        _wait_for_body_change(cmu, h3, timeout=30.0)
+        _wait_for_body_change(cmu, h3, poll_frame, timeout=30.0)
         cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
-        cmu.screenshot(artifacts_dir / "06-usb-replug-dialog.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "06-usb-replug-dialog.png")
 
-        r_offer = cmu.exec("cat /tmp/open-connect/usb-runtime/offer 2>&1 || true")
-        assert "|" in r_offer.output, (
-            f"Expected OC_USB_OFFER_V1 offer file on USB re-plug, got: {r_offer.output!r}"
+        r_offer = cmu.exec("cat /tmp/open-connect/usb-runtime/offer")
+        assert r_offer.returncode == 0, f"Failed to read OC_USB_OFFER_V1 offer: {r_offer.output!r}"
+        offer_match = OFFER_RE.match(r_offer.output.strip())
+        assert offer_match is not None, f"Malformed OC_USB_OFFER_V1 offer: {r_offer.output!r}"
+        offer_session, offer_token = offer_match.groups()
+
+        r_rt = cmu.exec(
+            'basename "$(readlink -f /tmp/open-connect/usb-runtime)" && '
+            "cat /tmp/open-connect/usb-runtime/token"
+        )
+        assert r_rt.returncode == 0 and r_rt.output.splitlines() == [offer_session, offer_token], (
+            f"Offer mismatch against usb-runtime: {r_rt.output!r} vs {(offer_session, offer_token)}"
+        )
+        assert _count_log(cmu, "__ocUSBLoading") == nav_before, (
+            "Unexpected legacy Opera.Navigate __ocUSBLoading fallback on OC_USB_OFFER_V1 re-plug"
         )
 
         # Select "Uninstall" (button3: cw, cw, select)
@@ -323,15 +378,16 @@ def run_suite(
         r_chk = cmu.exec(
             "test ! -e /usr/bin/open-connect-boot-select && "
             "test ! -e /sys/class/nvram/nv-config/keys/lvds_speed_restriction && "
-            "test ! -e /tmp/mnt/data_persist/open-connect/record && "
-            "openssl dgst -sha256 < /usr/bin/autostart"
+            "test ! -e /tmp/mnt/data_persist/open-connect && "
+            "test ! -e /tmp/open-connect"
         )
-        assert r_chk.returncode == 0, f"Post-uninstall verification failed: {r_chk.output!r}"
-        assert r_chk.output.strip() == stock_autostart_sha, (
-            f"Post-uninstall autostart SHA mismatch: {r_chk.output.strip()!r} "
-            f"vs stock {stock_autostart_sha!r}"
+        assert r_chk.returncode == 0, f"Post-uninstall leftover state found: {r_chk.output!r}"
+
+        post_hashes = _hash_guest_files(cmu, STOCK_FILES)
+        assert post_hashes == stock_hashes, (
+            f"Post-uninstall stock file SHA mismatch: {post_hashes!r} vs {stock_hashes!r}"
         )
-        cmu.screenshot(artifacts_dir / "07-post-uninstall-home.png")
+        _maybe_shot(cmu, save_screenshots, artifacts_dir / "07-post-uninstall-home.png")
         summary["phases"]["usb_replug_and_uninstall"] = "ok"
         print("[phase 4] Verified OC_USB_OFFER_V1 re-plug & clean uninstall to stock", flush=True)
 
@@ -363,7 +419,7 @@ def main() -> int:
     parser.add_argument(
         "--artifacts-dir",
         default=os.environ.get("OC_SIM_ARTIFACTS", str(ROOT / "runs" / "cmu-sim-e2e")),
-        help="Directory to write screenshots, failure logs, and summary.json.",
+        help="Directory to write summary.json (and optional screenshots).",
     )
     parser.add_argument(
         "--run-name",
@@ -376,6 +432,11 @@ def main() -> int:
         default=120.0,
         help="Per-boot readiness timeout in seconds (default: 120).",
     )
+    parser.add_argument(
+        "--save-screenshots",
+        action="store_true",
+        help="Save local PNG screenshots and failure logs (disabled by default for public CI).",
+    )
     args = parser.parse_args()
 
     run_suite(
@@ -385,6 +446,7 @@ def main() -> int:
         artifacts_dir=Path(args.artifacts_dir).expanduser().resolve(),
         run_name=args.run_name,
         boot_timeout=args.boot_timeout,
+        save_screenshots=args.save_screenshots,
     )
     return 0
 

@@ -216,7 +216,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: ${{ vars.OC_SIM_REF || 'main' }}
+          ref: 7d5031a84ae46bf0cd2a408f8c150c741eeeb2fb # fix: harden sysfs read_ahead_kb, SIGPIPE, mount lock
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -228,7 +228,7 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/open-connect-sim
-          key: cmu-sim-v1-${{ runner.os }}-${{ hashFiles('.cmu-sim/qemu/patches/cmu-qemu-user.patch', '.cmu-sim/guest/**', '.cmu-sim/mesa/build_mesa_softpipe.sh', '.cmu-sim/cmu_sim/up_extract.py') }}-${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}
+          key: cmu-sim-v2-${{ runner.os }}-7d5031a84ae46bf0cd2a408f8c150c741eeeb2fb-${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}-${{ vars.CMU_FIRMWARE_SHA256 || 'secret' }}
       - name: Install build and simulator dependencies
         if: steps.gate.outputs.enabled == 'true'
         run: |
@@ -245,24 +245,33 @@ jobs:
           CMU_FIRMWARE_SHA256: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
         run: |
           set -euo pipefail
+          if [ -z "$CMU_FIRMWARE_SHA256" ]; then
+            echo "::error::CMU_FIRMWARE_SHA256 must be configured (variable or secret) for firmware integrity verification."
+            exit 1
+          fi
           state_dir="$HOME/.cache/open-connect-sim"
-          if [ ! -d "$state_dir/firmware/rootfs/jci" ]; then
+          cached_sha="$(cat "$state_dir/firmware/.verified-sha256" 2>/dev/null || true)"
+          if [ ! -d "$state_dir/firmware/rootfs/jci" ] || [ "$cached_sha" != "$CMU_FIRMWARE_SHA256" ]; then
             dl_dir="$(mktemp -d)"
             trap 'rm -rf "$dl_dir"' EXIT
             gh release download "$CMU_FIRMWARE_TAG" \
               --repo "$CMU_FIRMWARE_REPO" \
               --pattern '*.up' \
               --dir "$dl_dir"
-            up_file="$(find "$dl_dir" -maxdepth 1 -name '*.up' | head -n 1)"
-            test -f "$up_file"
-            if [ -n "$CMU_FIRMWARE_SHA256" ]; then
-              printf '%s  %s\n' "$CMU_FIRMWARE_SHA256" "$up_file" | sha256sum -c -
+            mapfile -t up_files < <(find "$dl_dir" -maxdepth 1 -type f -name '*.up' | sort)
+            if [ "${#up_files[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly 1 .up asset in $CMU_FIRMWARE_REPO@$CMU_FIRMWARE_TAG, found ${#up_files[@]}."
+              exit 1
             fi
+            up_file="${up_files[0]}"
+            printf '%s  %s\n' "$CMU_FIRMWARE_SHA256" "$up_file" | sha256sum -c -
             ./.cmu-sim/cmu-sim --state-dir "$state_dir" import --up "$up_file"
+            printf '%s\n' "$CMU_FIRMWARE_SHA256" > "$state_dir/firmware/.verified-sha256"
             rm -rf "$dl_dir"
           fi
           if [ ! -x "$state_dir/qemu/qemu-arm" ]; then
             ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-qemu --user-only
+            rm -rf "$state_dir/qemu-build"
           fi
           if [ ! -x "$state_dir/mesa/stage/opt/cmu-lab-gl/bin/cmu-exec-agent" ]; then
             ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-mesa \
@@ -284,12 +293,12 @@ jobs:
             --sim-dir "$PWD/.cmu-sim" \
             --state-dir "$state_dir" \
             --artifacts-dir runs/cmu-sim-e2e
-      - name: Save simulator screenshots and logs
+      - name: Save simulator E2E summary
         if: always() && steps.gate.outputs.enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cmu-sim-e2e-artifacts
-          path: runs/cmu-sim-e2e
+          name: cmu-sim-e2e-summary
+          path: runs/cmu-sim-e2e/summary.json
           if-no-files-found: ignore
           retention-days: 7
 

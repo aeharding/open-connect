@@ -367,6 +367,10 @@ int main(int argc, char **argv) {
     wait_posted_and_comps(2, 2, 500);
     assert(g_posted[1].len == 5 && g_posted[1].data[1] == 99);
     complete_one(1, 0);
+    pthread_mutex_lock(&g_m);
+    int sp_calls = g_set_prop_calls;
+    pthread_mutex_unlock(&g_m);
+    assert(sp_calls == 4);
 
     printf("carplay-touch.so host behavioral tests: all 10 groups passed\n");
     return 0;

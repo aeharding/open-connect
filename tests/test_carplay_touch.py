@@ -70,7 +70,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
         )
         # Guard exact UND imports so compiler changes cannot silently emit libc/libgcc calls.
         undefs = set(
-            re.findall(r"NOTYPE\s+GLOBAL\s+DEFAULT\s+UND\s+(\S+)", report),
+            re.findall(r"\S+\s+(?:GLOBAL|WEAK)\s+DEFAULT\s+UND\s+(\S+)", report),
         )
         self.assertEqual(
             undefs,

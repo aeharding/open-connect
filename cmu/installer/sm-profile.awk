@@ -21,6 +21,7 @@ BEGIN {
     if(operation!="compose" || invalid) refuse()
     early_wireless=(prefs["base"]=="1" && prefs["wireless"]=="1")
     nng_speed=(prefs["touch"]=="3")
+    aa_touch=(prefs["aa-touch"]=="1" && prefs["service.android-auto"]!="0")
     carplay_enh=(prefs["carplay-enhanced"]=="1")
     carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")
     carplay_prio=(prefs["wireless"]=="1" || carplay_enh)
@@ -74,6 +75,11 @@ omit_service {
         devices++
         if(attribute("path")!="/jci/devices/svc-com-jci-cpp-devices.so") refuse()
         put_attribute("path","/tmp/open-connect/feature/touch-disable.so")
+    }
+    if(sm_name=="jciAAPA" && aa_touch) {
+        aa_so++
+        if(attribute("path")!="/jci/aapa/blmjciaapa.so") refuse()
+        put_attribute("path","/tmp/open-connect/feature/aa-touch.so")
     }
     if(sm_name=="stage_1") stage++
     if(sm_name=="stage_3") stage3++
@@ -234,6 +240,7 @@ early_wireless && /^[ \t]*<dependency[ \t]/ && sm_name=="stage_wifi" {
 {print}
 END {
     if(prefs["touch"]=="2" && devices!=1) exit 1
+    if(aa_touch && aa_so!=1) exit 1
     if(nng_speed && (navi_stage!=1 || nng_dep!=1)) exit 1
     if(invalid || omit_service || stage!=1 || stage3!=1 || end!=1) exit 1
     if(early_wireless && (bds_stage!=1 || bds_settings!=1 || bds_registry!=1 ||

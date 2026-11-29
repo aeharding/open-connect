@@ -941,6 +941,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         *out_prefs=old_p;
         out_prefs->package=(char *)pkg_id;
         out_prefs->metadata=(char *)meta;
+        if (!out_prefs->has_aa_touch) { out_prefs->aa_touch="1"; out_prefs->has_aa_touch=1; }
         if (!out_prefs->has_autoshow) { out_prefs->autoshow="0"; out_prefs->has_autoshow=1; }
         if (!out_prefs->has_carplay_enhanced) { out_prefs->carplay_enhanced="1"; out_prefs->has_carplay_enhanced=1; }
         if (!out_prefs->has_carplay_hd) { out_prefs->carplay_hd="0"; out_prefs->has_carplay_hd=1; }
@@ -961,7 +962,8 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         out_prefs->package=(char *)pkg_id;
         out_prefs->metadata=(char *)meta;
         out_prefs->touch="1"; out_prefs->warning="1"; out_prefs->base="0";
-        out_prefs->wireless="0"; out_prefs->autoshow="0"; out_prefs->has_autoshow=1;
+        out_prefs->wireless="0"; out_prefs->aa_touch="1"; out_prefs->has_aa_touch=1;
+        out_prefs->autoshow="0"; out_prefs->has_autoshow=1;
         out_prefs->carplay_enhanced="1"; out_prefs->has_carplay_enhanced=1;
         out_prefs->carplay_hd="0"; out_prefs->has_carplay_hd=1;
         out_prefs->source_order="0"; out_prefs->has_source_order=1;
@@ -1083,7 +1085,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
                 preset_len=(unsigned)pn;
                 char pcopy[1024]; OcPrefs chk={0};
                 chk.touch="1"; chk.warning="1"; chk.base="0"; chk.wireless="0";
-                chk.autoshow="0"; chk.carplay_enhanced="1"; chk.carplay_hd="0";
+                chk.aa_touch="1"; chk.autoshow="0"; chk.carplay_enhanced="1"; chk.carplay_hd="0";
                 chk.source_order="0"; chk.menu_loop="0"; chk.hold_scroll="0";
                 chk.svc_count=pre_cat.count;
                 for (unsigned i=0; i<pre_cat.count; ++i) {

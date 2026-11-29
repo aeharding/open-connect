@@ -201,6 +201,7 @@ class NativeBootSelection(unittest.TestCase):
             "flush",
             "touch-disable.so",
             "carplay-touch.so",
+            "aa-touch.so",
             "carplayd-wrap.sh",
             "nng-speed.sh",
             "api",
@@ -3198,3 +3199,26 @@ class NativeBootSelection(unittest.TestCase):
         self.assertFalse((self.ram / "feature").exists())
         self.assertFalse((self.ram / "selected").exists())
         self.assertTrue((self.ram / "access-selected").is_file())
+
+    def test_aa_touch_stages_only_when_enabled_with_android_auto_service(self):
+        for aa_touch, aa_svc in ((1, 1), (0, 1), (1, 0), (0, 0)):
+            with self.subTest(aa_touch=aa_touch, aa_svc=aa_svc):
+                self.setUp()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("OC2\n", f"OC2\naa-touch={aa_touch}\n", 1)
+                    .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                aa_so = self.ram / "feature/aa-touch.so"
+                if aa_touch and aa_svc:
+                    self.assertTrue(aa_so.is_file())
+                    self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        aa_so.read_bytes(), (self.package / "aa-touch.so").read_bytes()
+                    )
+                else:
+                    self.assertFalse(aa_so.exists())

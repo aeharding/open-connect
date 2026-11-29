@@ -5,23 +5,44 @@
 Runs an unmodified ``make release`` USB installer bundle against stock Mazda Connect
 firmware (real ARMv7 Opera 12, real ``jciMMUI``, real ``wayland-viv-compositor``,
 real ``sm``, real BusyBox ``tcpsvd``, and unmodified freestanding ARMv7 Open Connect
-ELFs) inside the native ``open-connect-sim`` simulator:
+ELFs) inside the native ``open-connect-sim`` simulator.
 
-  Phase 1: Stock boot & cold USB install (exact 19 OEM SHA-256 pins + Opera dialog).
-  Phase 2: Post-install boot, NVRAM & listener verification, Settings UI toggle
-           (Opera -> BusyBox tcpsvd -> ARMv7 ``api`` saving ``base=1``), and real
-           Settings UI ``Apply changes`` -> ``Restart`` reboot trigger.
-  Phase 3: ``Startup optimizations`` activation (exact ``ffx01`` ``read_ahead_kb == "4"``
-           without ``base_read_ahead_unavailable``, ``vui-hold.so`` / ``v.xml`` /
-           inlined ``logDefaults.__global__ = "warn";`` / ``COMMON_LOG_LEVEL=Warn``),
-           real ARMv7 ``ignition`` QuickStart resume clearing, full 3-strike boot-budget
-           fallback to stock (``budget 2 -> 1 -> 0 -> stock`` + NVRAM rollback), and
-           ACC-off recovery back to active Open Connect.
-  Phase 4: Trigger-gated USB diagnostic log capture (``open-connect-log`` ->
-           sanitized ``open-connect-diagnostics.txt``), installed USB re-plug via
-           ``OC_USB_OFFER_V1`` (without legacy ``Opera.Navigate``), ``Cancel`` dismissal,
-           and clean ``Uninstall`` restoring exact stock ``/usr/bin/autostart``,
-           ``/usr/bin/runlogin``, and ``/etc/ssh/sshd_config``.
+Suites (``--suite lifecycle|features|all``):
+
+  ``lifecycle``:
+    Phase 1: Stock boot & cold USB install (exact 19 OEM SHA-256 pins + Opera dialog).
+    Phase 2: Post-install boot, NVRAM & listener verification, Settings UI toggle
+             (Opera -> BusyBox tcpsvd -> ARMv7 ``api`` saving ``base=1``), and real
+             Settings UI ``Apply changes`` -> ``Restart`` reboot trigger.
+    Phase 3: ``Startup optimizations`` activation (exact ``ffx01`` ``read_ahead_kb == "4"``
+             without ``base_read_ahead_unavailable``, ``vui-hold.so`` / ``v.xml`` /
+             inlined ``logDefaults.__global__ = "warn";`` / ``COMMON_LOG_LEVEL=Warn``),
+             real ARMv7 ``ignition`` QuickStart resume clearing, full 3-strike boot-budget
+             fallback to stock (``budget 2 -> 1 -> 0 -> stock`` + NVRAM rollback), and
+             ACC-off recovery back to active Open Connect.
+    Phase 4: Trigger-gated USB diagnostic log capture (``open-connect-log`` ->
+             sanitized ``open-connect-diagnostics.txt``), installed USB re-plug via
+             ``OC_USB_OFFER_V1`` (without legacy ``Opera.Navigate``), ``Cancel`` dismissal,
+             and clean USB ``Uninstall`` restoring exact stock ``/usr/bin/autostart``,
+             ``/usr/bin/runlogin``, and ``/etc/ssh/sshd_config``.
+
+  ``features``:
+    Phase F1: Cold USB install with USB kept across reboot (verifying ``OCUSB1`` same-boot
+              suppression), completion ``Done`` dismissal, fresh USB re-plug ``Reinstall``.
+    Phase F2: Live Settings UI feature matrix (``touch=3`` menus & nav, ``carplayEnhanced=1``,
+              ``carplayHd=1``, ``aaTouch=1``, ``menuLoop=1``, ``holdScroll=1``), USB
+              ``Backup & restore`` (``Export preferences`` -> mutate -> ``Import preferences``),
+              and ``Developer options`` (ephemeral ECDSA ``open-connect.pub`` import via
+              guest ``ssh-keygen``, ``SSH`` validating ``/etc/passwd -> /config-mfg/passwd``,
+              and ``UART``) followed by ``Apply changes`` -> ``Restart``.
+    Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
+              ``nng-ready``, ``aa-touch.so``, ``blmjcicarplay.so``, ``carplay-touch.so``,
+              ``carplayd`` wrapper, ``unlockSpeed()``, ``installNav()``, ``sshd_config``,
+              ``runlogin``), plus simulated power-loss interrupted transaction recovery
+              (``startup-hook.sh`` -> ``install --boot-recover``).
+    Phase F4: Manual Home -> Settings -> ``SystemTab`` -> ``Open Connect`` navigation using
+              live ``menuLoop=1`` wrap-around and in-UI Settings ``Uninstall`` (no USB)
+              restoring exact stock SHA-256s.
 """
 
 from __future__ import annotations
@@ -34,6 +55,7 @@ import os
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import time
@@ -130,6 +152,71 @@ def _read_record_fields(cmu) -> list[str]:
     return fields
 
 
+def _read_active_snapshot_file(cmu, filename: str) -> tuple[list[str], str]:
+    rec = _read_record_fields(cmu)
+    res = cmu.exec(f"cat /tmp/mnt/data_persist/open-connect/snapshots/{rec[5]}/{filename}")
+    if res.returncode != 0:
+        return rec, ""
+    return rec, res.output
+
+
+def _wait_snapshot_config(
+    cmu,
+    expected_lines: tuple[str, ...],
+    *,
+    prev_snap: str | None = None,
+    require_restart: bool = False,
+    timeout: float = 20.0,
+) -> tuple[list[str], str]:
+    deadline = time.monotonic() + timeout
+    last_rec: list[str] = []
+    last_cfg = ""
+    while time.monotonic() < deadline:
+        rec, cfg = _read_active_snapshot_file(cmu, "config")
+        last_rec, last_cfg = rec, cfg
+        lines = set(cfg.splitlines())
+        if (
+            (prev_snap is None or rec[5] != prev_snap)
+            and (not require_restart or rec[12] == "restart")
+            and all(item in lines for item in expected_lines)
+        ):
+            return rec, cfg
+        time.sleep(0.4)
+    raise AssertionError(
+        f"Timed out waiting for snapshot config {expected_lines!r}; "
+        f"rec={last_rec!r}, cfg={last_cfg!r}"
+    )
+
+
+def _wait_snapshot_access(
+    cmu,
+    *,
+    key_present: bool | None = None,
+    uart: str | None = None,
+    ssh: str | None = None,
+    timeout: float = 25.0,
+) -> tuple[list[str], list[str]]:
+    deadline = time.monotonic() + timeout
+    last_rec: list[str] = []
+    last_acc: list[str] = []
+    while time.monotonic() < deadline:
+        rec, raw = _read_active_snapshot_file(cmu, "access")
+        last_rec = rec
+        fields = raw.strip().split("|") if raw.strip() else []
+        last_acc = fields
+        if len(fields) >= 3:
+            ok_key = key_present is None or ((fields[2] != "-") == key_present)
+            ok_uart = uart is None or fields[0] == uart
+            ok_ssh = ssh is None or fields[1] == ssh
+            if ok_key and ok_uart and ok_ssh:
+                return rec, fields
+        time.sleep(0.4)
+    raise AssertionError(
+        f"Timed out waiting for snapshot access (key_present={key_present}, uart={uart}, "
+        f"ssh={ssh}); rec={last_rec!r}, access={last_acc!r}"
+    )
+
+
 def _hash_guest_files(cmu, paths: tuple[str, ...]) -> dict[str, str]:
     digests: dict[str, str] = {}
     for p in paths:
@@ -176,6 +263,38 @@ def _maybe_shot(cmu, save_screenshots: bool, path: Path) -> None:
         cmu.screenshot(path)
 
 
+def _step_keys(cmu, key: str, count: int, *, delay: float = 0.25) -> None:
+    for _ in range(count):
+        cmu.key(key)
+        time.sleep(delay)
+
+
+def _confirm_dialog_button2(cmu, poll_frame: Path, *, trigger: bool = True) -> None:
+    """Open (optional) a 2-button confirmation dialog and confirm button2 (cw + select)."""
+    if trigger:
+        h_before = _body_hash(cmu, poll_frame)
+        cmu.key("select")
+        _wait_for_body_change(cmu, h_before, poll_frame, timeout=10.0)
+        cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+    cmu.key("cw")
+    time.sleep(0.3)
+    cmu.key("select")
+
+
+def _open_submenu(cmu, poll_frame: Path) -> None:
+    h_before = _body_hash(cmu, poll_frame)
+    cmu.key("select")
+    _wait_for_body_change(cmu, h_before, poll_frame, timeout=10.0)
+    cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
+
+
+def _leave_submenu(cmu, poll_frame: Path) -> None:
+    h_before = _body_hash(cmu, poll_frame)
+    cmu.key("back")
+    _wait_for_body_change(cmu, h_before, poll_frame, timeout=10.0)
+    cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
+
+
 def _assert_offer_and_no_legacy_nav(cmu, nav_before: int) -> tuple[str, str]:
     r_offer = cmu.exec("cat /tmp/open-connect/usb-runtime/offer")
     assert r_offer.returncode == 0, f"Failed to read OC_USB_OFFER_V1 offer: {r_offer.output!r}"
@@ -198,31 +317,76 @@ def _assert_offer_and_no_legacy_nav(cmu, nav_before: int) -> tuple[str, str]:
     return offer_session, offer_token
 
 
-def run_suite(
+def _assert_clean_stock_post_uninstall(cmu, stock_hashes: dict[str, str]) -> None:
+    assert cmu.disclaimer_seen, "Expected stock Disclaimer screen to return after uninstall"
+    r_chk = cmu.exec(
+        "test ! -e /usr/bin/open-connect-boot-select && "
+        "test ! -e /sys/class/nvram/nv-config/keys/lvds_speed_restriction && "
+        "test ! -e /tmp/mnt/data_persist/open-connect && "
+        "test ! -e /tmp/open-connect"
+    )
+    assert r_chk.returncode == 0, f"Post-uninstall leftover state found: {r_chk.output!r}"
+    post_hashes = _hash_guest_files(cmu, STOCK_FILES)
+    assert post_hashes == stock_hashes, (
+        f"Post-uninstall stock file SHA mismatch: {post_hashes!r} vs {stock_hashes!r}"
+    )
+
+
+def _generate_ephemeral_ecdsa_pub(out_path: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="oc-ephemeral-key-") as td:
+        key_base = Path(td) / "id_ecdsa"
+        subprocess.check_call(
+            ["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "", "-f", str(key_base)]
+        )
+        out_path.write_text(key_base.with_suffix(".pub").read_text())
+
+
+def _cold_usb_install(
+    cmu,
+    usb_bundle: Path,
+    poll_frame: Path,
+    artifacts_dir: Path,
+    save_screenshots: bool,
+) -> dict[str, str]:
+    assert cmu.disclaimer_seen, "Expected stock Disclaimer screen on initial boot"
+    stock_hashes = _hash_guest_files(cmu, STOCK_FILES)
+    assert all(v != "ABSENT" for v in stock_hashes.values()), (
+        f"Missing stock baseline file(s): {stock_hashes!r}"
+    )
+    print(
+        f"[install] Stock boot OK (autostart={stock_hashes['/usr/bin/autostart']})",
+        flush=True,
+    )
+
+    cmu.insert_usb(usb_bundle, slot="sda1")
+    h0 = _body_hash(cmu, poll_frame)
+    r_usb = cmu.trigger_usb_autoupdate("sda1")
+    assert r_usb.returncode == 0, f"USB autoupdate failed: {r_usb.output}"
+    _wait_for_body_change(cmu, h0, poll_frame, timeout=25.0)
+    cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
+    _maybe_shot(cmu, save_screenshots, artifacts_dir / "01-install-dialog.png")
+
+    # Select "Install" (button2: cw + select)
+    _confirm_dialog_button2(cmu, poll_frame, trigger=False)
+    assert cmu.wait_for_reboot_request(timeout=90.0), "USB installer did not request reboot"
+    print("[install] Cold USB install completed & requested reboot", flush=True)
+    return stock_hashes
+
+
+def _run_lifecycle_suite(
     *,
-    sim_dir: Path,
+    sim_harness_cls,
     state_dir: Path,
     usb_bundle: Path,
     artifacts_dir: Path,
     run_name: str,
     boot_timeout: float,
     save_screenshots: bool,
-) -> dict[str, object]:
-    if str(sim_dir) not in sys.path:
-        sys.path.insert(0, str(sim_dir))
-
-    from cmu_sim.harness import SimHarness
-
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    t_start = time.monotonic()
-    summary: dict[str, object] = {
-        "usb_bundle": usb_bundle.name,
-        "phases": {},
-    }
-
+) -> dict[str, str]:
+    phases: dict[str, str] = {}
     with (
         tempfile.TemporaryDirectory(prefix="oc-sim-poll-") as poll_td,
-        SimHarness.native(
+        sim_harness_cls.native(
             state_dir=str(state_dir),
             run_name=run_name,
             headless=True,
@@ -235,31 +399,10 @@ def run_suite(
         poll_frame = Path(poll_td) / "frame.png"
         try:
             # Phase 1: Stock boot + Cold USB Install
-            assert cmu.disclaimer_seen, "Expected stock Disclaimer screen on initial boot"
-            stock_hashes = _hash_guest_files(cmu, STOCK_FILES)
-            assert all(v != "ABSENT" for v in stock_hashes.values()), (
-                f"Missing stock baseline file(s): {stock_hashes!r}"
+            stock_hashes = _cold_usb_install(
+                cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots
             )
-            print(
-                f"[phase 1] Stock boot OK (autostart={stock_hashes['/usr/bin/autostart']})",
-                flush=True,
-            )
-
-            cmu.insert_usb(usb_bundle, slot="sda1")
-            h0 = _body_hash(cmu, poll_frame)
-            r_usb = cmu.trigger_usb_autoupdate("sda1")
-            assert r_usb.returncode == 0, f"USB autoupdate failed: {r_usb.output}"
-            _wait_for_body_change(cmu, h0, poll_frame, timeout=25.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
-            _maybe_shot(cmu, save_screenshots, artifacts_dir / "01-install-dialog.png")
-
-            # Select "Install" (button2: cw + select)
-            cmu.key("cw")
-            time.sleep(0.4)
-            cmu.key("select")
-            assert cmu.wait_for_reboot_request(timeout=90.0), "USB installer did not request reboot"
-            summary["phases"]["cold_usb_install"] = "ok"
-            print("[phase 1] Cold USB install completed & requested reboot", flush=True)
+            phases["cold_usb_install"] = "ok"
 
             # Phase 2: Post-install boot + Settings toggle + real "Apply changes" UI reboot
             cmu.eject_usb("sda1")
@@ -283,45 +426,16 @@ def run_suite(
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "02-installed-complete.png")
 
             n_list = _count_log(cmu, "template transition complete for List2Tmplt")
-            cmu.key("cw")
-            time.sleep(0.4)
-            cmu.key("select")
+            _confirm_dialog_button2(cmu, poll_frame, trigger=False)
             _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list, timeout=20.0)
             cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "03-settings-open.png")
 
-            # Toggle "Startup optimizations" (row 2: cw, cw, select) and confirm "Enable"
-            h_pre = _body_hash(cmu, poll_frame)
-            cmu.key("cw")
-            time.sleep(0.3)
-            cmu.key("cw")
-            time.sleep(0.3)
-            cmu.key("select")
-            _wait_for_body_change(cmu, h_pre, poll_frame, timeout=10.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
-            _maybe_shot(cmu, save_screenshots, artifacts_dir / "04-enable-startup-opt.png")
-            cmu.key("cw")
-            time.sleep(0.3)
-            cmu.key("select")
-
-            deadline = time.monotonic() + 20.0
-            rec_after: list[str] = []
-            active_cfg = ""
-            while time.monotonic() < deadline:
-                rec_cur = _read_record_fields(cmu)
-                snap_id = rec_cur[5]
-                if snap_id != rec1[5] and rec_cur[12] == "restart":
-                    r_cfg = cmu.exec(
-                        f"cat /tmp/mnt/data_persist/open-connect/snapshots/{snap_id}/config"
-                    )
-                    if r_cfg.returncode == 0 and "base=1" in r_cfg.output.splitlines():
-                        rec_after = rec_cur
-                        active_cfg = r_cfg.output
-                        break
-                time.sleep(0.5)
-            assert rec_after and "base=1" in active_cfg.splitlines(), (
-                f"Expected active snapshot config base=1 with restart notice, "
-                f"got rec={_read_record_fields(cmu)!r}"
+            # Toggle "Startup optimizations" (row 2: cw x2, select) and confirm "Enable"
+            _step_keys(cmu, "cw", 2, delay=0.3)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_after, _cfg = _wait_snapshot_config(
+                cmu, ("base=1",), prev_snap=rec1[5], require_restart=True, timeout=20.0
             )
             assert rec_after[9] == "3", (
                 f"Expected Settings save to refresh budget=3, got {rec_after}"
@@ -329,25 +443,13 @@ def run_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=5.0)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "05-settings-toggled.png")
 
-            # Scroll from row 2 ("Startup optimizations") down 6 rows to row 8 ("Apply changes"):
-            # CarPlay & AA -> Audio sources -> Commander Dial -> Backup & restore ->
-            # Developer options -> Apply changes
-            for _ in range(6):
-                cmu.key("cw")
-                time.sleep(0.25)
-            h_apply = _body_hash(cmu, poll_frame)
-            cmu.key("select")
-            _wait_for_body_change(cmu, h_apply, poll_frame, timeout=10.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
-            _maybe_shot(cmu, save_screenshots, artifacts_dir / "05b-apply-changes-dialog.png")
-            # Confirm "Restart" (button2: cw + select)
-            cmu.key("cw")
-            time.sleep(0.3)
-            cmu.key("select")
+            # Scroll from row 2 ("Startup optimizations") down 6 rows to row 8 ("Apply changes")
+            _step_keys(cmu, "cw", 6, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=30.0), (
                 "Settings 'Apply changes' -> 'Restart' did not request reboot"
             )
-            summary["phases"]["settings_ui_and_apply_changes"] = "ok"
+            phases["settings_ui_and_apply_changes"] = "ok"
             print(
                 "[phase 2] Verified live Settings UI -> tcpsvd -> ARMv7 api saved base=1 "
                 "& 'Apply changes' triggered reboot",
@@ -406,7 +508,7 @@ def run_suite(
                     f"ignition did not clear ACC-off ack on QuickStart resume; "
                     f"got {_read_record_fields(cmu)}"
                 )
-            summary["phases"]["base_opt_and_ignition"] = "ok"
+            phases["base_opt_and_ignition"] = "ok"
             print(
                 "[phase 3a] Verified base=1 (exact read_ahead_kb=4, Warn log, vui-hold.so) "
                 "& ignition ACC-off/QuickStart resume",
@@ -440,7 +542,7 @@ def run_suite(
                 f"Unexpected fallback record: {rec_fb}"
             )
 
-            # Even on stock fallback, ignition must still observe ACC=0 >= 3s to renew budget!
+            # Even on stock fallback, ignition must observe ACC=0 >= 3s to renew budget!
             fb_boot_id = rec_fb[11]
             cmu.set_acc(0)
             deadline = time.monotonic() + 15.0
@@ -469,14 +571,14 @@ def run_suite(
                 f"Expected recovered Open Connect + NVRAM=disable + read_ahead_kb=4, "
                 f"got: {r_rec.output!r}"
             )
-            summary["phases"]["three_strike_fallback_and_recovery"] = "ok"
+            phases["three_strike_fallback_and_recovery"] = "ok"
             print(
                 "[phase 3b] Verified 3-strike stock fallback (NVRAM rollback + Disclaimer) "
                 "& automatic ACC-off recovery back to active Open Connect",
                 flush=True,
             )
 
-            # Phase 4: USB diag capture (#290) + OC_USB_OFFER_V1 Cancel + Uninstall
+            # Phase 4: USB diag capture (#290) + OC_USB_OFFER_V1 Cancel + USB Uninstall
             _wait_listener(cmu, timeout=25.0)
             usb_diag_dir = Path(poll_td) / "usb-with-diag"
             shutil.copytree(usb_bundle, usb_diag_dir)
@@ -514,7 +616,6 @@ def run_suite(
             assert not cmu.reboot_requested(), "Cancel unexpectedly triggered reboot"
             _wait_listener(cmu, timeout=10.0)
 
-            # Wait for cancelled session.sh to stop usb-service.sh and release open-connect-usb.lock
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
                 r_idle = cmu.exec(
@@ -542,31 +643,15 @@ def run_suite(
             cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
             _assert_offer_and_no_legacy_nav(cmu, nav_before2)
 
-            cmu.key("cw")
-            time.sleep(0.3)
-            cmu.key("cw")
-            time.sleep(0.3)
+            _step_keys(cmu, "cw", 2, delay=0.3)
             cmu.key("select")
             assert cmu.wait_for_reboot_request(timeout=90.0), "Uninstall did not request reboot"
 
             cmu.eject_usb("sda1")
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=True)
-            assert cmu.disclaimer_seen, "Expected stock Disclaimer screen to return after uninstall"
-
-            r_chk = cmu.exec(
-                "test ! -e /usr/bin/open-connect-boot-select && "
-                "test ! -e /sys/class/nvram/nv-config/keys/lvds_speed_restriction && "
-                "test ! -e /tmp/mnt/data_persist/open-connect && "
-                "test ! -e /tmp/open-connect"
-            )
-            assert r_chk.returncode == 0, f"Post-uninstall leftover state found: {r_chk.output!r}"
-
-            post_hashes = _hash_guest_files(cmu, STOCK_FILES)
-            assert post_hashes == stock_hashes, (
-                f"Post-uninstall stock file SHA mismatch: {post_hashes!r} vs {stock_hashes!r}"
-            )
+            _assert_clean_stock_post_uninstall(cmu, stock_hashes)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "07-post-uninstall-home.png")
-            summary["phases"]["usb_diag_cancel_and_uninstall"] = "ok"
+            phases["usb_diag_cancel_and_uninstall"] = "ok"
             print(
                 "[phase 4] Verified USB diagnostics (#290), OC_USB_OFFER_V1 Cancel, "
                 "& clean Uninstall back to exact stock",
@@ -575,15 +660,448 @@ def run_suite(
         except Exception:
             _dump_open_connect_diag(cmu)
             raise
+    return phases
 
+
+def _run_features_suite(
+    *,
+    sim_harness_cls,
+    state_dir: Path,
+    usb_bundle: Path,
+    artifacts_dir: Path,
+    run_name: str,
+    boot_timeout: float,
+    save_screenshots: bool,
+) -> dict[str, str]:
+    phases: dict[str, str] = {}
+    with (
+        tempfile.TemporaryDirectory(prefix="oc-sim-feat-") as poll_td,
+        sim_harness_cls.native(
+            state_dir=str(state_dir),
+            run_name=run_name,
+            headless=True,
+            auto_agree=True,
+            writable_rootfs=True,
+            ready_timeout=boot_timeout,
+            failure_artifact_dir=(artifacts_dir / "failures") if save_screenshots else None,
+        ) as cmu,
+    ):
+        poll_frame = Path(poll_td) / "frame.png"
+        try:
+            # Phase F1: Cold USB install -> reboot with USB kept (OCUSB1 suppression) -> Reinstall
+            stock_hashes = _cold_usb_install(
+                cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots
+            )
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=True, auto_agree=False)
+            _wait_listener(cmu, timeout=25.0)
+            rec_installed = _read_record_fields(cmu)
+
+            # Verify OCUSB1 trailer latched the still-inserted USB stick in index.html
+            r_ocusb = cmu.exec("tail -n 5 /tmp/open-connect/feature/index.html")
+            assert r_ocusb.returncode == 0 and re.search(
+                r"<!-- OCUSB1\|[^|]+\|1-1:[0-9]+; -->", r_ocusb.output
+            ), f"Expected OCUSB1 same-boot trailer in index.html: {r_ocusb.output!r}"
+
+            # Dismiss "Open Connect installed" completion dialog via button1 ("Done")
+            time.sleep(3.5)
+            h_done = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_done, poll_frame, timeout=15.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
+
+            # Re-triggering USB autoupdate on the SAME plugged-in devnum must be suppressed!
+            r_sup = cmu.trigger_usb_autoupdate("sda1")
+            assert r_sup.returncode == 0, f"USB autoupdate trigger failed: {r_sup.output!r}"
+            time.sleep(2.5)
+            r_no_offer = cmu.exec("test ! -e /tmp/open-connect/usb-runtime")
+            assert r_no_offer.returncode == 0, (
+                "Same-boot USB drive should have been suppressed by OCUSB1 trailer!"
+            )
+
+            # Eject & re-insert USB (new devnum) -> OC_USB_OFFER_V1 pops up -> select "Reinstall"
+            cmu.eject_usb("sda1")
+            time.sleep(0.5)
+            nav_before = _count_log(cmu, "__ocUSBLoading")
+            cmu.insert_usb(usb_bundle, slot="sda1")
+            h_replug = _body_hash(cmu, poll_frame)
+            r_replug = cmu.trigger_usb_autoupdate("sda1")
+            assert r_replug.returncode == 0, f"USB re-plug failed: {r_replug.output!r}"
+            _wait_for_body_change(cmu, h_replug, poll_frame, timeout=30.0)
+            cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
+            _assert_offer_and_no_legacy_nav(cmu, nav_before)
+
+            # button2 = "Reinstall" (cw + select)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=False)
+            assert cmu.wait_for_reboot_request(timeout=90.0), "Reinstall did not request reboot"
+            phases["ocusb1_suppression_and_reinstall"] = "ok"
+            print(
+                "[phase F1] Verified OCUSB1 same-boot USB suppression, Done dismissal, & Reinstall",
+                flush=True,
+            )
+
+            # Phase F2: Feature matrix + Backup & restore + Developer options (SSH/UART) via UI
+            cmu.eject_usb("sda1")
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            _wait_listener(cmu, timeout=25.0)
+            rec_reinst = _read_record_fields(cmu)
+            assert rec_reinst[2] != rec_installed[2], "Expected fresh revision after Reinstall"
+
+            # Open Settings from the post-reinstall completion dialog ("Open settings" = button2)
+            time.sleep(3.5)
+            n_list = _count_log(cmu, "template transition complete for List2Tmplt")
+            _confirm_dialog_button2(cmu, poll_frame, trigger=False)
+            _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list, timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
+
+            # Row 0: Touchscreen -> touch=3 ("Always enabled (menus & nav)", #297)
+            _open_submenu(cmu, poll_frame)
+            # Default touch=1 is focused; cw x2 moves 1 -> 2 -> 3
+            _step_keys(cmu, "cw", 2, delay=0.3)
+            cmu.key("select")
+            _wait_snapshot_config(cmu, ("touch=3",), timeout=20.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 3: CarPlay & Android Auto (cw x3 from row 0)
+            _step_keys(cmu, "cw", 3, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            # Row 2: Enhanced CarPlay (cw x2 from row 0)
+            _step_keys(cmu, "cw", 2, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(cmu, ("carplay-enhanced=1",), timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 3: High-resolution CarPlay (cw x1 from row 2)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(cmu, ("carplay-hd=1",), timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 5: Android Auto touchscreen (#299; cw x2 past row 4 Android Auto)
+            _step_keys(cmu, "cw", 2, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(cmu, ("aa-touch=1",), timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 5: Commander Dial (cw x2 from row 3)
+            _step_keys(cmu, "cw", 2, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            # Row 0: Wrap-around menus & lists (menuLoop=1)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(cmu, ("menu-loop=1",), timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 1: Faster hold-scroll (holdScroll=1)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(cmu, ("hold-scroll=1",), timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 6: Backup & restore (cw x1 from row 5)
+            cmu.insert_usb(None, slot="sda1", preset="empty")
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            # Row 0: Export preferences -> confirm -> wait for open-connect.prefs on USB
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            deadline = time.monotonic() + 20.0
+            prefs_txt = ""
+            while time.monotonic() < deadline:
+                r_pf = cmu.exec("cat /tmp/mnt/sda1/open-connect.prefs")
+                if r_pf.returncode == 0 and r_pf.output.strip():
+                    prefs_txt = r_pf.output
+                    break
+                time.sleep(0.4)
+            assert prefs_txt, "Export preferences did not write /tmp/mnt/sda1/open-connect.prefs"
+            for expected_pref in (
+                "touch=3",
+                "carplay-enhanced=1",
+                "carplay-hd=1",
+                "aa-touch=1",
+                "menu-loop=1",
+                "hold-scroll=1",
+                "base=0",
+            ):
+                assert expected_pref in prefs_txt.splitlines(), (
+                    f"Missing {expected_pref!r} in exported open-connect.prefs: {prefs_txt!r}"
+                )
+            # Dismiss "Preferences exported" OK dialog
+            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
+            h_ok = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_ok, poll_frame, timeout=10.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Mutate Row 2 ("Startup optimizations", ccw x4) to base=1, then restore via Import!
+            _step_keys(cmu, "ccw", 4, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(cmu, ("base=1",), timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+
+            # Return to Row 6 ("Backup & restore", cw x4 from row 2) -> Row 1 ("Import preferences")
+            _step_keys(cmu, "cw", 4, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(
+                cmu,
+                (
+                    "base=0",
+                    "touch=3",
+                    "carplay-enhanced=1",
+                    "carplay-hd=1",
+                    "aa-touch=1",
+                    "menu-loop=1",
+                    "hold-scroll=1",
+                ),
+                timeout=20.0,
+            )
+            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
+            h_ok2 = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_ok2, poll_frame, timeout=10.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            cmu.eject_usb("sda1")
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 7: Developer options (cw x1 from row 6) -> Import public key + SSH + UART (#274)
+            key_usb_dir = Path(poll_td) / "usb-key"
+            key_usb_dir.mkdir()
+            _generate_ephemeral_ecdsa_pub(key_usb_dir / "open-connect.pub")
+            cmu.insert_usb(key_usb_dir, slot="sda1")
+
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            # Row 2: Import public key (cw x2; row 1 SSH is disabled until key imported, so check
+            # whether List2Ctrl skips disabled row 1 -> let's navigate to bottom row cleanly!)
+            # Wait: row 0 = UART, row 1 = SSH (disabled), row 2 = Import public key.
+            # On Mazda List2Ctrl, cw skips disabled items, so 1 cw from row 0 lands on row 2!
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_access(cmu, key_present=True, timeout=25.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
+            h_ok3 = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_ok3, poll_frame, timeout=10.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+
+            # Now SSH (row 1) is enabled! ccw x1 from row 2 -> row 1 (SSH)
+            _step_keys(cmu, "ccw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_access(cmu, key_present=True, ssh="1", timeout=25.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+
+            # ccw x1 from row 1 -> row 0 (UART)
+            _step_keys(cmu, "ccw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_access(cmu, key_present=True, ssh="1", uart="1", timeout=25.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            cmu.eject_usb("sda1")
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 8: Apply changes (cw x1 from row 7) -> Restart
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            assert cmu.wait_for_reboot_request(timeout=30.0), (
+                "Settings 'Apply changes' did not request reboot after feature matrix"
+            )
+            phases["feature_matrix_backup_and_dev_options"] = "ok"
+            print(
+                "[phase F2] Verified touch=3, CarPlay Enhanced/HD, aaTouch=1, Commander Dial, "
+                "Backup & restore, & Developer options (ECDSA key + SSH + UART)",
+                flush=True,
+            )
+
+            # Phase F3: Verify staged feature artifacts + real --boot-recover power-loss recovery
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            _wait_listener(cmu, timeout=25.0)
+            rec_f3 = _read_record_fields(cmu)
+            assert rec_f3[1] == "active" and rec_f3[9] == "2", f"Unexpected F3 record: {rec_f3}"
+
+            # Wait briefly for SM's open_connect_nng to write nng-ready
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if cmu.exec("test -f /tmp/open-connect/feature/nng-ready").returncode == 0:
+                    break
+                time.sleep(0.3)
+
+            r_feat = cmu.exec(
+                "test -f /tmp/open-connect/feature/nng-ready && "
+                "test -f /tmp/open-connect/feature/nng-speed.sh && "
+                "test -f /tmp/open-connect/feature/aa-touch.so && "
+                "test -f /tmp/open-connect/feature/blmjcicarplay.so && "
+                "test -f /tmp/open-connect/feature/carplay-touch.so && "
+                "test -f /tmp/open-connect/feature/carplayd && "
+                "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq '/tmp/open-connect/feature/aa-touch.so' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq '/tmp/open-connect/feature/blmjcicarplay.so' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq '/tmp/open-connect/feature/carplayd' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq 'sched_priority=\"-15\"' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq 'function unlockSpeed()' /tmp/open-connect/feature/index.html && "
+                "grep -Fq '_ocMenuLoop' /tmp/open-connect/feature/index.html && "
+                "grep -Fq '/data_persist/open-connect/keys/' /etc/ssh/sshd_config && "
+                "cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+            )
+            assert r_feat.returncode == 0 and r_feat.output.strip() == "disable", (
+                f"Feature matrix runtime verification failed: {r_feat.output!r}"
+            )
+            dev_hashes = _hash_guest_files(cmu, STOCK_FILES)
+            assert dev_hashes["/usr/bin/runlogin"] != stock_hashes["/usr/bin/runlogin"], (
+                "Expected UART toggle to modify /usr/bin/runlogin"
+            )
+            assert dev_hashes["/etc/ssh/sshd_config"] != stock_hashes["/etc/ssh/sshd_config"], (
+                "Expected SSH toggle to modify /etc/ssh/sshd_config"
+            )
+
+            # Simulate power-loss interrupted transaction (phase=set, before=cur, after=cur)
+            interrupted_rev = rec_f3[2]
+            interrupted_fields = list(rec_f3)
+            interrupted_fields[1] = "set"
+            interrupted_fields[6] = rec_f3[5]
+            interrupted_fields[7] = rec_f3[5]
+            interrupted_fields[8] = "-"
+            interrupted_fields[9] = "3"
+            interrupted_fields[10] = "-"
+            interrupted_fields[11] = "-"
+            interrupted_fields[12] = "-"
+            interrupted_line = "|".join(interrupted_fields)
+            r_inj = cmu.exec(
+                f"printf '%s\\n' '{interrupted_line}' > /tmp/mnt/data_persist/open-connect/record && "
+                "chmod 600 /tmp/mnt/data_persist/open-connect/record"
+            )
+            assert r_inj.returncode == 0, f"Failed to inject interrupted txn: {r_inj.output!r}"
+
+            # Reboot -> startup-hook.sh must invoke install --boot-recover and recover cleanly!
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            _wait_listener(cmu, timeout=25.0)
+            rec_recov = _read_record_fields(cmu)
+            assert rec_recov[1] == "active" and rec_recov[6] == "-" and rec_recov[7] == "-", (
+                f"Expected --boot-recover to settle record back to active: {rec_recov}"
+            )
+            assert rec_recov[2] != interrupted_rev, (
+                f"Expected --boot-recover to commit a fresh revision: {rec_recov}"
+            )
+            assert cmu.exec("test -f /tmp/open-connect/selected").returncode == 0, (
+                "Expected Open Connect active after --boot-recover"
+            )
+            phases["staged_features_and_boot_recover"] = "ok"
+            print(
+                "[phase F3] Verified staged feature matrix (nng-ready, aa-touch, CarPlay, "
+                "menuLoop, SSH/UART) & real --boot-recover recovery",
+                flush=True,
+            )
+
+            # Phase F4: Manual Home -> Settings -> SystemTab -> Open Connect (live menuLoop=1!)
+            #           -> In-UI Settings Uninstall (no USB!) -> exact stock rollback
+            n_list2 = _count_log(cmu, "template transition complete for List2Tmplt")
+            n_sys = _count_log(cmu, "Recv ctxtChg:SystemTab")
+            # From HomeScreen (focus index 2 = Communication), cw x2 -> Settings (index 4), select
+            _step_keys(cmu, "cw", 2, delay=0.3)
+            cmu.key("select")
+            _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list2, timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=8.0)
+
+            for _ in range(10):
+                if _count_log(cmu, "Recv ctxtChg:SystemTab") > n_sys:
+                    break
+                cmu.key("right")
+                time.sleep(0.8)
+            assert _count_log(cmu, "Recv ctxtChg:SystemTab") > n_sys, (
+                "Failed to navigate to Settings SystemTab"
+            )
+            cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=8.0)
+
+            # With menuLoop=1 active in Opera 12: ccw wraps row 0 -> About, ccw -> Open Connect!
+            _step_keys(cmu, "ccw", 2, delay=0.3)
+            _open_submenu(cmu, poll_frame)
+
+            # Inside Open Connect Settings (row 0): ccw wraps -> row 10 About, ccw -> Uninstall!
+            _step_keys(cmu, "ccw", 2, delay=0.3)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            assert cmu.wait_for_reboot_request(timeout=90.0), (
+                "In-UI Settings Uninstall did not request reboot"
+            )
+
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=True)
+            _assert_clean_stock_post_uninstall(cmu, stock_hashes)
+            phases["in_ui_settings_uninstall"] = "ok"
+            print(
+                "[phase F4] Verified live menuLoop=1 Settings navigation & in-UI Settings "
+                "Uninstall (no USB) back to exact stock SHA-256s",
+                flush=True,
+            )
+        except Exception:
+            _dump_open_connect_diag(cmu)
+            raise
+    return phases
+
+
+def run_suite(
+    *,
+    sim_dir: Path,
+    state_dir: Path,
+    usb_bundle: Path,
+    artifacts_dir: Path,
+    run_name: str,
+    suite: str,
+    boot_timeout: float,
+    save_screenshots: bool,
+) -> dict[str, object]:
+    if str(sim_dir) not in sys.path:
+        sys.path.insert(0, str(sim_dir))
+
+    from cmu_sim.harness import SimHarness
+
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+    t_start = time.monotonic()
+    summary: dict[str, object] = {
+        "suite": suite,
+        "usb_bundle": usb_bundle.name,
+        "phases": {},
+    }
+    phases: dict[str, str] = {}
+
+    if suite in ("lifecycle", "all"):
+        phases.update(
+            _run_lifecycle_suite(
+                sim_harness_cls=SimHarness,
+                state_dir=state_dir,
+                usb_bundle=usb_bundle,
+                artifacts_dir=artifacts_dir,
+                run_name=f"{run_name}-lifecycle" if suite == "all" else run_name,
+                boot_timeout=boot_timeout,
+                save_screenshots=save_screenshots,
+            )
+        )
+    if suite in ("features", "all"):
+        phases.update(
+            _run_features_suite(
+                sim_harness_cls=SimHarness,
+                state_dir=state_dir,
+                usb_bundle=usb_bundle,
+                artifacts_dir=artifacts_dir,
+                run_name=f"{run_name}-features" if suite == "all" else run_name,
+                boot_timeout=boot_timeout,
+                save_screenshots=save_screenshots,
+            )
+        )
+
+    summary["phases"] = phases
     summary["elapsed_sec"] = round(time.monotonic() - t_start, 2)
     (artifacts_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(f"=== ALL CMU SIMULATOR E2E PHASES PASSED in {summary['elapsed_sec']}s ===", flush=True)
+    print(
+        f"=== ALL CMU SIMULATOR E2E PHASES ({suite}) PASSED in {summary['elapsed_sec']}s ===",
+        flush=True,
+    )
     return summary
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run Open Connect real-CMU simulator E2E suite.")
+    parser.add_argument(
+        "--suite",
+        choices=("lifecycle", "features", "all"),
+        default="all",
+        help="E2E suite shard to run (default: all).",
+    )
     parser.add_argument(
         "--sim-dir",
         default=os.environ.get("OC_SIM_DIR", str(ROOT.parent / "open-connect-sim")),
@@ -630,6 +1148,7 @@ def main() -> int:
         usb_bundle=_resolve_usb_bundle(args.usb_bundle),
         artifacts_dir=Path(args.artifacts_dir).expanduser().resolve(),
         run_name=args.run_name,
+        suite=args.suite,
         boot_timeout=args.boot_timeout,
         save_screenshots=args.save_screenshots,
     )

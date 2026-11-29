@@ -220,7 +220,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: b3ca757ab67336d0c14dec963997bb5916e69452 # fix: block quicktranlogo Warn-only fallback when auto_agree or Info logs are active
+          ref: 1d92f399f997d9548fe6459854aa9bfeafc990a7 # fix: raise Opera SM retry_count and add clean-room boot-timeout diagnostics
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

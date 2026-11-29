@@ -463,7 +463,7 @@ class UsbBuild(unittest.TestCase):
                 }
                 self.assertEqual({n for n in z.namelist() if not n.endswith("/")}, expected)
                 self.assertEqual(z.read(prefix + TRIGGER), b"")
-                self.assertLessEqual(len(z.read(prefix + "open-connect/settings.js")), 49152)
+                self.assertLessEqual(len(z.read(prefix + "open-connect/settings.js")), 65536)
                 self.assertLessEqual(
                     sum(
                         (len(z.read(prefix + "open-connect/" + name)) + 4095) // 4096

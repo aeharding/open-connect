@@ -427,8 +427,8 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     flush_bin.unlink()
 
                 hook = (ASSETS / "startup-hook.sh").read_text()
-                fn_end = hook.index("oc_finish_selection(){")
-                fn_src = hook[hook.index("oc_diag_run(){") : fn_end]
+                fn_end = hook.index("oc_finish_selection() {")
+                fn_src = hook[hook.index("oc_diag_run() {") : fn_end]
                 fn_src = fn_src.replace("/tmp/mnt/data_persist/open-connect", str(data))
                 fn_src = fn_src.replace("/tmp/open-connect", str(ram))
                 fn_src = fn_src.replace("timeout -t ", f"{shlex.quote(str(tools / 'timeout'))} -t ")
@@ -490,7 +490,7 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 (tools / "sleep").chmod(0o700)
 
                 hook = (ASSETS / "startup-hook.sh").read_text()
-                start = hook.index("oc_finish_selection(){")
+                start = hook.index("oc_finish_selection() {")
                 end = hook.index('\n        if test "$oc_result" = 95', start)
                 fn_src = hook[start:end]
                 fn_src = fn_src.replace("/tmp/open-connect", str(ram))
@@ -505,8 +505,9 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 # Standalone BusyBox runs built-in sleep without searching PATH.
                 fn_src = fn_src.replace("sleep 5", f"{shlex.quote(str(tools / 'sleep'))} 5")
                 fn_src = fn_src.replace(
-                    "done)</dev/null >/dev/null 2>&1 &",
-                    f"done)</dev/null >/dev/null 2>&1 &\nprintf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+                    "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                    f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                    f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
                 )
                 driver = root / "watch.sh"
                 driver.write_text(

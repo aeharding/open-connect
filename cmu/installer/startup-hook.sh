@@ -1,20 +1,27 @@
         # Open Connect: one native worker, one deadline and a join before SM.
-        oc_result=1; oc_pid=; oc_frame=; oc_released=false; oc_launched=false
+        oc_result=1
+        oc_pid=
+        oc_frame=
+        oc_released=false
+        oc_launched=false
         oc_deadline=0
         if read -r oc_tick oc_idle < /proc/uptime; then
             oc_deadline=$((${oc_tick%.*} * 100 + 1${oc_tick#*.} - 100 + 2500))
             oc_result=95
         fi
+
         oc_remaining() {
             oc_wait=0
             if read -r oc_tick oc_idle < /proc/uptime; then
                 oc_wait=$(((oc_deadline - (${oc_tick%.*} * 100 + 1${oc_tick#*.} - 100)) / 100))
             fi
         }
+
         oc_wait_worker() {
             if wait "$oc_pid"; then oc_result=0; else oc_result=$?; fi
             oc_pid=
         }
+
         oc_gate_worker() {
             oc_remaining
             test "$oc_wait" -gt 0 || return 1
@@ -34,52 +41,126 @@
             if test "$oc_read" != true && test -z "$oc_frame"; then
                 oc_remaining
                 case "$oc_result" in
-                    0|2|95) if test "$oc_wait" -gt 0; then
-                        if IFS= read -r -n 1 -t 1 oc_frame <&7; then oc_read=true; fi
-                    fi;;
+                    0|2|95)
+                        if test "$oc_wait" -gt 0; then
+                            if IFS= read -r -n 1 -t 1 oc_frame <&7; then oc_read=true; fi
+                        fi
+                        ;;
                 esac
             fi
             case "$oc_read:$oc_frame:$oc_result" in
                 true:J:95|true:J:0|true:J:2|true:G:0|true:G:2) ;;
-                false::64) oc_result=95;; # Known old select ABI: usage, no effects.
-                *) oc_result=1;;
+                false::64) oc_result=95 ;; # Known old select ABI: usage, no effects.
+                *) oc_result=1 ;;
             esac
             return 0
         }
-oc_diag_run(){
-sh -c 'set -eu;umask 077;D=/tmp/mnt/data_persist/open-connect;R=/tmp/open-connect;F=$R/ignition/flush
-[ "$(readlink -f "$D")" = "$D" ];[ "$(stat -c %a:%u:%g "$D")" = 700:0:0 ];[ -f "$D/record" ];[ ! -L "$D/record" ]
-IFS="|" read -r _ _ _ k _ < "$D/record";[ "${#k}" -eq 64 ];case "$k" in *[!a-f0-9]*)exit 1;;esac
-P=$D/packages/$k;[ "$(readlink -f "$P")" = "$P" ];[ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
-[ -f "$P/files.sha256" ];[ ! -L "$P/files.sha256" ];[ -x "$F" ];[ ! -L "$F" ];[ "$("$F" h "$P/files.sha256")" = "$k" ]
-t=$(mktemp -d "$R/.diag-XXXXXX");trap '\''rm -rf "$t"'\'' EXIT;trap '\''exit 1'\'' HUP INT TERM
-for f in install session.sh;do
-[ -f "$P/$f" ];[ ! -L "$P/$f" ];e=$(awk -v k="$f" '\''$2==k{n++;print $1}END{exit n!=1}'\'' "$P/files.sha256")
-cp "$P/$f" "$t/$f";chmod 700 "$t/$f";[ "$("$F" h "$t/$f")" = "$e" ]
-done
-(sh "$t/session.sh" --diag-body||:)|timeout -t 20 "$t/install" --write-diag "$1"' _ "$1" </dev/null >/dev/null 2>&1||:
-}
-oc_finish_selection(){
-if [ "$oc_result" = 0 ];then SMCFG_NORMALMODE=/tmp/open-connect/feature/sm.conf;SMCFG_WCPMODE=/tmp/open-connect/feature/sm_WCP.conf;fi
-case "$oc_result" in 0|2)
-if [ -d /tmp/open-connect/ignition ]&&[ ! -L /tmp/open-connect/ignition ];then
-(unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV;PATH=/usr/bin:/bin:/usr/sbin:/sbin;export PATH;exec 7>&- 8>&- 9>&-
-[ -f /tmp/open-connect/ignition/ignition ]&&[ ! -L /tmp/open-connect/ignition/ignition ]&&[ -x /tmp/open-connect/ignition/ignition ]&&exec /tmp/open-connect/ignition/ignition)</dev/null >/dev/null 2>&1 &
-(unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV;PATH=/usr/bin:/bin:/usr/sbin:/sbin;export PATH;exec 7>&- 8>&- 9>&-
-u=0;on=0;off=0;tk=0
-while [ -L /tmp/open-connect/boot-id ];do
-h=0;for v in sda1 sdb1 sdc1 sdd1;do [ -f "/tmp/mnt/$v/open-connect-log" ]&&[ ! -L "/tmp/mnt/$v/open-connect-log" ]&&h=1&&break;done
-a=;read -r a < /sys/class/gpio/ACC_Sense/value 2>/dev/null||:
-if [ "$h" = 1 ];then
-[ "$u" = 0 ]&&u=1&&tk=0&&oc_diag_run boot
-if [ "$a" = 1 ];then on=1;off=0;tk=$((tk+1));[ "$tk" -ge 12 ]&&tk=0&&oc_diag_run periodic
-elif [ "$a" = 0 ]&&[ "$on" = 1 ]&&[ "$off" = 0 ];then off=1;tk=0;oc_diag_run acc_off;fi
-else u=0;tk=0;[ "$a" = 1 ]&&on=1&&off=0;fi
-sleep 5
-done)</dev/null >/dev/null 2>&1 &
-fi;;
-esac
-}
+
+        oc_diag_run() {
+            sh -c '
+                set -eu
+                umask 077
+                D=/tmp/mnt/data_persist/open-connect
+                R=/tmp/open-connect
+                F=$R/ignition/flush
+                [ "$(readlink -f "$D")" = "$D" ]
+                [ "$(stat -c %a:%u:%g "$D")" = 700:0:0 ]
+                [ -f "$D/record" ] && [ ! -L "$D/record" ]
+                IFS="|" read -r _ _ _ pkg _ < "$D/record"
+                [ "${#pkg}" -eq 64 ]
+                case "$pkg" in *[!a-f0-9]*) exit 1 ;; esac
+                P=$D/packages/$pkg
+                [ "$(readlink -f "$P")" = "$P" ]
+                [ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
+                [ -f "$P/files.sha256" ] && [ ! -L "$P/files.sha256" ]
+                [ -x "$F" ] && [ ! -L "$F" ]
+                [ "$("$F" h "$P/files.sha256")" = "$pkg" ]
+                tmp=$(mktemp -d "$R/.diag-XXXXXX")
+                trap '\''rm -rf "$tmp"'\'' EXIT
+                trap '\''exit 1'\'' HUP INT TERM
+                for f in install session.sh; do
+                    [ -f "$P/$f" ] && [ ! -L "$P/$f" ]
+                    exp=$(awk -v k="$f" '\''$2 == k { n++; print $1 } END { exit n != 1 }'\'' "$P/files.sha256")
+                    cp "$P/$f" "$tmp/$f"
+                    chmod 700 "$tmp/$f"
+                    [ "$("$F" h "$tmp/$f")" = "$exp" ]
+                done
+                (sh "$tmp/session.sh" --diag-body || :) | timeout -t 20 "$tmp/install" --write-diag "$1"
+            ' _ "$1" </dev/null >/dev/null 2>&1 || :
+        }
+
+        oc_finish_selection() {
+            if [ "$oc_result" = 0 ]; then
+                SMCFG_NORMALMODE=/tmp/open-connect/feature/sm.conf
+                SMCFG_WCPMODE=/tmp/open-connect/feature/sm_WCP.conf
+            fi
+            case "$oc_result" in
+                0|2)
+                    if [ -d /tmp/open-connect/ignition ] && [ ! -L /tmp/open-connect/ignition ]; then
+                        (
+                            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV
+                            PATH=/usr/bin:/bin:/usr/sbin:/sbin
+                            export PATH
+                            exec 7>&- 8>&- 9>&-
+                            [ -f /tmp/open-connect/ignition/ignition ] &&
+                                [ ! -L /tmp/open-connect/ignition/ignition ] &&
+                                [ -x /tmp/open-connect/ignition/ignition ] &&
+                                exec /tmp/open-connect/ignition/ignition
+                        ) </dev/null >/dev/null 2>&1 &
+                        (
+                            unset LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT ENV BASH_ENV
+                            PATH=/usr/bin:/bin:/usr/sbin:/sbin
+                            export PATH
+                            exec 7>&- 8>&- 9>&-
+                            usb_seen=0
+                            acc_on=0
+                            acc_off_sent=0
+                            ticks=0
+                            while [ -L /tmp/open-connect/boot-id ]; do
+                                has_usb=0
+                                for v in sda1 sdb1 sdc1 sdd1; do
+                                    if [ -f "/tmp/mnt/$v/open-connect-log" ] && [ ! -L "/tmp/mnt/$v/open-connect-log" ]; then
+                                        has_usb=1
+                                        break
+                                    fi
+                                done
+                                acc=
+                                read -r acc < /sys/class/gpio/ACC_Sense/value 2>/dev/null || :
+                                if [ "$has_usb" = 1 ]; then
+                                    if [ "$usb_seen" = 0 ]; then
+                                        usb_seen=1
+                                        ticks=0
+                                        oc_diag_run boot
+                                    fi
+                                    if [ "$acc" = 1 ]; then
+                                        acc_on=1
+                                        acc_off_sent=0
+                                        ticks=$((ticks + 1))
+                                        if [ "$ticks" -ge 12 ]; then
+                                            ticks=0
+                                            oc_diag_run periodic
+                                        fi
+                                    elif [ "$acc" = 0 ] && [ "$acc_on" = 1 ] && [ "$acc_off_sent" = 0 ]; then
+                                        acc_off_sent=1
+                                        ticks=0
+                                        oc_diag_run acc_off
+                                    fi
+                                else
+                                    usb_seen=0
+                                    ticks=0
+                                    if [ "$acc" = 1 ]; then
+                                        acc_on=1
+                                        acc_off_sent=0
+                                    fi
+                                fi
+                                sleep 5
+                            done
+                        ) </dev/null >/dev/null 2>&1 &
+                    fi
+                    ;;
+            esac
+        }
+
         if test "$oc_result" = 95 && test -f /usr/bin/open-connect-boot-select && test ! -L /usr/bin/open-connect-boot-select && test -x /usr/bin/open-connect-boot-select; then
             oc_directory=$(mktemp -d /tmp/.open-connect-gate-XXXXXX) || oc_directory=
             if test -n "$oc_directory" && test -d "$oc_directory" && test ! -L "$oc_directory"; then
@@ -94,16 +175,19 @@ esac
                 oc_remaining
                 if test "$oc_wait" -gt 0; then
                     if timeout -t "$oc_wait" /usr/bin/open-connect-boot-select select; then oc_result=0; else oc_result=$?; fi
-                else oc_result=1; fi
+                else
+                    oc_result=1
+                fi
             fi
         fi
+
         if test "$oc_result" = 95; then
             oc_remaining
             if test "$oc_wait" -gt 0; then
-        if timeout -t "$oc_wait" sh -c 'set -eu
+                if timeout -t "$oc_wait" sh -c 'set -eu
 umask 077
 test "$(id -u)" = 0
-awk '\''$2=="/tmp/mnt/data_persist/open-connect"||index($2,"/tmp/mnt/data_persist/open-connect/")==1||$2=="/tmp/open-connect"||index($2,"/tmp/open-connect/")==1{bad=1}$2=="/"{if($1=="rootfs"&&$3=="rootfs"&&$4=="rw"&&!r&&!rf)rf++;else if($1=="/dev/ffx01p1"&&$3=="relfs"&&$4=="ro,noatime")r++;else bad=1}$2=="/tmp/mnt/data_persist"{if($1!="/dev/mmcblk0p2"||$3!="relfs")bad=1;d++;split($4,a,",");for(i in a)if(a[i]=="rw")rw++}END{exit bad||r!=1||d!=1||rw!=1}'\'' /proc/self/mounts
+awk '\''$2 == "/tmp/mnt/data_persist/open-connect" || index($2, "/tmp/mnt/data_persist/open-connect/") == 1 || $2 == "/tmp/open-connect" || index($2, "/tmp/open-connect/") == 1 { bad = 1 } $2 == "/" { if ($1 == "rootfs" && $3 == "rootfs" && $4 == "rw" && !r && !rf) rf++; else if ($1 == "/dev/ffx01p1" && $3 == "relfs" && $4 == "ro,noatime") r++; else bad = 1 } $2 == "/tmp/mnt/data_persist" { if ($1 != "/dev/mmcblk0p2" || $3 != "relfs") bad = 1; d++; split($4, a, ","); for (i in a) if (a[i] == "rw") rw++ } END { exit bad || r != 1 || d != 1 || rw != 1 }'\'' /proc/self/mounts
 D=/tmp/mnt/data_persist/open-connect
 R=/tmp/open-connect
 test "$(readlink -f "$D")" = "$D"
@@ -117,7 +201,7 @@ test "$(wc -l < "$D/record")" -eq 1
 IFS="|" read -r format phase rev package rest < "$D/record"
 test "$format" = OC1
 test "${#package}" -eq 64
-case "$package" in *[!a-f0-9]*) exit 1;; esac
+case "$package" in *[!a-f0-9]*) exit 1 ;; esac
 P=$D/packages/$package
 test "$(readlink -f "$P")" = "$P"
 test "$(stat -c '\''%a:%u:%g'\'' "$P")" = 700:0:0
@@ -128,9 +212,9 @@ test ! -L "$P/install"
 test -x "$P/install"
 digest=$(openssl dgst -sha256 < "$P/files.sha256")
 test "${digest##* }" = "$package"
-inst_exp=$(awk '\''$2=="install"{n++;print $1}END{exit n!=1}'\'' "$P/files.sha256")
+inst_exp=$(awk '\''$2 == "install" { n++; print $1 } END { exit n != 1 }'\'' "$P/files.sha256")
 test "${#inst_exp}" -eq 64
-case "$inst_exp" in *[!a-f0-9]*) exit 1;; esac
+case "$inst_exp" in *[!a-f0-9]*) exit 1 ;; esac
 rec=$(mktemp -d "$R/.recover-XXXXXX")
 trap '\''rm -rf "$rec"'\'' EXIT
 trap '\''exit 1'\'' HUP INT TERM
@@ -140,13 +224,20 @@ inst_got=$(openssl dgst -sha256 < "$rec/install")
 test "${inst_got##* }" = "$inst_exp"
 "$rec/install" --boot-recover "$P" "$rec"
 '; then
-                oc_remaining
-                if test "$oc_wait" -gt 0 && test -f /usr/bin/open-connect-boot-select && test ! -L /usr/bin/open-connect-boot-select && test -x /usr/bin/open-connect-boot-select; then
-                    if timeout -t "$oc_wait" /usr/bin/open-connect-boot-select select; then oc_result=0; else oc_result=$?; fi
-                else oc_result=1; fi
-            else oc_result=1; fi
-            else oc_result=1; fi
+                    oc_remaining
+                    if test "$oc_wait" -gt 0 && test -f /usr/bin/open-connect-boot-select && test ! -L /usr/bin/open-connect-boot-select && test -x /usr/bin/open-connect-boot-select; then
+                        if timeout -t "$oc_wait" /usr/bin/open-connect-boot-select select; then oc_result=0; else oc_result=$?; fi
+                    else
+                        oc_result=1
+                    fi
+                else
+                    oc_result=1
+                fi
+            else
+                oc_result=1
+            fi
         fi
+
         if test "$oc_released" = true; then
             oc_oem_start=
             read -r oc_oem_start oc_idle < /proc/uptime || oc_oem_start=

@@ -1,97 +1,270 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
-var ocCarPlay=(function(f,w){
-"use strict";
-var el=document.querySelector('meta[name="open-connect-token"]'),boot=el&&el.getAttribute("data-boot");
-if(!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(boot))return null;
-var mark="oc107:"+boot+":",arm,live="",edge,ttl,job;
-var k=0,n=0,at,one=true,safe=true,ids,to,last;
-var a={busy:0,loaded:0,early:[],cancel:stop,pump:pump,wrap:wrap};
-a.copy=function(m){return m&&[m.uiaId,m.ctxtId,m.contextSeq];};
-function get(k){try{return(k?w.sessionStorage&&w.sessionStorage.getItem("oc107"):w.name)||"";}catch(e){return null;}}
-function save(m){
-var v=mark+m,n=get(0),s=get(1);
-try{if(n!=null&&(!n||n.indexOf("oc107:")===0))w.name=v;}catch(e){}
-try{if(s||get(0)!==v)w.sessionStorage.setItem("oc107",v);}catch(e){}
-n=get(0);s=get(1);
-return n!=null&&s!=null&&(n===v||s===v)&&(m==="C"||n!==mark+"C"&&s!==mark+"C");
-}
-arm=[get(0),get(1)].every(function(v){return v!=null&&(v.indexOf(mark)!==0||v===mark+"A");});
-function stop(){edge=null;clearTimeout(ttl);clearTimeout(job);}
-function soon(){if(!edge)return;clearTimeout(job);job=setTimeout(pump,0);}
-function wrap(o,k,b,e){
-var old=o[k];
-o[k]=function(){
-try{if(b)b.apply(this,arguments);}catch(err){stop();}
-try{return old.apply(this,arguments);}
-finally{try{if(e)e.apply(this,arguments);}catch(err){stop();}}
-};
-}
-function note(m){
-if(m._cp)return;
-var s=at||{t:Date.now(),k:k};
-Object.defineProperty(m,"_cp",{value:{end:s.t+15000,k:s.k,seq:++n}});
-var p=m.params&&m.params.payload,id=m.msgId;
-if(m.msgType==="focusStack")ids=m.appIdList;
-if(m.msgType==="ctxtChg"){
-var fg=m.uiaId===f.getCurrentApp()||ids&&ids[0]&&ids[0].id===m.uiaId;
-if(fg&&m.ctxtId!=="Idle")to=m;
-if(fg||/^(backupparking|phone)$/.test(m.uiaId)||m.ctxtId==="DisplayOff")m._cp.ctx=a.copy(m);
-if(m.uiaId==="backupparking")m._cp.base=a.copy(f._currTmpltInstance&&f._currTmpltInstance.contextInfo);
-}
-if(m.uiaId==="carplay"&&id==="SendCPSessionState"&&p){
-if(p.state===false){stop();live="";arm=save("A");one=false;}
-if(p.state===true&&(typeof p.serialId==="string"&&p.serialId&&p.serialId.length<=256||
-typeof p.btMacAddress==="string"&&/^(?:[\da-f]{2}:){5}[\da-f]{2}$/i.test(p.btMacAddress))){
-id=(p.serialId||"")+"/"+(p.btMacAddress||"");
-if(live===id)return;
-stop();live=id;
-var ok=arm;arm=false;
-if(save("C")&&ok&&(!one||!k)){
-s=f._currTmpltInstance;
-edge=m._cp;edge.origin=a.copy(s&&s.contextInfo);
-ttl=setTimeout(stop,Math.max(0,edge.end-Date.now()));
-}
-one=false;
-}
-}
-tap(m);
-}
-function tap(m){
-if(a.signal)a.signal(m);
-else if(m._cp.ctx||/^(vuiState|TimedSbn_CarplayConnected|SendCPSessionState|StatusMenu.*CarPlay.*|StatusPhoneCall|(Active|Conference)CallInfo|BTMultipleCallCP|NoCallState|.*Siri.*|TimedSBN_(VRLoading|VoiceNotSupported))$/.test(m.msgId)){
-if(a.early.length<32)a.early.push(m);else a.busy|=8;
-}
-}
-wrap(Websockets.prototype,"_doRouteMmuiMsg",function(text){
-if(typeof text!=="string"){safe=false;ids=null;}
-at={t:Date.now(),k:k,len:this._preInitGuiMsgQueue.length};
-},function(){
-var list=this._preInitGuiMsgQueue;
-if(at){for(var i=at.len;i<list.length;i++)note(list[i]);at=null;}
-soon();
-});
-wrap(f,"routeMmuiMsg",note,soon);
-wrap(f,"_focusStackChange",null,function(){
-if(ids===f._focusStack)safe=true;
-var id=f._focusStack&&f._focusStack[0]&&f._focusStack[0].id,c=id&&f.getAppInstance(id);
-if(!id)return;
-c=a.copy(c&&c._currentContext)||[id,"",0];
-a.focus=++n;
-if(String(c)!==String(last))tap({msgType:"ctxtChg",_cp:{seq:n,ctx:c,focus:1}});
-last=c;
-soon();
-});
-wrap(f,"_handleMessage",null,function(id,m){
-note(m);m._cp.delivered=true;
-soon();
-});
-function act(e){if(!a.agree||!a.agree(e)){k++;stop();}}
-a.user=act;
-["mousedown","mouseup","keydown"].forEach(function(k){document.addEventListener(k,act,true);});
-wrap(f,"_multicontrollerEventHandler",function(e){
-if(!/^(touch|controller)Active$/.test(e))act(e);
-});
-function pump(){if(edge&&a.run)a.run(edge,k,safe,ids,to);}
-a.edge=function(){return edge;};
-return a;
-}(framework,window));
+var ocCarPlay = (function (fw, win) {
+  "use strict";
+  var tokenEl = document.querySelector('meta[name="open-connect-token"]');
+  var bootId = tokenEl && tokenEl.getAttribute("data-boot");
+  if (!/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/.test(bootId)) {
+    return null;
+  }
+
+  var mark = "oc107:" + bootId + ":";
+  var armed;
+  var liveDevice = "";
+  var edge = null;
+  var ttlTimer;
+  var pumpTimer;
+  var inputCount = 0;
+  var seqNum = 0;
+  var batchState;
+  var firstConnection = true;
+  var focusTrusted = true;
+  var focusList;
+  var lastForegroundCtxt;
+  var lastFocusCtxt;
+
+  var api = {
+    busy: 0,
+    loaded: 0,
+    early: [],
+    cancel: stop,
+    pump: pump,
+    wrap: wrap
+  };
+
+  api.copy = function (msg) {
+    return msg && [msg.uiaId, msg.ctxtId, msg.contextSeq];
+  };
+
+  function readSlot(useSessionStorage) {
+    try {
+      return (useSessionStorage ? win.sessionStorage && win.sessionStorage.getItem("oc107") : win.name) || "";
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function saveMarker(stateCode) {
+    var value = mark + stateCode;
+    var winName = readSlot(0);
+    var storageVal = readSlot(1);
+    try {
+      if (winName != null && (!winName || winName.indexOf("oc107:") === 0)) {
+        win.name = value;
+      }
+    } catch (e) {}
+    try {
+      if (storageVal || readSlot(0) !== value) {
+        win.sessionStorage.setItem("oc107", value);
+      }
+    } catch (e) {}
+    winName = readSlot(0);
+    storageVal = readSlot(1);
+    return (
+      winName != null &&
+      storageVal != null &&
+      (winName === value || storageVal === value) &&
+      (stateCode === "C" || (winName !== mark + "C" && storageVal !== mark + "C"))
+    );
+  }
+
+  armed = [readSlot(0), readSlot(1)].every(function (value) {
+    return value != null && (value.indexOf(mark) !== 0 || value === mark + "A");
+  });
+
+  function stop() {
+    edge = null;
+    clearTimeout(ttlTimer);
+    clearTimeout(pumpTimer);
+  }
+
+  function schedulePump() {
+    if (!edge) {
+      return;
+    }
+    clearTimeout(pumpTimer);
+    pumpTimer = setTimeout(pump, 0);
+  }
+
+  function wrap(obj, key, before, after) {
+    var orig = obj[key];
+    obj[key] = function () {
+      try {
+        if (before) {
+          before.apply(this, arguments);
+        }
+      } catch (err) {
+        stop();
+      }
+      try {
+        return orig.apply(this, arguments);
+      } finally {
+        try {
+          if (after) {
+            after.apply(this, arguments);
+          }
+        } catch (err) {
+          stop();
+        }
+      }
+    };
+  }
+
+  function noteMessage(msg) {
+    if (msg._cp) {
+      return;
+    }
+    var snapshot = batchState || {t: Date.now(), k: inputCount};
+    Object.defineProperty(msg, "_cp", {
+      value: {
+        end: snapshot.t + 15000,
+        k: snapshot.k,
+        seq: ++seqNum
+      }
+    });
+
+    var payload = msg.params && msg.params.payload;
+    var msgId = msg.msgId;
+
+    if (msg.msgType === "focusStack") {
+      focusList = msg.appIdList;
+    }
+    if (msg.msgType === "ctxtChg") {
+      var isForeground = msg.uiaId === fw.getCurrentApp() ||
+        (focusList && focusList[0] && focusList[0].id === msg.uiaId);
+      if (isForeground && msg.ctxtId !== "Idle") {
+        lastForegroundCtxt = msg;
+      }
+      if (isForeground || /^(backupparking|phone)$/.test(msg.uiaId) || msg.ctxtId === "DisplayOff") {
+        msg._cp.ctx = api.copy(msg);
+      }
+      if (msg.uiaId === "backupparking") {
+        msg._cp.base = api.copy(fw._currTmpltInstance && fw._currTmpltInstance.contextInfo);
+      }
+    }
+
+    if (msg.uiaId === "carplay" && msgId === "SendCPSessionState" && payload) {
+      if (payload.state === false) {
+        stop();
+        liveDevice = "";
+        armed = saveMarker("A");
+        firstConnection = false;
+      }
+      if (
+        payload.state === true &&
+        ((typeof payload.serialId === "string" && payload.serialId && payload.serialId.length <= 256) ||
+          (typeof payload.btMacAddress === "string" &&
+            /^(?:[\da-f]{2}:){5}[\da-f]{2}$/i.test(payload.btMacAddress)))
+      ) {
+        var deviceKey = (payload.serialId || "") + "/" + (payload.btMacAddress || "");
+        if (liveDevice === deviceKey) {
+          return;
+        }
+        stop();
+        liveDevice = deviceKey;
+        var wasArmed = armed;
+        armed = false;
+        if (saveMarker("C") && wasArmed && (!firstConnection || !inputCount)) {
+          var tmplt = fw._currTmpltInstance;
+          edge = msg._cp;
+          edge.origin = api.copy(tmplt && tmplt.contextInfo);
+          ttlTimer = setTimeout(stop, Math.max(0, edge.end - Date.now()));
+        }
+        firstConnection = false;
+      }
+    }
+    tapMessage(msg);
+  }
+
+  function tapMessage(msg) {
+    if (api.signal) {
+      api.signal(msg);
+    } else if (
+      msg._cp.ctx ||
+      /^(vuiState|TimedSbn_CarplayConnected|SendCPSessionState|StatusMenu.*CarPlay.*|StatusPhoneCall|(Active|Conference)CallInfo|BTMultipleCallCP|NoCallState|.*Siri.*|TimedSBN_(VRLoading|VoiceNotSupported))$/.test(msg.msgId)
+    ) {
+      if (api.early.length < 32) {
+        api.early.push(msg);
+      } else {
+        api.busy |= 8;
+      }
+    }
+  }
+
+  wrap(
+    Websockets.prototype,
+    "_doRouteMmuiMsg",
+    function (text) {
+      if (typeof text !== "string") {
+        focusTrusted = false;
+        focusList = null;
+      }
+      batchState = {t: Date.now(), k: inputCount, len: this._preInitGuiMsgQueue.length};
+    },
+    function () {
+      var list = this._preInitGuiMsgQueue;
+      if (batchState) {
+        for (var i = batchState.len; i < list.length; i++) {
+          noteMessage(list[i]);
+        }
+        batchState = null;
+      }
+      schedulePump();
+    }
+  );
+
+  wrap(fw, "routeMmuiMsg", noteMessage, schedulePump);
+
+  wrap(fw, "_focusStackChange", null, function () {
+    if (focusList === fw._focusStack) {
+      focusTrusted = true;
+    }
+    var appId = fw._focusStack && fw._focusStack[0] && fw._focusStack[0].id;
+    var appInst = appId && fw.getAppInstance(appId);
+    if (!appId) {
+      return;
+    }
+    var currentCtx = api.copy(appInst && appInst._currentContext) || [appId, "", 0];
+    api.focus = ++seqNum;
+    if (String(currentCtx) !== String(lastFocusCtxt)) {
+      tapMessage({msgType: "ctxtChg", _cp: {seq: seqNum, ctx: currentCtx, focus: 1}});
+    }
+    lastFocusCtxt = currentCtx;
+    schedulePump();
+  });
+
+  wrap(fw, "_handleMessage", null, function (id, msg) {
+    noteMessage(msg);
+    msg._cp.delivered = true;
+    schedulePump();
+  });
+
+  function onUserAction(ev) {
+    if (!api.agree || !api.agree(ev)) {
+      inputCount++;
+      stop();
+    }
+  }
+
+  api.user = onUserAction;
+  ["mousedown", "mouseup", "keydown"].forEach(function (eventName) {
+    document.addEventListener(eventName, onUserAction, true);
+  });
+
+  wrap(fw, "_multicontrollerEventHandler", function (ev) {
+    if (!/^(touch|controller)Active$/.test(ev)) {
+      onUserAction(ev);
+    }
+  });
+
+  function pump() {
+    if (edge && api.run) {
+      api.run(edge, inputCount, focusTrusted, focusList, lastForegroundCtxt);
+    }
+  }
+
+  api.edge = function () {
+    return edge;
+  };
+
+  return api;
+}(framework, window));

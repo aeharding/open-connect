@@ -268,8 +268,8 @@ and missing/late animation events; they do not establish native timing or RAM.
 Packaging enforces per-file tmpfs anti-bloat guardrails (25 caps in `tooling/package-usb.sh`,
 under the 768 KiB / 192-page USB staged bundle cap and 256 KiB / 64-page Settings session cap):
 `dialog.js` 16,384 B, `runtime.js` 32,768 B, `maintenance.js` 32,768 B,
-`settings.js` 49,152 B, `carplay.js` 8,192 B, `loader.js` 8,192 B,
-`system-hook.js` 12,288 B, `service.sh` 24,576 B, `wireless.sh` 16,384 B,
+`settings.js` 65,536 B, `carplay.js` 8,192 B, `loader.js` 8,192 B,
+`system-hook.js` 15,872 B, `service.sh` 24,576 B, `wireless.sh` 16,384 B,
 `usb-service.sh` 8,192 B, `run.sh` 8,192 B, `session.sh` 16,384 B,
 `startup-hook.sh` 16,384 B, `carplayd-wrap.sh` 4,096 B, `preferences.awk` 8,192 B,
 `ui-profile.awk` 8,192 B, `sm-profile.awk` 16,384 B, `ui-modules.tsv` 12,288 B,

@@ -265,7 +265,8 @@ jobs:
             ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-qemu --user-only
           fi
           if [ ! -x "$state_dir/mesa/stage/opt/cmu-lab-gl/bin/cmu-exec-agent" ]; then
-            ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-mesa --helpers-only
+            ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-mesa \
+              --rootfs "$state_dir/firmware/rootfs" --helpers-only
             rm -rf "$state_dir/mesa/src" "$state_dir/mesa/dl"
           fi
       - name: Build unmodified release USB bundle

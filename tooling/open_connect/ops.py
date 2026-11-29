@@ -11,6 +11,7 @@ import signal
 import subprocess
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -141,6 +142,9 @@ def run_ssh_bytes(
         except Exception:
             out, err = b"", b""
         return 124, out, err
+    except BaseException:
+        _terminate_and_reap(proc, grace=1.0)
+        raise
     finally:
         if active_procs is not None and procs_lock is not None:
             with procs_lock:
@@ -185,7 +189,7 @@ def discover_relay_port() -> str:
     )
 
 
-def send_relay_state(port: str, on: bool) -> None:
+def send_relay_state(port: str, on: bool, on_written: Callable[[], None] | None = None) -> None:
     import serial
 
     frame = RELAY_ON if on else RELAY_OFF
@@ -194,6 +198,8 @@ def send_relay_state(port: str, on: bool) -> None:
         if written != len(frame):
             raise OSError(f"short write to ACC relay ({written}/{len(frame)} bytes)")
         ser.flush()
+        if on_written is not None:
+            on_written()
         time.sleep(0.3)
 
 
@@ -256,8 +262,13 @@ def acc_main(argv: list[str]) -> int:
             send_relay_state(port, False)
             phase = "after_off"
         else:
+
+            def _mark_after_off() -> None:
+                nonlocal phase
+                phase = "after_off"
+
             phase = "sending_off"
-            send_relay_state(port, False)
+            send_relay_state(port, False, on_written=_mark_after_off)
             phase = "after_off"
             time.sleep(args.off_seconds)
             phase = "sending_on"
@@ -541,6 +552,7 @@ class BenchWatcher:
         self.stop_event = threading.Event()
         self.events_lock = threading.Lock()
         self.procs_lock = threading.Lock()
+        self._harvest_lock = threading.Lock()
         self.active_procs: set[subprocess.Popen[bytes]] = set()
         self.seen_saved_logs: set[str] | None = None
         self.last_error_log_lines: int | None = None
@@ -650,134 +662,189 @@ class BenchWatcher:
             return err_info
 
     def _harvest_persistent_logs(
-        self, dest_dir: Path, deadline: float | None = None
+        self,
+        dest_dir: Path,
+        deadline: float | None = None,
+        boot_stop: threading.Event | None = None,
     ) -> dict[str, object]:
-        dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        probe_cmd = (
-            f"{REMOTE_ENV}"
-            "if [ -d /data_persist/log/saved_logs ]; then "
-            "echo '===SAVED_OK==='; ls -1 /data_persist/log/saved_logs/ 2>/dev/null; "
-            "else echo '===SAVED_UNAVAIL==='; fi; "
-            "if [ -f /data_persist/log/error_logs/log ]; then "
-            "echo '===ERR_OK==='; wc -l /data_persist/log/error_logs/log 2>/dev/null; "
-            "else echo '===ERR_UNAVAIL==='; fi"
-        )
-        rc, out, err = run_ssh(
-            self.host,
-            self.ssh_config,
-            probe_cmd,
-            timeout=8.0,
-            active_procs=self.active_procs,
-            procs_lock=self.procs_lock,
-        )
-        if rc != 0:
-            self.record_event("harvest_probe_error", rc=rc, error=err.strip()[:300])
-            return {"archived_tarballs": [], "error_log_delta_lines": 0, "probe_rc": rc}
+        def _is_cancelled() -> bool:
+            return (
+                self.stop_event.is_set()
+                or (boot_stop is not None and boot_stop.is_set())
+                or (deadline is not None and time.monotonic() >= deadline)
+            )
 
-        saved_ok = False
-        err_ok = False
-        files: list[str] = []
-        err_lines: int | None = None
-        section = ""
-        for line in out.splitlines():
-            s = line.strip()
-            if s in ("===SAVED_OK===", "===SAVED_UNAVAIL===", "===ERR_OK===", "===ERR_UNAVAIL==="):
-                section = s
-                if s == "===SAVED_OK===":
-                    saved_ok = True
-                elif s == "===ERR_OK===":
-                    err_ok = True
-                continue
-            if section == "===SAVED_OK===":
-                if s.endswith(".tar.bz2") or s.endswith(".tar.gz"):
-                    files.append(s)
-            elif section == "===ERR_OK===":
-                parts = s.split()
-                if parts and parts[0].isdigit():
-                    err_lines = int(parts[0])
+        if _is_cancelled():
+            return {
+                "archived_tarballs": [],
+                "error_log_delta_lines": 0,
+                "complete": False,
+                "cancelled": True,
+            }
 
-        archived: list[str] = []
-        if saved_ok:
-            if self.seen_saved_logs is None:
-                self.seen_saved_logs = set(files)
-            else:
-                new_files = [f for f in files if f not in self.seen_saved_logs]
-                for name in new_files:
-                    if self.stop_event.is_set() or (
-                        deadline is not None and time.monotonic() >= deadline
-                    ):
-                        break
-                    if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
-                        continue
-                    rc_f, raw_b, err_b = run_ssh_bytes(
+        if not self._harvest_lock.acquire(blocking=False):
+            return {
+                "archived_tarballs": [],
+                "error_log_delta_lines": 0,
+                "complete": False,
+                "busy": True,
+            }
+        try:
+            dest_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            probe_cmd = (
+                f"{REMOTE_ENV}"
+                "if [ -d /data_persist/log/saved_logs ]; then "
+                "echo '===SAVED_OK==='; ls -1 /data_persist/log/saved_logs/ 2>/dev/null; "
+                "else echo '===SAVED_UNAVAIL==='; fi; "
+                "if [ -f /data_persist/log/error_logs/log ]; then "
+                "echo '===ERR_OK==='; wc -l /data_persist/log/error_logs/log 2>/dev/null; "
+                "else echo '===ERR_UNAVAIL==='; fi"
+            )
+            rc, out, err = run_ssh(
+                self.host,
+                self.ssh_config,
+                probe_cmd,
+                timeout=8.0,
+                active_procs=self.active_procs,
+                procs_lock=self.procs_lock,
+            )
+            if rc != 0:
+                self.record_event("harvest_probe_error", rc=rc, error=err.strip()[:300])
+                return {
+                    "archived_tarballs": [],
+                    "error_log_delta_lines": 0,
+                    "probe_rc": rc,
+                    "complete": False,
+                }
+
+            saved_ok = False
+            err_ok = False
+            files: list[str] = []
+            err_lines: int | None = None
+            section = ""
+            for line in out.splitlines():
+                s = line.strip()
+                if s in (
+                    "===SAVED_OK===",
+                    "===SAVED_UNAVAIL===",
+                    "===ERR_OK===",
+                    "===ERR_UNAVAIL===",
+                ):
+                    section = s
+                    if s == "===SAVED_OK===":
+                        saved_ok = True
+                    elif s == "===ERR_OK===":
+                        err_ok = True
+                    continue
+                if section == "===SAVED_OK===":
+                    if s.endswith(".tar.bz2") or s.endswith(".tar.gz"):
+                        files.append(s)
+                elif section == "===ERR_OK===":
+                    parts = s.split()
+                    if parts and parts[0].isdigit():
+                        err_lines = int(parts[0])
+
+            archived: list[str] = []
+            cancelled = False
+            tarball_errors = 0
+            if saved_ok:
+                if self.seen_saved_logs is None:
+                    self.seen_saved_logs = set(files)
+                else:
+                    new_files = [f for f in files if f not in self.seen_saved_logs]
+                    for name in new_files:
+                        if _is_cancelled():
+                            cancelled = True
+                            break
+                        if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+                            continue
+                        rc_f, raw_b, err_b = run_ssh_bytes(
+                            self.host,
+                            self.ssh_config,
+                            f"{REMOTE_ENV}cat /data_persist/log/saved_logs/{shlex.quote(name)}",
+                            timeout=15.0,
+                            active_procs=self.active_procs,
+                            procs_lock=self.procs_lock,
+                        )
+                        if rc_f == 0 and raw_b:
+                            (dest_dir / name).write_bytes(raw_b)
+                            archived.append(name)
+                            self.seen_saved_logs.add(name)
+                        else:
+                            tarball_errors += 1
+                            self.record_event(
+                                "tarball_fetch_error",
+                                name=name,
+                                rc=rc_f,
+                                error=err_b.decode("utf-8", "replace").strip()[:300],
+                            )
+                            if _is_cancelled():
+                                cancelled = True
+                                break
+
+            delta_lines = 0
+            delta_error = False
+            if err_ok and err_lines is not None:
+                if self.last_error_log_lines is None:
+                    self.last_error_log_lines = err_lines
+                elif err_lines == self.last_error_log_lines:
+                    pass
+                elif cancelled or _is_cancelled():
+                    cancelled = True
+                elif err_lines > self.last_error_log_lines:
+                    start = self.last_error_log_lines + 1
+                    rc_d, delta, err_d = run_ssh(
                         self.host,
                         self.ssh_config,
-                        f"{REMOTE_ENV}cat /data_persist/log/saved_logs/{shlex.quote(name)}",
-                        timeout=15.0,
+                        f"{REMOTE_ENV}sed -n '{start},{err_lines}p' /data_persist/log/error_logs/log",
+                        timeout=8.0,
                         active_procs=self.active_procs,
                         procs_lock=self.procs_lock,
                     )
-                    if rc_f == 0 and raw_b:
-                        (dest_dir / name).write_bytes(raw_b)
-                        archived.append(name)
-                        self.seen_saved_logs.add(name)
+                    if rc_d == 0:
+                        if delta:
+                            (dest_dir / "error_log_delta.txt").write_text(delta, encoding="utf-8")
+                            delta_lines = len(delta.splitlines())
+                        self.last_error_log_lines = err_lines
                     else:
+                        delta_error = True
                         self.record_event(
-                            "tarball_fetch_error",
-                            name=name,
-                            rc=rc_f,
-                            error=err_b.decode("utf-8", "replace").strip()[:300],
+                            "error_log_delta_error", rc=rc_d, error=err_d.strip()[:300]
+                        )
+                elif err_lines > 0:
+                    rc_d, delta, err_d = run_ssh(
+                        self.host,
+                        self.ssh_config,
+                        f"{REMOTE_ENV}tail -n 200 /data_persist/log/error_logs/log",
+                        timeout=8.0,
+                        active_procs=self.active_procs,
+                        procs_lock=self.procs_lock,
+                    )
+                    if rc_d == 0:
+                        if delta:
+                            (dest_dir / "error_log_rotated_tail.txt").write_text(
+                                delta, encoding="utf-8"
+                            )
+                            delta_lines = len(delta.splitlines())
+                        self.last_error_log_lines = err_lines
+                    else:
+                        delta_error = True
+                        self.record_event(
+                            "error_log_delta_error", rc=rc_d, error=err_d.strip()[:300]
                         )
 
-        delta_lines = 0
-        if err_ok and err_lines is not None:
-            if self.last_error_log_lines is None:
-                self.last_error_log_lines = err_lines
-            elif err_lines == self.last_error_log_lines:
-                pass
-            elif err_lines > self.last_error_log_lines:
-                start = self.last_error_log_lines + 1
-                rc_d, delta, err_d = run_ssh(
-                    self.host,
-                    self.ssh_config,
-                    f"{REMOTE_ENV}sed -n '{start},{err_lines}p' /data_persist/log/error_logs/log",
-                    timeout=8.0,
-                    active_procs=self.active_procs,
-                    procs_lock=self.procs_lock,
-                )
-                if rc_d == 0:
-                    if delta:
-                        (dest_dir / "error_log_delta.txt").write_text(delta, encoding="utf-8")
-                        delta_lines = len(delta.splitlines())
-                    self.last_error_log_lines = err_lines
-                else:
-                    self.record_event("error_log_delta_error", rc=rc_d, error=err_d.strip()[:300])
-            elif err_lines > 0:
-                rc_d, delta, err_d = run_ssh(
-                    self.host,
-                    self.ssh_config,
-                    f"{REMOTE_ENV}tail -n 200 /data_persist/log/error_logs/log",
-                    timeout=8.0,
-                    active_procs=self.active_procs,
-                    procs_lock=self.procs_lock,
-                )
-                if rc_d == 0:
-                    if delta:
-                        (dest_dir / "error_log_rotated_tail.txt").write_text(
-                            delta, encoding="utf-8"
-                        )
-                        delta_lines = len(delta.splitlines())
-                    self.last_error_log_lines = err_lines
-                else:
-                    self.record_event("error_log_delta_error", rc=rc_d, error=err_d.strip()[:300])
-
-        result: dict[str, object] = {
-            "archived_tarballs": archived,
-            "error_log_delta_lines": delta_lines,
-        }
-        if archived or delta_lines:
-            self.record_event("post_reboot_harvest", **result)
-        return result
+            complete = bool(saved_ok and not cancelled and tarball_errors == 0 and not delta_error)
+            result: dict[str, object] = {
+                "archived_tarballs": archived,
+                "error_log_delta_lines": delta_lines,
+                "complete": complete,
+                "cancelled": cancelled,
+            }
+            if archived or delta_lines:
+                self.record_event("post_reboot_harvest", **result)
+            return result
+        finally:
+            self._harvest_lock.release()
 
     def _watch_one_boot(
         self, boot_id: str, uptime_s: float | None, deadline: float | None
@@ -839,97 +906,26 @@ class BenchWatcher:
 
         # Start tail -f FIRST so streaming and watchdog triggers have zero startup delay.
         stream_t0 = time.monotonic()
-        stderr_fh = (boot_dir / "tail_ssh.stderr").open("ab")
-        proc = subprocess.Popen(
-            tail_cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=stderr_fh,
-        )
-
-        if is_new_boot or (
-            state["post_reboot_harvest"] is None
-            or (self.do_sync_time and state["sync_time"] is None)
-            or state["early_snap0"] is None
-        ):
-
-            def boot_setup_worker() -> None:
-                try:
-                    if (
-                        state["post_reboot_harvest"] is None
-                        and not boot_stop.is_set()
-                        and not self.stop_event.is_set()
-                    ):
-                        harvest = self._harvest_persistent_logs(
-                            boot_dir / "post_reboot", deadline=deadline
-                        )
-                        if harvest.get("probe_rc", 0) == 0:
-                            state["post_reboot_harvest"] = harvest
-                    if (
-                        self.do_sync_time
-                        and state["sync_time"] is None
-                        and not boot_stop.is_set()
-                        and not self.stop_event.is_set()
-                    ):
-                        try:
-                            sync_info = sync_time_once(
-                                self.host,
-                                self.ssh_config,
-                                active_procs=self.active_procs,
-                                procs_lock=self.procs_lock,
-                            )
-                            state["sync_time"] = sync_info
-                            self.record_event("sync_time", **sync_info)
-                        except Exception as exc:
-                            self.record_event(
-                                "sync_time_error", error=f"{type(exc).__name__}: {exc}"
-                            )
-                    if (
-                        state["early_snap0"] is None
-                        and not boot_stop.is_set()
-                        and not self.stop_event.is_set()
-                    ):
-                        snap = self._capture_snapshot(
-                            boot_dir / "early_snap0.txt",
-                            expected_boot_id=boot_id,
-                            reason="boot_connect",
-                            include_feature_md5=True,
-                        )
-                        if snap.get("rc") == 0:
-                            state["early_snap0"] = snap
-                except Exception as exc:
-                    self.record_event("boot_setup_error", error=f"{type(exc).__name__}: {exc}")
-
-            t_setup = threading.Thread(target=boot_setup_worker, daemon=True)
-            t_setup.start()
-            bg_threads.append(t_setup)
-
-        if state["early_snap1"] is None:
-
-            def delayed_snap_worker() -> None:
-                try:
-                    if boot_stop.wait(10.0) or self.stop_event.is_set():
-                        return
-                    if deadline is not None and time.monotonic() >= deadline:
-                        return
-                    snap = self._capture_snapshot(
-                        boot_dir / "early_snap1.txt",
-                        expected_boot_id=boot_id,
-                        reason="boot_plus_10s",
-                        include_feature_md5=False,
-                    )
-                    if snap.get("rc") == 0:
-                        state["early_snap1"] = snap
-                except Exception as exc:
-                    self.record_event("delayed_snap_error", error=f"{type(exc).__name__}: {exc}")
-
-            t_snap1 = threading.Thread(target=delayed_snap_worker, daemon=True)
-            t_snap1.start()
-            bg_threads.append(t_snap1)
-
+        stream_elapsed = 0.0
+        stderr_fh = None
+        proc: subprocess.Popen[bytes] | None = None
+        timer_thread: threading.Thread | None = None
         last_trigger_mono = 0.0
         recent_pids: set[int] = set()
         trigger_threads: list[threading.Thread] = []
+        triggers = state["triggers"]
+        assert isinstance(triggers, list)
+
+        def _setup_cancelled() -> bool:
+            return (
+                boot_stop.is_set()
+                or self.stop_event.is_set()
+                or (deadline is not None and time.monotonic() >= deadline)
+            )
+
+        def _harvest_complete() -> bool:
+            h = state.get("post_reboot_harvest")
+            return isinstance(h, dict) and bool(h.get("complete"))
 
         def launch_trigger_snap(line_text: str, pids: list[int], extra_svcs: list[str]) -> None:
             if not trigger_sem.acquire(blocking=False):
@@ -969,21 +965,121 @@ class BenchWatcher:
             t.start()
             trigger_threads.append(t)
 
-        def watchdog_timer() -> None:
-            while not boot_stop.is_set():
-                if self.stop_event.is_set() or (
-                    deadline is not None and time.monotonic() >= deadline
-                ):
-                    _terminate_and_reap(proc, grace=2.0)
-                    return
-                boot_stop.wait(0.25)
-
-        timer_thread = threading.Thread(target=watchdog_timer, daemon=True)
-        timer_thread.start()
-
-        triggers = state["triggers"]
-        assert isinstance(triggers, list)
         try:
+            stderr_fh = (boot_dir / "tail_ssh.stderr").open("ab")
+            proc = subprocess.Popen(
+                tail_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=stderr_fh,
+            )
+
+            if is_new_boot or (
+                not _harvest_complete()
+                or (self.do_sync_time and state["sync_time"] is None)
+                or state["early_snap0"] is None
+            ):
+
+                def boot_setup_worker() -> None:
+                    try:
+                        # Run time-sensitive clock sync and early snapshot BEFORE potentially
+                        # multi-MB crash tarball downloads.
+                        if (
+                            self.do_sync_time
+                            and state["sync_time"] is None
+                            and not _setup_cancelled()
+                        ):
+                            try:
+                                sync_info = sync_time_once(
+                                    self.host,
+                                    self.ssh_config,
+                                    active_procs=self.active_procs,
+                                    procs_lock=self.procs_lock,
+                                )
+                                state["sync_time"] = sync_info
+                                self.record_event("sync_time", **sync_info)
+                            except Exception as exc:
+                                self.record_event(
+                                    "sync_time_error", error=f"{type(exc).__name__}: {exc}"
+                                )
+                        if state["early_snap0"] is None and not _setup_cancelled():
+                            snap = self._capture_snapshot(
+                                boot_dir / "early_snap0.txt",
+                                expected_boot_id=boot_id,
+                                reason="boot_connect",
+                                include_feature_md5=True,
+                            )
+                            if snap.get("rc") == 0:
+                                state["early_snap0"] = snap
+                        if not _harvest_complete() and not _setup_cancelled():
+                            harvest = self._harvest_persistent_logs(
+                                boot_dir / "post_reboot",
+                                deadline=deadline,
+                                boot_stop=boot_stop,
+                            )
+                            prev = state.get("post_reboot_harvest")
+                            prev_tarballs = (
+                                list(prev["archived_tarballs"]) if isinstance(prev, dict) else []
+                            )
+                            prev_delta = (
+                                int(prev["error_log_delta_lines"]) if isinstance(prev, dict) else 0
+                            )
+                            new_tarballs = harvest.get("archived_tarballs", [])
+                            assert isinstance(new_tarballs, list)
+                            merged_tarballs = prev_tarballs + [
+                                t for t in new_tarballs if t not in prev_tarballs
+                            ]
+                            state["post_reboot_harvest"] = {
+                                "archived_tarballs": merged_tarballs,
+                                "error_log_delta_lines": prev_delta
+                                + int(harvest.get("error_log_delta_lines", 0)),
+                                "complete": bool(harvest.get("complete", False)),
+                            }
+                    except Exception as exc:
+                        self.record_event("boot_setup_error", error=f"{type(exc).__name__}: {exc}")
+
+                t_setup = threading.Thread(target=boot_setup_worker, daemon=True)
+                t_setup.start()
+                bg_threads.append(t_setup)
+
+            if state["early_snap1"] is None:
+
+                def delayed_snap_worker() -> None:
+                    try:
+                        if boot_stop.wait(10.0) or self.stop_event.is_set():
+                            return
+                        if deadline is not None and time.monotonic() >= deadline:
+                            return
+                        snap = self._capture_snapshot(
+                            boot_dir / "early_snap1.txt",
+                            expected_boot_id=boot_id,
+                            reason="boot_plus_10s",
+                            include_feature_md5=False,
+                        )
+                        if snap.get("rc") == 0:
+                            state["early_snap1"] = snap
+                    except Exception as exc:
+                        self.record_event(
+                            "delayed_snap_error", error=f"{type(exc).__name__}: {exc}"
+                        )
+
+                t_snap1 = threading.Thread(target=delayed_snap_worker, daemon=True)
+                t_snap1.start()
+                bg_threads.append(t_snap1)
+
+            def watchdog_timer() -> None:
+                while not boot_stop.is_set():
+                    if self.stop_event.is_set() or (
+                        deadline is not None and time.monotonic() >= deadline
+                    ):
+                        assert proc is not None
+                        _terminate_and_reap(proc, grace=2.0)
+                        return
+                    boot_stop.wait(0.25)
+
+            timer_thread = threading.Thread(target=watchdog_timer, daemon=True)
+            timer_thread.start()
+
             assert proc.stdout is not None
             with (boot_dir / "running_log.log").open("ab") as log_fh:
                 for raw_line in proc.stdout:
@@ -1012,18 +1108,22 @@ class BenchWatcher:
                             recent_pids.update(pids)
                             launch_trigger_snap(text, pids, extra_svcs)
         finally:
+            stream_elapsed = time.monotonic() - stream_t0
             boot_stop.set()
-            timer_thread.join(timeout=3.0)
-            _terminate_and_reap(proc, grace=2.0)
-            if proc.stdout is not None:
+            if timer_thread is not None:
+                timer_thread.join(timeout=3.0)
+            if proc is not None:
+                _terminate_and_reap(proc, grace=2.0)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+            if stderr_fh is not None:
                 try:
-                    proc.stdout.close()
+                    stderr_fh.close()
                 except OSError:
                     pass
-            try:
-                stderr_fh.close()
-            except OSError:
-                pass
             if self.stop_event.is_set() or (deadline is not None and time.monotonic() >= deadline):
                 self._cancel_active_procs()
             for t in bg_threads:
@@ -1045,12 +1145,13 @@ class BenchWatcher:
             boot_id=boot_id,
             triggers=len(triggers),
             lines_seen=state["lines_seen"],
-            tail_rc=proc.returncode,
+            tail_rc=proc.returncode if proc is not None else None,
         )
-        return time.monotonic() - stream_t0
+        return stream_elapsed
 
     def run(self) -> dict[str, object]:
         self.bundle.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.bundle, 0o700)
         self.record_event(
             "watch_started",
             host=self.host,

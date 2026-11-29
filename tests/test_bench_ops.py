@@ -5,9 +5,11 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -478,8 +480,133 @@ class BenchOpsTests(unittest.TestCase):
             ):
                 res = watcher._harvest_persistent_logs(dest)
             self.assertEqual(res["archived_tarballs"], ["logs026.tar.bz2"])
+            self.assertTrue(res["complete"])
             self.assertEqual(watcher.last_error_log_lines, 105)
             self.assertEqual((dest / "logs026.tar.bz2").read_bytes(), b"BZh9tarball")
+
+    def test_harvest_cancellation_aborts_tarballs_and_skips_error_log_delta(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "cancel-harvest"
+            bundle.mkdir(mode=0o700)
+            watcher = ops.BenchWatcher(
+                host="cmu-bench", ssh_config=None, bundle=bundle, services=["L_jciAAPA"]
+            )
+            watcher.seen_saved_logs = {"logs025.tar.bz2"}
+            watcher.last_error_log_lines = 100
+            boot_stop = threading.Event()
+            tarball_calls: list[str] = []
+            delta_calls: list[str] = []
+
+            def fake_run_ssh(_h: str, _c: Path | None, cmd: str, **_kw: object):
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\nlogs025.tar.bz2\nlogs026.tar.bz2\nlogs027.tar.bz2\n"
+                        "===ERR_OK===\n110 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                delta_calls.append(cmd)
+                return 0, "should not run\n", ""
+
+            def fake_run_ssh_bytes(_h: str, _c: Path | None, cmd: str, **_kw: object):
+                tarball_calls.append(cmd)
+                # Cancel after first tarball finishes; second tarball and error_log delta must not run.
+                boot_stop.set()
+                return 0, b"BZh9first", b""
+
+            with (
+                patch.object(ops, "run_ssh", side_effect=fake_run_ssh),
+                patch.object(ops, "run_ssh_bytes", side_effect=fake_run_ssh_bytes),
+            ):
+                res = watcher._harvest_persistent_logs(bundle / "post", boot_stop=boot_stop)
+
+            self.assertEqual(len(tarball_calls), 1)
+            self.assertIn("logs026.tar.bz2", tarball_calls[0])
+            self.assertEqual(delta_calls, [])
+            self.assertEqual(res["archived_tarballs"], ["logs026.tar.bz2"])
+            self.assertFalse(res["complete"])
+            self.assertTrue(res["cancelled"])
+            self.assertEqual(watcher.seen_saved_logs, {"logs025.tar.bz2", "logs026.tar.bz2"})
+            self.assertEqual(watcher.last_error_log_lines, 100)
+
+    def test_reattach_retries_unavail_harvest_and_orders_sync_before_harvest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "retry-harvest"
+            bundle.mkdir(mode=0o755)
+            probes = [
+                f"{BOOT1}\n34.10 5.00\n",
+                f"{BOOT1}\n45.00 6.00\n",
+            ]
+            probe_i = {"i": 0}
+            harvest_calls = {"n": 0}
+            setup_order: list[str] = []
+            harvest_done = threading.Event()
+
+            def fake_run_ssh(_h: str, _c: Path | None, cmd: str, **_kw: object):
+                if "boot_id /proc/uptime" in cmd:
+                    if probe_i["i"] >= len(probes):
+                        watcher.stop_event.set()
+                        return 255, "", "done"
+                    out = probes[probe_i["i"]]
+                    probe_i["i"] += 1
+                    return 0, out, ""
+                if "date -u -s" in cmd:
+                    setup_order.append("sync_time")
+                    return 0, "BEFORE=1970-01-01T00:00:34Z\nAFTER=2026-11-29T22:00:00Z\n", ""
+                if "=== BOOT_ID ===" in cmd:
+                    setup_order.append("early_snap0")
+                    return 0, f"=== BOOT_ID ===\n{BOOT1}\n=== UPTIME ===\n35.00 5.00\n", ""
+                if "===SAVED_OK===" in cmd:
+                    harvest_calls["n"] += 1
+                    setup_order.append(f"harvest_{harvest_calls['n']}")
+                    harvest_done.set()
+                    if harvest_calls["n"] == 1:
+                        return 0, "===SAVED_UNAVAIL===\n===ERR_UNAVAIL===\n", ""
+                    return (
+                        0,
+                        "===SAVED_OK===\nlogs025.tar.bz2\n===ERR_OK===\n10 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                return 0, "", ""
+
+            def fake_popen(_cmd: list[str], **_kw: object) -> MagicMock:
+                harvest_done.clear()
+
+                def _lines():
+                    yield b"line\n"
+                    harvest_done.wait(timeout=2.0)
+
+                p = MagicMock()
+                p.stdout = _lines()
+                p.poll.return_value = 0
+                p.returncode = 0
+                p.wait.return_value = 0
+                return p
+
+            watcher = ops.BenchWatcher(
+                host="cmu-bench",
+                ssh_config=None,
+                bundle=bundle,
+                services=["L_jciAAPA"],
+                do_sync_time=True,
+            )
+            with (
+                patch.object(ops, "run_ssh", side_effect=fake_run_ssh),
+                patch.object(ops.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                summary = watcher.run()
+
+            # Pre-existing 0o755 bundle directory must be tightened to 0o700
+            self.assertEqual(os.stat(bundle).st_mode & 0o777, 0o700)
+            self.assertEqual(summary["boots_observed"], 1)
+            self.assertEqual(harvest_calls["n"], 2)
+            # First attach must run sync_time -> early_snap0 -> harvest_1, then reattach retries harvest_2
+            self.assertEqual(setup_order[:3], ["sync_time", "early_snap0", "harvest_1"])
+            self.assertIn("harvest_2", setup_order)
+            boot_summary = json.loads(
+                (bundle / f"boot-001-{BOOT1[:8]}" / "boot_summary.json").read_text()
+            )
+            self.assertTrue(boot_summary["post_reboot_harvest"]["complete"])
 
     def test_watch_main_exits_nonzero_when_no_boot_observed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

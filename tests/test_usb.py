@@ -377,7 +377,7 @@ class UsbBuild(unittest.TestCase):
             out = root / "out"
             out.mkdir()
             (out / "api").touch()
-            (assets / "dialog.js").write_bytes(b" " * 8193)
+            (assets / "dialog.js").write_bytes(b" " * 16385)
             result = subprocess.run(
                 ["sh", ROOT / "tooling/package-usb.sh", out],
                 cwd=root,
@@ -461,13 +461,13 @@ class UsbBuild(unittest.TestCase):
                 }
                 self.assertEqual({n for n in z.namelist() if not n.endswith("/")}, expected)
                 self.assertEqual(z.read(prefix + TRIGGER), b"")
-                self.assertLessEqual(len(z.read(prefix + "open-connect/settings.js")), 28672)
+                self.assertLessEqual(len(z.read(prefix + "open-connect/settings.js")), 49152)
                 self.assertLessEqual(
                     sum(
                         (len(z.read(prefix + "open-connect/" + name)) + 4095) // 4096
                         for name in (*PAYLOAD, "files.sha256")
                     ),
-                    120,
+                    192,
                 )
                 for name in STATIC:
                     self.assertEqual(

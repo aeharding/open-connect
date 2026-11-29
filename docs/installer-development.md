@@ -265,15 +265,16 @@ Animation ownership is local to the elements; framework context, focus and nativ
 transition ownership stay intact. Offline fixtures cover interrupted transitions
 and missing/late animation events; they do not establish native timing or RAM.
 
-Packaging refuses page-budget overflow (23 per-file caps enforced in `tooling/package-usb.sh`):
-`dialog.js` 8,192 B, `runtime.js` 16,384 B, `maintenance.js` 20,480 B,
-`settings.js` 28,672 B, `carplay.js` 4,096 B, `loader.js` 4,096 B,
-`system-hook.js` 8,192 B, `service.sh` 16,384 B, `wireless.sh` 8,192 B,
-`usb-service.sh` 4,096 B, `run.sh` 4,096 B, `session.sh` 8,192 B,
-`startup-hook.sh` 8,192 B, `preferences.awk` 4,096 B, `ui-profile.awk` 4,096 B,
-`sm-profile.awk` 12,288 B, `ui-modules.tsv` 8,192 B, `touch-disable.so` 4,096 B,
-`flush` 4,096 B, `ignition` 4,096 B, `boot-select` 36,864 B, `api` 81,920 B,
-and `install` 81,920 B. These are per-file bounds,
+Packaging enforces per-file tmpfs anti-bloat guardrails (23 caps in `tooling/package-usb.sh`,
+under the 768 KiB / 192-page USB staged bundle cap and 256 KiB / 64-page Settings session cap):
+`dialog.js` 16,384 B, `runtime.js` 32,768 B, `maintenance.js` 32,768 B,
+`settings.js` 49,152 B, `carplay.js` 8,192 B, `loader.js` 8,192 B,
+`system-hook.js` 12,288 B, `service.sh` 24,576 B, `wireless.sh` 16,384 B,
+`usb-service.sh` 8,192 B, `run.sh` 8,192 B, `session.sh` 16,384 B,
+`startup-hook.sh` 16,384 B, `preferences.awk` 8,192 B, `ui-profile.awk` 8,192 B,
+`sm-profile.awk` 16,384 B, `ui-modules.tsv` 12,288 B, `touch-disable.so` 8,192 B,
+`flush` 4,096 B, `ignition` 8,192 B, `boot-select` 65,536 B, `api` 131,072 B,
+and `install` 131,072 B. These are per-file anti-bloat bounds,
 not proof of unchanged Opera memory or timings. The
 [dev.17 maintenance UI record](maintenance-loading.md) separates native 800×480
 captures, spinner/input checks, lifecycle observations and nearby timing/RAM

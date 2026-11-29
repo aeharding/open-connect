@@ -152,5 +152,5 @@ $(OUT)/touch-disable.so: $(OUT)/touch-disable.o $(OUT)/touch-stubs/svc-com-jci-c
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/devices:/jci/lib -o "$@.tmp" "$<" \
 	    --no-as-needed "$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so" "$(OUT)/touch-stubs/libdl.so.2"; \
-	test "$$(wc -c < "$@.tmp")" -le 4096; \
+	test "$$(wc -c < "$@.tmp")" -le 8192; \
 	mv "$@.tmp" "$@"

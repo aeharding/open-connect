@@ -2639,3 +2639,85 @@ class NativeInstall(unittest.TestCase):
             bs_ok = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
             self.assertEqual(bs_ok.returncode, 0, bs_ok.stderr)
             self.assertTrue((ram / "feature/nng-speed.sh").is_file())
+
+    def test_pre_aa_touch_upgrade_defaults_on_and_rejects_sm_reuse(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ram, data, usb_sess, env = self._build_fixture(root)
+            api_bin = usb_sess / "api"
+
+            # 1) Fresh install -> toggle aa-touch=0 via Settings -> boot it, then strip aa-touch=0
+            #    from the snapshot config to simulate a booted pre-aa-touch OC2 snapshot.
+            p0, r0 = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+            self.assertEqual(p0.returncode, 0, (r0, p0.stderr))
+            rec = (data / "record").read_text().strip().split("|")
+            pkg1, snap1 = rec[3], rec[5]
+
+            bs_bin = root / "usr/bin/open-connect-boot-select"
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+            set_sess = ram / "sessions/session-set-preaa"
+            set_sess.mkdir(mode=0o700)
+            for nm in ("files.sha256", "api", "VERSION"):
+                shutil.copyfile(data / "packages" / pkg1 / nm, set_sess / nm)
+                (set_sess / nm).chmod(0o700 if nm == "api" else 0o600)
+            (ram / "runtime").symlink_to(set_sess)
+
+            p_off, r_off = self._call_api(
+                api_bin, set_sess, snap1, "set", "aa-touch", "1", "0", env=env
+            )
+            self.assertEqual(p_off.returncode, 0, (r_off, p_off.stderr))
+            snap_off = r_off["revision"]
+            self.assertIn(
+                'path="/jci/aapa/blmjciaapa.so"',
+                (data / "snapshots" / snap_off / "sm-normal.conf").read_text(),
+            )
+
+            # Strip aa-touch=0\n from snap_off to form an authentic legacy pre-aa-touch OC2 snapshot.
+            old_dir = data / "snapshots" / snap_off
+            legacy_cfg = (old_dir / "config").read_text().replace("aa-touch=0\n", "")
+            self.assertNotIn("aa-touch=", legacy_cfg)
+            (old_dir / "config").write_text(legacy_cfg)
+            (old_dir / "boot.plan").unlink()
+            (old_dir / "files.sha256").unlink()
+            mf = "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(old_dir.iterdir()))
+            (old_dir / "files.sha256").write_text(mf)
+            legacy_id = sha(mf.encode())
+            legacy_dir = data / "snapshots" / legacy_id
+            old_dir.rename(legacy_dir)
+            rec = (data / "record").read_text().strip().split("|")
+            rec[5] = legacy_id
+            (data / "record").write_text("|".join(rec) + "\n")
+            (ram / "selected").write_text(legacy_id + "\n")
+
+            # 2) Upgrade with a newer USB package: aa-touch defaults On (1), aaTouchCurrent=0,
+            #    restart=True, and sm-normal.conf is regenerated (NOT reused from legacy_dir).
+            usb2 = ram / "sessions/session-usb-preaa"
+            shutil.copytree(
+                usb_sess, usb2, symlinks=False, ignore=shutil.ignore_patterns("admitted")
+            )
+            usb2.chmod(0o700)
+            (usb2 / "VERSION").write_text("0.4.0-preaa\n")
+            (usb2 / "files.sha256").unlink()
+            (usb2 / "token").unlink()
+            mf2 = "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(usb2.iterdir()))
+            (usb2 / "files.sha256").write_text(mf2)
+            (usb2 / "files.sha256").chmod(0o600)
+            (usb2 / "token").write_text(TOKEN + "\n")
+            (usb2 / "token").chmod(0o600)
+            (ram / "usb-runtime").unlink()
+            (ram / "usb-runtime").symlink_to(usb2)
+
+            p_up, r_up = self._call_api(usb2 / "api", usb2, legacy_id, "install", env=env)
+            self.assertEqual(p_up.returncode, 0, (r_up, p_up.stderr))
+            self.assertTrue(r_up["ok"], r_up)
+            self.assertEqual(r_up["aaTouch"], 1)
+            self.assertEqual(r_up["aaTouchCurrent"], 0)
+            self.assertTrue(r_up["restart"])
+            new_snap = r_up["revision"]
+            self.assertIn("aa-touch=1\n", (data / "snapshots" / new_snap / "config").read_text())
+            self.assertIn(
+                'path="/tmp/open-connect/feature/aa-touch.so"',
+                (data / "snapshots" / new_snap / "sm-normal.conf").read_text(),
+            )

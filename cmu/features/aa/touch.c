@@ -9,6 +9,13 @@
  * Interposes only public C symbols from libaap_interface.so (no private C++
  * ABI offsets, no /etc bind mounts, no wrapper scripts):
  *
+ * Verified stock v74 libaap_interface.so ABI:
+ *    All session APIs take AAP_SessionHandle* (a pointer to the caller's
+ *    session handle slot, e.g. &RaceAap::m_handle at this+4).
+ *    libaap_interface.so dereferences *handle_ptr internally on every call
+ *    (aap_create_session, aap_send_stream_focus_state, aap_send_touch_input,
+ *    aap_stop_session, aap_destroy_session).
+ *
  * 1. aap_create_session:
  *    Splices <touch_screen> (use_internally=FALSE, CAPACITIVE) into a private
  *    RAM copy of /etc/aap_system_attributes*.xml so aap_service advertises
@@ -18,13 +25,14 @@
  *
  * 2. aap_send_stream_focus_state / aap_stop_session:
  *    Tracks AAP_STREAM_VIDEO (0x0a00) focus transitions (0x907 projected vs
- *    0x908/0x909 native) so touches are forwarded only while Android Auto owns
- *    the display, and an in-progress touch from tapping into AA is ignored
- *    until all fingers lift.
+ *    0x908/0x909 native) for the active session handle. Releases any in-flight
+ *    pointers cleanly (PTR_UP/UP) before handing focus back to native Mazda UI,
+ *    and ignores an in-progress finger held across focus entry until release.
  *
  * 3. aap_destroy_session:
- *    Signals the stop pipe, joins the reader thread cleanly, and clears
- *    session/focus state before tearing down the OEM session.
+ *    Releases any active pointers, signals and closes the stop pipe before
+ *    joining the reader thread, and clears session state for the matching
+ *    handle before tearing down the OEM session.
  *
  * ELF constraint for Mazda v74 glibc 2.13:
  *    Do NOT use __attribute__((constructor)) / .init_array. Combined with
@@ -48,10 +56,14 @@
 #define OC_O_WRONLY O_WRONLY
 #define OC_O_CREAT O_CREAT
 #define OC_O_EXCL O_EXCL
-#define OC_O_TRUNC O_TRUNC
 #define OC_O_NONBLOCK O_NONBLOCK
 #define OC_O_CLOEXEC O_CLOEXEC
+#define OC_F_SETFD F_SETFD
+#define OC_FD_CLOEXEC FD_CLOEXEC
 #define OC_POLLIN POLLIN
+#define OC_POLLERR POLLERR
+#define OC_POLLHUP POLLHUP
+#define OC_POLLNVAL POLLNVAL
 #define OC_EAGAIN EAGAIN
 #define OC_EINTR EINTR
 #define OC_EWOULDBLOCK EWOULDBLOCK
@@ -65,10 +77,14 @@ typedef ssize_t oc_ssize_t;
 #define OC_O_WRONLY 1
 #define OC_O_CREAT 0100
 #define OC_O_EXCL 0200
-#define OC_O_TRUNC 01000
 #define OC_O_NONBLOCK 04000
 #define OC_O_CLOEXEC 02000000
+#define OC_F_SETFD 2
+#define OC_FD_CLOEXEC 1
 #define OC_POLLIN 0x0001
+#define OC_POLLERR 0x0008
+#define OC_POLLHUP 0x0010
+#define OC_POLLNVAL 0x0020
 #define OC_EINTR 4
 #define OC_EAGAIN 11
 #define OC_EWOULDBLOCK 11
@@ -99,6 +115,7 @@ extern int pthread_join(oc_thread_t t, void **retval);
 
 extern int open(const char *path, int flags, ...);
 extern int close(int fd);
+extern int fcntl(int fd, int cmd, ...);
 extern oc_ssize_t read(int fd, void *buf, size_t count);
 extern oc_ssize_t write(int fd, const void *buf, size_t count);
 extern int pipe(int fds[2]);
@@ -107,6 +124,8 @@ extern int ioctl(int fd, unsigned long req, ...);
 extern int unlink(const char *path);
 extern int rename(const char *oldpath, const char *newpath);
 #endif
+
+#define OC_POLL_STOP (OC_POLLIN | OC_POLLHUP | OC_POLLERR | OC_POLLNVAL)
 
 /* Linux ARMv7 32-bit evdev wire format (16 bytes) and constants. */
 typedef struct {
@@ -141,6 +160,7 @@ enum {
     OC_ABS_MT_TRACKING_ID = 0x39
 };
 
+#define OC_EVIOCGKEY_64 0x80404518UL
 #define OC_EVIOCGABS_MT_SLOT 0x8018456fUL
 #define OC_EVIOCGMTSLOTS_10 0x802c450aUL
 
@@ -189,11 +209,27 @@ extern int mock_aap_destroy_session(void *handle);
 extern int mock_aap_send_stream_focus_state(void *handle, uint32_t stream_type,
                                             uint32_t stream_state, uint8_t unsolicited);
 extern int mock_aap_send_touch_input(void *handle, const oc_aap_touch_event_t *evt);
-extern const char *mock_touch_dev_path(void);
+extern int mock_open_touch_dev(void);
 extern const char *mock_xml_out_path(void);
 extern const char *mock_xml_tmp_path(void);
 extern int mock_xml_in_allowed(const char *path);
 #endif
+
+typedef struct {
+    int32_t id;
+    int32_t x;
+    int32_t y;
+} oc_finger_t;
+
+typedef struct {
+    oc_finger_t slots[OC_MAX_FINGERS];
+    int n_active;
+} oc_mt_state_t;
+
+typedef struct {
+    int slot;
+    oc_finger_t fg;
+} oc_snap_entry_t;
 
 static aap_create_fn real_aap_create;
 static aap_stop_fn real_aap_stop;
@@ -201,11 +237,23 @@ static aap_destroy_fn real_aap_destroy;
 static aap_focus_fn real_aap_focus;
 static aap_touch_fn real_aap_touch;
 
+/*
+ * Lock order:
+ *   g_xml_lock  — standalone leaf mutex for XML splice temp-file creation.
+ *   g_send_lock — outer mutex serializing aap_send_touch_input calls and
+ *                 focus-loss / stop / destroy pointer releases.
+ *   g_lock      — strict inner leaf mutex for session/focus/thread/g_sent
+ *                 state; NEVER held across OEM calls or pthread_join.
+ */
+static oc_mutex_t g_xml_lock;
+static oc_mutex_t g_send_lock;
 static oc_mutex_t g_lock;
 static int g_sync_state; /* 0 = uninit, 1 = initing, 2 = ready */
 
 static void *g_session;
 static int g_video_focus;
+static uint32_t g_focus_gen;
+static oc_mt_state_t g_sent;
 static int g_thread_alive;
 static oc_thread_t g_thread;
 static int g_stop_pipe[2] = {-1, -1};
@@ -238,15 +286,55 @@ static int str_eq(const char *a, const char *b) {
 }
 #endif
 
-static const char *find_sub(const char *hay, size_t hlen, const char *needle) {
+static int match_at(const char *hay, size_t hlen, size_t pos, const char *needle, size_t nlen) {
+    if (pos + nlen > hlen) return 0;
+    for (size_t j = 0; j < nlen; ++j) {
+        if (hay[pos + j] != needle[j]) return 0;
+    }
+    return 1;
+}
+
+/* Substring search skipping XML comments (<!-- ... -->). Unclosed comment stops scan. */
+static const char *find_xml_sub(const char *hay, size_t hlen, const char *needle) {
     size_t nlen = str_len(needle);
     if (!nlen || nlen > hlen) return NULL;
-    for (size_t i = 0; i + nlen <= hlen; ++i) {
-        size_t j = 0;
-        while (j < nlen && hay[i + j] == needle[j]) ++j;
-        if (j == nlen) return hay + i;
+    size_t i = 0;
+    while (i + nlen <= hlen) {
+        if (match_at(hay, hlen, i, "<!--", 4)) {
+            size_t j = i + 4;
+            int closed = 0;
+            while (j + 3 <= hlen) {
+                if (match_at(hay, hlen, j, "-->", 3)) {
+                    i = j + 3;
+                    closed = 1;
+                    break;
+                }
+                ++j;
+            }
+            if (!closed) return NULL;
+            continue;
+        }
+        if (match_at(hay, hlen, i, needle, nlen)) return hay + i;
+        ++i;
     }
     return NULL;
+}
+
+static void mt_init(oc_mt_state_t *s) {
+    for (int i = 0; i < OC_MAX_FINGERS; ++i) {
+        s->slots[i].id = -1;
+        s->slots[i].x = 0;
+        s->slots[i].y = 0;
+    }
+    s->n_active = 0;
+}
+
+static void mt_recount(oc_mt_state_t *s) {
+    int n = 0;
+    for (int i = 0; i < OC_MAX_FINGERS; ++i) {
+        if (s->slots[i].id >= 0) ++n;
+    }
+    s->n_active = n;
 }
 
 static void ensure_sync(void) {
@@ -254,7 +342,10 @@ static void ensure_sync(void) {
     int expected = 0;
     if (__atomic_compare_exchange_n(&g_sync_state, &expected, 1, 0,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_init(&g_xml_lock, NULL);
+        pthread_mutex_init(&g_send_lock, NULL);
         pthread_mutex_init(&g_lock, NULL);
+        mt_init(&g_sent);
         __atomic_store_n(&g_sync_state, 2, __ATOMIC_RELEASE);
         return;
     }
@@ -333,6 +424,11 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
     return 1;
 }
 
+/*
+ * Kept noinline so its 8 KiB read buffer is popped before calling OEM
+ * aap_create_session (stock WCP/UCP XML files are ~3.6 KiB).
+ */
+__attribute__((noinline))
 static const char *prepare_touch_xml(const char *orig_path) {
     static const char kStockWcp[] = "/etc/aap_system_attributes.xml";
     static const char kStockUcp[] = "/etc/aap_system_attributes_UCP.xml";
@@ -358,20 +454,27 @@ static const char *prepare_touch_xml(const char *orig_path) {
     (void)kStockWcp;
     (void)kStockUcp;
 
-    int in_fd = open(orig_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
-    if (in_fd < 0) return orig_path;
+    pthread_mutex_lock(&g_xml_lock);
 
-    char buf[16384];
+    int in_fd = open(orig_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (in_fd < 0) {
+        pthread_mutex_unlock(&g_xml_lock);
+        return orig_path;
+    }
+
+    char buf[8192];
     size_t total = 0;
     for (;;) {
         if (total >= sizeof(buf)) {
             close(in_fd);
+            pthread_mutex_unlock(&g_xml_lock);
             return orig_path;
         }
         oc_ssize_t r = read(in_fd, buf + total, sizeof(buf) - total);
         if (r < 0) {
             if (OC_ERRNO == OC_EINTR) continue;
             close(in_fd);
+            pthread_mutex_unlock(&g_xml_lock);
             return orig_path;
         }
         if (r == 0) break;
@@ -379,18 +482,26 @@ static const char *prepare_touch_xml(const char *orig_path) {
     }
     close(in_fd);
 
-    if (total == 0 || find_sub(buf, total, kTouchTag)) return orig_path;
-    const char *pos = find_sub(buf, total, kAnchor);
-    if (!pos) return orig_path;
+    if (total == 0 || find_xml_sub(buf, total, kTouchTag)) {
+        pthread_mutex_unlock(&g_xml_lock);
+        return orig_path;
+    }
+    const char *pos = find_xml_sub(buf, total, kAnchor);
+    if (!pos) {
+        pthread_mutex_unlock(&g_xml_lock);
+        return orig_path;
+    }
 
     size_t pre_len = (size_t)(pos - buf) + str_len(kAnchor);
     size_t ins_len = str_len(kInsert);
     size_t tail_len = total - pre_len;
 
     (void)unlink(tmp_path);
-    int out_fd = open(tmp_path, OC_O_WRONLY | OC_O_CREAT | OC_O_EXCL | OC_O_TRUNC | OC_O_CLOEXEC,
-                      0600);
-    if (out_fd < 0) return orig_path;
+    int out_fd = open(tmp_path, OC_O_WRONLY | OC_O_CREAT | OC_O_EXCL | OC_O_CLOEXEC, 0600);
+    if (out_fd < 0) {
+        pthread_mutex_unlock(&g_xml_lock);
+        return orig_path;
+    }
 
     int ok = write_all_fd(out_fd, buf, pre_len) &&
              write_all_fd(out_fd, kInsert, ins_len) &&
@@ -398,8 +509,11 @@ static const char *prepare_touch_xml(const char *orig_path) {
     if (close(out_fd) != 0) ok = 0;
     if (!ok || rename(tmp_path, dst_path) != 0) {
         (void)unlink(tmp_path);
+        pthread_mutex_unlock(&g_xml_lock);
         return orig_path;
     }
+
+    pthread_mutex_unlock(&g_xml_lock);
     return dst_path;
 }
 
@@ -414,73 +528,72 @@ static uint32_t scale_coord(int32_t raw, uint32_t dim) {
     return q >= dim ? dim - 1u : q;
 }
 
-typedef struct {
-    int32_t id;
-    int32_t x;
-    int32_t y;
-} oc_finger_t;
+/*
+ * Sync evdev state on open or after SYN_DROPPED.
+ * Linux 3.0.35 (Mazda v74) predates EVIOCGMTSLOTS (Linux 3.7):
+ * - Always preserve EVIOCGABS(ABS_MT_SLOT) when available.
+ * - Use EVIOCGMTSLOTS when supported (Linux >= 3.7 / host tests).
+ * - Otherwise probe EVIOCGKEY(BTN_TOUCH) so an already-held finger sets
+ *   *wait_btn_up without losing active_slot.
+ */
+static void mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot,
+                           int *seen_mt, int *wait_release, int *wait_btn_up) {
+    mt_init(state);
+    *active_slot = 0;
+    *wait_release = 0;
+    *wait_btn_up = 0;
 
-typedef struct {
-    oc_finger_t slots[OC_MAX_FINGERS];
-    int n_active;
-} oc_mt_state_t;
-
-static void mt_init(oc_mt_state_t *s) {
-    for (int i = 0; i < OC_MAX_FINGERS; ++i) {
-        s->slots[i].id = -1;
-        s->slots[i].x = 0;
-        s->slots[i].y = 0;
-    }
-    s->n_active = 0;
-}
-
-static void mt_recount(oc_mt_state_t *s) {
-    int n = 0;
-    for (int i = 0; i < OC_MAX_FINGERS; ++i) {
-        if (s->slots[i].id >= 0) ++n;
-    }
-    s->n_active = n;
-}
-
-static int mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot) {
     oc_absinfo_t abs_slot;
     zero_mem(&abs_slot, sizeof(abs_slot));
-    if (ioctl(fd, OC_EVIOCGABS_MT_SLOT, &abs_slot) < 0 ||
-        abs_slot.minimum != 0 || abs_slot.maximum < 0) {
-        return 0;
-    }
-    oc_mt_state_t cur;
-    mt_init(&cur);
-    static const int32_t codes[3] = {
-        OC_ABS_MT_TRACKING_ID, OC_ABS_MT_POSITION_X, OC_ABS_MT_POSITION_Y
-    };
-    for (int c = 0; c < 3; ++c) {
-        int32_t vals[OC_MAX_FINGERS + 1];
-        zero_mem(vals, sizeof(vals));
-        vals[0] = codes[c];
-        if (ioctl(fd, OC_EVIOCGMTSLOTS_10, vals) < 0) return 0;
-        for (int i = 0; i < OC_MAX_FINGERS && i <= abs_slot.maximum; ++i) {
-            if (c == 0) cur.slots[i].id = vals[i + 1];
-            else if (c == 1) cur.slots[i].x = vals[i + 1];
-            else cur.slots[i].y = vals[i + 1];
+    int have_slot = (ioctl(fd, OC_EVIOCGABS_MT_SLOT, &abs_slot) >= 0 &&
+                     abs_slot.minimum == 0 && abs_slot.maximum >= 0);
+    if (have_slot) {
+        *seen_mt = 1;
+        if (abs_slot.value >= 0 && abs_slot.value < OC_MAX_FINGERS) {
+            *active_slot = abs_slot.value;
+        }
+        oc_mt_state_t cur;
+        mt_init(&cur);
+        static const int32_t codes[3] = {
+            OC_ABS_MT_TRACKING_ID, OC_ABS_MT_POSITION_X, OC_ABS_MT_POSITION_Y
+        };
+        int have_slots = 1;
+        for (int c = 0; c < 3; ++c) {
+            int32_t vals[OC_MAX_FINGERS + 1];
+            zero_mem(vals, sizeof(vals));
+            vals[0] = codes[c];
+            if (ioctl(fd, OC_EVIOCGMTSLOTS_10, vals) < 0) {
+                have_slots = 0;
+                break;
+            }
+            for (int i = 0; i < OC_MAX_FINGERS && i <= abs_slot.maximum; ++i) {
+                if (c == 0) cur.slots[i].id = vals[i + 1];
+                else if (c == 1) cur.slots[i].x = vals[i + 1];
+                else cur.slots[i].y = vals[i + 1];
+            }
+        }
+        if (have_slots) {
+            mt_recount(&cur);
+            copy_mem(state, &cur, sizeof(cur));
+            *wait_release = (cur.n_active > 0);
+            return;
         }
     }
-    mt_recount(&cur);
-    copy_mem(state, &cur, sizeof(cur));
-    *active_slot = (abs_slot.value >= 0 && abs_slot.value < OC_MAX_FINGERS) ? abs_slot.value : 0;
-    return 1;
+
+    uint8_t keybits[64];
+    zero_mem(keybits, sizeof(keybits));
+    if (ioctl(fd, OC_EVIOCGKEY_64, keybits) >= 0) {
+        if ((keybits[OC_BTN_TOUCH >> 3] & (uint8_t)(1u << (OC_BTN_TOUCH & 7))) != 0) {
+            *wait_btn_up = 1;
+        }
+    }
 }
 
-typedef struct {
-    int slot;
-    oc_finger_t fg;
-} oc_snap_entry_t;
-
-static void send_aap_touch(const oc_snap_entry_t *entries, int n,
-                           uint32_t action, int action_index) {
-    if (n <= 0 || n > OC_MAX_FINGERS) return;
-    aap_touch_fn fn = get_touch();
-    if (!fn) return;
+/* Called with g_send_lock held and g_lock NOT held. */
+static void send_aap_touch_direct(aap_touch_fn fn, void *sess,
+                                  const oc_snap_entry_t *entries, int n,
+                                  uint32_t action, int action_index) {
+    if (!fn || !sess || n <= 0 || n > OC_MAX_FINGERS) return;
 
     oc_aap_touch_event_t evt;
     zero_mem(&evt, sizeof(evt));
@@ -491,16 +604,70 @@ static void send_aap_touch(const oc_snap_entry_t *entries, int n,
     for (int i = 0; i < n; ++i) {
         evt.x[i] = scale_coord(entries[i].fg.x, OC_DISPLAY_W);
         evt.y[i] = scale_coord(entries[i].fg.y, OC_DISPLAY_H);
-        evt.pointer_id[i] = (uint32_t)entries[i].fg.id;
+        /* Android MotionEvent enforces pointer_id <= 31; slot is always 0..9. */
+        evt.pointer_id[i] = (uint32_t)entries[i].slot;
     }
+    (void)fn(sess, &evt);
+}
 
+/* Release all active pointers in `sent` via PTR_UP -> UP. Called with g_send_lock held. */
+static void emit_release_all(aap_touch_fn fn, void *sess, const oc_mt_state_t *sent) {
+    oc_snap_entry_t live[OC_MAX_FINGERS];
+    int n_live = 0;
+    for (int i = 0; i < OC_MAX_FINGERS; ++i) {
+        if (sent->slots[i].id >= 0) {
+            live[n_live].slot = i;
+            copy_mem(&live[n_live].fg, &sent->slots[i], sizeof(oc_finger_t));
+            ++n_live;
+        }
+    }
+    while (n_live > 1) {
+        send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_PTR_UP, n_live - 1);
+        --n_live;
+    }
+    if (n_live == 1) {
+        send_aap_touch_direct(fn, sess, live, 1, OC_AAP_TOUCH_UP, 0);
+    }
+}
+
+/*
+ * Release any pointers currently held down in Android Auto.
+ * - If match_handle != NULL, acts only when match_handle == g_session.
+ * - If drop_focus != 0, clears g_video_focus and bumps g_focus_gen.
+ * - If clear_session != 0, also clears g_session.
+ * Returns 1 if active session matched (or match_handle == NULL), 0 otherwise.
+ */
+static int release_sent_pointers(void *match_handle, int drop_focus, int clear_session) {
+    aap_touch_fn fn = get_touch();
+    oc_mt_state_t sent;
+    void *sess = NULL;
+
+    pthread_mutex_lock(&g_send_lock);
     pthread_mutex_lock(&g_lock);
-    void *sess = g_session;
-    int focused = g_video_focus;
-    if (sess && focused) {
-        (void)fn(sess, &evt);
+    if (match_handle && match_handle != g_session) {
+        pthread_mutex_unlock(&g_lock);
+        pthread_mutex_unlock(&g_send_lock);
+        return 0;
+    }
+    sess = g_session;
+    copy_mem(&sent, &g_sent, sizeof(sent));
+    mt_init(&g_sent);
+    if (drop_focus) {
+        g_video_focus = 0;
+        ++g_focus_gen;
+    }
+    if (clear_session) {
+        g_session = NULL;
+        g_video_focus = 0;
+        ++g_focus_gen;
     }
     pthread_mutex_unlock(&g_lock);
+
+    if (sess && sent.n_active > 0) {
+        emit_release_all(fn, sess, &sent);
+    }
+    pthread_mutex_unlock(&g_send_lock);
+    return 1;
 }
 
 static int find_entry_slot(const oc_snap_entry_t *list, int n, int slot) {
@@ -510,41 +677,67 @@ static int find_entry_slot(const oc_snap_entry_t *list, int n, int slot) {
     return -1;
 }
 
-static void dispatch_mt_diff(oc_mt_state_t *prev, const oc_mt_state_t *cur, int *wait_release) {
-    int focused = __atomic_load_n(&g_video_focus, __ATOMIC_ACQUIRE);
-    if (!focused) {
-        mt_init(prev);
+static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
+                              int *wait_release, int *wait_btn_up, uint32_t *seen_gen) {
+    aap_touch_fn fn = get_touch();
+
+    pthread_mutex_lock(&g_send_lock);
+    pthread_mutex_lock(&g_lock);
+    void *sess = g_session;
+    int focused = g_video_focus;
+    uint32_t gen = g_focus_gen;
+    oc_mt_state_t prev;
+    copy_mem(&prev, &g_sent, sizeof(prev));
+    pthread_mutex_unlock(&g_lock);
+
+    if (!sess || !focused || !fn) {
+        *seen_gen = gen;
         *wait_release = (cur->n_active > 0);
+        pthread_mutex_unlock(&g_send_lock);
         return;
     }
+
+    if (gen != *seen_gen) {
+        *seen_gen = gen;
+        /* Suppress only if a finger was already down BEFORE this frame arrived. */
+        if (prev_kernel_active > 0) {
+            *wait_release = 1;
+        }
+    }
+
+    if (*wait_btn_up) {
+        pthread_mutex_unlock(&g_send_lock);
+        return;
+    }
+
     if (*wait_release) {
         if (cur->n_active == 0) {
             *wait_release = 0;
-            mt_init(prev);
         }
+        pthread_mutex_unlock(&g_send_lock);
         return;
     }
 
     oc_snap_entry_t live[OC_MAX_FINGERS];
     int n_live = 0;
     for (int i = 0; i < OC_MAX_FINGERS; ++i) {
-        if (prev->slots[i].id >= 0) {
+        if (prev.slots[i].id >= 0) {
             live[n_live].slot = i;
-            copy_mem(&live[n_live].fg, &prev->slots[i], sizeof(oc_finger_t));
+            copy_mem(&live[n_live].fg, &prev.slots[i], sizeof(oc_finger_t));
             ++n_live;
         }
     }
 
     /* 1. Lifts first (slots that ended or changed tracking_id). */
     for (int i = 0; i < OC_MAX_FINGERS; ++i) {
-        if (prev->slots[i].id >= 0 && cur->slots[i].id != prev->slots[i].id) {
+        if (prev.slots[i].id >= 0 && cur->slots[i].id != prev.slots[i].id) {
             int idx = find_entry_slot(live, n_live, i);
             if (idx >= 0) {
                 if (n_live == 1) {
-                    send_aap_touch(live, 1, OC_AAP_TOUCH_UP, 0);
+                    send_aap_touch_direct(fn, sess, live, 1, OC_AAP_TOUCH_UP, 0);
                     n_live = 0;
                 } else {
-                    send_aap_touch(live, n_live, OC_AAP_TOUCH_PTR_UP, idx);
+                    send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_PTR_UP, idx);
                     for (int k = idx; k + 1 < n_live; ++k) {
                         copy_mem(&live[k], &live[k + 1], sizeof(oc_snap_entry_t));
                     }
@@ -556,16 +749,16 @@ static void dispatch_mt_diff(oc_mt_state_t *prev, const oc_mt_state_t *cur, int 
 
     /* 2. Presses next (slots that started or changed tracking_id). */
     for (int i = 0; i < OC_MAX_FINGERS; ++i) {
-        if (cur->slots[i].id >= 0 && cur->slots[i].id != prev->slots[i].id) {
+        if (cur->slots[i].id >= 0 && cur->slots[i].id != prev.slots[i].id) {
             if (n_live < OC_MAX_FINGERS) {
                 int idx = n_live;
                 live[n_live].slot = i;
                 copy_mem(&live[n_live].fg, &cur->slots[i], sizeof(oc_finger_t));
                 ++n_live;
                 if (n_live == 1) {
-                    send_aap_touch(live, 1, OC_AAP_TOUCH_DOWN, 0);
+                    send_aap_touch_direct(fn, sess, live, 1, OC_AAP_TOUCH_DOWN, 0);
                 } else {
-                    send_aap_touch(live, n_live, OC_AAP_TOUCH_PTR_DOWN, idx);
+                    send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_PTR_DOWN, idx);
                 }
             }
         }
@@ -584,10 +777,14 @@ static void dispatch_mt_diff(oc_mt_state_t *prev, const oc_mt_state_t *cur, int 
         copy_mem(&live[j].fg, &nf, sizeof(oc_finger_t));
     }
     if (moved && n_live > 0) {
-        send_aap_touch(live, n_live, OC_AAP_TOUCH_MOVE, 0);
+        send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_MOVE, 0);
     }
 
-    copy_mem(prev, cur, sizeof(oc_mt_state_t));
+    pthread_mutex_lock(&g_lock);
+    copy_mem(&g_sent, cur, sizeof(g_sent));
+    pthread_mutex_unlock(&g_lock);
+
+    pthread_mutex_unlock(&g_send_lock);
 }
 
 static int stop_requested(int stop_fd) {
@@ -595,7 +792,11 @@ static int stop_requested(int stop_fd) {
     pfd.fd = stop_fd;
     pfd.events = OC_POLLIN;
     pfd.revents = 0;
-    return poll(&pfd, 1, 0) > 0 && (pfd.revents & OC_POLLIN);
+    for (;;) {
+        int r = poll(&pfd, 1, 0);
+        if (r < 0 && OC_ERRNO == OC_EINTR) continue;
+        return r > 0 && (pfd.revents & OC_POLL_STOP);
+    }
 }
 
 static int wait_stop_ms(int stop_fd, int ms) {
@@ -606,125 +807,165 @@ static int wait_stop_ms(int stop_fd, int ms) {
     for (;;) {
         int r = poll(&pfd, 1, ms);
         if (r < 0 && OC_ERRNO == OC_EINTR) continue;
-        return r > 0 && (pfd.revents & OC_POLLIN);
+        return r > 0 && (pfd.revents & OC_POLL_STOP);
     }
 }
 
 static void *touch_reader_main(void *arg) {
     int stop_fd = (int)(intptr_t)arg;
-#ifdef OC_AA_TOUCH_HOST_TEST
-    const char *dev_path = mock_touch_dev_path();
-#else
+#ifndef OC_AA_TOUCH_HOST_TEST
     static const char dev_path[] = "/dev/input/filtered-touchscreen0";
 #endif
 
-    int ev_fd = -1;
-    for (int attempt = 0; attempt < 60 && !stop_requested(stop_fd); ++attempt) {
-        ev_fd = open(dev_path, OC_O_RDONLY | OC_O_NONBLOCK | OC_O_CLOEXEC, 0);
-        if (ev_fd >= 0) break;
-        if (wait_stop_ms(stop_fd, 500)) break;
-    }
-    if (ev_fd < 0) return NULL;
-
-    oc_mt_state_t cur, prev;
-    mt_init(&cur);
-    mt_init(&prev);
-    int active_slot = 0;
-    int seen_mt = 0;
-    int wait_release = 0;
-    int st_x = 0, st_y = 0, st_down = 0;
-
-    if (mt_sync_kernel(ev_fd, &cur, &active_slot)) {
-        seen_mt = 1;
-        if (cur.n_active > 0) wait_release = 1;
-    }
+    uint32_t seen_gen = 0;
+    pthread_mutex_lock(&g_lock);
+    seen_gen = g_focus_gen;
+    pthread_mutex_unlock(&g_lock);
 
     while (!stop_requested(stop_fd)) {
-        oc_pollfd_t pfds[2];
-        pfds[0].fd = stop_fd;
-        pfds[0].events = OC_POLLIN;
-        pfds[0].revents = 0;
-        pfds[1].fd = ev_fd;
-        pfds[1].events = OC_POLLIN;
-        pfds[1].revents = 0;
-
-        int pr = poll(pfds, 2, -1);
-        if (pr < 0) {
-            if (OC_ERRNO == OC_EINTR) continue;
-            break;
-        }
-        if (pfds[0].revents & OC_POLLIN) break;
-        if (!(pfds[1].revents & OC_POLLIN)) {
-            if (pfds[1].revents != 0) break;
+#ifdef OC_AA_TOUCH_HOST_TEST
+        int ev_fd = mock_open_touch_dev();
+#else
+        int ev_fd = open(dev_path, OC_O_RDONLY | OC_O_NONBLOCK | OC_O_CLOEXEC, 0);
+#endif
+        if (ev_fd < 0) {
+            if (wait_stop_ms(stop_fd, 100)) break;
             continue;
         }
 
-        oc_input_event_t evs[32];
-        for (;;) {
-            oc_ssize_t n = read(ev_fd, evs, sizeof(evs));
-            if (n < 0) {
-                int e = OC_ERRNO;
-                if (e == OC_EINTR) continue;
-                if (e == OC_EAGAIN || e == OC_EWOULDBLOCK) break;
-                close(ev_fd);
-                return NULL;
+        oc_mt_state_t cur;
+        int active_slot = 0;
+        int seen_mt = 0;
+        int wait_release = 0;
+        int wait_btn_up = 0;
+        int saw_mt_lift = 0;
+        int in_drop = 0;
+        int st_x = 0, st_y = 0, st_down = 0;
+        int prev_kernel_active = 0;
+
+        mt_sync_kernel(ev_fd, &cur, &active_slot, &seen_mt, &wait_release, &wait_btn_up);
+        prev_kernel_active = cur.n_active;
+
+        int dev_err = 0;
+        while (!dev_err && !stop_requested(stop_fd)) {
+            oc_pollfd_t pfds[2];
+            pfds[0].fd = stop_fd;
+            pfds[0].events = OC_POLLIN;
+            pfds[0].revents = 0;
+            pfds[1].fd = ev_fd;
+            pfds[1].events = OC_POLLIN;
+            pfds[1].revents = 0;
+
+            int pr = poll(pfds, 2, -1);
+            if (pr < 0) {
+                if (OC_ERRNO == OC_EINTR) continue;
+                dev_err = 1;
+                break;
             }
-            if (n == 0) {
-                close(ev_fd);
-                return NULL;
+            if (pfds[0].revents & OC_POLL_STOP) break;
+            if (!(pfds[1].revents & OC_POLLIN)) {
+                if (pfds[1].revents & (OC_POLLERR | OC_POLLHUP | OC_POLLNVAL)) {
+                    dev_err = 1;
+                    break;
+                }
+                continue;
             }
-            size_t count = (size_t)n / sizeof(oc_input_event_t);
-            for (size_t i = 0; i < count; ++i) {
-                uint16_t t = evs[i].type;
-                uint16_t c = evs[i].code;
-                int32_t v = evs[i].value;
-                if (t == OC_EV_ABS) {
-                    if (c == OC_ABS_MT_SLOT) {
-                        seen_mt = 1;
-                        active_slot = (v >= 0 && v < OC_MAX_FINGERS) ? v : -1;
-                    } else if (c == OC_ABS_MT_TRACKING_ID) {
-                        seen_mt = 1;
-                        if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
-                            cur.slots[active_slot].id = v;
-                        }
-                    } else if (c == OC_ABS_MT_POSITION_X) {
-                        seen_mt = 1;
-                        if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
-                            cur.slots[active_slot].x = v;
-                        }
-                    } else if (c == OC_ABS_MT_POSITION_Y) {
-                        seen_mt = 1;
-                        if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
-                            cur.slots[active_slot].y = v;
-                        }
-                    } else if (!seen_mt && c == OC_ABS_X) {
-                        st_x = v;
-                    } else if (!seen_mt && c == OC_ABS_Y) {
-                        st_y = v;
-                    }
-                } else if (t == OC_EV_KEY && !seen_mt && c == OC_BTN_TOUCH) {
-                    st_down = (v != 0);
-                } else if (t == OC_EV_SYN && c == OC_SYN_DROPPED) {
-                    if (!mt_sync_kernel(ev_fd, &cur, &active_slot)) {
+
+            oc_input_event_t evs[32];
+            for (;;) {
+                oc_ssize_t n = read(ev_fd, evs, sizeof(evs));
+                if (n < 0) {
+                    int e = OC_ERRNO;
+                    if (e == OC_EINTR) continue;
+                    if (e == OC_EAGAIN || e == OC_EWOULDBLOCK) break;
+                    dev_err = 1;
+                    break;
+                }
+                if (n == 0) {
+                    dev_err = 1;
+                    break;
+                }
+                size_t count = (size_t)n / sizeof(oc_input_event_t);
+                for (size_t i = 0; i < count; ++i) {
+                    uint16_t t = evs[i].type;
+                    uint16_t c = evs[i].code;
+                    int32_t v = evs[i].value;
+
+                    if (t == OC_EV_SYN && c == OC_SYN_DROPPED) {
+                        in_drop = 1;
+                        st_down = 0;
+                        saw_mt_lift = 0;
                         mt_init(&cur);
-                        active_slot = 0;
+                        prev_kernel_active = 0;
+                        (void)release_sent_pointers(NULL, 0, 0);
+                        continue;
                     }
-                    mt_init(&prev);
-                    wait_release = (cur.n_active > 0);
-                } else if (t == OC_EV_SYN && c == OC_SYN_REPORT) {
-                    if (!seen_mt) {
-                        cur.slots[0].id = st_down ? 1 : -1;
-                        cur.slots[0].x = st_x;
-                        cur.slots[0].y = st_y;
+                    if (in_drop) {
+                        if (t == OC_EV_SYN && c == OC_SYN_REPORT) {
+                            in_drop = 0;
+                            st_down = 0;
+                            saw_mt_lift = 0;
+                            mt_sync_kernel(ev_fd, &cur, &active_slot, &seen_mt,
+                                           &wait_release, &wait_btn_up);
+                            prev_kernel_active = cur.n_active;
+                        }
+                        continue;
                     }
-                    mt_recount(&cur);
-                    dispatch_mt_diff(&prev, &cur, &wait_release);
+
+                    if (t == OC_EV_ABS) {
+                        if (c == OC_ABS_MT_SLOT) {
+                            seen_mt = 1;
+                            active_slot = (v >= 0 && v < OC_MAX_FINGERS) ? v : -1;
+                        } else if (c == OC_ABS_MT_TRACKING_ID) {
+                            seen_mt = 1;
+                            if (v < 0) saw_mt_lift = 1;
+                            if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
+                                cur.slots[active_slot].id = v;
+                            }
+                        } else if (c == OC_ABS_MT_POSITION_X) {
+                            seen_mt = 1;
+                            if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
+                                cur.slots[active_slot].x = v;
+                            }
+                        } else if (c == OC_ABS_MT_POSITION_Y) {
+                            seen_mt = 1;
+                            if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
+                                cur.slots[active_slot].y = v;
+                            }
+                        } else if (!seen_mt && c == OC_ABS_X) {
+                            st_x = v;
+                        } else if (!seen_mt && c == OC_ABS_Y) {
+                            st_y = v;
+                        }
+                    } else if (t == OC_EV_KEY && c == OC_BTN_TOUCH) {
+                        if (v == 0) wait_btn_up = 0;
+                        if (!seen_mt) st_down = (v != 0);
+                    } else if (t == OC_EV_SYN && c == OC_SYN_REPORT) {
+                        if (!seen_mt) {
+                            cur.slots[0].id = st_down ? 1 : -1;
+                            cur.slots[0].x = st_x;
+                            cur.slots[0].y = st_y;
+                        }
+                        mt_recount(&cur);
+                        if (wait_btn_up && saw_mt_lift && cur.n_active == 0) {
+                            wait_btn_up = 0;
+                        }
+                        saw_mt_lift = 0;
+                        dispatch_mt_frame(&cur, prev_kernel_active,
+                                          &wait_release, &wait_btn_up, &seen_gen);
+                        prev_kernel_active = cur.n_active;
+                    }
                 }
             }
         }
+
+        close(ev_fd);
+        if (dev_err) {
+            (void)release_sent_pointers(NULL, 0, 0);
+            if (wait_stop_ms(stop_fd, 100)) break;
+        }
     }
 
-    close(ev_fd);
     return NULL;
 }
 
@@ -735,6 +976,8 @@ static void start_reader_locked(void) {
         g_stop_pipe[1] = -1;
         return;
     }
+    (void)fcntl(g_stop_pipe[0], OC_F_SETFD, OC_FD_CLOEXEC);
+    (void)fcntl(g_stop_pipe[1], OC_F_SETFD, OC_FD_CLOEXEC);
     if (pthread_create(&g_thread, NULL, touch_reader_main,
                        (void *)(intptr_t)g_stop_pipe[0]) != 0) {
         close(g_stop_pipe[0]);
@@ -761,16 +1004,18 @@ static void stop_reader(void) {
         g_stop_pipe[0] = -1;
         g_stop_pipe[1] = -1;
     }
-    g_session = NULL;
-    __atomic_store_n(&g_video_focus, 0, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_lock);
 
     if (alive) {
         char b = 1;
-        (void)write(wfd, &b, 1);
+        for (int tries = 0; tries < 8; ++tries) {
+            oc_ssize_t w = write(wfd, &b, 1);
+            if (w == 1 || (w < 0 && OC_ERRNO != OC_EINTR)) break;
+        }
+        /* Closing wfd before pthread_join guarantees POLLHUP even if write failed. */
+        close(wfd);
         (void)pthread_join(tid, NULL);
         close(rfd);
-        close(wfd);
     }
 }
 
@@ -783,9 +1028,13 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
     const char *use_xml = prepare_touch_xml(xml_path);
     int rc = fn(use_xml, arg1, cbs, handle_out);
     if (rc == 0 && handle_out) {
+        (void)release_sent_pointers(NULL, 1, 1);
+        stop_reader();
         pthread_mutex_lock(&g_lock);
         g_session = handle_out;
-        __atomic_store_n(&g_video_focus, 0, __ATOMIC_RELEASE);
+        g_video_focus = 0;
+        ++g_focus_gen;
+        mt_init(&g_sent);
         start_reader_locked();
         pthread_mutex_unlock(&g_lock);
     }
@@ -795,9 +1044,9 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
 __attribute__((visibility("default")))
 int aap_stop_session(void *handle) {
     ensure_sync();
-    pthread_mutex_lock(&g_lock);
-    __atomic_store_n(&g_video_focus, 0, __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_lock);
+    if (handle) {
+        (void)release_sent_pointers(handle, 1, 0);
+    }
     aap_stop_fn fn = get_stop();
     if (!fn) return 0x103;
     return fn(handle);
@@ -806,7 +1055,9 @@ int aap_stop_session(void *handle) {
 __attribute__((visibility("default")))
 int aap_destroy_session(void *handle) {
     ensure_sync();
-    stop_reader();
+    if (handle && release_sent_pointers(handle, 1, 1)) {
+        stop_reader();
+    }
     aap_destroy_fn fn = get_destroy();
     if (!fn) return 0x103;
     return fn(handle);
@@ -816,18 +1067,20 @@ __attribute__((visibility("default")))
 int aap_send_stream_focus_state(void *handle, uint32_t stream_type, uint32_t stream_state,
                                 uint8_t unsolicited) {
     ensure_sync();
-    if (stream_type == OC_AAP_STREAM_VIDEO &&
-        (stream_state == OC_AAP_VIDEO_NATIVE || stream_state == OC_AAP_VIDEO_NATIVE_TRANSIENT)) {
-        pthread_mutex_lock(&g_lock);
-        __atomic_store_n(&g_video_focus, 0, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&g_lock);
+    if (handle && stream_type == OC_AAP_STREAM_VIDEO &&
+        stream_state != OC_AAP_VIDEO_PROJECTED) {
+        (void)release_sent_pointers(handle, 1, 0);
     }
     aap_focus_fn fn = get_focus();
     if (!fn) return 0x103;
     int rc = fn(handle, stream_type, stream_state, unsolicited);
-    if (rc == 0 && stream_type == OC_AAP_STREAM_VIDEO && stream_state == OC_AAP_VIDEO_PROJECTED) {
+    if (rc == 0 && handle && stream_type == OC_AAP_STREAM_VIDEO &&
+        stream_state == OC_AAP_VIDEO_PROJECTED) {
         pthread_mutex_lock(&g_lock);
-        if (g_session) __atomic_store_n(&g_video_focus, 1, __ATOMIC_RELEASE);
+        if (g_session == handle) {
+            g_video_focus = 1;
+            ++g_focus_gen;
+        }
         pthread_mutex_unlock(&g_lock);
     }
     return rc;

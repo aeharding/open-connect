@@ -17,6 +17,14 @@ READELF = shutil.which("llvm-readelf") or next(
     ),
     None,
 )
+OBJDUMP = shutil.which("llvm-objdump") or next(
+    (
+        p
+        for p in ("/opt/homebrew/opt/llvm/bin/llvm-objdump", "/usr/bin/objdump")
+        if Path(p).exists()
+    ),
+    None,
+)
 
 
 class AATouchInterposer(unittest.TestCase):
@@ -82,6 +90,7 @@ class AATouchInterposer(unittest.TestCase):
                 "__errno_location",
                 "close",
                 "dlsym",
+                "fcntl",
                 "ioctl",
                 "open",
                 "pipe",
@@ -97,6 +106,14 @@ class AATouchInterposer(unittest.TestCase):
                 "write",
             },
         )
+        if OBJDUMP:
+            dis = subprocess.check_output([OBJDUMP, "-d", shim], text=True)
+            m = re.search(r"<aap_create_session>:(.*?pop\s+\{[^}]*pc\})", dis, re.S)
+            self.assertIsNotNone(m)
+            # prepare_touch_xml must remain noinline so aap_create_session never holds an
+            # 8 KiB+ buffer on the caller's stack while calling OEM aap_create_session.
+            for imm in re.findall(r"sub\s+sp,\s*sp,\s*#(\d+)", m.group(1)):
+                self.assertLess(int(imm), 1024, m.group(1))
 
     @unittest.skipUnless(shutil.which("clang"), "clang required")
     def test_host_behavioral_xml_splice_multitouch_focus_gating_and_teardown(self):
@@ -135,25 +152,46 @@ extern int aap_stop_session(void *handle);
 extern int aap_destroy_session(void *handle);
 extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
 
-static char g_dev_path[256];
 static char g_xml_in[256];
 static char g_xml_out[256];
 static char g_xml_tmp[256];
 static char g_seen_xml[256];
+static int g_create_rc = 0;
+
+static pthread_mutex_t g_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_next_read_fd = -1;
 
 static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_ev_cv = PTHREAD_COND_INITIALIZER;
-static test_aap_touch_t g_events[32];
+static test_aap_touch_t g_events[64];
 static int g_ev_count = 0;
 
-const char *mock_touch_dev_path(void) { return g_dev_path; }
+int mock_open_touch_dev(void) {
+    pthread_mutex_lock(&g_dev_mu);
+    int fd = g_next_read_fd;
+    g_next_read_fd = -1;
+    pthread_mutex_unlock(&g_dev_mu);
+    return fd;
+}
 const char *mock_xml_out_path(void) { return g_xml_out; }
 const char *mock_xml_tmp_path(void) { return g_xml_tmp; }
 int mock_xml_in_allowed(const char *path) { return path && strcmp(path, g_xml_in) == 0; }
 
+static int make_touch_pipe(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    pthread_mutex_lock(&g_dev_mu);
+    if (g_next_read_fd >= 0) close(g_next_read_fd);
+    g_next_read_fd = fds[0];
+    pthread_mutex_unlock(&g_dev_mu);
+    return fds[1];
+}
+
 int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
     (void)a1; (void)cbs;
     snprintf(g_seen_xml, sizeof(g_seen_xml), "%s", xml ? xml : "");
+    if (g_create_rc != 0) return g_create_rc;
     *(uintptr_t *)handle_out = 0x12345678u;
     return 0;
 }
@@ -166,7 +204,7 @@ int mock_aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t ssta
 int mock_aap_send_touch_input(void *handle, const test_aap_touch_t *evt) {
     assert(handle != NULL);
     pthread_mutex_lock(&g_ev_mu);
-    assert(g_ev_count < 32);
+    assert(g_ev_count < 64);
     g_events[g_ev_count++] = *evt;
     pthread_cond_broadcast(&g_ev_cv);
     pthread_mutex_unlock(&g_ev_mu);
@@ -179,36 +217,56 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     assert(w == (ssize_t)sizeof(e));
 }
 
-static void wait_events(int want) {
+static void wait_events_at(int want, int line) {
     pthread_mutex_lock(&g_ev_mu);
     for (int i = 0; i < 200 && g_ev_count < want; ++i) {
         pthread_mutex_unlock(&g_ev_mu);
         usleep(10000);
         pthread_mutex_lock(&g_ev_mu);
     }
+    if (g_ev_count != want) {
+        fprintf(stderr, "line %d: expected %d events, got %d\n", line, want, g_ev_count);
+    }
     assert(g_ev_count == want);
     pthread_mutex_unlock(&g_ev_mu);
+}
+#define wait_events(w) wait_events_at((w), __LINE__)
+
+static void reset_events(void) {
+    pthread_mutex_lock(&g_ev_mu);
+    g_ev_count = 0;
+    pthread_mutex_unlock(&g_ev_mu);
+}
+
+static void write_file_str(const char *path, const char *s) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(s, 1, strlen(s), f) == strlen(s));
+    fclose(f);
 }
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    snprintf(g_dev_path, sizeof(g_dev_path), "%s/touch.fifo", argv[1]);
     snprintf(g_xml_in, sizeof(g_xml_in), "%s/stock.xml", argv[1]);
     snprintf(g_xml_out, sizeof(g_xml_out), "%s/aa.xml", argv[1]);
     snprintf(g_xml_tmp, sizeof(g_xml_tmp), "%s/aa.xml.tmp", argv[1]);
-    assert(mkfifo(g_dev_path, 0600) == 0);
 
-    FILE *f = fopen(g_xml_in, "wb");
-    assert(f != NULL);
-    fputs("<aap_attributes><head_unit><input_devices>\n<key_codes/></input_devices></head_unit></aap_attributes>\n", f);
-    fclose(f);
+    /* XML with commented-out <touch_screen> and commented-out <input_devices> must splice
+     * into the REAL <input_devices>, ignoring comments. */
+    write_file_str(
+        g_xml_in,
+        "<aap_attributes><!-- <touch_screen/> <input_devices> -->"
+        "<head_unit><input_devices>\n<key_codes/></input_devices></head_unit></aap_attributes>\n");
 
-    /* Keep FIFO open RDWR so reader open() never blocks and writer can feed frames. */
-    int fifo_fd = open(g_dev_path, O_RDWR);
-    assert(fifo_fd >= 0);
+    int fifo_fd = make_touch_pipe();
 
-    /* 1. aap_create_session splices <touch_screen> with use_internally=FALSE and starts reader. */
-    uintptr_t handle = 0;
+    /* 1. aap_create_session error return does not start session/reader. */
+    uintptr_t handle = 0, bogus_handle = 0xdeadbeefu;
+    g_create_rc = 0x101;
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0x101);
+    g_create_rc = 0;
+
+    /* 2. aap_create_session splices <touch_screen> with use_internally=FALSE and starts reader. */
     assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
     assert(strcmp(g_seen_xml, g_xml_out) == 0);
     FILE *out = fopen(g_xml_out, "rb");
@@ -217,11 +275,12 @@ int main(int argc, char **argv) {
     size_t n = fread(xmlbuf, 1, sizeof(xmlbuf) - 1, out);
     fclose(out);
     assert(n > 0);
+    assert(strstr(xmlbuf, "<head_unit><input_devices>\n            <touch_screen>") != NULL);
     assert(strstr(xmlbuf, "<use_internally>FALSE</use_internally>") != NULL);
     assert(strstr(xmlbuf, "<type>AAP_TOUCH_SCREEN_TYPE_CAPACITIVE</type>") != NULL);
     assert(strstr(xmlbuf, "<as_secondary_input>FALSE</as_secondary_input>") != NULL);
 
-    /* 2. Touch while unfocused is suppressed AND sets wait_release so gaining focus mid-touch
+    /* 3. Touch while unfocused is suppressed AND sets wait_release so gaining focus mid-touch
      *    does not leak a phantom tap into Android Auto. */
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x39, 10);
@@ -230,6 +289,9 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 0, 0, 0);
     usleep(50000);
     assert(g_ev_count == 0);
+
+    /* Stale/mismatched handle cannot grant focus. */
+    assert(aap_send_stream_focus_state(&bogus_handle, 0x0a00u, 0x0907u, 0) == 0);
 
     /* Gain video focus (0x0a00, 0x0907) while finger 10 is still down: move still suppressed! */
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
@@ -241,16 +303,15 @@ int main(int argc, char **argv) {
     usleep(50000);
     assert(g_ev_count == 0);
 
-    /* 3. Clean 1-finger tap + drag + 2-finger pinch + lifts. */
-    /* Finger 0 down at (2049, 2049) -> scaled (399, 239) */
+    /* 4. Clean 1-finger tap + drag + 2-finger pinch with tracking_id >= 32 (pointer_id must use slot 0..9 <= 31!). */
     emit(fifo_fd, 3, 0x2f, 0);
-    emit(fifo_fd, 3, 0x39, 11);
+    emit(fifo_fd, 3, 0x39, 40); /* > 31! */
     emit(fifo_fd, 3, 0x35, 2049);
     emit(fifo_fd, 3, 0x36, 2049);
     emit(fifo_fd, 0, 0, 0);
     wait_events(1);
     assert(g_events[0].device_type == 1 && g_events[0].action == 1 && g_events[0].finger_count == 1);
-    assert(g_events[0].x[0] == 399 && g_events[0].y[0] == 239 && g_events[0].pointer_id[0] == 11);
+    assert(g_events[0].x[0] == 399 && g_events[0].y[0] == 239 && g_events[0].pointer_id[0] == 0);
 
     /* Drag finger 0 to (4099, 0) -> (799, 0) */
     emit(fifo_fd, 3, 0x35, 4099);
@@ -258,52 +319,150 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 0, 0, 0);
     wait_events(2);
     assert(g_events[1].action == 3 && g_events[1].finger_count == 1);
-    assert(g_events[1].x[0] == 799 && g_events[1].y[0] == 0);
+    assert(g_events[1].x[0] == 799 && g_events[1].y[0] == 0 && g_events[1].pointer_id[0] == 0);
 
-    /* Second finger (slot 1, id 12) lands at (0, 4099) -> POINTER_DOWN (action=4, idx=1, n=2) */
+    /* Second finger (slot 1, tracking_id 41) lands at (0, 4099) + simultaneous move on slot 0! */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x35, 2049);
     emit(fifo_fd, 3, 0x2f, 1);
-    emit(fifo_fd, 3, 0x39, 12);
+    emit(fifo_fd, 3, 0x39, 41);
     emit(fifo_fd, 3, 0x35, 0);
     emit(fifo_fd, 3, 0x36, 4099);
     emit(fifo_fd, 0, 0, 0);
-    wait_events(3);
+    wait_events(4); /* PTR_DOWN + MOVE */
     assert(g_events[2].action == 4 && g_events[2].finger_count == 2 && g_events[2].action_index == 1);
-    assert(g_events[2].x[1] == 0 && g_events[2].y[1] == 479 && g_events[2].pointer_id[1] == 12);
+    assert(g_events[2].x[1] == 0 && g_events[2].y[1] == 479 && g_events[2].pointer_id[1] == 1);
+    assert(g_events[3].action == 3 && g_events[3].finger_count == 2 && g_events[3].x[0] == 399);
 
-    /* Lift slot 0 (id 11) -> POINTER_UP (action=5, idx=0, n=2), then lift slot 1 -> UP (action=2, idx=0, n=1) */
+    /* Stale/mismatched handle cannot drop focus or release active pointers. */
+    assert(aap_send_stream_focus_state(&bogus_handle, 0x0a00u, 0x0908u, 0) == 0);
+    assert(aap_stop_session(&bogus_handle) == 0);
+    assert(aap_destroy_session(&bogus_handle) == 0);
+    assert(g_ev_count == 4);
+
+    /* 5. Focus loss mid-gesture (2 fingers down) immediately synthesizes PTR_UP + UP before returning! */
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0908u, 0) == 0);
+    wait_events(6);
+    assert(g_events[4].action == 5 && g_events[4].finger_count == 2 && g_events[4].action_index == 1);
+    assert(g_events[5].action == 2 && g_events[5].finger_count == 1 && g_events[5].action_index == 0);
+
+    /* Lift both fingers while unfocused, then regain focus (0 -> 1 -> 0 -> 1 idle bounce).
+     * Next fresh tap MUST NOT be swallowed! */
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x39, -1);
-    emit(fifo_fd, 0, 0, 0);
-    wait_events(4);
-    assert(g_events[3].action == 5 && g_events[3].finger_count == 2 && g_events[3].action_index == 0);
-
     emit(fifo_fd, 3, 0x2f, 1);
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
-    wait_events(5);
-    assert(g_events[4].action == 2 && g_events[4].finger_count == 1 && g_events[4].action_index == 0);
-    assert(g_events[4].pointer_id[0] == 12);
+    usleep(50000);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0909u, 0) == 0);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
 
-    /* 4. Losing focus (0x0908 NATIVE) suppresses further touches. */
-    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0908u, 0) == 0);
+    reset_events();
     emit(fifo_fd, 3, 0x2f, 0);
-    emit(fifo_fd, 3, 0x39, 13);
-    emit(fifo_fd, 3, 0x35, 1000);
-    emit(fifo_fd, 3, 0x36, 1000);
+    emit(fifo_fd, 3, 0x39, 50);
+    emit(fifo_fd, 3, 0x35, 1025);
+    emit(fifo_fd, 3, 0x36, 1025);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    assert(g_events[0].action == 1 && g_events[0].finger_count == 1 && g_events[0].pointer_id[0] == 0);
+
+    /* 6. SYN_DROPPED while finger is down: immediately releases active pointer (UP),
+     *    ignores trailing partial events up to and including the next SYN_REPORT,
+     *    then cleanly delivers the next fresh tap! */
+    emit(fifo_fd, 0, 3, 0);      /* SYN_DROPPED */
+    emit(fifo_fd, 3, 0x35, 3000); /* trailing partial event before SYN_REPORT: must be ignored! */
+    emit(fifo_fd, 0, 0, 0);      /* SYN_REPORT closing the drop */
+    wait_events(2);
+    assert(g_events[1].action == 2 && g_events[1].finger_count == 1);
+    usleep(50000);
+    assert(g_ev_count == 2);
+
+    /* Fresh tap after SYN_DROPPED works cleanly. */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 51);
+    emit(fifo_fd, 3, 0x35, 2049);
+    emit(fifo_fd, 3, 0x36, 2049);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(3);
+    assert(g_events[2].action == 1 && g_events[2].finger_count == 1);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(4);
+    assert(g_events[3].action == 2);
+
+    /* 7. Re-session (aap_create_session without prior destroy) restarts reader cleanly
+     *    and single-touch fallback (ABS_X/ABS_Y/BTN_TOUCH without ABS_MT_*) works. */
+    close(fifo_fd);
+    fifo_fd = make_touch_pipe();
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+    reset_events();
+    emit(fifo_fd, 3, 0x00, 2049); /* ABS_X */
+    emit(fifo_fd, 3, 0x01, 2049); /* ABS_Y */
+    emit(fifo_fd, 1, 0x14a, 1);   /* BTN_TOUCH=1 */
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    assert(g_events[0].action == 1 && g_events[0].x[0] == 399 && g_events[0].y[0] == 239 && g_events[0].pointer_id[0] == 0);
+    /* SYN_DROPPED in single-touch mode must release pointer AND clear st_down so next SYN_REPORT does not phantom-DOWN. */
+    emit(fifo_fd, 0, 3, 0);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(2);
+    assert(g_events[1].action == 2);
+    emit(fifo_fd, 3, 0x00, 1000);
     emit(fifo_fd, 0, 0, 0);
     usleep(50000);
-    assert(g_ev_count == 5);
+    assert(g_ev_count == 2);
 
-    /* 5. Clean teardown joins reader thread; disallowed XML path passes through untouched. */
+    /* 8. ev_fd EOF (e.g. devices restart) releases active pointer & re-opens FIFO cleanly! */
+    emit(fifo_fd, 3, 0x00, 2049);
+    emit(fifo_fd, 3, 0x01, 2049);
+    emit(fifo_fd, 1, 0x14a, 1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(3);
+    assert(g_events[2].action == 1);
+    close(fifo_fd); /* triggers EOF on reader */
+    wait_events(4);
+    assert(g_events[3].action == 2);
+    fifo_fd = make_touch_pipe();
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 60);
+    emit(fifo_fd, 3, 0x35, 2049);
+    emit(fifo_fd, 3, 0x36, 2049);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(5);
+    assert(g_events[4].action == 1);
+
+    /* 9. Clean stop + destroy teardown releases active pointer and joins reader thread. */
     assert(aap_stop_session(&handle) == 0);
+    wait_events(6);
+    assert(g_events[5].action == 2);
     assert(aap_destroy_session(&handle) == 0);
     close(fifo_fd);
 
-    /* Already-patched XML falls back to orig_path cleanly. */
-    f = fopen(g_xml_in, "wb");
-    assert(f != NULL);
-    fputs("<aap_attributes><input_devices><touch_screen/></input_devices></aap_attributes>\n", f);
-    fclose(f);
+    /* 10. XML fail-closed paths: disallowed path, already-patched, missing <input_devices>, oversized XML. */
+    char other_xml[256];
+    snprintf(other_xml, sizeof(other_xml), "%s/other.xml", argv[1]);
+    write_file_str(other_xml, "<aap_attributes><input_devices/></aap_attributes>\n");
+    assert(aap_create_session(other_xml, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, other_xml) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    write_file_str(g_xml_in, "<aap_attributes><input_devices><touch_screen/></input_devices></aap_attributes>\n");
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    write_file_str(g_xml_in, "<aap_attributes><no_devices/></aap_attributes>\n");
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    char big[9000];
+    memset(big, ' ', sizeof(big) - 1);
+    big[sizeof(big) - 1] = 0;
+    memcpy(big, "<input_devices>", 15);
+    write_file_str(g_xml_in, big);
     assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
     assert(strcmp(g_seen_xml, g_xml_in) == 0);
     assert(aap_destroy_session(&handle) == 0);

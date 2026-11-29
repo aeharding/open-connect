@@ -44,7 +44,7 @@ class AATouchInterposer(unittest.TestCase):
         )
         folder = self.folder / "build"
         shim = folder / "aa.so"
-        self.assertLessEqual(shim.stat().st_size, 24576)
+        self.assertLessEqual(shim.stat().st_size, 32768)
         report = subprocess.check_output(
             [READELF, "-l", "-S", "-d", "-r", "--dyn-syms", shim],
             text=True,

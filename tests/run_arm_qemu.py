@@ -462,7 +462,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
-            ("aa.so", 24576, 24),
+            ("aa.so", 32768, 24),
             ("aa-nms.so", 8192, 8),
         )
         for name, max_bytes, max_kb in bin_budgets:

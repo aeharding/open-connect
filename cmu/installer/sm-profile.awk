@@ -83,6 +83,14 @@ omit_service {
         aa_so++
         if(attribute("path")!="/jci/aapa/blmjciaapa.so") refuse()
         put_attribute("path","/tmp/open-connect/feature/aa.so")
+        if(aa_wireless) {
+            aa_prio++
+            append_attribute("sched_priority","-15")
+        }
+    }
+    if(sm_name=="aap_service" && aa_wireless) {
+        aap_svc_prio++
+        append_attribute("sched_priority","-15")
     }
     if(sm_name=="stage_1") stage++
     if(sm_name=="stage_3") stage3++
@@ -281,7 +289,7 @@ END {
     if(carplay_any && cp_so!=1) exit 1
     if(carplay_prio && (carplayd!=1 || cp_so_prio!=1)) exit 1
     if(need_wireless_svc && (manager!=1 || vbs!=1 || start_wifi!=1)) exit 1
-    if(aa_wireless && (bds_aa!=1 || network_aa!=1)) exit 1
+    if(aa_wireless && (bds_aa!=1 || network_aa!=1 || aa_prio!=1 || aap_svc_prio!=1)) exit 1
     if(aa_wireless && prefs["wireless"]!="1" && blm_nms_aa!=1) exit 1
     if(prefs["wireless"]=="1") {
         if(mmui!=1 || bds!=1 || network!=1) exit 1

@@ -508,7 +508,7 @@ def _eval_opera_probe(
     port_hex = f"{port:04X}"
     if async_mode:
         js_uri = (
-            "javascript:void((function(){"
+            "javascript:void(setTimeout(function(){"
             "var sent=false;"
             "function send(s){"
             "if(sent)return;sent=true;"
@@ -517,7 +517,7 @@ def _eval_opera_probe(
             "x.send(null);"
             "}"
             f"try{{(function(done){{{js_body}}})(send);}}catch(e){{send('err=1');}}"
-            "})())"
+            "},0))"
         )
     else:
         js_uri = (

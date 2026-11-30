@@ -28,7 +28,7 @@ Skip Mazda’s startup warning and CarPlay / Android Auto connection disclaimers
 
 ## Notes
 
-<p>The startup warning is skipped; the screen may briefly go black during startup. Mazda’s normal resume behavior stays intact, including audio, display-off and Fuel Economy Monitor. When <strong>Skip</strong> is active, Mazda’s first-time Apple CarPlay (wired and wireless) and Android Auto safety/data-transfer disclaimer prompts are also accepted automatically using Mazda’s stock dialog callbacks (the prompt may briefly flash before accepting; live bench and real-car verification of the CarPlay/Android Auto disclaimer auto-accept remain pending).</p>
+<p>The startup warning is skipped; the screen may briefly go black during startup. Mazda’s normal resume behavior stays intact, including audio, display-off and Fuel Economy Monitor. When <strong>Skip</strong> is active, Mazda’s first-time Apple CarPlay (wired and wireless) and Android Auto safety/data-transfer disclaimer prompts are also bypassed natively inside Mazda’s CarPlay and Android Auto services (<code>carplay-dialog.so</code> and <code>aa.so</code>) before reaching the Opera UI, eliminating the transient disclaimer flash.</p>
 
 <p>In cold-boot bench tests (dev.20), the main screen appeared at <strong>35.6 s</strong> with Open Connect defaults (Skip) versus <strong>39.9 s</strong> on Stock (Show), a 4.3 s difference that reflects both skipping the disclaimer and the rest of the default install rather than an isolated disclaimer-only trial. See <a href="performance.md#published-dev20-cold-acc-off-comparison-2026-11-25">Performance evidence</a> for details.</p>
 

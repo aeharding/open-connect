@@ -462,6 +462,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
+            ("carplay-dialog.so", 8192, 8),
             ("aa.so", 49152, 48),
             ("aa-nms.so", 8192, 8),
         )
@@ -1082,6 +1083,12 @@ def part_b_full_lifecycle(
         assert (ram / "feature/sm.conf").is_file()
         assert (ram / "feature/carplay-touch.so").is_file()
         assert ((ram / "feature/carplay-touch.so").stat().st_mode & 0o777) == 0o755
+        assert (ram / "feature/warning.on").is_file()
+        assert (ram / "feature/carplay-dialog.so").is_file()
+        assert ((ram / "feature/carplay-dialog.so").stat().st_mode & 0o777) == 0o755
+        assert (
+            "/tmp/open-connect/feature/carplay-dialog.so" in (ram / "feature/sm.conf").read_text()
+        )
         assert (ram / "feature/aa.so").is_file()
         assert ((ram / "feature/aa.so").stat().st_mode & 0o777) == 0o755
         assert (ram / "feature/aa-touch.on").is_file()

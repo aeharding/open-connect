@@ -39,6 +39,7 @@ class TouchDisable(unittest.TestCase):
         bin_caps = {
             "touch-disable.so": 8192,
             "carplay-touch.so": 16384,
+            "carplay-dialog.so": 8192,
             "aa.so": 49152,
             "aa-nms.so": 8192,
             "flush": 4096,

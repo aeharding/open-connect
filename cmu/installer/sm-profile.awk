@@ -23,7 +23,9 @@ BEGIN {
     nng_speed=(prefs["touch"]=="3")
     aa_touch=(prefs["aa-touch"]=="1" && prefs["service.android-auto"]!="0")
     aa_wireless=(prefs["aa-wireless"]=="1" && prefs["service.android-auto"]!="0")
-    aa_any=(aa_touch || aa_wireless)
+    aa_dialog=(prefs["warning"]=="1" && prefs["service.android-auto"]!="0")
+    aa_any=(aa_touch || aa_wireless || aa_dialog)
+    cp_dialog=(prefs["warning"]=="1")
     need_wireless_svc=(prefs["wireless"]=="1" || aa_wireless)
     carplay_enh=(prefs["carplay-enhanced"]=="1")
     carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")
@@ -108,7 +110,11 @@ omit_service {
         put_attribute("path","/tmp/open-connect/feature/vui.so")
     }
     if(sm_name=="jciCARPLAY") {
-        if(carplay_any) {
+        if(cp_dialog) {
+            cp_dlg_so++
+            if(attribute("path")!="/jci/carplay/blmjcicarplay.so") refuse()
+            put_attribute("path","/tmp/open-connect/feature/carplay-dialog.so")
+        } else if(carplay_any) {
             cp_so++
             if(attribute("path")!="/jci/carplay/blmjcicarplay.so") refuse()
             put_attribute("path","/tmp/open-connect/feature/blmjcicarplay.so")
@@ -286,7 +292,8 @@ END {
         if(aha_edges["stage_vr"]!=1 || aha_edges["stage_gap2"]!=1 || aha_edges["stage_wifi"]!=1) exit 1
         if(prefs["service.pandora"]=="0" && irs!=1) exit 1
     }
-    if(carplay_any && cp_so!=1) exit 1
+    if(cp_dialog && cp_dlg_so!=1) exit 1
+    if(!cp_dialog && carplay_any && cp_so!=1) exit 1
     if(carplay_prio && (carplayd!=1 || cp_so_prio!=1)) exit 1
     if(need_wireless_svc && (manager!=1 || vbs!=1 || start_wifi!=1)) exit 1
     if(aa_wireless && (bds_aa!=1 || network_aa!=1 || aa_prio!=1 || aap_svc_prio!=1)) exit 1

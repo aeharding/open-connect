@@ -846,7 +846,7 @@ static DBusMessage *dbus_send_reply_bounded(DBusConnection *conn, DBusMessage *m
     return reply;
 }
 
-static int dbus_get_ap_creds(DBusConnection *conn, oc_ap_creds_t *out) {
+static int dbus_get_ap_creds(DBusConnection *conn, oc_ap_creds_t *out, int timeout_ms) {
     static const char kDest[] = "com.jci.nms";
     static const char kPath[] = "/com/jci/nms";
     static const char kIface[] = "com.jci.nms";
@@ -858,7 +858,7 @@ static int dbus_get_ap_creds(DBusConnection *conn, oc_ap_creds_t *out) {
     DBusMessage *msg = dbus_message_new_method_call(kDest, kPath, kIface, kMethod);
     if (!msg) return 0;
 
-    DBusMessage *rep = dbus_send_reply_bounded(conn, msg, 1500);
+    DBusMessage *rep = dbus_send_reply_bounded(conn, msg, timeout_ms);
     dbus_message_unref(msg);
     if (!rep) return 0;
 
@@ -1375,12 +1375,12 @@ static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd,
     }
 #else
     DBusConnection *conn = (DBusConnection *)dbus_conn;
-    int have = dbus_get_ap_creds(conn, ap_out);
+    int have = dbus_get_ap_creds(conn, ap_out, 1500);
     if (!have) {
         if (!dbus_start_ap_async(conn)) return 0;
         for (int tries = 0; tries < 40 && !wstop_requested(stop_fd); ++tries) {
             if (wwait_stop_ms(stop_fd, 250)) return 0;
-            if (dbus_get_ap_creds(conn, ap_out)) {
+            if (dbus_get_ap_creds(conn, ap_out, 1500)) {
                 have = 1;
                 break;
             }
@@ -1445,6 +1445,7 @@ typedef struct {
     int ap_prewarm_started;
     int ap_prewarm_armed;
     int ap_prewarm_tries;
+    int ap_prewarm_allow;
     uint32_t ap_prewarm_at_ms;
 } oc_sup_state_t;
 
@@ -1974,19 +1975,25 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     }
 }
 
-static int sup_should_start_ap_for_prewarm(void *dbus_conn) {
+static int sup_should_start_ap_for_prewarm(oc_sup_state_t *st, void *dbus_conn) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
+    (void)st;
     (void)dbus_conn;
     return mock_nms_should_prewarm_ap() ? 1 : 0;
 #else
     static const char kWirelessFlag[] = "/tmp/open-connect/feature/wireless.on";
     static const char kBlmNms[] = "com.jci.blm_nms";
-    int fd = open(kWirelessFlag, OC_O_RDONLY | OC_O_CLOEXEC, 0);
-    if (fd >= 0) {
-        close(fd);
-        /* Stock Wireless CarPlay (wireless=1) owns boot AP startup via blm_nms. */
-        return 0;
+    if (st->ap_prewarm_allow == 0) {
+        int fd = open(kWirelessFlag, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+        if (fd >= 0) {
+            close(fd);
+            /* Stock Wireless CarPlay (wireless=1) owns boot AP startup via blm_nms. */
+            st->ap_prewarm_allow = -1;
+        } else {
+            st->ap_prewarm_allow = 1;
+        }
     }
+    if (st->ap_prewarm_allow < 0) return 0;
     return dbus_name_has_owner((DBusConnection *)dbus_conn, kBlmNms, 200) == 1 ? 1 : 0;
 #endif
 }
@@ -1999,43 +2006,56 @@ static int sup_should_start_ap_for_prewarm(void *dbus_conn) {
  * - In both wireless=0 and wireless=1 modes, push AP credentials into stock
  *   aap_service as soon as AP is ready so the WPP critical path avoids a
  *   blocking aap_update_info() call.
+ * Returns 1 if any synchronous D-Bus call executed (caller must drain queued
+ * signals before poll), 0 otherwise.
  */
-static void maybe_prewarm_ap(oc_sup_state_t *st, void *dbus_conn) {
-    if (!dbus_conn || st->ap_prewarm_done || st->pushed_ap.ready || st->pty_fd >= 0) return;
+static int maybe_prewarm_ap(oc_sup_state_t *st, void *dbus_conn, int stop_fd) {
+    if (!dbus_conn || st->ap_prewarm_done || st->pushed_ap.ready || st->pty_fd >= 0) return 0;
 
     uint32_t now = now_ms();
-    if (st->ap_prewarm_armed && !time_reached(now, st->ap_prewarm_at_ms)) return;
+    if (st->ap_prewarm_armed && !time_reached(now, st->ap_prewarm_at_ms)) return 0;
 
     pthread_mutex_lock(&g_wlock);
     int busy = g_wired_active || g_wifi_active;
     void *aap = g_aap_handle;
     pthread_mutex_unlock(&g_wlock);
-    if (busy) return;
+    if (busy) {
+        /* Retire boot pre-warm cleanly while a wired/wireless AA session is active
+         * (on-demand ensure_ap_and_push_info() still covers any later WPP attach). */
+        st->ap_prewarm_done = 1;
+        st->ap_prewarm_armed = 0;
+        return 0;
+    }
     if (!aap) {
         st->ap_prewarm_armed = 1;
         st->ap_prewarm_at_ms = now + OC_AP_PREWARM_WAIT_HANDLE_MS;
-        return;
+        return 0;
     }
+    if (wstop_requested(stop_fd)) return 0;
     if (sup_carplay_busy(st, dbus_conn)) {
         st->ap_prewarm_done = 1;
         st->ap_prewarm_armed = 0;
-        return;
+        return 1;
     }
+    if (wstop_requested(stop_fd)) return 1;
 
     oc_ap_creds_t ap;
 #ifdef OC_AA_WIRELESS_HOST_TEST
     int have = mock_nms_get_ap_creds(&ap);
 #else
-    int have = dbus_get_ap_creds((DBusConnection *)dbus_conn, &ap);
+    int have = dbus_get_ap_creds((DBusConnection *)dbus_conn, &ap, 300);
 #endif
+    if (wstop_requested(stop_fd)) return 1;
+
     if (have && ap.ready) {
         if (push_ap_info_if_needed(&st->pushed_ap, &ap)) {
             oc_aa_copy(&st->ap, &ap, sizeof(st->ap));
             st->ap_prewarm_done = 1;
             st->ap_prewarm_armed = 0;
-            return;
+            return 1;
         }
-    } else if (!st->ap_prewarm_started && sup_should_start_ap_for_prewarm(dbus_conn)) {
+    } else if (!st->ap_prewarm_started && sup_should_start_ap_for_prewarm(st, dbus_conn)) {
+        if (wstop_requested(stop_fd)) return 1;
 #ifdef OC_AA_WIRELESS_HOST_TEST
         if (mock_nms_start_ap()) st->ap_prewarm_started = 1;
 #else
@@ -2048,8 +2068,9 @@ static void maybe_prewarm_ap(oc_sup_state_t *st, void *dbus_conn) {
         st->ap_prewarm_armed = 0;
     } else {
         st->ap_prewarm_armed = 1;
-        st->ap_prewarm_at_ms = now + OC_AP_PREWARM_RETRY_MS;
+        st->ap_prewarm_at_ms = now_ms() + OC_AP_PREWARM_RETRY_MS;
     }
+    return 1;
 }
 
 static void maybe_send_outbound_connect(oc_sup_state_t *st, void *dbus_conn) {
@@ -2354,8 +2375,17 @@ static void *wireless_supervisor_main(void *arg) {
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
         if (wstop_requested(stop_fd)) break;
-        maybe_prewarm_ap(&st, conn);
-        if (wstop_requested(stop_fd)) break;
+        if (maybe_prewarm_ap(&st, conn, stop_fd)) {
+            if (wstop_requested(stop_fd)) break;
+            /* Drain any BDS/CarPlay signals buffered in libdbus during the
+             * synchronous pre-warm D-Bus round-trips before entering poll(). */
+            drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
+            if (wstop_requested(stop_fd)) break;
+            sync_a2dp_policy(&st, conn);
+            if (wstop_requested(stop_fd)) break;
+            flush_pending_wired(&st);
+            if (wstop_requested(stop_fd)) break;
+        }
         maybe_send_outbound_connect(&st, conn);
 
         oc_wpollfd_t pfds[4];

@@ -857,20 +857,19 @@ class BenchWatcher:
         if prev is not None and prev["boot_id"] == boot_id:
             prev_uptime = prev.get("_last_uptime_s")
             prev_start_mono = prev.get("_boot_start_mono")
-            if (
-                uptime_s is not None
-                and isinstance(prev_uptime, (int, float))
-                and isinstance(prev_start_mono, (int, float))
-            ):
-                new_start_mono = probe_mono - uptime_s
+            if uptime_s is not None and isinstance(prev_uptime, (int, float)):
                 # Linux 3.0.35 on the i.MX6 can emit identical /proc/sys/kernel/random/boot_id
                 # UUIDs on separate cold boots due to tiny early-boot entropy. Only treat a
                 # matching boot_id as a same-boot SSH reattach when it matches the immediately
                 # preceding boot, uptime has not reset backwards, and estimated boot start time
                 # has not jumped forward across a reboot.
-                is_reattach = (uptime_s >= float(prev_uptime) - 2.0) and (
-                    (new_start_mono - float(prev_start_mono)) <= 15.0
-                )
+                if uptime_s < float(prev_uptime) - 2.0:
+                    is_reattach = False
+                elif isinstance(prev_start_mono, (int, float)):
+                    new_start_mono = probe_mono - uptime_s
+                    is_reattach = (new_start_mono - float(prev_start_mono)) <= 15.0
+                else:
+                    is_reattach = True
             else:
                 is_reattach = True
 
@@ -919,6 +918,8 @@ class BenchWatcher:
                 state["_last_uptime_s"] = (
                     max(float(prev_u), uptime_s) if isinstance(prev_u, (int, float)) else uptime_s
                 )
+                if state.get("_boot_start_mono") is None:
+                    state["_boot_start_mono"] = probe_mono - uptime_s
             state["reattach_count"] = int(state["reattach_count"]) + 1
             self.record_event(
                 "boot_reattach",

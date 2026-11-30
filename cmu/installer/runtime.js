@@ -520,7 +520,7 @@ var OpenConnect = (function () {
           function (answer) {
             reply(answer && answer.ok === true ? answer : null);
           },
-          22000
+          28000
         );
       },
       aaDisconnect: function (id, reply) {

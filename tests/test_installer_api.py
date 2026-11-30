@@ -1370,8 +1370,9 @@ esac
             self.assertEqual(data, {"ok": False, "error": "carplay_active"})
             self.assertNotIn("OpenConnectCtl string:connect", calls_log.read_text())
 
-            # 4e-delay. Slow HFP connect (25 polls = 6.25 s under WL1285Q BT/Wi-Fi coex)
-            # succeeds instead of prematurely failing at the old 20-poll (5 s) limit.
+            # 4e-delay. Slow HFP connect (13 pending polls, succeeding on the 14th poll = 7.0 s
+            # at 500 ms under WL1285Q BT/Wi-Fi coex) succeeds instead of prematurely failing at
+            # the old 5.0 s limit.
             calls_log.unlink(missing_ok=True)
             cp_stopped.unlink(missing_ok=True)
             hfp_conn.unlink(missing_ok=True)
@@ -1384,17 +1385,20 @@ esac
                     "MOCK_CP_ACTIVE": "true",
                     "MOCK_HFP_STATE": "6",
                     "MOCK_HFP_ID": "0",
-                    "MOCK_HFP_DELAY_POLLS": "25",
+                    "MOCK_HFP_DELAY_POLLS": "13",
                     "OC_HOST_POLL_MS": "10",
                 },
             )
             self.assertEqual(data, {"ok": True, "id": 3, "switched": True})
+            delay_log = calls_log.read_text()
             self.assertIn(
                 "com.jci.aapa.OpenConnectCtl string:connect uint32:3 string:74:74:46:B0:ED:51",
-                calls_log.read_text(),
+                delay_log,
             )
+            # 1 initial query + 1 post-CarPlay-stop re-query + 14 wait-loop polls = 16 calls.
+            self.assertEqual(delay_log.count("com.jci.bca.QueryConnectStatus"), 16)
 
-            # 4e. HFP fails to connect after full 48-poll (12 s) budget -> hfp_timeout error
+            # 4e. HFP fails to connect after full 24-poll (12 s) budget -> hfp_timeout error
             # and NO OpenConnectCtl("connect") (B5).
             calls_log.unlink(missing_ok=True)
             hfp_conn.unlink(missing_ok=True)
@@ -1414,8 +1418,8 @@ esac
             self.assertEqual(data, {"ok": False, "error": "hfp_timeout"})
             fail_log = calls_log.read_text()
             self.assertNotIn("OpenConnectCtl string:connect", fail_log)
-            # 1 initial query + 48 wait-loop polls = 49 QueryConnectStatus calls.
-            self.assertEqual(fail_log.count("com.jci.bca.QueryConnectStatus"), 49)
+            # 1 initial query + 24 wait-loop polls = 25 QueryConnectStatus calls.
+            self.assertEqual(fail_log.count("com.jci.bca.QueryConnectStatus"), 25)
 
             # 4f. Closed installed session or missing feature/aa-wireless.on is strictly refused (I6).
             (sess / "closed").write_text("1\n")

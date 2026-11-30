@@ -47,10 +47,10 @@ static unsigned aa_poll_ms(void) {
     if (p && *p) {
         unsigned v = 0;
         for (; *p >= '0' && *p <= '9' && v < 1000u; ++p) v = v * 10u + (unsigned)(*p - '0');
-        if (!*p && v >= 1u && v <= 250u) return v;
+        if (!*p && v >= 1u && v <= 500u) return v;
     }
 #endif
-    return 250u;
+    return 500u;
 }
 
 static int aa_write(const char *s) { return oc_write_all(1, s, oc_length(s)); }
@@ -514,11 +514,12 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
              * to cancel HFP connect and enter PairingDiscoverable.
              * With wlan0 AP active under WL1285Q Soft Gemini BT/Wi-Fi coex,
              * ConnectRequestHfpAndAvp -> Handsfree Pass Thru takes ~5-6 s live
-             * (5.98 s measured on CarPlay -> AA switch); 48 x 250 ms = 12 s gives
-             * ~2x headroom while fitting cleanly inside runtime.js's 22 s XHR budget. */
+             * (5.98 s measured on CarPlay -> AA switch); 24 x 500 ms = 12 s gives
+             * ~2x headroom while halving dbus-send spawn load and fitting cleanly
+             * inside runtime.js's 28 s XHR budget. */
             int hfp_ready = 0;
             unsigned poll_ms = aa_poll_ms();
-            for (unsigned t = 0; t < 48u; ++t) {
+            for (unsigned t = 0; t < 24u; ++t) {
                 oc_sleep_ms(poll_ms);
                 if (aa_query_hfp_dev_id() == (unsigned)id) { hfp_ready = 1; break; }
             }

@@ -91,7 +91,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFER_RE = re.compile(r"^(session-[a-zA-Z0-9]{6})\|([a-f0-9]{32})$")
-PROBE_REQ_RE = re.compile(r"^GET /p\?([a-z0-9_=,:;.-]+) HTTP/1\.[01]\r?$")
+PROBE_REQ_RE = re.compile(r"^GET /p\?([a-zA-Z0-9_=,:;.-]+) HTTP/1\.[01]\r?$")
 STOCK_FILES = (
     "/usr/bin/autostart",
     "/usr/bin/runlogin",
@@ -327,15 +327,28 @@ def _wait_completion_dialog(
     timeout: float = 25.0,
 ) -> tuple[str, str]:
     """Deterministically wait for the first-boot 'Open Connect installed' completion dialog."""
-    had_ocusb = (
-        cmu.exec("grep -Fq '<!-- OCUSB1|' /tmp/open-connect/feature/index.html").returncode == 0
-    )
-    h_pre = _body_hash(cmu, poll_frame)
+    _ = poll_frame
     listener_info = _wait_listener(cmu, timeout=timeout)
     ocusb_tail = _wait_ocusb_trailer(cmu, pattern=ocusb_pattern, timeout=timeout)
-    if not had_ocusb:
-        _wait_for_body_change(cmu, h_pre, poll_frame, timeout=timeout)
-    cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
+    wait_ms = int(min(timeout, 20.0) * 1000)
+    dlg_probe = _eval_opera_probe(
+        cmu,
+        f"var t0=Date.now(),tm=null,fin=0,lim={wait_ms};"
+        "function chk(){"
+        "var fw=window.framework;"
+        "if(fw&&fw.common&&fw.common._openConnectDialog){"
+        "fin=1;if(tm)clearInterval(tm);done('dlg=1');return;"
+        "}"
+        "if(Date.now()-t0>lim){fin=1;if(tm)clearInterval(tm);done('dlg=0');}"
+        "}"
+        "chk();if(!fin)tm=setInterval(chk,100);",
+        timeout=max(timeout, 25.0),
+        async_mode=True,
+    )
+    assert dlg_probe.get("dlg") == "1", (
+        f"Timed out waiting for completion _openConnectDialog: {dlg_probe!r}"
+    )
+    cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
     return listener_info, ocusb_tail
 
 
@@ -519,7 +532,7 @@ def _eval_opera_probe(
             "x.send(null);"
             "})())"
         )
-    wait_iters = max(50, int(min(timeout - 5.0, 25.0) * 5))
+    wait_iters = max(1, int(max(1.0, min(timeout - 5.0, 25.0)) * 5))
     nav_arg = shlex.quote(f"string:{js_uri}")
     cmd = (
         "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh || exit 1\n"
@@ -730,6 +743,17 @@ def _run_lifecycle_suite(
             assert not cmu.disclaimer_seen, (
                 "Expected warning=0 -> 1 toggle to suppress Startup Disclaimer on reboot (#287)"
             )
+            home_ctx = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework;"
+                "var a=fw&&fw.getCurrentApp?fw.getCurrentApp():'';"
+                "var c=fw&&fw.getCurrCtxtId?fw.getCurrCtxtId():'';"
+                "return 'app='+a+';ctxt='+c;",
+            )
+            assert home_ctx.get("app") == "system" and home_ctx.get("ctxt") == "HomeScreen", (
+                f"Expected warning=1 to bypass Disclaimer directly to system/HomeScreen (#287), "
+                f"got: {home_ctx!r}"
+            )
             rec2 = _read_record_fields(cmu)
             assert rec2[1] == "active" and rec2[9] == "2", f"Unexpected base=1 boot record: {rec2}"
             assert rec2[11] != rec1[11], f"Expected distinct boot_id after reboot: {rec2[11]}"
@@ -776,6 +800,7 @@ def _run_lifecycle_suite(
                 "/tmp/open-connect/feature/wireless-ack /tmp/open-connect/feature/wireless-go "
                 "/tmp/open-connect/feature/wireless-original.xml "
                 "/tmp/open-connect/feature/wireless-new.xml "
+                "/tmp/open-connect/feature/wireless-applied "
                 "/tmp/open-connect/feature/wireless-applied.next "
                 "/tmp/open-connect/feature/ap_profiles.xml "
                 "/tmp/open-connect/feature/start_wifi.sh || exit 1\n"
@@ -881,7 +906,19 @@ def _run_lifecycle_suite(
                 auto_agree=False,
                 initial_acc=0,
             )
-            _wait_listener(cmu, timeout=30.0)
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                r_door_boot = cmu.exec(
+                    "test -f /tmp/open-connect/selected && "
+                    "! /bin/busybox flock -n /tmp/open-connect/ignition.lock true"
+                )
+                if r_door_boot.returncode == 0:
+                    break
+                time.sleep(0.4)
+            else:
+                raise AssertionError(
+                    "Open Connect boot-select/ignition did not settle on door-open ACC=0 boot"
+                )
             rec_rec = _read_record_fields(cmu)
             assert rec_rec[1] == "active" and rec_rec[9] == "2", (
                 f"Expected ACC-off door-open recovery to restore budget=2, got {rec_rec}"
@@ -1786,26 +1823,38 @@ def _run_features_suite(
             # Live async Opera 12 behavioral probe (runs right before --boot-recover reboot):
             # 1) Routes real CarPlay connect/menu/SBN MMUI messages -> asserts ocCarPlay dispatches
             #    SelectCarPlay, disconnect re-arms oc107:<boot>:A, and user input cancels edge.
-            # 2) Routes real focusStack + ctxtChg for carplay & androidauto NoteOnUseData ->
-            #    asserts system-hook.js skipApp() auto-dispatches SelectAgree & SelectAndroidAuto
-            #    (#281/#300) and hooks NoteOnUseDataWCP.
+            # 2) Routes real transition/focusStack/ctxtChg for carplay NoteOnUseData,
+            #    NoteOnUseDataWCP, and androidauto NoteOnUseData -> asserts system-hook.js
+            #    skipApp() auto-dispatches SelectAgree (x2) & SelectAndroidAuto (#281/#300).
             async_probe = _eval_opera_probe(
                 cmu,
                 "var fw=window.framework,cp=window.ocCarPlay;"
                 "var tok=document.querySelector('meta[name=\"open-connect-token\"]');"
                 "var boot=tok?tok.getAttribute('data-boot'):'';"
                 "var origSend=fw.sendEventToMmui;"
-                "var gotAuto=0,gotCpNote=0,gotAaNote=0,cpRearm=0,cpCancel=0,cpWcp=0;"
+                "var gotAuto=0,gotCpNote=0,gotCpWcp=0,gotAaNote=0,cpRearm=0,cpCancel=0;"
                 "var stage=0,t0=Date.now(),timer=null;"
-                "function finish(){"
-                "if(timer)clearInterval(timer);"
+                "var dIdle=0,dCp=0,dAa=0,dEd=0,dMd=0,dRd=0,dHld=0;"
+                "function cleanup(){"
+                "if(timer){clearInterval(timer);timer=null;}"
                 "fw.sendEventToMmui=origSend;"
-                "done('cp_auto='+gotAuto+';cp_rearm='+cpRearm+';cp_cancel='+cpCancel+"
-                "';cp_note='+gotCpNote+';cp_wcp='+cpWcp+';aa_note='+gotAaNote);"
                 "}"
+                "function finish(){"
+                "dIdle=fw._frameworkState===fw._FWK_STATE_IDLE?1:0;"
+                "dCp=fw.getAppInstance('carplay')?1:0;"
+                "dAa=fw.getAppInstance('androidauto')?1:0;"
+                "cleanup();"
+                "done('cp_auto='+gotAuto+';cp_rearm='+cpRearm+';cp_cancel='+cpCancel+"
+                "';cp_note='+gotCpNote+';cp_wcp='+gotCpWcp+';aa_note='+gotAaNote+"
+                "';idle='+dIdle+';has_cp='+dCp+';has_aa='+dAa+"
+                "';ed='+dEd+';md='+dMd+';rd='+dRd+';hld='+dHld);"
+                "}"
+                "try{"
                 "fw.sendEventToMmui=function(u,ev){"
                 "if(u==='system'&&ev==='SelectCarPlay'){gotAuto=1;return;}"
-                "if(u==='carplay'&&ev==='SelectAgree'){gotCpNote=1;return;}"
+                "if(u==='carplay'&&ev==='SelectAgree'){"
+                "if(stage===1)gotCpNote=1;else if(stage===2)gotCpWcp=1;return;"
+                "}"
                 "if(u==='androidauto'&&ev==='SelectAndroidAuto'){gotAaNote=1;return;}"
                 "return origSend.apply(this,arguments);"
                 "};"
@@ -1819,6 +1868,11 @@ def _run_features_suite(
                 "try{"
                 "var now=Date.now();"
                 "if(stage===0&&(gotAuto||now-t0>5000)){"
+                "var e0=cp.edge();"
+                "dEd=e0&&e0.delivered?1:0;"
+                "dMd=e0&&e0.menu&&e0.menu._cp&&e0.menu._cp.delivered?1:0;"
+                "dRd=e0&&e0.ready&&e0.ready._cp&&e0.ready._cp.delivered?1:0;"
+                "dHld=cp.held?cp.held():(cp.holding?1:0);"
                 "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
                 "params:{payload:{state:false}}});"
                 "var mk='oc107:'+boot+':A';"
@@ -1833,26 +1887,33 @@ def _run_features_suite(
                 "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
                 "params:{payload:{state:false}}});"
                 "stage=1;t0=now;"
+                "fw.routeMmuiMsg({msgType:'transition',enabled:true});"
                 "fw.routeMmuiMsg({msgType:'focusStack',"
                 "appIdList:[{id:'carplay',mode:'Normal'},{id:'system',mode:'Normal'}]});"
                 "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'NoteOnUseData',"
                 "contextSeq:901,params:{}});"
+                "fw.routeMmuiMsg({msgType:'transition',enabled:false});"
                 "}else if(stage===1&&(gotCpNote||now-t0>5000)){"
-                "var cApp=fw.getAppInstance('carplay');"
-                "if(cApp&&cApp._contextTable&&cApp._contextTable.NoteOnUseDataWCP&&"
-                "typeof cApp._contextTable.NoteOnUseDataWCP.displayedFunction==='function')"
-                "cpWcp=1;"
                 "stage=2;t0=now;"
+                "fw.routeMmuiMsg({msgType:'transition',enabled:true});"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'NoteOnUseDataWCP',"
+                "contextSeq:902,params:{}});"
+                "fw.routeMmuiMsg({msgType:'transition',enabled:false});"
+                "}else if(stage===2&&(gotCpWcp||now-t0>5000)){"
+                "stage=3;t0=now;"
+                "fw.routeMmuiMsg({msgType:'transition',enabled:true});"
                 "fw.routeMmuiMsg({msgType:'focusStack',"
                 "appIdList:[{id:'androidauto',mode:'Normal'},{id:'system',mode:'Normal'}]});"
                 "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'androidauto',ctxtId:'NoteOnUseData',"
-                "contextSeq:902,params:{}});"
-                "}else if(stage===2&&(gotAaNote||now-t0>5000)){"
+                "contextSeq:903,params:{}});"
+                "fw.routeMmuiMsg({msgType:'transition',enabled:false});"
+                "}else if(stage===3&&(gotAaNote||now-t0>5000)){"
                 "finish();"
                 "}"
-                "}catch(e){if(timer)clearInterval(timer);fw.sendEventToMmui=origSend;done('err=1');}"
-                "},60);",
-                timeout=25.0,
+                "}catch(e){cleanup();done('err=1');}"
+                "},60);"
+                "}catch(e){cleanup();done('err=1');}",
+                timeout=30.0,
                 async_mode=True,
             )
             assert (

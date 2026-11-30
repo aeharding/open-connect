@@ -1663,6 +1663,12 @@ def _run_features_suite(
                     "grep -Fq 'widthPixel=\"1024\"' /tmp/open-connect/feature/carplay.xml",
                 ),
                 (
+                    "sm.conf jciUSBMGR depends on jciBLMSettings",
+                    'awk \'/name="jciUSBMGR"/{f=1;next} f&&/<\\/service>/{exit 1} '
+                    'f&&/value="jciBLMSettings"/{exit 0} END{exit 1}\' '
+                    "/tmp/open-connect/feature/sm.conf",
+                ),
+                (
                     "sm.conf open_connect_nng",
                     "grep -Fq 'name=\"open_connect_nng\"' /tmp/open-connect/feature/sm.conf",
                 ),

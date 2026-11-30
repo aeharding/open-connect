@@ -99,6 +99,7 @@ omit_service {
     if(sm_name=="stage_navi") navi_stage++
     if(sm_name=="stage_wifi") wifi_stage++
     if(sm_name=="jciVBS") vbs++
+    if(sm_name=="jciBLMSettings") {if(attribute("autorun")!="yes") refuse(); blm_settings++}
     if(sm_name=="jciMMUI" && prefs["base"]=="1" && prefs["warning"]!="1") {
         mmui_path++
         if(attribute("path")!="/jci/mmui/svcjcimmui.so") refuse()
@@ -186,6 +187,16 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
             if(attribute("args")!="wcp") refuse()
         } else append_attribute("args","wcp")
     }
+}
+/^[ \t]*<service[ \t]/ && sm_name=="jciUSBMGR" {
+    if($0~/\/>[ \t]*$/) refuse()
+    usbmgr_dep++
+    print
+    print "            <dependency type=\"service\" value=\"jciBLMSettings\"/>"
+    next
+}
+/^[ \t]*<dependency[ \t]/ && sm_name=="jciUSBMGR" {
+    if(attribute("type")=="service" && attribute("value")=="jciBLMSettings") refuse()
 }
 aa_wireless && prefs["wireless"]!="1" && /^[ \t]*<service[ \t]/ && sm_name=="blm_nms_svc" {
     blm_nms_aa++
@@ -279,7 +290,7 @@ END {
     if(prefs["touch"]=="2" && devices!=1) exit 1
     if(aa_any && aa_so!=1) exit 1
     if(nng_speed && (navi_stage!=1 || nng_dep!=1)) exit 1
-    if(invalid || omit_service || stage!=1 || stage3!=1 || end!=1) exit 1
+    if(invalid || omit_service || stage!=1 || stage3!=1 || blm_settings!=1 || usbmgr_dep!=1 || end!=1) exit 1
     if(early_wireless && (bds_stage!=1 || bds_settings!=1 || bds_registry!=1 ||
        wifi_stage!=1 || wifi_parent!=1 || wifi_aha!=1 ||
        gap2!=1 || gap2_stage3!=1 || nav!=1)) exit 1

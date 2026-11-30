@@ -747,12 +747,14 @@ def _run_lifecycle_suite(
                 cmu,
                 "var t0=Date.now(),tm=null,fin=0;"
                 "function chk(){"
+                "try{"
                 "var fw=window.framework;"
                 "var a=(fw&&fw.getCurrentApp&&fw.getCurrentApp())||'none';"
                 "var c=(fw&&fw.getCurrCtxtId&&fw.getCurrCtxtId())||'none';"
                 "if((a==='system'&&c==='HomeScreen')||c==='Disclaimer'||Date.now()-t0>15000){"
                 "fin=1;if(tm)clearInterval(tm);done('app='+a+';ctxt='+c);"
                 "}"
+                "}catch(e){fin=1;if(tm)clearInterval(tm);done('err=1');}"
                 "}"
                 "chk();if(!fin)tm=setInterval(chk,150);",
                 timeout=25.0,

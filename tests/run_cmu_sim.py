@@ -10,29 +10,36 @@ ELFs) inside the native ``open-connect-sim`` simulator.
 Suites (``--suite lifecycle|features|all``):
 
   ``lifecycle``:
-    Phase 1: Stock boot & cold USB install (exact 19 OEM SHA-256 pins + Opera dialog).
-    Phase 2: Post-install boot, NVRAM & listener verification, Settings UI toggle
-             (Opera -> BusyBox tcpsvd -> ARMv7 ``api`` saving ``base=1``), and real
-             Settings UI ``Apply changes`` -> ``Restart`` reboot trigger.
-    Phase 3: ``Startup optimizations`` activation (exact ``ffx01`` ``read_ahead_kb == "4"``
-             without ``base_read_ahead_unavailable``, ``vui-hold.so`` / ``v.xml`` /
-             inlined ``logDefaults.__global__ = "warn";`` / ``COMMON_LOG_LEVEL=Warn``),
-             real ARMv7 ``ignition`` QuickStart resume clearing, full 3-strike boot-budget
-             fallback to stock (``budget 2 -> 1 -> 0 -> stock`` + NVRAM rollback), and
-             real-car door-open boot recovery (``ACC_Sense=0`` from boot: #289 budget
-             renewal + #288 ``ignition`` ``seen_on`` guard).
+    Phase 1: Stock boot & cold USB install with ``open-connect.prefs`` preset (#130:
+             ``warning=0``, ``wireless=1``; exact 19 OEM SHA-256 pins + Opera dialog).
+    Phase 2: Post-install boot verifying live ``warning=0`` Startup Disclaimer restoration
+             (#287), ``wireless=1`` staging, NVRAM & listener verification, Settings UI
+             toggles (``warning=0 -> 1`` & ``base=0 -> 1``), and real ``Apply changes`` ->
+             ``Restart`` reboot trigger.
+    Phase 3: ``early_wireless`` (``base=1`` + ``wireless=1`` + ``warning=1``): live Disclaimer
+             suppression, exact ``ffx01`` ``read_ahead_kb == "4"`` without
+             ``base_read_ahead_unavailable``, ``vui-hold.so`` / ``v.xml`` /
+             inlined ``logDefaults.__global__ = "warn";`` / ``COMMON_LOG_LEVEL=Warn``,
+             ``defer-gap2.sh`` / ``defer-nav.sh`` / ``open_connect_gap2`` / ``open_connect_nav``,
+             real ``wireless.sh`` ``prepare_carplay()`` execution against OEM pins &
+             ``/tmp/devmgr_config_edit.xml`` (``wireless-applied == "1"``), real ARMv7
+             ``ignition`` QuickStart resume clearing, full 3-strike boot-budget fallback to
+             stock (``budget 2 -> 1 -> 0 -> stock`` + NVRAM rollback), and real-car door-open
+             boot recovery (``ACC_Sense=0`` from boot: #289 budget renewal + #288 ``ignition``
+             ``seen_on`` guard).
     Phase 4: Trigger-gated USB diagnostic log capture (``open-connect-log`` ->
              sanitized ``open-connect-diagnostics.txt``), installed USB re-plug via
              ``OC_USB_OFFER_V1`` (without legacy ``Opera.Navigate``), ``Cancel`` dismissal,
              ambiguous dual-USB ``.up`` trigger refusal (``sda1`` + ``sdb1``, #214),
-             version-to-version USB ``Update`` (``vN -> vN.1`` preserving ``base=1`` +
-             old-package GC, #171/#185), and clean USB ``Uninstall`` restoring exact stock
-             SHA-256s and directory listings.
+             version-to-version USB ``Update`` (``vN -> vN.1`` preserving ``base=1``,
+             ``wireless=1``, ``warning=1`` + cross-generation GC, #171/#185), and clean USB
+             ``Uninstall`` restoring exact stock SHA-256s and directory listings.
 
   ``features``:
-    Phase F1: Cold USB install with USB kept across reboot (verifying ``OCUSB1`` same-boot
-              suppression), completion ``Done`` dismissal, preempted USB chooser re-queue
-              across HomeScreen -> Settings -> HomeScreen (#286), and ``Reinstall``.
+    Phase F1: Cold USB install (fresh defaults, no preset) with USB kept across reboot
+              (verifying ``OCUSB1`` same-boot suppression), completion ``Done`` dismissal,
+              preempted USB chooser re-queue across HomeScreen -> Settings -> HomeScreen
+              (#286), and ``Reinstall``.
     Phase F2: Live Settings UI feature matrix (``touch=2`` ``touch-disable.so`` composition
               -> ``touch=3`` menus & nav, ``wireless`` round-trip ``0 -> 1 -> 0`` verifying
               ``sm-normal.conf`` WCP composition, ``carplayAutoshow=1``, ``carplayEnhanced=1``,
@@ -51,9 +58,11 @@ Suites (``--suite lifecycle|features|all``):
               concealment list + ``reorderSources``, glibc 2.13 dynamic-link checks including
               ``touch-disable.so``, ``unlockSpeed()``, ``installNav()``, ``sshd_config``,
               ``runlogin``), live Opera 12 DOM/JS runtime probes (``ocCarPlay.loaded == 7``,
-              ``unlockSpeed()``, ``reorderSources()``, UI concealment, ``_ocMenuLoop``), plus
-              simulated power-loss interrupted transaction recovery (``startup-hook.sh`` ->
-              ``install --boot-recover``).
+              ``unlockSpeed()``, ``reorderSources()``, UI concealment, ``_ocMenuLoop``, live
+              ``ocCarPlay`` ``SelectCarPlay`` auto-show dispatch / disconnect re-arm / user
+              cancel, and live ``NoteOnUseData`` auto-accept for ``carplay`` & ``androidauto``,
+              #281/#300), plus simulated power-loss interrupted transaction recovery
+              (``startup-hook.sh`` -> ``install --boot-recover``).
     Phase F4: Manual Home -> Settings -> ``SystemTab`` -> ``Open Connect`` navigation using
               live ``menuLoop=1`` wrap-around + live ``List2Ctrl`` ``holdScroll``/``_ocListLoop``
               Opera probe, and in-UI Settings ``Uninstall`` (no USB) restoring exact stock
@@ -480,21 +489,37 @@ def _eval_opera_probe(
     *,
     port: int = 18899,
     timeout: float = 20.0,
+    async_mode: bool = False,
 ) -> dict[str, str]:
-    """Execute a read-only ES5 probe inside live Opera 12 and return clean-room k=v results."""
+    """Execute an ES5 probe inside live Opera 12 and return clean-room k=v results."""
     port_hex = f"{port:04X}"
-    js_uri = (
-        "javascript:void((function(){"
-        "var x=new XMLHttpRequest();"
-        "try{"
-        f"var r=(function(){{{js_body}}})();"
-        f"x.open('GET','http://127.0.0.1:{port}/p?'+String(r),true);"
-        "}catch(e){"
-        f"x.open('GET','http://127.0.0.1:{port}/p?err=1',true);"
-        "}"
-        "x.send(null);"
-        "})())"
-    )
+    if async_mode:
+        js_uri = (
+            "javascript:void((function(){"
+            "var sent=false;"
+            "function send(s){"
+            "if(sent)return;sent=true;"
+            "var x=new XMLHttpRequest();"
+            f"x.open('GET','http://127.0.0.1:{port}/p?'+String(s),true);"
+            "x.send(null);"
+            "}"
+            f"try{{(function(done){{{js_body}}})(send);}}catch(e){{send('err=1');}}"
+            "})())"
+        )
+    else:
+        js_uri = (
+            "javascript:void((function(){"
+            "var x=new XMLHttpRequest();"
+            "try{"
+            f"var r=(function(){{{js_body}}})();"
+            f"x.open('GET','http://127.0.0.1:{port}/p?'+String(r),true);"
+            "}catch(e){"
+            f"x.open('GET','http://127.0.0.1:{port}/p?err=1',true);"
+            "}"
+            "x.send(null);"
+            "})())"
+        )
+    wait_iters = max(50, int(min(timeout - 5.0, 25.0) * 5))
     nav_arg = shlex.quote(f"string:{js_uri}")
     cmd = (
         "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh || exit 1\n"
@@ -520,7 +545,7 @@ def _eval_opera_probe(
         "--print-reply --reply-timeout=5000 "
         "--dest=com.jci.OPERA_IHU_PRIMARY /com/jci/OPERA_IHU_PRIMARY "
         f"com.jci.opera_IHU_PRIMARY.Navigate {nav_arg} >/dev/null 2>&1 || exit 1\n"
-        "i=0; while [ $i -lt 50 ]; do "
+        f"i=0; while [ $i -lt {wait_iters} ]; do "
         "[ -f /tmp/.oc-probe ] && break; "
         "/bin/busybox usleep 200000 2>/dev/null || /bin/busybox sleep 1; i=$((i+1)); done\n"
         "[ -f /tmp/.oc-probe ] && cat /tmp/.oc-probe"
@@ -599,28 +624,53 @@ def _run_lifecycle_suite(
     ):
         poll_frame = Path(poll_td) / "frame.png"
         try:
-            # Phase 1: Stock boot + Cold USB Install
-            stock_hashes, stock_listings = _cold_usb_install(
-                cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots
+            # Phase 1: Stock boot + Cold USB Install with open-connect.prefs preset (#130)
+            # Preset sets warning=0 (restoring stock Startup Disclaimer on Boot 1, #287) and
+            # wireless=1 (exercising factory-wireless pin validation + early_wireless in Phase 3).
+            usb_preset_dir = Path(poll_td) / "usb-with-preset"
+            shutil.copytree(usb_bundle, usb_preset_dir)
+            (usb_preset_dir / "open-connect.prefs").write_text(
+                "OCPREFS1\nwarning=0\nwireless=1\n",
+                encoding="utf-8",
             )
-            phases["cold_usb_install"] = "ok"
+            stock_hashes, stock_listings = _cold_usb_install(
+                cmu, usb_preset_dir, poll_frame, artifacts_dir, save_screenshots
+            )
+            phases["cold_usb_install_with_preset"] = "ok"
 
-            # Phase 2: Post-install boot + Settings toggle + real "Apply changes" UI reboot
+            # Phase 2: Post-install boot (warning=0 live Disclaimer #287 + wireless=1 preset) +
+            #          Settings toggles (warning=0 -> 1 & base=0 -> 1) + "Apply changes" reboot
             cmu.eject_usb("sda1")
-            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=True)
+            assert cmu.disclaimer_seen, (
+                "Expected stock Startup Disclaimer to appear on Boot 1 with warning=0 preset (#287)"
+            )
 
             listener_info, _ocusb = _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
             r_nv = cmu.exec("cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction")
             assert r_nv.returncode == 0 and r_nv.output.strip() == "disable", (
                 f"Expected NVRAM lvds_speed_restriction=disable, got: {r_nv.output!r}"
             )
-            rec1 = _read_record_fields(cmu)
+            rec1, cfg1 = _read_active_snapshot_file(cmu, "config")
             assert rec1[1] == "active" and rec1[9] == "2" and rec1[12] == "installed", (
                 f"Unexpected post-install record: {rec1}"
             )
+            assert {"warning=0", "wireless=1", "base=0", "touch=1"}.issubset(
+                set(cfg1.splitlines())
+            ), f"Cold-install open-connect.prefs preset (#130) not applied: {cfg1!r}"
+            r_p2_stage = cmu.exec(
+                "test ! -e /tmp/open-connect/feature/uia.so && "
+                "test -f /tmp/open-connect/feature/wireless.on && "
+                "test -f /tmp/open-connect/feature/wireless-device.awk && "
+                "test ! -e /tmp/open-connect/feature/defer-gap2.sh && "
+                "test ! -e /tmp/open-connect/feature/defer-nav.sh"
+            )
+            assert r_p2_stage.returncode == 0, (
+                f"Unexpected Boot 1 preset staging state: {r_p2_stage.output!r}"
+            )
             print(
-                f"[phase 2] Installed boot OK (NVRAM=disable, budget={rec1[9]}, "
-                f"listener={listener_info})",
+                f"[phase 2] Installed boot OK (preset warning=0 Disclaimer seen + wireless=1, "
+                f"NVRAM=disable, budget={rec1[9]}, listener={listener_info})",
                 flush=True,
             )
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "02-installed-complete.png")
@@ -631,11 +681,30 @@ def _run_lifecycle_suite(
             cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "03-settings-open.png")
 
-            # Toggle "Startup optimizations" (row 2: cw x2, select) and confirm "Enable"
-            _step_keys(cmu, "cw", 2, delay=0.3)
+            # Row 1: "Startup disclaimer" (cw x1 from row 0) -> "Skip" (warning=0 -> 1)
+            _step_keys(cmu, "cw", 1, delay=0.3)
+            _open_submenu(cmu, poll_frame)
+            _step_keys(cmu, "cw", 1, delay=0.3)
+            cmu.key("select")
+            rec_warn, _ = _wait_snapshot_config(
+                cmu,
+                ("warning=1", "wireless=1"),
+                prev_snap=rec1[5],
+                require_restart=True,
+                timeout=20.0,
+            )
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 2: "Startup optimizations" (cw x1 from row 1) -> confirm "Enable" (base=1)
+            _step_keys(cmu, "cw", 1, delay=0.3)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_after, _cfg = _wait_snapshot_config(
-                cmu, ("base=1",), prev_snap=rec1[5], require_restart=True, timeout=20.0
+                cmu,
+                ("base=1", "warning=1", "wireless=1"),
+                prev_snap=rec_warn[5],
+                require_restart=True,
+                timeout=20.0,
             )
             assert rec_after[9] == "3", (
                 f"Expected Settings save to refresh budget=3, got {rec_after}"
@@ -651,13 +720,16 @@ def _run_lifecycle_suite(
             )
             phases["settings_ui_and_apply_changes"] = "ok"
             print(
-                "[phase 2] Verified live Settings UI -> tcpsvd -> ARMv7 api saved base=1 "
-                "& 'Apply changes' triggered reboot",
+                "[phase 2] Verified live warning=0 Disclaimer (#287), Settings UI saved "
+                "warning=1 & base=1 (early_wireless), & 'Apply changes' triggered reboot",
                 flush=True,
             )
 
-            # Phase 3a: Reboot into base=1 (budget 3 -> 2) + QuickStart ACC-off/resume
+            # Phase 3a: Reboot into early_wireless (base=1 + wireless=1 + warning=1, budget 3 -> 2)
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            assert not cmu.disclaimer_seen, (
+                "Expected warning=0 -> 1 toggle to suppress Startup Disclaimer on reboot (#287)"
+            )
             rec2 = _read_record_fields(cmu)
             assert rec2[1] == "active" and rec2[9] == "2", f"Unexpected base=1 boot record: {rec2}"
             assert rec2[11] != rec1[11], f"Expected distinct boot_id after reboot: {rec2[11]}"
@@ -675,12 +747,54 @@ def _run_lifecycle_suite(
                 "test -e /tmp/open-connect/vui-hold.so && "
                 "test -e /tmp/open-connect/v.xml && "
                 "test -L /tmp/open-connect/vui-plugins && "
+                "test -L /tmp/open-connect/feature/uia.so && "
+                "test -f /tmp/open-connect/feature/defer-gap2.sh && "
+                "test -f /tmp/open-connect/feature/defer-nav.sh && "
+                "/bin/sh -n /tmp/open-connect/feature/defer-gap2.sh && "
+                "/bin/sh -n /tmp/open-connect/feature/defer-nav.sh && "
+                "test -f /tmp/open-connect/feature/wireless.on && "
+                "test -f /tmp/open-connect/feature/wireless-device.awk && "
+                "test -f /tmp/open-connect/feature/carplay-touch.so && "
+                "test -x /tmp/open-connect/feature/carplayd && "
+                "grep -Fq 'name=\"open_connect_gap2\"' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq 'name=\"open_connect_nav\"' /tmp/open-connect/feature/sm.conf && "
+                "grep -Fq 'name=\"open_connect_wireless\"' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq 'logDefaults.__global__ = \"warn\";' /tmp/open-connect/feature/index.html && "
                 "cat /tmp/common/log/settings.txt"
             )
             assert r_stage.returncode == 0 and r_stage.output.strip() == "COMMON_LOG_LEVEL=Warn", (
-                f"Expected base=1 staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
+                f"Expected early_wireless staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
             )
+
+            # Execute real wireless.sh prepare_carplay() against real stock OEM SHA-256 pins
+            # (/etc/devmgr_config_master.xml, libjcimod_eem.so, libdevicemanager.so) and a
+            # VBS-rendered /tmp/devmgr_config_edit.xml -> asserts wireless-applied == "1"!
+            r_wcp_sh = cmu.exec(
+                "trap 'rm -f /tmp/devmgr_config_edit.xml' EXIT\n"
+                "trap 'exit 1' HUP INT TERM\n"
+                "rm -f /tmp/devmgr_config_edit.xml /tmp/open-connect/feature/wireless-ready "
+                "/tmp/open-connect/feature/wireless-ack /tmp/open-connect/feature/wireless-go "
+                "/tmp/open-connect/feature/wireless-original.xml "
+                "/tmp/open-connect/feature/wireless-new.xml "
+                "/tmp/open-connect/feature/wireless-applied.next "
+                "/tmp/open-connect/feature/ap_profiles.xml "
+                "/tmp/open-connect/feature/start_wifi.sh || exit 1\n"
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>Other</name><value>KEEP</value></config>' "
+                "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
+                "/bin/busybox sh /tmp/open-connect/feature/wireless.sh && "
+                "test -f /tmp/open-connect/feature/wireless-ready && "
+                "cat /tmp/open-connect/feature/wireless-applied && "
+                "cat /tmp/devmgr_config_edit.xml"
+            )
+            assert r_wcp_sh.returncode == 0 and r_wcp_sh.output.splitlines() == [
+                "1",
+                "<config><name>bWifiSupport</name><value>TRUE</value></config>",
+                "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>Other</name><value>KEEP</value></config>",
+            ], f"wireless.sh prepare_carplay() failed: {r_wcp_sh.output!r}"
 
             # Hold ACC=0 >= 3s -> verify real ARMv7 ignition records rec[10] == boot_id
             boot_id_2 = rec2[11]
@@ -926,8 +1040,8 @@ def _run_lifecycle_suite(
                 and re.fullmatch(r"[a-f0-9]{64}", new_pkg_sha) is not None
                 and new_pkg_sha != old_pkg_sha
             ), f"Expected active updated record with new pkg != {old_pkg_sha}, got {rec_upd}"
-            assert "base=1" in set(upd_cfg.splitlines()), (
-                f"USB Update did not preserve base=1 preference (#171/#185): {upd_cfg!r}"
+            assert {"base=1", "wireless=1", "warning=1"}.issubset(set(upd_cfg.splitlines())), (
+                f"USB Update did not preserve base/wireless/warning (#171/#185): {upd_cfg!r}"
             )
             r_upd_chk = cmu.exec(
                 f'test "$(cat /tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha}/VERSION)" '
@@ -1668,6 +1782,87 @@ def _run_features_suite(
                 and home_probe.get("hide") == "1"
                 and home_probe.get("loop") == "1"
             ), f"Live Opera 12 HomeScreen runtime probe failed: {home_probe!r}"
+
+            # Live async Opera 12 behavioral probe (runs right before --boot-recover reboot):
+            # 1) Routes real CarPlay connect/menu/SBN MMUI messages -> asserts ocCarPlay dispatches
+            #    SelectCarPlay, disconnect re-arms oc107:<boot>:A, and user input cancels edge.
+            # 2) Routes real focusStack + ctxtChg for carplay & androidauto NoteOnUseData ->
+            #    asserts system-hook.js skipApp() auto-dispatches SelectAgree & SelectAndroidAuto
+            #    (#281/#300) and hooks NoteOnUseDataWCP.
+            async_probe = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework,cp=window.ocCarPlay;"
+                "var tok=document.querySelector('meta[name=\"open-connect-token\"]');"
+                "var boot=tok?tok.getAttribute('data-boot'):'';"
+                "var origSend=fw.sendEventToMmui;"
+                "var gotAuto=0,gotCpNote=0,gotAaNote=0,cpRearm=0,cpCancel=0,cpWcp=0;"
+                "var stage=0,t0=Date.now(),timer=null;"
+                "function finish(){"
+                "if(timer)clearInterval(timer);"
+                "fw.sendEventToMmui=origSend;"
+                "done('cp_auto='+gotAuto+';cp_rearm='+cpRearm+';cp_cancel='+cpCancel+"
+                "';cp_note='+gotCpNote+';cp_wcp='+cpWcp+';aa_note='+gotAaNote);"
+                "}"
+                "fw.sendEventToMmui=function(u,ev){"
+                "if(u==='system'&&ev==='SelectCarPlay'){gotAuto=1;return;}"
+                "if(u==='carplay'&&ev==='SelectAgree'){gotCpNote=1;return;}"
+                "if(u==='androidauto'&&ev==='SelectAndroidAuto'){gotAaNote=1;return;}"
+                "return origSend.apply(this,arguments);"
+                "};"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:true,serialId:'oc-sim-1'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'system',msgId:'StatusMenuVisibleCarPlay',"
+                "params:{payload:{appName:'carplay',state:'Visible'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',"
+                "msgId:'TimedSbn_CarplayConnected',params:{payload:{}}});"
+                "timer=setInterval(function(){"
+                "try{"
+                "var now=Date.now();"
+                "if(stage===0&&(gotAuto||now-t0>5000)){"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:false}}});"
+                "var mk='oc107:'+boot+':A';"
+                "var wn=window.name||'';"
+                "var ss='';try{ss=window.sessionStorage.getItem('oc107')||'';}catch(e){}"
+                "if((wn===mk||ss===mk)&&!cp.edge())cpRearm=1;"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:true,serialId:'oc-sim-2'}}});"
+                "var hadEdge=!!cp.edge();"
+                "cp.user('cw');"
+                "if(hadEdge&&!cp.edge())cpCancel=1;"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:false}}});"
+                "stage=1;t0=now;"
+                "fw.routeMmuiMsg({msgType:'focusStack',"
+                "appIdList:[{id:'carplay',mode:'Normal'},{id:'system',mode:'Normal'}]});"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'NoteOnUseData',"
+                "contextSeq:901,params:{}});"
+                "}else if(stage===1&&(gotCpNote||now-t0>5000)){"
+                "var cApp=fw.getAppInstance('carplay');"
+                "if(cApp&&cApp._contextTable&&cApp._contextTable.NoteOnUseDataWCP&&"
+                "typeof cApp._contextTable.NoteOnUseDataWCP.displayedFunction==='function')"
+                "cpWcp=1;"
+                "stage=2;t0=now;"
+                "fw.routeMmuiMsg({msgType:'focusStack',"
+                "appIdList:[{id:'androidauto',mode:'Normal'},{id:'system',mode:'Normal'}]});"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'androidauto',ctxtId:'NoteOnUseData',"
+                "contextSeq:902,params:{}});"
+                "}else if(stage===2&&(gotAaNote||now-t0>5000)){"
+                "finish();"
+                "}"
+                "}catch(e){if(timer)clearInterval(timer);fw.sendEventToMmui=origSend;done('err=1');}"
+                "},60);",
+                timeout=25.0,
+                async_mode=True,
+            )
+            assert (
+                async_probe.get("cp_auto") == "1"
+                and async_probe.get("cp_rearm") == "1"
+                and async_probe.get("cp_cancel") == "1"
+                and async_probe.get("cp_note") == "1"
+                and async_probe.get("cp_wcp") == "1"
+                and async_probe.get("aa_note") == "1"
+            ), f"Live Opera 12 ocCarPlay/NoteOnUse probe failed: {async_probe!r}"
 
             # Verify real Mazda v74 glibc 2.13 dynamic-linker resolution (including -rpath)
             # on every staged ARMv7 shared library and the carplayd LD_PRELOAD wrapper target.

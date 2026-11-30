@@ -677,6 +677,24 @@ class NativeInstall(unittest.TestCase):
                 "/tmp/open-connect/feature/usbmgr.so",
                 (data / "snapshots" / snap_mod / "sm-wcp.conf").read_text(),
             )
+
+            # Toggling hud-nav 0 -> 1 -> 0 updates config and reports hudNav/hudNavCurrent.
+            p_hn_on, r_hn_on = self._call_api(
+                api_bin, set_sess, snap_mod, "set", "hud-nav", "0", "1", env=env
+            )
+            self.assertEqual(p_hn_on.returncode, 0, (r_hn_on, p_hn_on.stderr))
+            self.assertEqual(r_hn_on["hudNav"], 1)
+            self.assertEqual(r_hn_on["hudNavCurrent"], 0)
+            self.assertTrue(r_hn_on["restart"])
+            snap_hn_on = r_hn_on["revision"]
+            self.assertIn("hud-nav=1\n", (data / "snapshots" / snap_hn_on / "config").read_text())
+            p_hn_off, r_hn_off = self._call_api(
+                api_bin, set_sess, snap_hn_on, "set", "hud-nav", "1", "0", env=env
+            )
+            self.assertEqual(p_hn_off.returncode, 0, (r_hn_off, p_hn_off.stderr))
+            self.assertEqual(r_hn_off["hudNav"], 0)
+            snap_mod = r_hn_off["revision"]
+            self.assertIn("hud-nav=0\n", (data / "snapshots" / snap_mod / "config").read_text())
             if shutil.which("node"):
                 for html in (snap_idx, idx_waa_on, idx_waa_off):
                     script = html.split("<script>", 1)[1].split("</script>", 1)[0]
@@ -2529,6 +2547,7 @@ class NativeInstall(unittest.TestCase):
                 b"carplay-enhanced=0\r\n"
                 b"carplay-hd=1\r\n"
                 b"hold-scroll=1\r\n"
+                b"hud-nav=1\r\n"
                 b"menu-loop=1\r\n"
                 b"prefer-wireless=1\r\n"
                 b"source-order=1\r\n"
@@ -2553,6 +2572,7 @@ class NativeInstall(unittest.TestCase):
                 "base=1",
                 "carplay-autoshow=1",
                 "hold-scroll=1",
+                "hud-nav=1",
                 "menu-loop=1",
                 "nvram=absent",
                 "prefer-wireless=1",
@@ -2621,6 +2641,7 @@ class NativeInstall(unittest.TestCase):
                 "carplay-enhanced=0\n"
                 "carplay-hd=1\n"
                 "hold-scroll=1\n"
+                "hud-nav=1\n"
                 "menu-loop=1\n"
                 "prefer-wireless=1\n"
                 "service.android-auto=0\n"

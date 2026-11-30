@@ -3554,3 +3554,27 @@ class NativeBootSelection(unittest.TestCase):
                     self.assertFalse(usbmgr_so.exists())
                     self.assertFalse(cp_flag.exists())
                     self.assertFalse(aa_flag.exists())
+
+    def test_hud_nav_stages_aa_so_and_flag_only_with_android_auto(self):
+        for hud, aa_svc in ((0, 1), (1, 0), (1, 1)):
+            with self.subTest(hud=hud, aa_svc=aa_svc):
+                self.setUp()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("aa-touch=1\n", "aa-touch=0\n", 1)
+                    .replace("metadata=", f"hud-nav={hud}\nmetadata=", 1)
+                    .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                    .replace("\nwarning=1\n", "\nwarning=0\n", 1)
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                aa_so = self.ram / "feature/aa.so"
+                hud_flag = self.ram / "feature/hud-nav.on"
+                self.assertEqual(hud_flag.is_file(), bool(hud))
+                if hud and aa_svc:
+                    self.assertTrue(aa_so.is_file())
+                    self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)
+                else:
+                    self.assertFalse(aa_so.exists())

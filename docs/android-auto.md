@@ -41,7 +41,7 @@ Control Mazda’s built-in Android Auto support.
 - Works both **independently** (with [Wireless CarPlay](wireless-carplay.md) off) and **alongside Wireless CarPlay** (both on).
 - A **wired USB** Android Auto connection takes precedence over a wireless session by default. Turn on **Prefer wireless over USB** (under **Open Connect → Android Auto** or **Apple CarPlay**) to keep USB charge-only for Android phones so plugging in to charge never interrupts wireless Android Auto or CarPlay.
 - Suppresses conflicting Bluetooth Audio (A2DP) reconnects for the active phone while Wireless Android Auto is connected (hands-free HFP calls remain active, and Bluetooth Audio resumes normally when Wireless Android Auto disconnects) and raises Android Auto service scheduling priority (`nice -15`) to match Wireless CarPlay.
-- Turning **Android Auto** off disables **Wireless Android Auto** and **Touchscreen** as well.
+- Turning **Android Auto** off disables **Wireless Android Auto**, **Prefer wireless over USB** (on the Android Auto page), **Touchscreen**, and **HUD navigation** as well.
 
 ### First-time phone setup
 
@@ -58,6 +58,14 @@ By default, Mazda blocks touchscreen input inside Android Auto and limits contro
 Android Auto touchscreen reads Mazda’s filtered touch input, so it automatically follows your [Touchscreen](touchscreen.md) setting (for example, **Factory behavior** locks touch at speed, **Always enabled** allows touch while moving, and **Always disabled** keeps the touchscreen off).
 
 Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behavior after the next full startup. This option is disabled while **Android Auto** itself is turned off.
+
+## HUD navigation
+
+**Open Connect → Android Auto → HUD navigation** (default **Off**) forwards Android Auto turn-by-turn navigation maneuvers, distances, and street names to Mazda’s Active Driving Display (HUD) over Mazda’s built-in `com.jci.vbs.navi` service, over both wired USB and Wireless Android Auto — even without a Mazda Navigation SD card inserted.
+
+- **Monochrome blue flip-up HUD:** displays the next turn/roundabout icon, distance, and unit (`ft`, `mi`, `m`, `km`, `yd`).
+- **Full-color J78 HUD:** additionally displays the next street/guidance name synced with each maneuver.
+- Clears the HUD automatically when navigation ends, Android Auto stops, or the phone disconnects. This option is disabled while **Android Auto** itself is turned off.
 
 ## Change the setting
 

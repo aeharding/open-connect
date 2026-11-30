@@ -1923,6 +1923,7 @@ static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn, int is_u
     pthread_mutex_unlock(&g_wlock);
 
     if (was_wifi && dis_cb && dm_h) {
+        oc_aa_hud_on_disconnect();
         uint8_t detach[8];
         oc_aa_zero(detach, sizeof(detach));
         dis_cb(dm_h, g_wifi_dev_info, detach, dm_ctx);
@@ -2940,6 +2941,7 @@ static void oc_session_status_wrap(void *ctx, const uint32_t *info) {
             g_pending_ev = OC_WEV_NONE;
         }
         pthread_mutex_unlock(&g_wlock);
+        oc_aa_hud_on_disconnect();
     }
 }
 

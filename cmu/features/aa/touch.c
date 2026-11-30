@@ -319,7 +319,12 @@ void oc_aa_strlcpy(char *dst, const char *src, size_t cap) {
 static int touch_enabled(void) {
 #ifdef OC_AA_TOUCH_HOST_TEST
     (void)g_touch_enabled;
+#ifdef OC_AA_HUD_HOST_TEST
+    extern int mock_touch_enabled(void);
+    return mock_touch_enabled();
+#else
     return 1;
+#endif
 #else
     int s = __atomic_load_n(&g_touch_enabled, __ATOMIC_ACQUIRE);
     if (s != 0) return s == 2;
@@ -493,19 +498,27 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
  * aap_create_session (stock WCP/UCP XML files are ~3.6 KiB).
  */
 __attribute__((noinline))
-static const char *prepare_touch_xml(const char *orig_path) {
+static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_hud) {
     static const char kStockWcp[] = "/etc/aap_system_attributes.xml";
     static const char kStockUcp[] = "/etc/aap_system_attributes_UCP.xml";
     static const char kAnchor[] = "<input_devices>";
     static const char kTouchTag[] = "<touch_screen";
-    static const char kInsert[] =
+    static const char kTouchInsert[] =
         "\n            <touch_screen>\n"
         "                <use_internally>FALSE</use_internally>\n"
         "                <type>AAP_TOUCH_SCREEN_TYPE_CAPACITIVE</type>\n"
         "                <as_secondary_input>FALSE</as_secondary_input>\n"
         "            </touch_screen>";
+    static const char kNavOpen[] = "<navigation>";
+    static const char kNavClose[] = "</navigation>";
+    static const char kNavReplace[] =
+        "<navigation>\n"
+        "                <subscribe>TRUE</subscribe>\n"
+        "                <cluster_type>ENUM</cluster_type>\n"
+        "                <min_interval>500</min_interval>\n"
+        "            </navigation>";
 
-    if (!orig_path) return orig_path;
+    if (!orig_path || (!add_touch && !add_hud)) return orig_path;
 #ifdef OC_AA_TOUCH_HOST_TEST
     if (!mock_xml_in_allowed(orig_path)) return orig_path;
     const char *dst_path = mock_xml_out_path();
@@ -546,19 +559,58 @@ static const char *prepare_touch_xml(const char *orig_path) {
     }
     close(in_fd);
 
-    if (total == 0 || find_xml_sub(buf, total, kTouchTag)) {
-        pthread_mutex_unlock(&g_xml_lock);
-        return orig_path;
-    }
-    const char *pos = find_xml_sub(buf, total, kAnchor);
-    if (!pos) {
+    if (total == 0) {
         pthread_mutex_unlock(&g_xml_lock);
         return orig_path;
     }
 
-    size_t pre_len = (size_t)(pos - buf) + str_len(kAnchor);
-    size_t ins_len = str_len(kInsert);
-    size_t tail_len = total - pre_len;
+    size_t s_start[2] = {0, 0};
+    size_t s_end[2] = {0, 0};
+    const char *s_rep[2] = {NULL, NULL};
+    size_t s_rlen[2] = {0, 0};
+    int n_edits = 0;
+
+    if (add_touch && !find_xml_sub(buf, total, kTouchTag)) {
+        const char *pos = find_xml_sub(buf, total, kAnchor);
+        if (pos) {
+            size_t at = (size_t)(pos - buf) + str_len(kAnchor);
+            s_start[n_edits] = at;
+            s_end[n_edits] = at;
+            s_rep[n_edits] = kTouchInsert;
+            s_rlen[n_edits] = str_len(kTouchInsert);
+            ++n_edits;
+        }
+    }
+    if (add_hud) {
+        const char *ns = find_xml_sub(buf, total, kNavOpen);
+        if (ns) {
+            size_t off = (size_t)(ns - buf);
+            const char *ne = find_xml_sub(buf + off, total - off, kNavClose);
+            if (ne) {
+                s_start[n_edits] = off;
+                s_end[n_edits] = (size_t)(ne - buf) + str_len(kNavClose);
+                s_rep[n_edits] = kNavReplace;
+                s_rlen[n_edits] = str_len(kNavReplace);
+                ++n_edits;
+            }
+        }
+    }
+
+    if (n_edits == 0) {
+        pthread_mutex_unlock(&g_xml_lock);
+        return orig_path;
+    }
+    /* Order edits ascending and reject any overlap. */
+    if (n_edits == 2 && s_start[1] < s_start[0]) {
+        size_t ts = s_start[0], te = s_end[0], tl = s_rlen[0];
+        const char *tr = s_rep[0];
+        s_start[0] = s_start[1]; s_end[0] = s_end[1]; s_rep[0] = s_rep[1]; s_rlen[0] = s_rlen[1];
+        s_start[1] = ts; s_end[1] = te; s_rep[1] = tr; s_rlen[1] = tl;
+    }
+    if (n_edits == 2 && s_end[0] > s_start[1]) {
+        pthread_mutex_unlock(&g_xml_lock);
+        return orig_path;
+    }
 
     (void)unlink(tmp_path);
     int out_fd = open(tmp_path, OC_O_WRONLY | OC_O_CREAT | OC_O_EXCL | OC_O_CLOEXEC, 0600);
@@ -567,9 +619,18 @@ static const char *prepare_touch_xml(const char *orig_path) {
         return orig_path;
     }
 
-    int ok = write_all_fd(out_fd, buf, pre_len) &&
-             write_all_fd(out_fd, kInsert, ins_len) &&
-             write_all_fd(out_fd, buf + pre_len, tail_len);
+    int ok = 1;
+    size_t cur = 0;
+    for (int i = 0; i < n_edits && ok; ++i) {
+        if (s_start[i] > cur) {
+            ok = write_all_fd(out_fd, buf + cur, s_start[i] - cur);
+        }
+        if (ok) ok = write_all_fd(out_fd, s_rep[i], s_rlen[i]);
+        cur = s_end[i];
+    }
+    if (ok && total > cur) {
+        ok = write_all_fd(out_fd, buf + cur, total - cur);
+    }
     if (close(out_fd) != 0) ok = 0;
     if (!ok || rename(tmp_path, dst_path) != 0) {
         (void)unlink(tmp_path);
@@ -1342,21 +1403,27 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
     if (!fn) return 0x103;
 
     int t_on = touch_enabled();
+    int h_on = oc_aa_hud_enabled();
 
     /* If caller is re-creating into the same handle slot without destroy, stop
      * any active threads first so OEM create cannot race on *handle_out. */
     if (handle_out) {
         oc_aa_wireless_before_destroy(handle_out);
+        oc_aa_hud_before_destroy(handle_out);
         if (t_on && release_sent_pointers(handle_out, 1, 1)) {
             stop_reader();
         }
         (void)wait_for_aap_service_ready();
     }
 
-    const char *use_xml = t_on ? prepare_touch_xml(xml_path) : xml_path;
+    const char *use_xml = (t_on || h_on) ? prepare_aa_xml(xml_path, t_on, h_on) : xml_path;
     void *cbs_buf[OC_AAP_CBS_WORDS];
     void *prev_wcb = NULL;
-    void *use_cbs = oc_aa_wireless_wrap_cbs(cbs, cbs_buf, &prev_wcb);
+    void *prev_ncb = NULL;
+    void *after_w = oc_aa_wireless_wrap_cbs(cbs, cbs_buf, &prev_wcb);
+    int w_wrapped = (after_w != cbs);
+    void *use_cbs = oc_aa_hud_wrap_cbs(after_w, cbs_buf, &prev_ncb);
+    int h_wrapped = (h_on && after_w != NULL);
     int rc = fn(use_xml, arg1, use_cbs, handle_out);
     if (rc == 0 && handle_out) {
         if (t_on) {
@@ -1371,8 +1438,10 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
             pthread_mutex_unlock(&g_lock);
         }
         oc_aa_wireless_after_create(handle_out);
-    } else if (use_cbs != cbs) {
-        oc_aa_wireless_restore_cb(prev_wcb);
+        oc_aa_hud_after_create(handle_out);
+    } else {
+        if (h_wrapped) oc_aa_hud_restore_cb(prev_ncb);
+        if (w_wrapped) oc_aa_wireless_restore_cb(prev_wcb);
     }
     return rc;
 }
@@ -1385,6 +1454,7 @@ int aap_stop_session(void *handle) {
             (void)release_sent_pointers(handle, 1, 0);
         }
         oc_aa_wireless_on_stop(handle);
+        oc_aa_hud_on_stop(handle);
     }
     aap_stop_fn fn = get_stop();
     if (!fn) return 0x103;
@@ -1396,6 +1466,7 @@ int aap_destroy_session(void *handle) {
     ensure_sync();
     if (handle) {
         oc_aa_wireless_before_destroy(handle);
+        oc_aa_hud_before_destroy(handle);
         if (touch_enabled() && release_sent_pointers(handle, 1, 1)) {
             stop_reader();
         }

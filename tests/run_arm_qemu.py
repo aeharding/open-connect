@@ -464,7 +464,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
             ("carplay-dialog.so", 8192, 8),
-            ("aa.so", 49152, 48),
+            ("aa.so", 57344, 56),
             ("aa-nms.so", 8192, 8),
             ("usbmgr.so", 16384, 16),
         )
@@ -1176,6 +1176,7 @@ def part_b_full_lifecycle(
         assert ((ram / "feature/aa.so").stat().st_mode & 0o777) == 0o755
         assert (ram / "feature/aa-touch.on").is_file()
         assert not (ram / "feature/aa-wireless.on").exists()
+        assert not (ram / "feature/hud-nav.on").exists()
         assert not (ram / "feature/aa-nms.so").exists()
         assert not (ram / "feature/usbmgr.so").exists()
         assert not (ram / "feature/prefer-wireless-cp.on").exists()

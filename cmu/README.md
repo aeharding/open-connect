@@ -115,9 +115,10 @@ remain in the same immutable snapshot and authoritative durable record.
 committing it. It preserves the distinction between absent, enable and disable.
 `features/disclaimer/` contains the independently authored native bypass,
 `features/aa/` builds the unified `aa.so` (`jciAAPA` interposer for capacitive
-multi-touch via `touch.c`, Wireless Android Auto via `wireless.c`, and native
-`MDModeDisplayFirstDialog` consent bypass, gated independently by `aa-touch.on`,
-`aa-wireless.on`, and `warning.on`) plus `aa-nms.so`
+multi-touch via `touch.c`, Wireless Android Auto via `wireless.c`, Active Driving
+Display turn-by-turn HUD forwarding via `hud.c` + shared `features/hud/vbs-hud.h`,
+and native `MDModeDisplayFirstDialog` consent bypass, gated independently by
+`aa-touch.on`, `aa-wireless.on`, `hud-nav.on`, and `warning.on`) plus `aa-nms.so`
 (`blm_nms_svc` interposer used only when `aa-wireless=1` with `wireless=0` so
 stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and
 `features/carplay/` holds the CarPlay multi-touch shim (`carplay-touch.so`) and

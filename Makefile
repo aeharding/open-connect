@@ -192,14 +192,17 @@ $(OUT)/aa-touch.o: cmu/features/aa/touch.c cmu/features/aa/aa-internal.h | $(OUT
 $(OUT)/aa-wireless.o: cmu/features/aa/wireless.c cmu/features/aa/aa-internal.h | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/touch-stubs/blmjciaapa.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libaap_interface.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/aa-hud.o: cmu/features/aa/hud.c cmu/features/aa/aa-internal.h cmu/features/hud/vbs-hud.h | $(OUT)
+	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
+
+$(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/aa-hud.o $(OUT)/touch-stubs/blmjciaapa.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libaap_interface.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
-	    --disable-new-dtags -rpath /jci/aapa:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/aa-touch.o" "$(OUT)/aa-wireless.o" \
+	    --disable-new-dtags -rpath /jci/aapa:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/aa-touch.o" "$(OUT)/aa-wireless.o" "$(OUT)/aa-hud.o" \
 	    --no-as-needed "$(OUT)/touch-stubs/blmjciaapa.so" "$(OUT)/touch-stubs/libjcidbus.so" "$(OUT)/touch-stubs/libaap_interface.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
-	test "$$(wc -c < "$@.tmp")" -le 49152; \
+	test "$$(wc -c < "$@.tmp")" -le 57344; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/aa-nms.o: cmu/features/aa/nms.c | $(OUT)

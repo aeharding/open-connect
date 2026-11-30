@@ -31,7 +31,7 @@ int oc_order(const char *a, const char *b) {
 static int oc_service_id(const char *p) {
     unsigned n=0;
     if (*p<'a'||*p>'z') return 0;
-    static const char *const reserved[]={"aa-touch","aa-wireless","prefer-wireless","touch","warning","base","wireless","uart","ssh","carplay-autoshow","carplay-enhanced","carplay-hd","source-order","menu-loop","hold-scroll"};
+    static const char *const reserved[]={"aa-touch","aa-wireless","hud-nav","prefer-wireless","touch","warning","base","wireless","uart","ssh","carplay-autoshow","carplay-enhanced","carplay-hd","source-order","menu-loop","hold-scroll"};
     for (unsigned i=0; i<sizeof reserved/sizeof *reserved; ++i) if (oc_equal(p,reserved[i])) return 0;
     while (*p) {
         unsigned c=(unsigned char)*p++;
@@ -55,11 +55,11 @@ static int oc_service_keys(char *text, char **ids, unsigned *count) {
 static int oc_oc2_decode(char *text, int active, OcPrefs *out, char svc_digest[65]) {
     unsigned mode, uid, gid;
     out->is_oc2=0; out->has_aa_touch=0; out->has_aa_wireless=0; out->has_autoshow=0; out->has_carplay_enhanced=0; out->has_carplay_hd=0;
-    out->has_source_order=0; out->has_menu_loop=0; out->has_hold_scroll=0; out->has_prefer_wireless=0; out->svc_count=0;
+    out->has_source_order=0; out->has_menu_loop=0; out->has_hold_scroll=0; out->has_hud_nav=0; out->has_prefer_wireless=0; out->svc_count=0;
     out->package="-"; out->touch="0"; out->warning="0"; out->nvram="absent";
     out->metadata=""; out->base="0"; out->wireless="0"; out->aa_touch="0"; out->aa_wireless="0"; out->aa_svc="1"; out->autoshow="0";
     out->carplay_enhanced="0"; out->carplay_hd="0"; out->source_order="0";
-    out->menu_loop="0"; out->hold_scroll="0"; out->prefer_wireless="0"; out->pandora="1";
+    out->menu_loop="0"; out->hold_scroll="0"; out->hud_nav="0"; out->prefer_wireless="0"; out->pandora="1";
     if (svc_digest) svc_digest[0]=0;
     if (!oc_prefix(text,"OC2\n")) {
         char *f[5];
@@ -71,15 +71,15 @@ static int oc_oc2_decode(char *text, int active, OcPrefs *out, char svc_digest[6
     if (!active) return 0;
     out->is_oc2=1;
     char *ids[16]; unsigned count=0, seen=0, service_seen=0;
-    static const char *const keys[16]={
-        "aa-touch","aa-wireless","carplay-autoshow","carplay-enhanced","carplay-hd","source-order","menu-loop","hold-scroll","prefer-wireless",
+    static const char *const keys[17]={
+        "aa-touch","aa-wireless","carplay-autoshow","carplay-enhanced","carplay-hd","source-order","menu-loop","hold-scroll","hud-nav","prefer-wireless",
         "package","touch","warning","nvram","metadata","base","wireless"
     };
-    char **vals[16]={
-        &out->aa_touch,&out->aa_wireless,&out->autoshow,&out->carplay_enhanced,&out->carplay_hd,&out->source_order,&out->menu_loop,&out->hold_scroll,&out->prefer_wireless,
+    char **vals[17]={
+        &out->aa_touch,&out->aa_wireless,&out->autoshow,&out->carplay_enhanced,&out->carplay_hd,&out->source_order,&out->menu_loop,&out->hold_scroll,&out->hud_nav,&out->prefer_wireless,
         &out->package,&out->touch,&out->warning,&out->nvram,&out->metadata,&out->base,&out->wireless
     };
-    int *opt_has[9]={&out->has_aa_touch,&out->has_aa_wireless,&out->has_autoshow,&out->has_carplay_enhanced,&out->has_carplay_hd,&out->has_source_order,&out->has_menu_loop,&out->has_hold_scroll,&out->has_prefer_wireless};
+    int *opt_has[10]={&out->has_aa_touch,&out->has_aa_wireless,&out->has_autoshow,&out->has_carplay_enhanced,&out->has_carplay_hd,&out->has_source_order,&out->has_menu_loop,&out->has_hold_scroll,&out->has_hud_nav,&out->has_prefer_wireless};
     char *previous="", *p=text+4;
     OcHash sh;
     if (svc_digest) oc_hash_init(&sh);
@@ -100,9 +100,9 @@ static int oc_oc2_decode(char *text, int active, OcPrefs *out, char svc_digest[6
             seen|=128; continue;
         }
         unsigned found=0;
-        for (unsigned i=0; i<16; ++i) if (oc_equal(key,keys[i])) {
-            if (i<9) { if (!oc_bit(value)) return 0; *opt_has[i]=1; }
-            else seen|=1u<<(i-9);
+        for (unsigned i=0; i<17; ++i) if (oc_equal(key,keys[i])) {
+            if (i<10) { if (!oc_bit(value)) return 0; *opt_has[i]=1; }
+            else seen|=1u<<(i-10);
             *vals[i]=value; found=1; break;
         }
         if (found) continue;
@@ -134,7 +134,7 @@ int oc_config(char *text, char **f, int active, char svc_digest[65]) {
         f[5]=p.pandora; f[6]=p.base; f[7]=p.wireless;
         f[8]=p.autoshow; f[9]=p.source_order; f[10]=p.menu_loop; f[11]=p.hold_scroll;
         f[12]=p.carplay_enhanced; f[13]=p.carplay_hd;
-        f[14]=p.aa_touch; f[15]=p.aa_svc; f[16]=p.aa_wireless; f[17]=p.prefer_wireless;
+        f[14]=p.aa_touch; f[15]=p.aa_svc; f[16]=p.aa_wireless; f[17]=p.prefer_wireless; f[18]=p.hud_nav;
     }
     return 1;
 }
@@ -293,6 +293,7 @@ int oc_prefs_write(const OcCatalog *cat, const OcPrefs *p, char *out, unsigned c
         !oc_append(out,cap,&at,"\ncarplay-enhanced=") || !oc_append(out,cap,&at,p->carplay_enhanced) ||
         !oc_append(out,cap,&at,"\ncarplay-hd=") || !oc_append(out,cap,&at,p->carplay_hd) ||
         !oc_append(out,cap,&at,"\nhold-scroll=") || !oc_append(out,cap,&at,p->hold_scroll) ||
+        !oc_append(out,cap,&at,"\nhud-nav=") || !oc_append(out,cap,&at,p->hud_nav) ||
         !oc_append(out,cap,&at,"\nmenu-loop=") || !oc_append(out,cap,&at,p->menu_loop) ||
         !oc_append(out,cap,&at,"\nmetadata=") || !oc_append(out,cap,&at,p->metadata) ||
         !oc_append(out,cap,&at,"\nnvram=") || !oc_append(out,cap,&at,p->nvram) ||

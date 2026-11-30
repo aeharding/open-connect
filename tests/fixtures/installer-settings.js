@@ -509,15 +509,16 @@ back(); assert.equal(pages.at(-1).ctrl.focussedItem, 3); back();
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:true,pending:false,version:store.version,wirelessCurrent:0}),true);
 assert.equal(settings.open(fw,{read:()=>({...values,carplayAutoshowCurrent:2})}),false);
 
-// CarPlay Enhanced & High-resolution live under Apple CarPlay; Android Auto Wireless &
-// Touchscreen live under Android Auto (disabled when Android Auto service is off).
-values={...values,aaTouch:0,aaTouchCurrent:0,aaWireless:0,aaWirelessCurrent:0,carplayEnhanced:0,carplayEnhancedCurrent:0,carplayHd:0,carplayHdCurrent:0,preferWireless:0,preferWirelessCurrent:0,restart:false};
+// CarPlay Enhanced & High-resolution live under Apple CarPlay; Android Auto Wireless,
+// Prefer wireless, Touchscreen & HUD navigation live under Android Auto (disabled when Android Auto service is off).
+values={...values,aaTouch:0,aaTouchCurrent:0,aaWireless:0,aaWirelessCurrent:0,hudNav:0,hudNavCurrent:0,carplayEnhanced:0,carplayEnhancedCurrent:0,carplayHd:0,carplayHdCurrent:0,preferWireless:0,preferWirelessCurrent:0,restart:false};
 settings.open(fw,store); choose("androidAuto");
 let aaCtrl=pages.at(-1).ctrl;
-assert.deepEqual(Array.from(aaCtrl.dataList.items,r=>r.appData),["android-auto","aaWireless","preferWireless","aaTouch"]);
+assert.deepEqual(Array.from(aaCtrl.dataList.items,r=>r.appData),["android-auto","aaWireless","preferWireless","aaTouch","hudNav"]);
 assert.equal(aaCtrl.dataList.items[1].disabled, undefined);
 assert.equal(aaCtrl.dataList.items[2].disabled, undefined);
 assert.equal(aaCtrl.dataList.items[3].disabled, undefined);
+assert.equal(aaCtrl.dataList.items[4].disabled, undefined);
 aaCtrl.selectCallback(aaCtrl,"aaWireless",{additionalData:1});
 assert.equal(modal.props.title,"Enable Wireless Android Auto?");
 assert.ok(modal.props.text1.length<=125);
@@ -552,6 +553,7 @@ values={...values,aaWireless:0,restart:false}; reply(values);
 aaCtrl=pages.at(-1).ctrl;
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:false,pending:false,version:store.version,aaWirelessCurrent:2}),false);
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:false,pending:false,version:store.version,preferWirelessCurrent:2}),false);
+assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:false,pending:false,version:store.version,hudNavCurrent:2}),false);
 aaCtrl.selectCallback(aaCtrl,"aaTouch",{additionalData:1});
 assert.equal(modal.props.title,"Enable Android Auto touchscreen?");
 assert.ok(modal.props.text1.length<=125);
@@ -565,10 +567,25 @@ assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["aa-touch",1,0]);
 values={...values,aaTouch:0,restart:false}; reply(values);
+aaCtrl=pages.at(-1).ctrl;
+aaCtrl.selectCallback(aaCtrl,"hudNav",{additionalData:1});
+assert.equal(modal.props.title,"Enable HUD navigation?");
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["hud-nav",0,1]);
+values={...values,hudNav:1,restart:true}; reply(values);
+aaCtrl=pages.at(-1).ctrl;
+aaCtrl.selectCallback(aaCtrl,"hudNav",{additionalData:2});
+assert.equal(modal.props.title,"Disable HUD navigation?");
+assert.ok(modal.props.text1.length<=125);
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["hud-nav",1,0]);
+values={...values,hudNav:0,restart:false}; reply(values);
 
 // Dependent AA toggles grey out immediately on in-page Android Auto disable,
 // refuse clicks while disabled, and re-enable immediately on in-page enable (#327).
 assert.equal(pages.at(-1).ctrl.dataList.items[3].text1,"Touchscreen");
+assert.equal(pages.at(-1).ctrl.dataList.items[4].text1,"HUD navigation");
 aaCtrl=pages.at(-1).ctrl;
 aaCtrl.selectCallback(aaCtrl,"android-auto",{additionalData:2});
 assert.equal(modal.props.title,"Disable Android Auto?");
@@ -578,10 +595,12 @@ aaCtrl=pages.at(-1).ctrl;
 assert.equal(aaCtrl.dataList.items[1].disabled,true);
 assert.equal(aaCtrl.dataList.items[2].disabled,true);
 assert.equal(aaCtrl.dataList.items[3].disabled,true);
+assert.equal(aaCtrl.dataList.items[4].disabled,true);
 const beforeDisabledAa=writes.length;
 aaCtrl.selectCallback(aaCtrl,"aaWireless",{additionalData:1});
 aaCtrl.selectCallback(aaCtrl,"preferWireless",{additionalData:1});
 aaCtrl.selectCallback(aaCtrl,"aaTouch",{additionalData:1});
+aaCtrl.selectCallback(aaCtrl,"hudNav",{additionalData:1});
 idle();
 assert.equal(writes.length,beforeDisabledAa);
 assert.equal(modal,null);
@@ -592,6 +611,7 @@ aaCtrl=pages.at(-1).ctrl;
 assert.equal(aaCtrl.dataList.items[1].disabled,true);
 assert.equal(aaCtrl.dataList.items[2].disabled,true);
 assert.equal(aaCtrl.dataList.items[3].disabled,true);
+assert.equal(aaCtrl.dataList.items[4].disabled,true);
 aaCtrl.selectCallback(aaCtrl,"android-auto",{additionalData:1});
 assert.equal(modal.props.title,"Enable Android Auto?");
 confirm("apply"); idle();
@@ -600,6 +620,7 @@ aaCtrl=pages.at(-1).ctrl;
 assert.equal(aaCtrl.dataList.items[1].disabled,undefined);
 assert.equal(aaCtrl.dataList.items[2].disabled,undefined);
 assert.equal(aaCtrl.dataList.items[3].disabled,undefined);
+assert.equal(aaCtrl.dataList.items[4].disabled,undefined);
 values={...values,services:prevServices,restart:false};
 reply(values);
 back();

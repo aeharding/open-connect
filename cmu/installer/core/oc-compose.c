@@ -551,6 +551,184 @@ static int oc_compose_carplay(int cdir, int work_fd, const char *so_pin) {
             "widthPixel=\"800\"","widthPixel=\"1024\"");
 }
 
+static unsigned oc_composed_mode(const char *nm) {
+    return (oc_equal(nm,"start_wifi.sh") || oc_equal(nm,"jci-fw.sh")) ? 0700u : 0600u;
+}
+
+static const char *const oc_wcfg_parents[4]={"jci/nms","jci/scripts","jci/bds","jci/scripts"};
+static const char *const oc_wcfg_leaves[4]={"ap_profiles.xml","start_wifi.sh","BdsConfiguration.xml","jci-fw.sh"};
+static const char *const oc_wcfg_out_keys[4]={
+    "composed/ap_profiles.xml","composed/start_wifi.sh","composed/BdsConfiguration.xml","composed/jci-fw.sh"
+};
+static const char *const oc_wcfg_out_digests[4]={
+    "6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b",
+    "b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9",
+    "17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04",
+    "b2c097a37a9fcab775bba6cac33bba8081c3f64bf43e3a0e27f7da0d2ed1e448"
+};
+
+static const char *oc_wcfg_out_pin(unsigned idx) {
+    return oc_pin_digest(oc_wcfg_out_keys[idx],oc_wcfg_out_digests[idx]);
+}
+
+static int oc_str_ends_with(const char *s, const char *suf) {
+    unsigned sl=oc_length(s), fl=oc_length(suf);
+    return sl>=fl && oc_equal(s+(sl-fl),suf);
+}
+
+static int oc_open_verified_wireless_cfg(int root, unsigned idx, int *dir_out, int *already_out) {
+    const OcPin *pin=&oc_wireless_cfg_pins[idx];
+    const char *leaf=oc_wcfg_leaves[idx];
+    const char *stock_pin=oc_pin_digest(pin->key,pin->digest);
+    const char *out_pin=oc_wcfg_out_pin(idx);
+    long fdir=oc_beneath(root,oc_wcfg_parents[idx],OC_DIRECTORY,0);
+    if (fdir>=0 && oc_verify_file_sha((int)fdir,leaf,stock_pin,262144)) {
+        *dir_out=(int)fdir; *already_out=0;
+        return 1;
+    }
+    OcMeta rm={0}, om={0}; char dig[65];
+    int has_rm=oc_stock_meta(root,&rm);
+    long tdir=has_rm ? oc_beneath(root,"tmp",OC_DIRECTORY,0) : -1;
+    int odir=tdir>=0 ? oc_open_private((int)tdir,"open-connect-orig") : -1;
+    if (tdir>=0) (void)oc_close((int)tdir);
+    if (odir>=0 && oc_hash_file_at(odir,leaf,dig,&om) &&
+        om.size<=262144 && om.device==rm.device && oc_equal(dig,stock_pin)) {
+        if (fdir>=0) (void)oc_close((int)fdir);
+        *dir_out=odir; *already_out=0;
+        return 1;
+    }
+    if (odir>=0) (void)oc_close(odir);
+    /* Legacy upgrade path from pre-#324 wireless.sh where a live wireless boot
+     * bind-mounted a tmpfs copy of the exact already-composed config over rootfs
+     * without creating /tmp/open-connect-orig/<leaf>. Only accepted when the
+     * file is on a non-rootfs device AND matches the exact 256-bit output pin. */
+    if (fdir>=0 && has_rm && oc_hash_file_at((int)fdir,leaf,dig,&om) &&
+        om.size<=262144 && om.device!=rm.device && oc_equal(dig,out_pin)) {
+        *dir_out=(int)fdir; *already_out=1;
+        return 1;
+    }
+    if (fdir>=0) (void)oc_close((int)fdir);
+    oc_diag_set("compose",pin->path,"wireless_inputs_changed",0,0);
+    return 0;
+}
+
+static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
+                                   int work_fd, const char *out_pin) {
+    const char *leaf=oc_wcfg_leaves[idx];
+    unsigned mode=oc_composed_mode(leaf);
+    long sfd=oc_openat(sdir,leaf,OC_READ,0);
+    OcMeta sm={0};
+    long ofd=sfd>=0 ? oc_openat(work_fd,leaf,OC_RW|OC_CREATE|OC_EXCLUSIVE,mode) : -1;
+    int ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
+        sm.size<=262144;
+    if (ok && already_composed) {
+        ok=oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size);
+    } else if (ok) {
+        OcRStream st; st.hash=0; st.fd=(int)sfd; st.at=st.filled=st.total=0; st.limit=262144;
+        int had_nl=0, r;
+        while (ok && (r=oc_rstream_line(&st,cm.line,sizeof cm.line,&had_nl))==1) {
+            if (idx==0) {
+                static const struct { const char *o, *n; } reps[5]={
+                    {"<beacon_int>100<","<beacon_int>40<"},
+                    {"<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]<","<ht_capab>[SHORT-GI-20][RX-STBC1]<"},
+                    {"<wpa_pairwise>2<","<wpa_pairwise>4<"},
+                    {"<logger_syslog_level>2<","<logger_syslog_level>4<"},
+                    {"<logger_stdout_level>2<","<logger_stdout_level>4<"}
+                };
+                char *p=cm.line; unsigned at=0;
+                while (*p) {
+                    int hit=0;
+                    for (unsigned k=0; k<5; ++k) {
+                        if (oc_prefix(p,reps[k].o)) {
+                            unsigned nl=oc_length(reps[k].n);
+                            if (at+nl+2>=sizeof cm.out) { ok=0; break; }
+                            for (unsigned j=0; j<nl; ++j) cm.out[at++]=reps[k].n[j];
+                            p+=oc_length(reps[k].o); hit=1; break;
+                        }
+                    }
+                    if (!ok) break;
+                    if (!hit) {
+                        if (at+2>=sizeof cm.out) { ok=0; break; }
+                        cm.out[at++]=*p++;
+                    }
+                }
+                if (ok) {
+                    if (had_nl) cm.out[at++]='\n';
+                    ok=oc_write_all((int)ofd,cm.out,at);
+                }
+            } else if (idx==1) {
+                if (oc_equal(cm.line,"touch /var/run/start_wifi_ready")) continue;
+                unsigned ll=oc_length(cm.line);
+                if (oc_str_ends_with(cm.line,"wl12xx.ko")) {
+                    static const char kAdd[]=" ap_ch_is_dominant=1";
+                    ok=oc_write_all((int)ofd,cm.line,ll) &&
+                        oc_write_all((int)ofd,kAdd,sizeof kAdd-1) &&
+                        (!had_nl || oc_write_all((int)ofd,"\n",1));
+                } else {
+                    ok=oc_write_all((int)ofd,cm.line,ll) &&
+                        (!had_nl || oc_write_all((int)ofd,"\n",1));
+                }
+            } else if (idx==2) {
+                static const char kOld[]="enableRoleSwitch=\"false\"";
+                static const char kNew[]="enableRoleSwitch=\"true\"";
+                static const char kSpp[]=
+                    "       <serialPort id=\"15\" name=\"Android Auto Wireless\" noOfInstances=\"1\" "
+                    "critical=\"false\" enabled=\"true\" uuidServer=\"4DE17A0052CB11E6BDF40800200C9A66\" "
+                    "uuidClient=\"4DE17A0052CB11E6BDF40800200C9A66\" writeDelay=\"3\"/>\n";
+                char *p=cm.line; unsigned at=0; int replaced=0;
+                while (*p) {
+                    if (!replaced && oc_prefix(p,kOld)) {
+                        unsigned nl=sizeof kNew-1;
+                        if (at+nl+2>=sizeof cm.out) { ok=0; break; }
+                        for (unsigned j=0; j<nl; ++j) cm.out[at++]=kNew[j];
+                        p+=sizeof kOld-1; replaced=1;
+                    } else {
+                        if (at+2>=sizeof cm.out) { ok=0; break; }
+                        cm.out[at++]=*p++;
+                    }
+                }
+                if (ok) {
+                    cm.out[at]=0;
+                    const char *t=cm.out;
+                    while (*t==' ' || *t=='\t') ++t;
+                    if (oc_equal(t,"</serviceConfiguration>"))
+                        ok=oc_write_all((int)ofd,kSpp,sizeof kSpp-1);
+                    if (ok) {
+                        if (had_nl) cm.out[at++]='\n';
+                        ok=oc_write_all((int)ofd,cm.out,at);
+                    }
+                }
+            } else {
+                static const char kChain[]="        $IPTABLES -N wcp_packets\n";
+                static const char kPort[]=
+                    "    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277 -m state --state NEW -j ACCEPT\n";
+                unsigned ll=oc_length(cm.line);
+                ok=oc_write_all((int)ofd,cm.line,ll) &&
+                    (!had_nl || oc_write_all((int)ofd,"\n",1));
+                if (ok && oc_rfind(cm.line,"echo \"No chain for WCP packets\""))
+                    ok=oc_write_all((int)ofd,kChain,sizeof kChain-1);
+                if (ok && oc_rfind(cm.line,"-p tcp") &&
+                    oc_str_ends_with(cm.line,"--dport 53 -m state --state NEW -j ACCEPT"))
+                    ok=oc_write_all((int)ofd,kPort,sizeof kPort-1);
+            }
+        }
+        if (ok && r!=0) ok=0;
+        if (ok && idx==1) {
+            static const char kTail[]=
+                "insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
+                "insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
+                "/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
+                "touch /var/run/start_wifi_ready\n";
+            ok=oc_write_all((int)ofd,kTail,sizeof kTail-1);
+        }
+    }
+    if (sfd>=0 && oc_close((int)sfd)<0) ok=0;
+    if (ok) ok=oc_mode((int)ofd,mode)>=0 && oc_sync((int)ofd)>=0;
+    if (ofd>=0 && oc_close((int)ofd)<0) ok=0;
+    if (ok) ok=oc_verify_file_sha(work_fd,leaf,out_pin,262144);
+    return ok;
+}
+
 static int oc_open_verified_wl128x(int root, int *fwdir_out) {
     long fdir=oc_beneath(root,"lib/firmware/ti-connectivity",OC_DIRECTORY,0);
     const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,oc_wl128x_pin.digest);
@@ -608,6 +786,7 @@ static int oc_try_reuse_composed(int data_fd, const char *root_path,
                                  const char *pkg_id, const char *old_pkg,
                                  const char *old_snap, const char *vout_pin,
                                  const char *cp_so_pin, const char *wl_fw_pin,
+                                 const char *const wcfg_pins[4],
                                  OcManifest *reused_mf) {
     if (!old_pkg || !old_snap || !oc_hex(old_pkg,64) || !oc_hex(old_snap,64) || oc_equal(old_pkg,pkg_id))
         return 0;
@@ -641,6 +820,10 @@ static int oc_try_reuse_composed(int data_fd, const char *root_path,
         const char *wd=oc_digest(reused_mf,"wl128x-fw-4-sr.bin");
         if (!vd || !oc_equal(vd,vout_pin) || !cd || !oc_equal(cd,cp_so_pin) ||
             !wd || !oc_equal(wd,wl_fw_pin)) ok=0;
+        for (unsigned k=0; ok && k<4; ++k) {
+            const char *d=oc_digest(reused_mf,oc_wcfg_leaves[k]);
+            if (!d || !oc_equal(d,wcfg_pins[k])) ok=0;
+        }
     }
     unsigned linked=0;
     for (unsigned i=0; ok && i<comp_n; ++i) {
@@ -649,7 +832,7 @@ static int oc_try_reuse_composed(int data_fd, const char *root_path,
         OcMeta om={0};
         if (!dig || !oc_verify_file_sha(old_cdir,nm,dig,33554432) ||
             oc_metadata(old_cdir,nm,&om)<0 ||
-            (om.mode&OC_TYPE)!=OC_REGULAR || (om.mode&07777u)!=0600 ||
+            (om.mode&OC_TYPE)!=OC_REGULAR || (om.mode&07777u)!=oc_composed_mode(nm) ||
             om.uid!=(unsigned)owner || om.gid!=(unsigned)group ||
             oc_link(old_cdir,nm,wfd,nm)<0) { ok=0; break; }
         ++linked;
@@ -704,10 +887,12 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     int wfd=oc_open_private(comp_root,wleaf);
     int orig=oc_open_private(data_fd,"originals");
     long vdir=-1; int cp_cdir=-1; int wl_fdir=-1;
+    int wcfg_dirs[4]={-1,-1,-1,-1}, wcfg_already[4]={0,0,0,0};
+    const char *wcfg_pins[4]={0,0,0,0};
     const char *ferr=0;
     if (wfd<0 || orig<0) { ferr="compose_create_failed"; goto out; }
 
-    /* Always verify live OEM /jci/vui, CarPlay, and WL128x inputs before composing or reusing composed outputs. */
+    /* Always verify live OEM /jci/vui, CarPlay, WL128x, and wireless config inputs before composing or reusing. */
     vdir=oc_open_verified_vui(root);
     const char *vout_pin=oc_pin_digest("composed/vui.so",
         "6cc31cd92167624093f95924a15a27536aec2e40cecc170b47cce72d703ba18f");
@@ -718,10 +903,16 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (!oc_open_verified_wl128x(root,&wl_fdir)) { ferr="wl128x_inputs_changed"; goto out; }
     const char *wl_fw_pin=oc_pin_digest("composed/wl128x-fw-4-sr.bin",
         "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc");
+    for (unsigned k=0; k<4; ++k) {
+        if (!oc_open_verified_wireless_cfg(root,k,&wcfg_dirs[k],&wcfg_already[k])) {
+            ferr="wireless_inputs_changed"; goto out;
+        }
+        wcfg_pins[k]=oc_wcfg_out_pin(k);
+    }
 
     OcManifest reused_mf;
     int reused=oc_try_reuse_composed(data_fd,root_path,wleaf,wfd,&pmf,
-                                     pkg_id,old_pkg,old_snap,vout_pin,cp_so_pin,wl_fw_pin,&reused_mf);
+                                     pkg_id,old_pkg,old_snap,vout_pin,cp_so_pin,wl_fw_pin,wcfg_pins,&reused_mf);
     if (!reused) {
         if (!oc_compose_uia(pdir,orig,wfd)) { oc_diag_set("compose","uia.so","patch_failed",0,0); ferr="compose_patch_failed"; goto out; }
         if (!oc_compose_mmui(pdir,orig,wfd)) { oc_diag_set("compose","mmui.so","patch_failed",0,0); ferr="compose_patch_failed"; goto out; }
@@ -730,6 +921,12 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
         }
         if (!oc_compose_wl128x(wl_fdir,wfd,wl_fw_pin)) {
             oc_diag_set("compose","wl128x-fw-4-sr.bin","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
+        }
+        for (unsigned k=0; k<4; ++k) {
+            if (!oc_compose_wireless_cfg(wcfg_dirs[k],k,wcfg_already[k],wfd,wcfg_pins[k])) {
+                oc_diag_set("compose",oc_wcfg_leaves[k],"patch_failed",0,0);
+                ferr="compose_patch_failed"; goto out;
+            }
         }
 
         long vsfd=oc_openat((int)vdir,"svcjcivui.so",OC_READ,0);
@@ -796,6 +993,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (oc_rename(comp_root,wleaf,pkg_id)<0 || oc_sync(comp_root)<0) ferr="compose_publish_failed";
 
 out:
+    for (unsigned k=0; k<4; ++k) if (wcfg_dirs[k]>=0) (void)oc_close(wcfg_dirs[k]);
     if (wl_fdir>=0) (void)oc_close(wl_fdir);
     if (cp_cdir>=0) (void)oc_close(cp_cdir);
     if (vdir>=0) (void)oc_close((int)vdir);
@@ -1121,6 +1319,14 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
             return cerr(err_out,"wl128x_inputs_changed");
         }
         (void)oc_close(fdir);
+        for (unsigned k=0; k<4; ++k) {
+            int wd=-1, wa=0;
+            if (!oc_open_verified_wireless_cfg(root,k,&wd,&wa)) {
+                if (data_fd>=0) (void)oc_close(data_fd);
+                return cerr(err_out,"wireless_inputs_changed");
+            }
+            (void)oc_close(wd);
+        }
     }
 
     /* Pre-validate optional fresh-install USB open-connect.prefs BEFORE touching flash. */

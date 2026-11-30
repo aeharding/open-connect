@@ -64,6 +64,8 @@ class NativeInstall(unittest.TestCase):
             root / "jci/vui/plugins",
             root / "jci/devices",
             root / "jci/carplay",
+            root / "jci/nms",
+            root / "jci/bds",
             root / "lib/firmware/ti-connectivity",
             root / "config/common/log",
         ):
@@ -172,6 +174,77 @@ class NativeInstall(unittest.TestCase):
             (0x3F3A1, b"\x30"),
         ):
             wl_fw_exp[off : off + len(rep)] = rep
+        ap_block = (
+            "<wpa_pairwise>2</wpa_pairwise>\n"
+            "<logger_syslog_level>2</logger_syslog_level>\n"
+            "<logger_stdout_level>2</logger_stdout_level>\n"
+            "<beacon_int>100</beacon_int>\n"
+            "<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+        )
+        ap_xml_bytes = f"<AP_PROFILES>\n<AP_SETTINGS_WPA>\n{ap_block}</AP_SETTINGS_WPA>\n</AP_PROFILES>\n".encode()
+        ap_tuned_block = (
+            "<wpa_pairwise>4</wpa_pairwise>\n"
+            "<logger_syslog_level>4</logger_syslog_level>\n"
+            "<logger_stdout_level>4</logger_stdout_level>\n"
+            "<beacon_int>40</beacon_int>\n"
+            "<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+        )
+        ap_xml_exp = f"<AP_PROFILES>\n<AP_SETTINGS_WPA>\n{ap_tuned_block}</AP_SETTINGS_WPA>\n</AP_PROFILES>\n".encode()
+        start_wifi_bytes = (
+            b"#!/bin/sh\n"
+            b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko\n"
+            b"ifconfig wlan0 up\n"
+            b"touch /var/run/start_wifi_ready\n"
+        )
+        start_wifi_exp = (
+            b"#!/bin/sh\n"
+            b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+            b"ifconfig wlan0 up\n"
+            b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
+            b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
+            b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
+            b"touch /var/run/start_wifi_ready\n"
+        )
+        bds_xml_bytes = (
+            b"<bds>\n"
+            b'  <btRadio enableRoleSwitch="false" MasterRole="false"/>\n'
+            b"  <serviceConfiguration>\n"
+            b'    <serialPort id="14" name="Existing"/>\n'
+            b"  </serviceConfiguration>\n"
+            b"</bds>\n"
+        )
+        bds_xml_exp = (
+            b"<bds>\n"
+            b'  <btRadio enableRoleSwitch="true" MasterRole="false"/>\n'
+            b"  <serviceConfiguration>\n"
+            b'    <serialPort id="14" name="Existing"/>\n'
+            b'       <serialPort id="15" name="Android Auto Wireless" noOfInstances="1"'
+            b' critical="false" enabled="true" uuidServer="4DE17A0052CB11E6BDF40800200C9A66"'
+            b' uuidClient="4DE17A0052CB11E6BDF40800200C9A66" writeDelay="3"/>\n'
+            b"  </serviceConfiguration>\n"
+            b"</bds>\n"
+        )
+        jci_fw_bytes = (
+            b"#!/bin/sh\n"
+            b'if [ "WCP" == "$1" ]; then\n'
+            b"    $IPTABLES -N wcp_packets\n"
+            b"else\n"
+            b'    echo "No chain for WCP packets"\n'
+            b"fi\n"
+            b"$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
+        )
+        jci_fw_exp = (
+            b"#!/bin/sh\n"
+            b'if [ "WCP" == "$1" ]; then\n'
+            b"    $IPTABLES -N wcp_packets\n"
+            b"else\n"
+            b'    echo "No chain for WCP packets"\n'
+            b"        $IPTABLES -N wcp_packets\n"
+            b"fi\n"
+            b"$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
+            b"    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277"
+            b" -m state --state NEW -j ACCEPT\n"
+        )
 
         stock_files = {
             "originals/autostart": ("usr/bin/autostart", autostart_bytes, 0o755),
@@ -226,6 +299,10 @@ class NativeInstall(unittest.TestCase):
                 wl_fw_bytes,
                 0o644,
             ),
+            "wireless/ap_profiles.xml": ("jci/nms/ap_profiles.xml", ap_xml_bytes, 0o644),
+            "wireless/start_wifi.sh": ("jci/scripts/start_wifi.sh", start_wifi_bytes, 0o755),
+            "wireless/BdsConfiguration.xml": ("jci/bds/BdsConfiguration.xml", bds_xml_bytes, 0o644),
+            "wireless/jci-fw.sh": ("jci/scripts/jci-fw.sh", jci_fw_bytes, 0o755),
         }
         pin_lines = []
         for pin_key, (rel, content, mode) in stock_files.items():
@@ -245,6 +322,10 @@ class NativeInstall(unittest.TestCase):
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
         pin_lines.append(f"composed/wl128x-fw-4-sr.bin={sha(bytes(wl_fw_exp))}\n")
+        pin_lines.append(f"composed/ap_profiles.xml={sha(ap_xml_exp)}\n")
+        pin_lines.append(f"composed/start_wifi.sh={sha(start_wifi_exp)}\n")
+        pin_lines.append(f"composed/BdsConfiguration.xml={sha(bds_xml_exp)}\n")
+        pin_lines.append(f"composed/jci-fw.sh={sha(jci_fw_exp)}\n")
         pins_file = root / "pins.txt"
         pins_file.write_text("".join(pin_lines))
 
@@ -1692,6 +1773,25 @@ class NativeInstall(unittest.TestCase):
             self.assertNotEqual(p5c.returncode, 0)
             self.assertEqual(r5c["error"], "wl128x_inputs_changed")
             p_wl.write_bytes(orig_wl)
+            # 6d) Tampered wireless config MUST refuse with wireless_inputs_changed BEFORE mutating packages/!
+            p_ap = root / "jci/nms/ap_profiles.xml"
+            orig_ap = p_ap.read_bytes()
+            p_ap.write_bytes(b"<AP_PROFILES>tampered</AP_PROFILES>\n")
+            p5d, r5d = self._call_api(usb_hook / "api", usb_hook, snap4, "install", env=env)
+            self.assertNotEqual(p5d.returncode, 0)
+            self.assertEqual(r5d["error"], "wireless_inputs_changed")
+            p_ap.write_bytes(orig_ap)
+            # Verify composed modes for all 4 static wireless configs (0600 XML, 0700 .sh)
+            self.assertEqual(
+                (data / "composed" / pkg4 / "ap_profiles.xml").stat().st_mode & 0o777, 0o600
+            )
+            self.assertEqual(
+                (data / "composed" / pkg4 / "start_wifi.sh").stat().st_mode & 0o777, 0o700
+            )
+            self.assertEqual(
+                (data / "composed" / pkg4 / "BdsConfiguration.xml").stat().st_mode & 0o777, 0o600
+            )
+            self.assertEqual((data / "composed" / pkg4 / "jci-fw.sh").stat().st_mode & 0o777, 0o700)
             self.assertEqual(
                 sorted(p.name for p in (data / "packages").iterdir()), pkgs_before_fail
             )
@@ -1735,12 +1835,32 @@ class NativeInstall(unittest.TestCase):
             orig_alias = orig_dir / "wl128x-fw-4-sr.bin"
             orig_alias.write_bytes(orig_wl)
             p_wl.write_bytes(b"shadowed by active aa bind-mount\n")
+            wcfg_shadow = [
+                (root / "jci/nms/ap_profiles.xml", "ap_profiles.xml"),
+                (root / "jci/scripts/start_wifi.sh", "start_wifi.sh"),
+                (root / "jci/bds/BdsConfiguration.xml", "BdsConfiguration.xml"),
+                (root / "jci/scripts/jci-fw.sh", "jci-fw.sh"),
+            ]
+            saved_wcfg = []
+            for wp, wname in wcfg_shadow:
+                orig_b = wp.read_bytes()
+                saved_wcfg.append((wp, wname, orig_b))
+                (orig_dir / wname).write_bytes(orig_b)
+                wp.write_bytes(b"shadowed by active wireless bind-mount\n")
             mounts_p = root / "proc/self/mounts"
             orig_mounts = mounts_p.read_text()
             mounts_p.write_text(
                 orig_mounts
                 + "/dev/ffx01p1 /tmp/open-connect-orig/wl128x-fw-4-sr.bin relfs ro,noatime 0 0\n"
                 + "/dev/mmcblk0p2 /lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/ap_profiles.xml relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/nms/ap_profiles.xml relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/start_wifi.sh relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/scripts/start_wifi.sh relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/BdsConfiguration.xml relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/bds/BdsConfiguration.xml relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/jci-fw.sh relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/scripts/jci-fw.sh relfs rw,noatime 0 0\n"
             )
             # Cross-device alias (simulating tmpfs copy instead of rootfs bind-mount) MUST fail closed!
             env_wrong_fs = {**env, "OC_TOUCH_WRONG_FS": "1"}
@@ -1766,6 +1886,9 @@ class NativeInstall(unittest.TestCase):
                 )
             mounts_p.write_text(orig_mounts)
             orig_alias.unlink()
+            for wp, wname, orig_b in saved_wcfg:
+                (orig_dir / wname).unlink()
+                wp.write_bytes(orig_b)
             orig_dir.rmdir()
             p_wl.write_bytes(orig_wl)
             self.assertEqual(gc_aa.returncode, 0, gc_aa.stderr)

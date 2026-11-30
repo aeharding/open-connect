@@ -817,6 +817,8 @@ def part_b_full_lifecycle(
             chroot / "jci/vui/plugins",
             chroot / "jci/devices",
             chroot / "jci/carplay",
+            chroot / "jci/nms",
+            chroot / "jci/bds",
             chroot / "lib/firmware/ti-connectivity",
             chroot / "config/common/log",
         ):
@@ -911,6 +913,77 @@ def part_b_full_lifecycle(
             (0x3F3A1, b"\x30"),
         ):
             wl_fw_exp[off : off + len(rep)] = rep
+        ap_block = (
+            "<wpa_pairwise>2</wpa_pairwise>\n"
+            "<logger_syslog_level>2</logger_syslog_level>\n"
+            "<logger_stdout_level>2</logger_stdout_level>\n"
+            "<beacon_int>100</beacon_int>\n"
+            "<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+        )
+        ap_xml_bytes = f"<AP_PROFILES>\n<AP_SETTINGS_WPA>\n{ap_block}</AP_SETTINGS_WPA>\n</AP_PROFILES>\n".encode()
+        ap_tuned_block = (
+            "<wpa_pairwise>4</wpa_pairwise>\n"
+            "<logger_syslog_level>4</logger_syslog_level>\n"
+            "<logger_stdout_level>4</logger_stdout_level>\n"
+            "<beacon_int>40</beacon_int>\n"
+            "<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+        )
+        ap_xml_exp = f"<AP_PROFILES>\n<AP_SETTINGS_WPA>\n{ap_tuned_block}</AP_SETTINGS_WPA>\n</AP_PROFILES>\n".encode()
+        start_wifi_bytes = (
+            b"#!/bin/sh\n"
+            b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko\n"
+            b"ifconfig wlan0 up\n"
+            b"touch /var/run/start_wifi_ready\n"
+        )
+        start_wifi_exp = (
+            b"#!/bin/sh\n"
+            b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+            b"ifconfig wlan0 up\n"
+            b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
+            b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
+            b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
+            b"touch /var/run/start_wifi_ready\n"
+        )
+        bds_xml_bytes = (
+            b"<bds>\n"
+            b'  <btRadio enableRoleSwitch="false" MasterRole="false"/>\n'
+            b"  <serviceConfiguration>\n"
+            b'    <serialPort id="14" name="Existing"/>\n'
+            b"  </serviceConfiguration>\n"
+            b"</bds>\n"
+        )
+        bds_xml_exp = (
+            b"<bds>\n"
+            b'  <btRadio enableRoleSwitch="true" MasterRole="false"/>\n'
+            b"  <serviceConfiguration>\n"
+            b'    <serialPort id="14" name="Existing"/>\n'
+            b'       <serialPort id="15" name="Android Auto Wireless" noOfInstances="1"'
+            b' critical="false" enabled="true" uuidServer="4DE17A0052CB11E6BDF40800200C9A66"'
+            b' uuidClient="4DE17A0052CB11E6BDF40800200C9A66" writeDelay="3"/>\n'
+            b"  </serviceConfiguration>\n"
+            b"</bds>\n"
+        )
+        jci_fw_bytes = (
+            b"#!/bin/sh\n"
+            b'if [ "WCP" == "$1" ]; then\n'
+            b"    $IPTABLES -N wcp_packets\n"
+            b"else\n"
+            b'    echo "No chain for WCP packets"\n'
+            b"fi\n"
+            b"$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
+        )
+        jci_fw_exp = (
+            b"#!/bin/sh\n"
+            b'if [ "WCP" == "$1" ]; then\n'
+            b"    $IPTABLES -N wcp_packets\n"
+            b"else\n"
+            b'    echo "No chain for WCP packets"\n'
+            b"        $IPTABLES -N wcp_packets\n"
+            b"fi\n"
+            b"$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
+            b"    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277"
+            b" -m state --state NEW -j ACCEPT\n"
+        )
 
         stock_files = {
             "originals/autostart": ("usr/bin/autostart", autostart_bytes, 0o755),
@@ -965,6 +1038,10 @@ def part_b_full_lifecycle(
                 wl_fw_bytes,
                 0o644,
             ),
+            "wireless/ap_profiles.xml": ("jci/nms/ap_profiles.xml", ap_xml_bytes, 0o644),
+            "wireless/start_wifi.sh": ("jci/scripts/start_wifi.sh", start_wifi_bytes, 0o755),
+            "wireless/BdsConfiguration.xml": ("jci/bds/BdsConfiguration.xml", bds_xml_bytes, 0o644),
+            "wireless/jci-fw.sh": ("jci/scripts/jci-fw.sh", jci_fw_bytes, 0o755),
         }
         pin_lines = []
         for pin_key, (rel, content, mode) in stock_files.items():
@@ -986,6 +1063,10 @@ def part_b_full_lifecycle(
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
         pin_lines.append(f"composed/wl128x-fw-4-sr.bin={sha(bytes(wl_fw_exp))}\n")
+        pin_lines.append(f"composed/ap_profiles.xml={sha(ap_xml_exp)}\n")
+        pin_lines.append(f"composed/start_wifi.sh={sha(start_wifi_exp)}\n")
+        pin_lines.append(f"composed/BdsConfiguration.xml={sha(bds_xml_exp)}\n")
+        pin_lines.append(f"composed/jci-fw.sh={sha(jci_fw_exp)}\n")
         (chroot / "etc/oc-test-pins").write_text("".join(pin_lines))
         (chroot / "etc/oc-test-pins").chmod(0o644)
         orig_runlogin_ino = (chroot / "usr/bin/runlogin").stat().st_ino

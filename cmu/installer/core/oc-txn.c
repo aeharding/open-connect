@@ -875,6 +875,32 @@ int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char 
     return 1;
 }
 
+static void oc_detach_composed_wireless_mounts(int root) {
+    /* On Linux 3.0.35 relfs, unlinking a composed file under /data_persist while it is
+     * actively bind-mounted over rootfs returns -EBUSY (cleanup_failed). Once record has
+     * transitioned to purge, lazily detach only our known composed wireless bind mounts
+     * sourced from /dev/mmcblk0p2 so oc_rm_tree_cb_cleanup succeeds cleanly on live boots
+     * without touching /tmp/open-connect-orig aliases (sourced from /dev/ffx01p1). */
+    static const char *const targets[5]={
+        "/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
+        "/jci/nms/ap_profiles.xml",
+        "/jci/scripts/start_wifi.sh",
+        "/jci/bds/BdsConfiguration.xml",
+        "/jci/scripts/jci-fw.sh"
+    };
+    if (oc_text(root,"proc/self/mounts",oc_mscratch,sizeof oc_mscratch,1)<0) return;
+    char *p=oc_mscratch, *f[6];
+    while (oc_mounts_next(&p,f)>0) {
+        if (!oc_equal(f[0],"/dev/mmcblk0p2") || !oc_equal(f[2],"relfs")) continue;
+        for (unsigned i=0; i<5; ++i) {
+            if (oc_equal(f[1],targets[i])) {
+                (void)oc_umount_detach(targets[i]);
+                break;
+            }
+        }
+    }
+}
+
 int oc_uninstall_cleanup(int root, const char *root_path, int data_fd, const char *session_dir,
                          long owner, long group, const char **err_out) {
     char dbase[320], dpref[324];
@@ -905,6 +931,7 @@ int oc_uninstall_cleanup(int root, const char *root_path, int data_fd, const cha
         rec[1]="purge";
         if (!oc_record_write_atomic(root,data_fd,rec,0)) { ferr="record_rename_failed"; goto done; }
     } else if (!oc_equal(rec[1],"purge")) { ferr="not_removed"; goto done; }
+    oc_detach_composed_wireless_mounts(root);
     OcMeta dm={0};
     if (oc_stat(data_fd,&dm)<0 || !oc_rm_tree_cb_cleanup(data_fd,dm.device,"record",0) ||
         oc_sync(data_fd)<0 || oc_unlink(data_fd,"record")<0 || oc_sync(data_fd)<0 ||

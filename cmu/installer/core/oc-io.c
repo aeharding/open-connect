@@ -176,7 +176,7 @@ int oc_stock_meta(int root, OcMeta *stock) {
     return ok;
 }
 const char *oc_pin_digest(const char *key, const char *prod) {
-    static char table[4096];
+    static char table[8192];
     static int loaded;
     if (!loaded) {
         loaded=1;
@@ -199,15 +199,19 @@ const char *oc_pin_digest(const char *key, const char *prod) {
         const char *end=p;
         if (*p=='\n') ++p;
         if ((unsigned)(end-line)==klen+65 && line[klen]=='=' && !memcmp(line,key,klen)) {
-            static char hits[16][65];
+            static char hits[32][65];
             static unsigned slot;
-            char *dst=hits[slot++ & 15];
+            char *dst=hits[slot++ & 31];
             memcpy(dst,line+klen+1,64);
             dst[64]=0;
             return dst;
         }
     }
     return prod;
+}
+long oc_umount_detach(const char *target) {
+    (void)target;
+    return 0;
 }
 int oc_dir_iter(int folder, int (*cb)(const char *name, void *ctx), void *ctx) {
     int copy=dup(folder);
@@ -367,6 +371,7 @@ long oc_readlink(int folder, const char *name, char *out, unsigned capacity) {
 }
 long oc_mode(int fd, unsigned mode) { return oc_syscall4(94,fd,mode,0,0); }
 long oc_fchown(int fd, unsigned uid, unsigned gid) { return oc_syscall4(207,fd,uid,gid,0); }
+long oc_umount_detach(const char *target) { return oc_syscall4(52,(long)target,2,0,0); }
 long oc_block(void) {
     oc_u64 mask=20483; /* HUP, INT, TERM, PIPE. */
     return oc_syscall4(175,0,(long)&mask,0,8);
@@ -400,9 +405,9 @@ const char *oc_pin_digest(const char *key, const char *prod) {
         const char *end=p;
         if (*p=='\n') ++p;
         if ((unsigned)(end-line)==klen+65 && line[klen]=='=' && oc_prefix(line,key)) {
-            static char hits[16][65];
+            static char hits[32][65];
             static unsigned slot;
-            char *dst=hits[slot++ & 15];
+            char *dst=hits[slot++ & 31];
             memcpy(dst,line+klen+1,64);
             dst[64]=0;
             return dst;

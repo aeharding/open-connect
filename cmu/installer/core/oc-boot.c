@@ -204,10 +204,14 @@ static int oc_stage(OcBoot *b) {
         if (!oc_package_copy(b,"aa.so",b->stage,"aa.so",0755)) return 0;
         if (aa_t && !oc_new_text(b->stage,"aa-touch.on","1\n",0600)) return 0;
         if (aa_w && (!oc_new_text(b->stage,"aa-wireless.on","1\n",0600)||
-                     !oc_composed_link(b,"wl128x-fw-4-sr.bin"))) return 0;
+                     !oc_composed_link(b,"wl128x-fw-4-sr.bin")||
+                     !oc_composed_link(b,"BdsConfiguration.xml")||
+                     !oc_composed_link(b,"jci-fw.sh"))) return 0;
     }
     if (!oc_ui_stage(b)) return 0;
     int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
+    if ((cp_w||aa_w) && (!oc_composed_link(b,"ap_profiles.xml")||
+                         !oc_composed_link(b,"start_wifi.sh"))) return 0;
     if (aa_w && !cp_w && !oc_package_copy(b,"aa-nms.so",b->stage,"aa-nms.so",0755)) return 0;
     if (cp_e||cp_h) {
         const char *cpx=cp_e?(cp_h?"carplay-eh.xml":"carplay-e.xml"):"carplay-h.xml";

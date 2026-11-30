@@ -40,113 +40,51 @@ test -f "$R/boot-id" && test ! -L "$R/boot-id" &&
 saved_boot=$(cat "$R/boot-id") || exit 1
 uuid "$live_boot" && uuid "$saved_boot" && test -n "$live_boot" && test "$live_boot" = "$saved_boot" || exit 1
 absent "$R/wireless-ready"
+bind_composed() {
+    # Bind-mount an install-composed file directly from
+    # /tmp/mnt/data_persist/open-connect/composed/<pkg>/<name> (0 KiB tmpfs,
+    # verified by boot-select) while preserving a 0-byte bind-mount alias of
+    # the unmodified rootfs inode in /tmp/open-connect-orig/<name> (0700 dir
+    # outside /tmp/open-connect so oc_mounts_mode keeps rejecting all mounts
+    # under /tmp/open-connect while future upgrades still verify stock inputs).
+    local name=$1 dst=$2 mode=$3 od=/tmp/open-connect-orig oa t src pkg
+    t=$R/$name
+    oa=$od/$name
+    test -f "$dst" && test ! -L "$dst" && test "$(readlink -f "$dst")" = "$dst" || return 0
+    test -L "$t" && src=$(readlink -f "$t") && test -n "$src" || return 0
+    test -f "$src" && test ! -L "$src" || return 0
+    case "$src" in
+        /tmp/mnt/data_persist/open-connect/composed/*/"$name")
+            pkg=${src#/tmp/mnt/data_persist/open-connect/composed/}
+            pkg=${pkg%/"$name"}
+            hex "$pkg" 64 && test "$(stat -c '%a:%u:%g' "$src")" = "$mode:0:0" || return 0
+            if absent "$od"; then mkdir -m 700 "$od" 2>/dev/null || :; fi
+            test -d "$od" && test ! -L "$od" && test "$(readlink -f "$od")" = "$od" &&
+                test "$(stat -c '%a:%u:%g' "$od")" = 700:0:0 && absent "$oa" || return 0
+            (set -C; : > "$oa") || return 0
+            if /bin/busybox mount -n -o bind "$dst" "$oa" 2>/dev/null; then
+                if ! /bin/busybox mount -n -o bind "$src" "$dst" 2>/dev/null; then
+                    if /bin/busybox umount -n "$oa" 2>/dev/null; then
+                        rm -f "$oa" 2>/dev/null || :
+                        rmdir "$od" 2>/dev/null || :
+                    fi
+                fi
+            else
+                rm -f "$oa" 2>/dev/null || :
+                rmdir "$od" 2>/dev/null || :
+            fi;;
+    esac
+}
 tune_wireless() {
-    local ap=/jci/nms/ap_profiles.xml sw=/jci/scripts/start_wifi.sh t
     { printf '1\n' > /proc/sys/net/ipv4/tcp_low_latency; } 2>/dev/null || :
     { printf '4096 262144 1048576\n' > /proc/sys/net/ipv4/tcp_rmem; } 2>/dev/null || :
-    t=$R/ap_profiles.xml
-    if test -f "$ap" && test ! -L "$ap" && test "$(readlink -f "$ap")" = "$ap" &&
-        absent "$t" && absent "$t.tmp" &&
-        sha_is "$ap" 300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534; then
-        if (set -C; : > "$t.tmp"); then
-            if sed -e 's/<beacon_int>100</<beacon_int>40</g' \
-                -e 's/<ht_capab>\[SMPS-STATIC\]\[GF\]\[SHORT-GI-20\]\[RX-STBC1\]</<ht_capab>[SHORT-GI-20][RX-STBC1]</g' \
-                -e 's/<wpa_pairwise>2</<wpa_pairwise>4</g' \
-                -e 's/<logger_syslog_level>2</<logger_syslog_level>4</g' \
-                -e 's/<logger_stdout_level>2</<logger_stdout_level>4</g' \
-                "$ap" > "$t.tmp" &&
-                sha_is "$t.tmp" 6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b &&
-                chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
-                /bin/busybox mount -n -o bind "$t" "$ap" 2>/dev/null || rm -f "$t"
-            else rm -f "$t.tmp"; fi
-        fi
-    fi
-    t=$R/start_wifi.sh
-    if test -f "$sw" && test ! -L "$sw" && test "$(readlink -f "$sw")" = "$sw" &&
-        absent "$t" && absent "$t.tmp" &&
-        sha_is "$sw" 6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce; then
-        if (set -C; : > "$t.tmp"); then
-            if {
-                sed -e 's|wl12xx\.ko$|wl12xx.ko ap_ch_is_dominant=1|' \
-                    -e '/^touch \/var\/run\/start_wifi_ready$/d' "$sw" &&
-                cat <<'EOF'
-insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :
-insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :
-/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :
-touch /var/run/start_wifi_ready
-EOF
-            } > "$t.tmp" &&
-                sha_is "$t.tmp" b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9 &&
-                sh -n "$t.tmp" 2>/dev/null && chmod 755 "$t.tmp" && mv "$t.tmp" "$t"; then
-                /bin/busybox mount -n -o bind "$t" "$sw" 2>/dev/null || rm -f "$t"
-            else rm -f "$t.tmp"; fi
-        fi
-    fi
+    bind_composed ap_profiles.xml /jci/nms/ap_profiles.xml 600
+    bind_composed start_wifi.sh /jci/scripts/start_wifi.sh 700
 }
 prepare_aa_wireless() {
-    local bds=/jci/bds/BdsConfiguration.xml fw=/jci/scripts/jci-fw.sh wf=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin od=/tmp/open-connect-orig oa t src pkg
-    t=$R/BdsConfiguration.xml
-    if test -f "$bds" && test ! -L "$bds" && test "$(readlink -f "$bds")" = "$bds" &&
-        absent "$t" && absent "$t.tmp" &&
-        sha_is "$bds" 33a2450c5c932f2ae3523f21e148effcce7db8341f163f7cb72ac277d96e301d; then
-        if (set -C; : > "$t.tmp"); then
-            if awk '{ sub(/enableRoleSwitch="false"/, "enableRoleSwitch=\"true\"") } /^[ \t]*<\/serviceConfiguration>$/ { print "       <serialPort id=\"15\" name=\"Android Auto Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"4DE17A0052CB11E6BDF40800200C9A66\" uuidClient=\"4DE17A0052CB11E6BDF40800200C9A66\" writeDelay=\"3\"/>" } { print }' \
-                "$bds" > "$t.tmp" &&
-                sha_is "$t.tmp" 17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04 &&
-                chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
-                /bin/busybox mount -n -o bind "$t" "$bds" 2>/dev/null || rm -f "$t"
-            else rm -f "$t.tmp"; fi
-        fi
-    fi
-    t=$R/jci-fw.sh
-    if test -f "$fw" && test ! -L "$fw" && test "$(readlink -f "$fw")" = "$fw" &&
-        absent "$t" && absent "$t.tmp" &&
-        sha_is "$fw" c1f41c3662d88f8bc2619b1799f6a5c50e0d2ba95d6ce2411067da0898ffdaa0; then
-        if (set -C; : > "$t.tmp"); then
-            if awk '{ print } /echo "No chain for WCP packets"/ { print "        $IPTABLES -N wcp_packets" } /--dport 53 -m state --state NEW -j ACCEPT$/ && /-p tcp/ { print "    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277 -m state --state NEW -j ACCEPT" }' \
-                "$fw" > "$t.tmp" &&
-                sha_is "$t.tmp" b2c097a37a9fcab775bba6cac33bba8081c3f64bf43e3a0e27f7da0d2ed1e448 &&
-                sh -n "$t.tmp" 2>/dev/null && chmod 755 "$t.tmp" && mv "$t.tmp" "$t"; then
-                /bin/busybox mount -n -o bind "$t" "$fw" 2>/dev/null || rm -f "$t"
-            else rm -f "$t.tmp"; fi
-        fi
-    fi
-    # Bind-mount the install-composed WL1285Q Soft Gemini Table 6 firmware directly
-    # from /tmp/mnt/data_persist/open-connect/composed/<pkg>/ (0 KiB tmpfs, verified by
-    # boot-select) when Wireless AA is enabled; Wireless CarPlay-only stays untouched.
-    # Preserve a 0-byte bind-mount alias of the stock rootfs inode in a private 0700
-    # directory outside /tmp/open-connect (/tmp/open-connect-orig/wl128x-fw-4-sr.bin)
-    # so oc_mounts_mode() keeps rejecting all mounts under /tmp/open-connect while
-    # future upgrades can still verify/recompose from the unmodified rootfs image.
-    t=$R/wl128x-fw-4-sr.bin
-    oa=$od/wl128x-fw-4-sr.bin
-    if test -f "$wf" && test ! -L "$wf" && test "$(readlink -f "$wf")" = "$wf" &&
-        test -L "$t" && src=$(readlink -f "$t") && test -n "$src" &&
-        test -f "$src" && test ! -L "$src"; then
-        case "$src" in
-            /tmp/mnt/data_persist/open-connect/composed/*/wl128x-fw-4-sr.bin)
-                pkg=${src#/tmp/mnt/data_persist/open-connect/composed/}
-                pkg=${pkg%/wl128x-fw-4-sr.bin}
-                if hex "$pkg" 64 && test "$(stat -c '%a:%u:%g' "$src")" = 600:0:0; then
-                    if absent "$od"; then mkdir -m 700 "$od" 2>/dev/null || :; fi
-                    if test -d "$od" && test ! -L "$od" && test "$(readlink -f "$od")" = "$od" &&
-                        test "$(stat -c '%a:%u:%g' "$od")" = 700:0:0 && absent "$oa" &&
-                        (set -C; : > "$oa"); then
-                        if /bin/busybox mount -n -o bind "$wf" "$oa" 2>/dev/null; then
-                            if ! /bin/busybox mount -n -o bind "$src" "$wf" 2>/dev/null; then
-                                if /bin/busybox umount -n "$oa" 2>/dev/null; then
-                                    rm -f "$oa" 2>/dev/null || :
-                                    rmdir "$od" 2>/dev/null || :
-                                fi
-                            fi
-                        else
-                            rm -f "$oa" 2>/dev/null || :
-                            rmdir "$od" 2>/dev/null || :
-                        fi
-                    fi
-                fi;;
-        esac
-    fi
+    bind_composed BdsConfiguration.xml /jci/bds/BdsConfiguration.xml 600
+    bind_composed jci-fw.sh /jci/scripts/jci-fw.sh 700
+    bind_composed wl128x-fw-4-sr.bin /lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin 600
 }
 prepare_carplay() {
     sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || return 1

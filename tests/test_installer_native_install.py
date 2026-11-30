@@ -1891,9 +1891,14 @@ class NativeInstall(unittest.TestCase):
             self.assertNotEqual(p6_xdev.returncode, 0)
             self.assertEqual(r6_xdev["error"], "wl128x_inputs_changed")
             # Wireless-only cross-device open-connect-orig/<leaf> with realistic composed out_pin at
-            # the live path MUST fail closed with wireless_inputs_changed (never falling through to
-            # legacy Branch 3!).
+            # the live path AND tmpfs mount rows MUST still fail closed with wireless_inputs_changed
+            # (isolating !orig_present: Branch 2 failure never falls through to legacy Branch 3!).
             p_wl.write_bytes(orig_wl)
+            mounts_p.write_text(
+                orig_mounts
+                + "tmpfs /jci/nms/ap_profiles.xml tmpfs rw,relatime 0 0\n"
+                + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
+            )
             p6_wxdev, r6_wxdev = self._call_api(
                 usb_comp / "api", usb_comp, snap4, "install", env=env_wrong_fs
             )
@@ -1901,6 +1906,9 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r6_wxdev["error"], "wireless_inputs_changed")
             # Even with open-connect-orig/<leaf> absent, relfs mount (not tmpfs) MUST refuse Branch 3!
             (orig_dir / "ap_profiles.xml").unlink()
+            mounts_p.write_text(
+                orig_mounts + "/dev/mmcblk0p2 /jci/nms/ap_profiles.xml relfs rw,noatime 0 0\n"
+            )
             p6_wrel, r6_wrel = self._call_api(
                 usb_comp / "api", usb_comp, snap4, "install", env=env_wrong_fs
             )

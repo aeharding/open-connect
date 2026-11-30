@@ -62,6 +62,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -399,9 +400,11 @@ def _assert_offer_and_no_legacy_nav(cmu, nav_before: int) -> tuple[str, str]:
 def _snapshot_guest_dirs(cmu, dirs: tuple[str, ...]) -> dict[str, list[str]]:
     listings: dict[str, list[str]] = {}
     for d in dirs:
-        res = cmu.exec(f"ls -1A {d} | LC_ALL=C sort")
+        res = cmu.exec(f"ls -1A {d}")
         assert res.returncode == 0, f"Failed to list {d}: {res.output!r}"
-        listings[d] = res.output.splitlines()
+        entries = sorted(line for line in res.output.splitlines() if line)
+        assert entries, f"Unexpected empty directory listing for {d}"
+        listings[d] = entries
     return listings
 
 
@@ -415,10 +418,14 @@ def _assert_clean_stock_post_uninstall(
         "test ! -e /usr/bin/open-connect-boot-select && "
         "test ! -e /sys/class/nvram/nv-config/keys/lvds_speed_restriction && "
         "test ! -e /tmp/mnt/data_persist/open-connect && "
-        "test ! -e /tmp/open-connect && "
-        "test -z \"$(find /tmp/mnt/data_persist -maxdepth 2 -name '*open-connect*' 2>/dev/null)\""
+        "test ! -e /tmp/open-connect"
     )
     assert r_chk.returncode == 0, f"Post-uninstall leftover state found: {r_chk.output!r}"
+    r_find = cmu.exec("find /tmp/mnt/data_persist -maxdepth 2 -name '*open-connect*'")
+    assert r_find.returncode == 0 and not r_find.output.strip(), (
+        f"Unexpected Open Connect remnants in data_persist (rc={r_find.returncode}): "
+        f"{r_find.output!r}"
+    )
     post_hashes = _hash_guest_files(cmu, STOCK_FILES)
     assert post_hashes == stock_hashes, (
         f"Post-uninstall stock file SHA mismatch: {post_hashes!r} vs {stock_hashes!r}"
@@ -732,16 +739,23 @@ def _run_lifecycle_suite(
             cmu.eject_usb("sda1")
             time.sleep(0.5)
             up_files = list(usb_bundle.glob("*.up"))
-            assert len(up_files) == 1 and up_files[0].stem.startswith("$("), (
-                f"Expected single $(...).up trigger in USB bundle, got {up_files!r}"
-            )
+            assert (
+                len(up_files) == 1
+                and up_files[0].stem.startswith("$(")
+                and up_files[0].stem.endswith(")")
+            ), f"Expected single $(...).up trigger in USB bundle, got {up_files!r}"
             up_inner = up_files[0].stem[2:-1]
             cmu.insert_usb(usb_bundle, slot="sda1")
             cmu.insert_usb(usb_bundle, slot="sdb1")
-            r_dual = cmu.exec(f"HOME=/root /bin/sh -c {up_inner!r}")
-            assert r_dual.returncode != 0, (
-                f"Dual-USB .up trigger should refuse when both sda1 and sdb1 match: "
-                f"{r_dual.output!r}"
+            r_both = cmu.exec(
+                "test -f /tmp/mnt/sda1/open-connect/run.sh && "
+                "test -f /tmp/mnt/sdb1/open-connect/run.sh"
+            )
+            assert r_both.returncode == 0, f"Both USB slots should be mounted: {r_both.output!r}"
+            r_dual = cmu.exec(f"HOME=/root /bin/sh -c {shlex.quote(up_inner)}")
+            assert r_dual.returncode == 1 and r_dual.output == "", (
+                f"Dual-USB .up trigger should exit 1 silently when both sda1 and sdb1 match "
+                f"(rc={r_dual.returncode}): {r_dual.output!r}"
             )
             r_dual_idle = cmu.exec(
                 "test ! -e /tmp/open-connect/usb-runtime && "
@@ -860,11 +874,13 @@ def _run_features_suite(
 
             # Eject USB, navigate away from HomeScreen into Settings, re-insert USB (new devnum),
             # verify OC_USB_OFFER_V1 does not clobber Settings and re-queues onto HomeScreen (#286)!
-            h_clean_home = _body_hash(cmu, poll_frame)
+            h_home_comm = _body_hash(cmu, poll_frame)
             cmu.eject_usb("sda1")
             time.sleep(0.5)
             n_set = _count_log(cmu, "template transition complete for List2Tmplt")
             _step_keys(cmu, "cw", 2, delay=0.4)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            h_home_settings = _body_hash(cmu, poll_frame)
             cmu.key("select")
             _wait_new_log(cmu, "template transition complete for List2Tmplt", n_set, timeout=20.0)
             cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=8.0)
@@ -882,21 +898,28 @@ def _run_features_suite(
             else:
                 raise AssertionError("Preempted USB re-plug did not publish usb-runtime/offer")
             _assert_offer_and_no_legacy_nav(cmu, nav_before)
-            time.sleep(1.5)
+            # Allow runtime.js backoff + maintenance.js load/XHRs to run and actively defer.
+            time.sleep(3.0)
             assert _body_hash(cmu, poll_frame) == h_settings, (
                 "USB chooser unexpectedly clobbered Settings screen while HomeScreen was preempted"
             )
 
-            # Return to HomeScreen -> maintenance.js must surface the queued USB chooser!
+            # Exit top-level Settings via Commander Back -> maintenance.js surfaces queued chooser!
             n_home = _count_log(cmu, "template transition complete for MainMenuTmplt")
-            cmu.key("home")
+            cmu.key("back")
             _wait_new_log(
                 cmu, "template transition complete for MainMenuTmplt", n_home, timeout=20.0
             )
-            cmu.wait_for_screen_settle(quiet_sec=1.5, timeout=15.0)
-            assert _body_hash(cmu, poll_frame) != h_clean_home, (
-                "Preempted USB chooser did not re-queue onto HomeScreen after returning home (#286)"
-            )
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if _body_hash(cmu, poll_frame) not in (h_home_comm, h_home_settings):
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError(
+                    "Preempted USB chooser did not re-queue onto HomeScreen after returning (#286)"
+                )
+            cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
 
             # button2 = "Reinstall" (cw + select)
             _confirm_dialog_button2(cmu, poll_frame, trigger=False)
@@ -1188,6 +1211,11 @@ def _run_features_suite(
             _step_keys(cmu, "ccw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             _wait_snapshot_access(cmu, key_present=True, ssh="1", timeout=25.0)
+            # Check /config-mfg/passwd before reboot resets ephemeral tmpfs
+            assert (
+                _hash_guest_files(cmu, ("/config-mfg/passwd",))["/config-mfg/passwd"]
+                == stock_hashes["/config-mfg/passwd"]
+            ), "SSH enablement unexpectedly altered /config-mfg/passwd"
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
             # ccw x1 from row 1 -> row 0 (UART)

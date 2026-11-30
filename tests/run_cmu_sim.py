@@ -745,10 +745,20 @@ def _run_lifecycle_suite(
             )
             home_ctx = _eval_opera_probe(
                 cmu,
+                "var t0=Date.now(),tm=null,fin=0;"
+                "function chk(){"
+                "try{"
                 "var fw=window.framework;"
-                "var a=fw&&fw.getCurrentApp?fw.getCurrentApp():'';"
-                "var c=fw&&fw.getCurrCtxtId?fw.getCurrCtxtId():'';"
-                "return 'app='+a+';ctxt='+c;",
+                "var a=(fw&&fw.getCurrentApp&&fw.getCurrentApp())||'none';"
+                "var c=(fw&&fw.getCurrCtxtId&&fw.getCurrCtxtId())||'none';"
+                "if((a==='system'&&c==='HomeScreen')||c==='Disclaimer'||Date.now()-t0>15000){"
+                "fin=1;if(tm)clearInterval(tm);done('app='+a+';ctxt='+c);"
+                "}"
+                "}catch(e){fin=1;if(tm)clearInterval(tm);done('err=1');}"
+                "}"
+                "chk();if(!fin)tm=setInterval(chk,150);",
+                timeout=25.0,
+                async_mode=True,
             )
             assert home_ctx.get("app") == "system" and home_ctx.get("ctxt") == "HomeScreen", (
                 f"Expected warning=1 to bypass Disclaimer directly to system/HomeScreen (#287), "
@@ -1897,7 +1907,7 @@ def _run_features_suite(
                 "timer=setInterval(function(){"
                 "try{"
                 "var now=Date.now();"
-                "if(gotAuto||now-t0>5000){"
+                "if(gotAuto||now-t0>10000){"
                 "var e0=cp.edge();"
                 "dEd=e0&&e0.delivered?1:0;"
                 "dMd=e0&&e0.menu&&e0.menu._cp&&e0.menu._cp.delivered?1:0;"

@@ -220,7 +220,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: aeharding/open-connect-sim
-          ref: e609828e6c0cbd2f9f4f71e4c30a691ce93141dc # Add initial_acc boot option and gate post-HomeScreen Dialog3Tmplt
+          ref: 5ee35e3521c178ff8d11fe9793d3c26028809166 # fix: add normal_state_gate on audio_manager so SM waits for ready_flag
           path: .cmu-sim
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

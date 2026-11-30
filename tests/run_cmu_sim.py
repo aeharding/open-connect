@@ -452,10 +452,11 @@ def _generate_ephemeral_ecdsa_pub(out_path: Path) -> None:
         out_path.write_text(key_base.with_suffix(".pub").read_text())
 
 
-def _make_bumped_usb_bundle(src_bundle: Path, dst_bundle: Path) -> tuple[str, str]:
+def _make_bumped_usb_bundle(src_bundle: Path, dst_bundle: Path) -> str:
     """Copy a release USB bundle with a bumped VERSION and recomputed files.sha256."""
     shutil.copytree(src_bundle, dst_bundle)
     pkg_dir = dst_bundle / "open-connect"
+    orig_manifest = (pkg_dir / "files.sha256").read_bytes()
     ver_path = pkg_dir / "VERSION"
     orig_ver = ver_path.read_text(encoding="utf-8").strip()
     new_ver = f"{orig_ver}.1"
@@ -468,8 +469,9 @@ def _make_bumped_usb_bundle(src_bundle: Path, dst_bundle: Path) -> tuple[str, st
         digest = hashlib.sha256(entry.read_bytes()).hexdigest()
         rows.append(f"{digest}  {entry.name}\n")
     manifest_bytes = "".join(rows).encode("utf-8")
+    assert manifest_bytes != orig_manifest, "Bumped VERSION did not change USB files.sha256"
     (pkg_dir / "files.sha256").write_bytes(manifest_bytes)
-    return new_ver, hashlib.sha256(manifest_bytes).hexdigest()
+    return new_ver
 
 
 def _eval_opera_probe(
@@ -895,11 +897,10 @@ def _run_lifecycle_suite(
             time.sleep(0.4)
 
             # Version-to-version USB Update (vN -> vN.1, #171/#185): verify settings preservation
-            # (base=1 + read_ahead_kb=4), new package SHA, VERSION bump, and old package GC!
+            # (base=1 + read_ahead_kb=4), new installed package SHA, VERSION bump, and GC!
             old_pkg_sha = _read_record_fields(cmu)[3]
             usb_update_dir = Path(poll_td) / "usb-update-v2"
-            new_ver, new_pkg_sha = _make_bumped_usb_bundle(usb_bundle, usb_update_dir)
-            assert new_pkg_sha != old_pkg_sha, "Bumped VERSION bundle must produce a new pkg SHA"
+            new_ver = _make_bumped_usb_bundle(usb_bundle, usb_update_dir)
 
             nav_before_upd = _count_log(cmu, "__ocUSBLoading")
             cmu.insert_usb(usb_update_dir, slot="sda1")
@@ -918,13 +919,19 @@ def _run_lifecycle_suite(
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
             _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
             rec_upd, upd_cfg = _read_active_snapshot_file(cmu, "config")
+            new_pkg_sha = rec_upd[3]
             assert (
-                rec_upd[1] == "active" and rec_upd[3] == new_pkg_sha and rec_upd[12] == "installed"
-            ), f"Expected active updated record with pkg {new_pkg_sha}, got {rec_upd}"
+                rec_upd[1] == "active"
+                and rec_upd[12] == "installed"
+                and re.fullmatch(r"[a-f0-9]{64}", new_pkg_sha) is not None
+                and new_pkg_sha != old_pkg_sha
+            ), f"Expected active updated record with new pkg != {old_pkg_sha}, got {rec_upd}"
             assert "base=1" in set(upd_cfg.splitlines()), (
                 f"USB Update did not preserve base=1 preference (#171/#185): {upd_cfg!r}"
             )
             r_upd_chk = cmu.exec(
+                f'test "$(cat /tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha}/VERSION)" '
+                f'= "{new_ver}" && '
                 f'grep -Fq \'name="open-connect-version" content="{new_ver}"\' '
                 "/tmp/open-connect/feature/index.html && "
                 'test "$(cat /sys/devices/virtual/block/ffx01/queue/read_ahead_kb)" = 4 && '

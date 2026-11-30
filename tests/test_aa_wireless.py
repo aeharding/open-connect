@@ -477,6 +477,15 @@ void *mock_jcidbus_signal_create(const char *path, const char *iface, const char
 
 static int g_pty_pair[2] = {-1, -1};
 static int g_pty_open_calls = 0;
+static int g_carplay_active = 0;
+
+int mock_carplay_is_active(void) {
+    pthread_mutex_lock(&g_mu);
+    int v = g_carplay_active;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+
 int mock_open_pty(const char *path) {
     assert(strncmp(path, "/dev/pts/", 9) == 0);
     pthread_mutex_lock(&g_mu);
@@ -577,6 +586,7 @@ static int g_dis_calls = 0;
 static void *g_en_handles[64];
 static int g_en_bca_locked[64];
 static void *g_dis_handles[64];
+static int g_dis_bca_locked[64];
 static uint8_t g_last_en_info[2184];
 
 /* Synchronization hooks for deterministic concurrency tests (R2 Findings #1 & #2). */
@@ -613,6 +623,7 @@ static void blm_disabled_cb(void *dm_h, const void *dev_info, const void *cause,
     if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
     pthread_mutex_lock(&g_mu);
     assert(g_dis_calls < 64);
+    g_dis_bca_locked[g_dis_calls] = g_bca_lock_state;
     g_dis_handles[g_dis_calls++] = h;
     int hook = g_dis_hook_mode;
     g_dis_hook_mode = 0;
@@ -817,7 +828,8 @@ int main(int argc, char **argv) {
     memcpy(&req_type, g_last_bds_req + 0x28, 4);
     assert(req_dev == 3u && req_svc == 15u && req_type == 0x4000u);
 
-    /* 2a. AP start failure aborts cleanly without opening PTY or calling aap_update_info. */
+    /* 2a. AP start failure aborts cleanly without opening PTY or calling aap_update_info,
+     *     and clears the early WPP A2DP pre-block filter (#320). */
     test_bds_event_t spp = hfp;
     spp.service_id = 15u;
     spp.service_type = 0x4000u;
@@ -825,8 +837,14 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&g_mu);
     g_ap_start_fail = 1;
     pthread_mutex_unlock(&g_mu);
+    test_bds_event_t flt_echo = {0};
+    flt_echo.msg_type = 127u;
     push_bds_event(&spp);
     wait_cond(&g_ap_start_calls, 1, __LINE__);
+    wait_cond(&g_bds_filter_enable_calls, 1, __LINE__);
+    wait_cond(&g_bds_filter_clear_calls, 1, __LINE__);
+    push_bds_event(&flt_echo);
+    push_bds_event(&flt_echo);
     usleep(30000);
     assert(g_update_calls == 0 && g_pty_open_calls == 0);
     pthread_mutex_lock(&g_mu);
@@ -834,8 +852,9 @@ int main(int argc, char **argv) {
     g_ap_start_calls = 0;
     pthread_mutex_unlock(&g_mu);
 
-    /* 2. BDS_SIGOUT_CONNECTED(service=15, /dev/pts/0) starts AP, pushes aap_update_info,
-     *    and runs WPP handshake (WifiStartRequest, WifiVersionResponse, WifiInfoResponse). */
+    /* 2. BDS_SIGOUT_CONNECTED(service=15, /dev/pts/0) immediately installs the early A2DP
+     *    blocklist (#320), starts AP, pushes aap_update_info, and runs WPP handshake
+     *    (WifiStartRequest, WifiVersionResponse, WifiInfoResponse). */
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
     assert(fcntl(g_pty_pair[0], F_SETFL, O_NONBLOCK) == 0);
     assert(fcntl(g_pty_pair[1], F_SETFL, O_NONBLOCK) == 0);
@@ -843,6 +862,8 @@ int main(int argc, char **argv) {
 
     push_bds_event(&spp);
 
+    wait_cond(&g_bds_filter_enable_calls, 2, __LINE__);
+    push_bds_event(&flt_echo);
     wait_cond(&g_update_calls, 1, __LINE__);
     assert(g_ap_start_calls == 1);
     assert(g_last_update.type == 1u);
@@ -908,9 +929,15 @@ int main(int argc, char **argv) {
     uint8_t hook_cause[8] = {0};
     g_reg_dis_cb(dm_h, g_ap_hook_wired_info, hook_cause, g_reg_ctx);
     assert(g_dis_calls == 1 && g_dis_handles[0] == hook_wired_h);
+    /* Wired attach during 2b cleared the early A2DP pre-block filter. */
+    wait_cond(&g_bds_filter_clear_calls, 2, __LINE__);
+    push_bds_event(&flt_echo);
+    usleep(20000);
     pthread_mutex_lock(&g_mu);
     g_en_calls = 0;
     g_dis_calls = 0;
+    g_bds_filter_enable_calls = 0;
+    g_bds_filter_clear_calls = 0;
     pthread_mutex_unlock(&g_mu);
 
     /* 3. TCP connect (0x303) triggers synthetic DevMgrEnabledCapCb(0xaa02) +
@@ -1638,6 +1665,172 @@ int main(int argc, char **argv) {
     assert(aap_stop_session(&aap_h) == 0);
     wait_cond(&g_bca_unlock_calls, unlk_6b + 1, __LINE__);
     assert(g_bca_lock_state == 0);
+    {
+        int dis_6b = g_dis_calls;
+        g_captured_status_cb(NULL, tcp_disc);
+        wait_cond(&g_dis_calls, dis_6b + 1, __LINE__);
+    }
+
+    /* 6c. #320: WPP RFCOMM startup installs A2DP blocklist immediately before TCP :5277,
+     *     ignores foreign-phone HFP/A2DP and own A2DP disconnect during preblock (I1, I2),
+     *     clears immediately on PTY open failure (I3), and auto-clears on 20 s preblock TTL. */
+    {
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 50000u;
+        pthread_mutex_unlock(&g_mu);
+        int flt_en_6c = g_bds_filter_enable_calls;
+        int flt_cl_6c = g_bds_filter_clear_calls;
+        int pty_6c = g_pty_open_calls;
+        int disc_6c = g_bds_disconnect_calls;
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
+        assert(fcntl(g_pty_pair[0], F_SETFL, O_NONBLOCK) == 0);
+        assert(fcntl(g_pty_pair[1], F_SETFL, O_NONBLOCK) == 0);
+        int pfd_6c = g_pty_pair[1];
+        push_bds_event(&spp);
+        wait_cond(&g_bds_filter_enable_calls, flt_en_6c + 1, __LINE__);
+        wait_cond(&g_pty_open_calls, pty_6c + 1, __LINE__);
+        /* Wait for WifiStartRequest before closing pfd_6c (no SIGPIPE race). */
+        uint16_t mid_6c = 0;
+        uint8_t pbuf_6c[64];
+        size_t plen_6c = 0;
+        assert(read_frame(pfd_6c, &mid_6c, pbuf_6c, sizeof(pbuf_6c), &plen_6c) && mid_6c == 1u);
+        push_bds_event(&flt_echo);
+
+        /* I1: Own A2DP disconnect during preblock must NOT self-cancel preblock. */
+        test_bds_event_t a2dp_disc_6c = {0};
+        a2dp_disc_6c.msg_type = 131u;
+        a2dp_disc_6c.device_id = 3u;
+        a2dp_disc_6c.service_id = 2u;
+        push_bds_event(&a2dp_disc_6c);
+
+        /* I2: Foreign phone A2DP during preblock must NOT hijack peer or disconnect foreign A2DP. */
+        test_bds_event_t foreign_a2dp = {0};
+        foreign_a2dp.msg_type = 130u;
+        memcpy(foreign_a2dp.bd_addr, (uint8_t[]){0x58,0xE2,0x8F,0x45,0x90,0xA9}, 6);
+        strcpy(foreign_a2dp.bd_addr_str, "58:E2:8F:45:90:A9");
+        foreign_a2dp.device_id = 1u;
+        foreign_a2dp.service_id = 2u;
+        foreign_a2dp.status = 100u;
+        push_bds_event(&foreign_a2dp);
+        usleep(40000);
+        assert(g_bds_filter_clear_calls == flt_cl_6c);
+        assert(g_bds_disconnect_calls == disc_6c);
+
+        close(pfd_6c);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 71000u; /* > 50000 + 20000 ms preblock TTL */
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_bds_filter_clear_calls, flt_cl_6c + 1, __LINE__);
+        push_bds_event(&flt_echo);
+
+        /* I3: PTY open failure (g_pty_pair[0] == -1) clears preblock immediately. */
+        g_pty_pair[0] = -1;
+        push_bds_event(&spp);
+        wait_cond(&g_bds_filter_enable_calls, flt_en_6c + 2, __LINE__);
+        wait_cond(&g_bds_filter_clear_calls, flt_cl_6c + 2, __LINE__);
+        push_bds_event(&flt_echo);
+        push_bds_event(&flt_echo);
+    }
+
+    /* 6d. #326: Explicit CarPlay yield (CDRP SetDeviceSettings index=4) releases A2DP filter
+     *     and unlocks jciBCA BEFORE DevMgrDisabledCapCb (B4), ignores passive CarPlay search
+     *     while AA is active (I4), prevents passive Pixel arrival from clobbering active
+     *     CarPlay (via GetConnectDeviceInfo), and recovers immediately when CarPlay ends. */
+    {
+        int en_6d = g_en_calls;
+        int dis_6d = g_dis_calls;
+        int lk_6d = g_bca_lock_calls;
+        int unlk_6d = g_bca_unlock_calls;
+        int flt_cl_6d = g_bds_filter_clear_calls;
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6d + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_6d + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+
+        /* I4: Passive WirelessDeviceStatusSignal(2) while AA is active must NOT unlock or yield AA. */
+        test_bds_event_t cp_w = {0};
+        cp_w.msg_type = 1005u; /* OC_CARPLAY_SIG_WIRELESS_STATE */
+        cp_w.status = 2u;
+        push_bds_event(&cp_w);
+        usleep(30000);
+        assert(g_dis_calls == dis_6d && g_bca_lock_state == 1);
+
+        test_bds_event_t reset_aa = {0};
+        reset_aa.msg_type = 1003u; /* OC_CDRP_REQ_RESET_AA */
+        reset_aa.status = 4u;
+        push_bds_event(&reset_aa);
+        wait_cond(&g_dis_calls, dis_6d + 1, __LINE__);
+        wait_cond(&g_bds_filter_clear_calls, flt_cl_6d + 1, __LINE__);
+        wait_cond(&g_bca_unlock_calls, unlk_6d + 1, __LINE__);
+        assert(g_dis_bca_locked[dis_6d] == 0); /* B4: jciBCA unlocked BEFORE blm_disabled_cb! */
+        assert(g_bca_lock_state == 0);
+
+        /* CarPlay starts (WirelessDeviceStatusSignal state=2 -> active state=3 with
+         * GetConnectDeviceInfo isActiveCPSession == true). */
+        cp_w.status = 2u;
+        push_bds_event(&cp_w);
+        pthread_mutex_lock(&g_mu);
+        g_carplay_active = 1;
+        pthread_mutex_unlock(&g_mu);
+        cp_w.status = 3u;
+        push_bds_event(&cp_w);
+        usleep(30000);
+
+        /* Passive Pixel HFP, SPP, and TCP :5277 must NOT clobber active CarPlay. */
+        int conn_before_cp = g_bds_connect_calls;
+        int pty_before_cp = g_pty_open_calls;
+        int en_before_cp = g_en_calls;
+        push_bds_event(&hfp);
+        push_bds_event(&spp);
+        g_captured_status_cb(NULL, tcp_conn);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 90000u;
+        pthread_mutex_unlock(&g_mu);
+        usleep(50000);
+        assert(g_bds_connect_calls == conn_before_cp);
+        assert(g_pty_open_calls == pty_before_cp);
+        assert(g_en_calls == en_before_cp);
+
+        /* CarPlay disconnects (GetConnectDeviceInfo -> false) -> Wireless AA recovers immediately
+         * on next TCP connect without waiting for any yield timer. */
+        pthread_mutex_lock(&g_mu);
+        g_carplay_active = 0;
+        pthread_mutex_unlock(&g_mu);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_before_cp + 1, __LINE__);
+        g_captured_status_cb(NULL, tcp_disc);
+        wait_cond(&g_dis_calls, dis_6d + 2, __LINE__);
+
+        /* CarPlay start cancelled/failed (state=2 then state=1) clears yield immediately. */
+        cp_w.status = 2u;
+        push_bds_event(&cp_w);
+        cp_w.status = 1u;
+        push_bds_event(&cp_w);
+        usleep(30000);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_before_cp + 2, __LINE__);
+        g_captured_status_cb(NULL, tcp_disc);
+        wait_cond(&g_dis_calls, dis_6d + 3, __LINE__);
+
+        /* 45 s yield TTL auto-clears if CarPlay never finishes starting. */
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 100000u;
+        pthread_mutex_unlock(&g_mu);
+        cp_w.status = 2u;
+        push_bds_event(&cp_w);
+        usleep(20000);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 146000u; /* > 100000 + 45000 ms yield TTL */
+        pthread_mutex_unlock(&g_mu);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_before_cp + 3, __LINE__);
+        g_captured_status_cb(NULL, tcp_disc);
+        wait_cond(&g_dis_calls, dis_6d + 4, __LINE__);
+    }
+
     assert(aap_destroy_session(&aap_h) == 0);
     for (int i = 0; i < 20; ++i) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);

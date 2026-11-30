@@ -767,10 +767,42 @@ static uint32_t channel_to_freq_mhz(uint32_t ch) {
     return 2437u;
 }
 
+static int cdrp_parse_set_device_settings(uint32_t idx, oc_bds_event_t *out) {
+    /* Cdrp::ResetAAconnection (blmjcicarplay.so 0x16c4b0) calls
+     * CDRP_SetDeviceSettings(index=4) on explicit TerminateAASession, and
+     * Cdrp::SetDeviceSettings(true) calls index=1 solely on explicit user
+     * CarPlay enable/connect/iAP-reset (index=2 is disable CarPlay). */
+    if (!out || (idx != 4u && idx != 1u)) return 0;
+    oc_aa_zero(out, sizeof(*out));
+    out->msg_type = OC_CDRP_REQ_RESET_AA;
+    out->status = idx;
+    return 1;
+}
+
+static int cdrp_parse_connected_device(uint32_t idx, const char *serial, oc_bds_event_t *out) {
+    /* CCdrp::SendSignal_ConnectedDevice (svcjcicdrp.so 0x5c8b8) emits flat
+     * (u s u): 0=Disconnect, 1=CARPLAY (DevEnableCapsCb / DevCtlGetDeviceList,
+     * 2-4 s before carplayd SessionActiveCP), 2=IAP, 3=AA, 4=MTP. */
+    if (!out || !serial || (idx != 1u && idx != 0u)) return 0;
+    oc_aa_zero(out, sizeof(*out));
+    out->msg_type = OC_CDRP_SIG_CONNECTED_DEVICE;
+    out->status = idx;
+    if (serial[0]) {
+        oc_aa_strlcpy(out->serial, serial, sizeof(out->serial));
+    }
+    return 1;
+}
+
 #ifdef OC_AA_WIRELESS_HOST_TEST
 int oc_test_bds_parse_event(uint32_t expected_type, const uint8_t *buf, size_t len,
                             oc_bds_event_t *out) {
     return bds_parse_event(expected_type, buf, len, out);
+}
+int oc_test_cdrp_parse_set_device_settings(uint32_t idx, oc_bds_event_t *out) {
+    return cdrp_parse_set_device_settings(idx, out);
+}
+int oc_test_cdrp_parse_connected_device(uint32_t idx, const char *serial, oc_bds_event_t *out) {
+    return cdrp_parse_connected_device(idx, serial, out);
 }
 uint32_t oc_test_channel_to_freq_mhz(uint32_t ch) {
     return channel_to_freq_mhz(ch);
@@ -1291,15 +1323,7 @@ static int dbus_parse_bds_signal(const char *self_name, DBusMessage *msg, oc_bds
             dbus_message_iter_get_arg_type(&it) != OC_DBUS_TYPE_UINT32) return 0;
         uint32_t idx = 0;
         dbus_message_iter_get_basic(&it, &idx);
-        /* Cdrp::ResetAAconnection (blmjcicarplay.so 0x16c4b0) calls
-         * CDRP_SetDeviceSettings(index=4) on explicit TerminateAASession, and
-         * Cdrp::SetDeviceSettings(true) calls index=1 solely on explicit user
-         * CarPlay enable/connect/iAP-reset (index=2 is disable CarPlay). */
-        if (idx != 4u && idx != 1u) return 0;
-        oc_aa_zero(out, sizeof(*out));
-        out->msg_type = OC_CDRP_REQ_RESET_AA;
-        out->status = idx;
-        return 1;
+        return cdrp_parse_set_device_settings(idx, out);
     }
 
     if (dbus_message_is_signal(msg, kCdrpIface, kCdrpConnDev)) {
@@ -1308,22 +1332,11 @@ static int dbus_parse_bds_signal(const char *self_name, DBusMessage *msg, oc_bds
             dbus_message_iter_get_arg_type(&it) != OC_DBUS_TYPE_UINT32) return 0;
         uint32_t idx = 0;
         dbus_message_iter_get_basic(&it, &idx);
-        /* CCdrp::SendSignal_ConnectedDevice (svcjcicdrp.so 0x5c8b8) emits flat
-         * (u s u): 0=Disconnect, 1=CARPLAY (DevEnableCapsCb / DevCtlGetDeviceList,
-         * 2-4 s before carplayd SessionActiveCP), 2=IAP, 3=AA, 4=MTP. */
-        if (idx != 1u && idx != 0u) return 0;
-        oc_aa_zero(out, sizeof(*out));
-        out->msg_type = OC_CDRP_SIG_CONNECTED_DEVICE;
-        out->status = idx;
-        if (dbus_message_iter_next(&it) &&
-            dbus_message_iter_get_arg_type(&it) == OC_DBUS_TYPE_STRING) {
-            const char *ser = NULL;
-            dbus_message_iter_get_basic(&it, &ser);
-            if (ser && ser[0]) {
-                oc_aa_strlcpy(out->serial, ser, sizeof(out->serial));
-            }
-        }
-        return 1;
+        if (!dbus_message_iter_next(&it) ||
+            dbus_message_iter_get_arg_type(&it) != OC_DBUS_TYPE_STRING) return 0;
+        const char *ser = NULL;
+        dbus_message_iter_get_basic(&it, &ser);
+        return cdrp_parse_connected_device(idx, ser, out);
     }
 
     if (dbus_message_is_signal(msg, kCpIface, kCpLock) ||
@@ -1541,6 +1554,8 @@ typedef struct {
     int carplay_add_locked;
     int carplay_yield_active;
     uint32_t carplay_yield_until_ms;
+    int carplay_usb_yield_active;
+    uint32_t carplay_usb_yield_until_ms;
     int carplay_usb_attached;
     char carplay_usb_serial[64];
     char dbus_unique_name[64];
@@ -1565,8 +1580,12 @@ static int sup_carplay_live_active(void *dbus_conn) {
 #endif
 }
 
+static int sup_any_yield_active(const oc_sup_state_t *st) {
+    return st->carplay_yield_active || st->carplay_usb_yield_active;
+}
+
 static int sup_carplay_busy(const oc_sup_state_t *st, void *dbus_conn) {
-    if (st->carplay_yield_active) return 1;
+    if (sup_any_yield_active(st)) return 1;
     return sup_carplay_live_active(dbus_conn);
 }
 
@@ -1588,6 +1607,9 @@ static void expire_timers(oc_sup_state_t *st, uint32_t now) {
     }
     if (st->carplay_yield_active && time_reached(now, st->carplay_yield_until_ms)) {
         st->carplay_yield_active = 0;
+    }
+    if (st->carplay_usb_yield_active && time_reached(now, st->carplay_usb_yield_until_ms)) {
+        st->carplay_usb_yield_active = 0;
     }
 }
 
@@ -1648,7 +1670,7 @@ static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
     int bt_ready = g_wifi_bt_ready;
     pthread_mutex_unlock(&g_wlock);
 
-    int carplay_busy = st->carplay_yield_active;
+    int carplay_busy = sup_any_yield_active(st);
     if (wired || wifi_only || carplay_busy) {
         st->a2dp_preblock_active = 0;
     }
@@ -1845,17 +1867,38 @@ static void pump_pty_rx(oc_sup_state_t *st, int stop_fd) {
     }
 }
 
+static void record_carplay_add_lock(oc_sup_state_t *st) {
+    /* Stock CarPlay owns the shared gs_isADDLock; drop AA's lock tracking so
+     * AA neither re-locks across a reconnect gap nor unlocks underneath CarPlay. */
+    st->carplay_add_locked = 1;
+    st->bt_add_locked = 0;
+    st->bt_add_maybe_locked = 0;
+    st->bt_add_need_reapply = 0;
+    st->bt_add_need_unlock = 0;
+    st->bt_add_cooldown_armed = 0;
+    pthread_mutex_lock(&g_wlock);
+    g_bt_add_held = 0;
+    g_bt_add_unlock_pending = 0;
+    pthread_mutex_unlock(&g_wlock);
+}
+
 /*
- * Cleanly yield an active Wireless AA session when the user explicitly
- * confirms switching to Apple CarPlay (Cdrp::ResetAAconnection ->
- * CDRP_SetDeviceSettings(index=4)). Releases the A2DP filter and jciBCA
- * ADDLock (with FIFO barrier) BEFORE invoking DevMgrDisabledCapCb so
- * blmjciaapa.so emits AOASessionStatus(false) only after gs_isADDLock == 0,
- * allowing libjciuiacarplay.so -> ConnectDevice -> LockAddSignal cleanly.
+ * Cleanly yield an active Wireless AA session for explicit CarPlay activation
+ * (CDRP SetDeviceSettings index=4/1, BLM_CARPLAY LockAddSignal, wired USB
+ * CarPlay ConnectedDeviceSignal index=1) or manual AA disconnect. Releases the
+ * A2DP filter and (unless CarPlay already owns gs_isADDLock) unlocks jciBCA
+ * BEFORE invoking DevMgrDisabledCapCb so blmjciaapa.so emits
+ * AOASessionStatus(false) cleanly ahead of CarPlay startup.
  */
-static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn) {
-    st->carplay_yield_active = 1;
-    st->carplay_yield_until_ms = now_ms() + OC_CARPLAY_YIELD_MS;
+static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn, int is_usb) {
+    uint32_t until = now_ms() + OC_CARPLAY_YIELD_MS;
+    if (is_usb) {
+        st->carplay_usb_yield_active = 1;
+        st->carplay_usb_yield_until_ms = until;
+    } else {
+        st->carplay_yield_active = 1;
+        st->carplay_yield_until_ms = until;
+    }
     st->a2dp_preblock_active = 0;
     st->connect_tries = 0;
     close_pty(st);
@@ -1891,7 +1934,9 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                              const oc_bds_event_t *ev, int allow_yield) {
     expire_timers(st, now_ms());
     if (ev->msg_type == OC_CDRP_REQ_RESET_AA || ev->msg_type == OC_AA_CTL_DISCONNECT) {
-        yield_wifi_for_carplay(st, dbus_conn);
+        if (allow_yield) {
+            yield_wifi_for_carplay(st, dbus_conn, 0);
+        }
         return;
     }
     if (ev->msg_type == OC_CDRP_SIG_CONNECTED_DEVICE) {
@@ -1902,14 +1947,14 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             st->carplay_usb_attached = 1;
             oc_aa_strlcpy(st->carplay_usb_serial, ev->serial, sizeof(st->carplay_usb_serial));
             if (allow_yield) {
-                yield_wifi_for_carplay(st, dbus_conn);
+                yield_wifi_for_carplay(st, dbus_conn, 1);
             }
         } else if (ev->status == 0u && st->carplay_usb_attached &&
-                   (!st->carplay_usb_serial[0] || !ev->serial[0] ||
-                    oc_aa_streq(st->carplay_usb_serial, ev->serial))) {
+                   (!st->carplay_usb_serial[0] ||
+                    (ev->serial[0] && oc_aa_streq(st->carplay_usb_serial, ev->serial)))) {
             st->carplay_usb_attached = 0;
             st->carplay_usb_serial[0] = '\0';
-            st->carplay_yield_active = 0;
+            st->carplay_usb_yield_active = 0;
         }
         return;
     }
@@ -1925,6 +1970,7 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
         if (sup_carplay_live_active(dbus_conn)) return;
 
         st->carplay_yield_active = 0;
+        st->carplay_usb_yield_active = 0;
         st->has_last_spp = 0;
         if (ev->status == 1u) {
             if (!st->has_peer || st->peer_dev_id != ev->device_id) {
@@ -1953,7 +1999,8 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
          *   4 = DisplayDialogResult declined */
         if (ev->status == 2u) {
             /* Ignore passive wireless CarPlay search while AA is already active;
-             * active AA only yields on explicit OC_CDRP_REQ_RESET_AA (Neon R1 I4). */
+             * active AA yields only on explicit CarPlay triggers (LockAddSignal,
+             * CDRP SetDeviceSettings index=4/1, or wired CarPlay USB attach). */
             pthread_mutex_lock(&g_wlock);
             int wifi = g_wifi_active;
             pthread_mutex_unlock(&g_wlock);
@@ -1970,31 +2017,21 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
         return;
     }
     if (ev->msg_type == OC_CARPLAY_SIG_LOCK_ADD) {
-        /* Stock CarPlay now owns the shared gs_isADDLock; drop AA's lock
-         * tracking first so yield_wifi_for_carplay() neither re-locks across
-         * a reconnect gap nor unlocks underneath CarPlay. BLM_CARPLAY emits
-         * LockAddSignal solely from WirelessSearchStatusChange(enable=false),
-         * called only on explicit user CarPlay Settings actions (Connect,
-         * Enable CarPlay ON, Add New Device), so yield active Wireless AA
-         * cleanly to prevent re-locking on CarPlay's UnlockAddSignal (#343). */
-        st->carplay_add_locked = 1;
-        st->bt_add_locked = 0;
-        st->bt_add_maybe_locked = 0;
-        st->bt_add_need_reapply = 0;
-        st->bt_add_need_unlock = 0;
-        st->bt_add_cooldown_armed = 0;
-        pthread_mutex_lock(&g_wlock);
-        g_bt_add_held = 0;
-        g_bt_add_unlock_pending = 0;
-        pthread_mutex_unlock(&g_wlock);
+        /* BLM_CARPLAY emits LockAddSignal solely from
+         * WirelessSearchStatusChange(enable=false), called only on explicit
+         * user CarPlay Settings actions (Connect, Enable CarPlay ON, Add New
+         * Device). Record CarPlay's ADD lock first, then yield Wireless AA
+         * cleanly so AA never unlocks underneath CarPlay or re-locks on
+         * CarPlay's subsequent UnlockAddSignal (#343). */
+        record_carplay_add_lock(st);
         if (allow_yield) {
-            yield_wifi_for_carplay(st, dbus_conn);
+            yield_wifi_for_carplay(st, dbus_conn, 0);
         }
         return;
     }
     if (ev->msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
         st->carplay_add_locked = 0;
-        if (st->bt_add_locked && !st->carplay_yield_active) {
+        if (st->bt_add_locked && !sup_any_yield_active(st)) {
             st->bt_add_need_reapply = 1;
         }
         return;
@@ -2309,17 +2346,46 @@ static void sup_dbus_close(void **conn_io, int *fd_io, char unique_out[64]) {
     unique_out[0] = '\0';
 }
 
+static void dispatch_dbus_batch(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
+                                const oc_bds_event_t *batch, uint32_t count, int carplay_only) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (!carplay_only && wstop_requested(stop_fd)) break;
+        /* If CDRP SetDeviceSettings(index=1) and CarPlay LockAddSignal landed in
+         * the same D-Bus read burst (Enable CarPlay ON), record CarPlay's ADD lock
+         * before yielding so AA never unlocks underneath CarPlay (Neon R1 M1). */
+        if (!carplay_only && batch[i].msg_type == OC_CDRP_REQ_RESET_AA &&
+            batch[i].status == 1u) {
+            for (uint32_t j = i + 1u; j < count; ++j) {
+                if (batch[j].msg_type == OC_CARPLAY_SIG_LOCK_ADD) {
+                    record_carplay_add_lock(st);
+                    break;
+                }
+                if (batch[j].msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
+                    break;
+                }
+            }
+        }
+        handle_bds_event(st, dbus_conn, stop_fd, &batch[i], !carplay_only);
+    }
+}
+
 static void drain_dbus_signals(oc_sup_state_t *st, void **conn_io, int *dbus_fd_io,
                                int stop_fd, int carplay_only) {
     if (!(*conn_io)) return;
+    oc_bds_event_t batch[8];
 #ifdef OC_AA_WIRELESS_HOST_TEST
-    oc_bds_event_t ev;
-    while ((carplay_only || !wstop_requested(stop_fd)) &&
-           mock_dbus_pop_bds_event(*conn_io, &ev)) {
-        if (!carplay_only || ev.msg_type == OC_CARPLAY_SIG_LOCK_ADD ||
-            ev.msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
-            handle_bds_event(st, *conn_io, stop_fd, &ev, !carplay_only);
+    for (;;) {
+        uint32_t n = 0u;
+        while (n < 8u && (carplay_only || !wstop_requested(stop_fd)) &&
+               mock_dbus_pop_bds_event(*conn_io, &batch[n])) {
+            if (!carplay_only || batch[n].msg_type == OC_CARPLAY_SIG_LOCK_ADD ||
+                batch[n].msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
+                ++n;
+            }
         }
+        if (n == 0u) break;
+        dispatch_dbus_batch(st, *conn_io, stop_fd, batch, n, carplay_only);
+        if (n < 8u) break;
     }
     if (!mock_dbus_is_connected(*conn_io)) {
         sup_dbus_close(conn_io, dbus_fd_io, st->dbus_unique_name);
@@ -2328,17 +2394,22 @@ static void drain_dbus_signals(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
     DBusConnection *c = (DBusConnection *)(*conn_io);
     int rw_ok = dbus_connection_read_write(c, 0) ? 1 : 0;
     for (;;) {
-        if (!carplay_only && wstop_requested(stop_fd)) break;
-        DBusMessage *msg = dbus_connection_pop_message(c);
-        if (!msg) break;
-        oc_bds_event_t ev;
-        if (dbus_parse_bds_signal(st->dbus_unique_name, msg, &ev)) {
-            if (!carplay_only || ev.msg_type == OC_CARPLAY_SIG_LOCK_ADD ||
-                ev.msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
-                handle_bds_event(st, c, stop_fd, &ev, !carplay_only);
+        uint32_t n = 0u;
+        while (n < 8u) {
+            if (!carplay_only && wstop_requested(stop_fd)) break;
+            DBusMessage *msg = dbus_connection_pop_message(c);
+            if (!msg) break;
+            if (dbus_parse_bds_signal(st->dbus_unique_name, msg, &batch[n])) {
+                if (!carplay_only || batch[n].msg_type == OC_CARPLAY_SIG_LOCK_ADD ||
+                    batch[n].msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
+                    ++n;
+                }
             }
+            dbus_message_unref(msg);
         }
-        dbus_message_unref(msg);
+        if (n == 0u) break;
+        dispatch_dbus_batch(st, c, stop_fd, batch, n, carplay_only);
+        if (n < 8u) break;
     }
     if (!rw_ok || !dbus_connection_get_is_connected(c)) {
         sup_dbus_close(conn_io, dbus_fd_io, st->dbus_unique_name);
@@ -2613,6 +2684,12 @@ static void *wireless_supervisor_main(void *arg) {
         if (st.carplay_yield_active) {
             uint32_t now = now_ms();
             int32_t diff = (int32_t)(st.carplay_yield_until_ms - now);
+            if (diff <= 0) timeout_ms = 0;
+            else if (diff < timeout_ms) timeout_ms = (int)diff;
+        }
+        if (st.carplay_usb_yield_active) {
+            uint32_t now = now_ms();
+            int32_t diff = (int32_t)(st.carplay_usb_yield_until_ms - now);
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
         }

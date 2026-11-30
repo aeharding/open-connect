@@ -190,6 +190,9 @@ extern int eDevMgrGetDeviceSettings(void *dm_handle, void *dev_handle, uint32_t 
 extern void *JCIDBUS_signal_create(const char *path, const char *iface, const char *name);
 extern int oc_test_bds_parse_event(uint32_t expected_type, const uint8_t *buf, size_t len,
                                    test_bds_event_t *out);
+extern int oc_test_cdrp_parse_set_device_settings(uint32_t idx, test_bds_event_t *out);
+extern int oc_test_cdrp_parse_connected_device(uint32_t idx, const char *serial,
+                                               test_bds_event_t *out);
 extern uint32_t oc_test_channel_to_freq_mhz(uint32_t ch);
 extern void oc_test_handle_rfcomm_not_ready(int pty_fd);
 extern int oc_test_stop_pipe_ready(void);
@@ -826,6 +829,30 @@ int main(int argc, char **argv) {
         u32 = 131u; memcpy(bds_raw + 0x00, &u32, 4);
         assert(oc_test_bds_parse_event(131u, bds_raw, 52u, &parsed) == 1);
         assert(parsed.msg_type == 131u && parsed.service_id == 15u && parsed.pty_path[0] == '\0');
+
+        /* CDRP parser helpers: SetDeviceSettings(1,4) and ConnectedDeviceSignal(0,1). */
+        assert(oc_test_cdrp_parse_set_device_settings(1u, &parsed) == 1);
+        assert(parsed.msg_type == 1003u && parsed.status == 1u);
+        assert(oc_test_cdrp_parse_set_device_settings(4u, &parsed) == 1);
+        assert(parsed.msg_type == 1003u && parsed.status == 4u);
+        assert(oc_test_cdrp_parse_set_device_settings(0u, &parsed) == 0);
+        assert(oc_test_cdrp_parse_set_device_settings(2u, &parsed) == 0);
+        assert(oc_test_cdrp_parse_set_device_settings(3u, &parsed) == 0);
+        assert(oc_test_cdrp_parse_set_device_settings(1u, NULL) == 0);
+
+        assert(oc_test_cdrp_parse_connected_device(1u, "IPHONE_SER_1", &parsed) == 1);
+        assert(parsed.msg_type == 1008u && parsed.status == 1u &&
+               strcmp(parsed.serial, "IPHONE_SER_1") == 0);
+        assert(oc_test_cdrp_parse_connected_device(0u, "IPHONE_SER_1", &parsed) == 1);
+        assert(parsed.msg_type == 1008u && parsed.status == 0u &&
+               strcmp(parsed.serial, "IPHONE_SER_1") == 0);
+        assert(oc_test_cdrp_parse_connected_device(0u, "", &parsed) == 1);
+        assert(parsed.msg_type == 1008u && parsed.status == 0u && parsed.serial[0] == '\0');
+        assert(oc_test_cdrp_parse_connected_device(2u, "IAP_DEV", &parsed) == 0);
+        assert(oc_test_cdrp_parse_connected_device(3u, "AA_DEV", &parsed) == 0);
+        assert(oc_test_cdrp_parse_connected_device(4u, "MTP_DEV", &parsed) == 0);
+        assert(oc_test_cdrp_parse_connected_device(1u, NULL, &parsed) == 0);
+        assert(oc_test_cdrp_parse_connected_device(0u, "SER", NULL) == 0);
 
         /* WifiInfoRequest arriving before AP creds are ready writes nothing (R2 Finding #6). */
         int sp_nr[2] = {-1, -1};
@@ -1555,6 +1582,7 @@ int main(int argc, char **argv) {
     assert(g_bca_lock_state == 1);
     int unlk_cp_retry = g_bca_unlock_calls;
     int sendonly_cp_retry = g_dbus_open_sendonly_calls;
+    int dis_cp_retry = g_dis_calls;
     pthread_mutex_lock(&g_mu);
     g_bca_lock_mode = 4; /* fail first unlock + push CarPlay LockAddSignal onto subscribed conn */
     g_bca_lock_fail_calls = 0;
@@ -1563,6 +1591,8 @@ int main(int argc, char **argv) {
     assert(g_bca_lock_fail_calls == 1);
     assert(g_dbus_open_sendonly_calls == sendonly_cp_retry); /* retry suppressed! */
     assert(g_bca_unlock_calls == unlk_cp_retry && g_bca_lock_state == 1);
+    /* allow_yield == 0 during teardown drain: no extra yield dis_cb beyond normal teardown! */
+    assert(g_dis_calls == dis_cp_retry);
     pthread_mutex_lock(&g_mu);
     g_bca_lock_state = 0;
     pthread_mutex_unlock(&g_mu);
@@ -1604,6 +1634,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_mu);
     assert(g_bca_lock_state == 1);
     int unlk_td_cp = g_bca_unlock_calls;
+    int dis_td_cp = g_dis_calls;
     push_bds_event(&cp_lock);
     pthread_t td_tid;
     assert(pthread_create(&td_tid, NULL, destroy_thread, &aap_h) == 0);
@@ -1617,6 +1648,8 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_mu);
     assert(pthread_join(td_tid, NULL) == 0);
     assert(g_bca_unlock_calls == unlk_td_cp && g_bca_lock_state == 1);
+    /* allow_yield == 0 during teardown drain: no spurious yield dis_cb! */
+    assert(g_dis_calls == dis_td_cp);
     pthread_mutex_lock(&g_mu);
     g_bca_lock_state = 0;
     pthread_mutex_unlock(&g_mu);
@@ -1707,7 +1740,7 @@ int main(int argc, char **argv) {
     wait_cond(&g_bca_lock_calls, lk_gap + 1, __LINE__);
     assert(g_bca_lock_state == 1);
     push_bds_event(&cp_lock);
-    usleep(30000);
+    wait_cond(&g_dis_calls, dis_det + 2, __LINE__);
     int open_sub_gap = g_dbus_open_sub_calls;
     int lk_after_cp = g_bca_lock_calls;
     pthread_mutex_lock(&g_mu);
@@ -1719,8 +1752,6 @@ int main(int argc, char **argv) {
     wait_cond(&g_dbus_open_sub_calls, open_sub_gap + 1, __LINE__);
     usleep(50000);
     assert(g_bca_lock_calls == lk_after_cp); /* AA did NOT re-lock while CarPlay owns lock! */
-    g_captured_status_cb(NULL, tcp_disc);
-    wait_cond(&g_dis_calls, dis_det + 2, __LINE__);
     push_bds_event(&cp_unlock);
     usleep(30000);
     pthread_mutex_lock(&g_mu);
@@ -1994,11 +2025,70 @@ int main(int argc, char **argv) {
 
         push_bds_event(&cp_fail);
         usleep(20000);
+
+        /* M1: Batched [SetDeviceSettings(index=1), LockAddSignal] landing in the same
+         * D-Bus read burst (Enable CarPlay ON) yields AA WITHOUT unlocking underneath CarPlay. */
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 3, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        pthread_mutex_lock(&g_mu);
+        g_lock_pause = 1;
+        g_lock_in_flight = 0;
+        pthread_mutex_unlock(&g_mu);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        pthread_mutex_lock(&g_mu);
+        while (!g_lock_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+        pthread_mutex_unlock(&g_mu);
+        assert(g_bca_lock_state == 1);
+        int unlk_m1 = g_bca_unlock_calls;
+        int lk_m1 = g_bca_lock_calls;
+        /* Queue BOTH SetDeviceSettings(1) AND LockAddSignal while supervisor is paused! */
+        push_bds_event(&cdrp_en);
+        push_bds_event(&cp_lk);
+        pthread_mutex_lock(&g_mu);
+        g_lock_pause = 0;
+        pthread_cond_broadcast(&g_cb_cv);
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_dis_calls, dis_6e + 3, __LINE__);
+        usleep(40000);
+        assert(g_bca_unlock_calls == unlk_m1 && g_bca_lock_state == 1);
+        pthread_mutex_lock(&g_mu);
+        g_bca_lock_state = 0;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&cp_unlk);
+        usleep(20000);
+        assert(g_bca_lock_calls == lk_m1);
+
+        /* Recovery after LockAddSignal -> UnlockAddSignal via 45 s yield TTL expiry. */
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms += 46000u;
+        pthread_mutex_unlock(&g_mu);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 4, __LINE__);
+        /* Re-yield via LockAddSignal -> UnlockAddSignal, then recover via OC_AA_CTL_CONNECT. */
+        push_bds_event(&cp_lk);
+        wait_cond(&g_dis_calls, dis_6e + 4, __LINE__);
+        push_bds_event(&cp_unlk);
+        usleep(20000);
+        int conn_6e_ctl = g_bds_connect_calls;
+        test_bds_event_t ctl_rec = {0};
+        ctl_rec.msg_type = 1007u; /* OC_AA_CTL_CONNECT */
+        ctl_rec.device_id = 3u;
+        push_bds_event(&ctl_rec);
+        wait_cond(&g_bds_connect_calls, conn_6e_ctl + 1, __LINE__);
+        /* Clear active connect_tries before 6f. */
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 5, __LINE__);
+        g_captured_status_cb(NULL, tcp_disc);
+        wait_cond(&g_dis_calls, dis_6e + 5, __LINE__);
     }
 
     /* 6f. #342: Wired CarPlay USB attach (CDRP ConnectedDeviceSignal index=1) while Wireless AA
-     *     is active yields AA immediately (before SessionActiveCP), ignores unrelated USB
-     *     disconnects, and clears yield immediately when the wired CarPlay device unplugs. */
+     *     is active yields AA immediately (before SessionActiveCP), isolates USB yield from
+     *     wireless state signals (B1a/B1b), rejects empty-serial detach wildcards (B2),
+     *     clears WPP preblock if wired CarPlay arrives before TCP :5277, and clears yield
+     *     immediately when the matching wired CarPlay device unplugs. */
     {
         int en_6f = g_en_calls;
         int dis_6f = g_dis_calls;
@@ -2030,12 +2120,34 @@ int main(int argc, char **argv) {
         usleep(30000);
         assert(g_en_calls == en_6f + 1);
 
+        /* B1a: WirelessDeviceStatusSignal(1) during wired CarPlay startup yield MUST NOT
+         * clear carplay_usb_yield_active! */
+        test_bds_event_t cp_w_cancel = {0};
+        cp_w_cancel.msg_type = 1005u; /* OC_CARPLAY_SIG_WIRELESS_STATE */
+        cp_w_cancel.status = 1u;
+        push_bds_event(&cp_w_cancel);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6f + 1);
+
         /* Unplugging a different USB device (Port 2 flash drive) does NOT clear wired CarPlay yield. */
         test_bds_event_t usb_port2_out = {0};
         usb_port2_out.msg_type = 1008u;
         usb_port2_out.status = 0u;
         strcpy(usb_port2_out.serial, "FLASH_PORT2");
         push_bds_event(&usb_port2_out);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6f + 1);
+
+        /* B2: Empty serial on ConnectedDeviceSignal(0, "") MUST NOT wildcard-clear USB yield! */
+        test_bds_event_t usb_empty_out = {0};
+        usb_empty_out.msg_type = 1008u;
+        usb_empty_out.status = 0u;
+        usb_empty_out.serial[0] = '\0';
+        push_bds_event(&usb_empty_out);
         usleep(20000);
         g_captured_status_cb(NULL, tcp_conn);
         usleep(30000);
@@ -2052,6 +2164,47 @@ int main(int argc, char **argv) {
         wait_cond(&g_en_calls, en_6f + 2, __LINE__);
         g_captured_status_cb(NULL, tcp_disc);
         wait_cond(&g_dis_calls, dis_6f + 2, __LINE__);
+
+        /* B1b: Stale carplay_usb_attached == 1 (after USB yield TTL expiry) + later wireless
+         * CarPlay yield + ConnectedDeviceSignal(0, "IPHONE_GUEST_1") MUST NOT clear wireless yield! */
+        push_bds_event(&cp_usb_in);
+        usleep(20000);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms += 46000u; /* expire carplay_usb_yield_active while carplay_usb_attached stays 1 */
+        pthread_mutex_unlock(&g_mu);
+        test_bds_event_t cp_lk_b1b = {0};
+        cp_lk_b1b.msg_type = 1001u; /* arm wireless carplay_yield_active */
+        push_bds_event(&cp_lk_b1b);
+        usleep(20000);
+        push_bds_event(&cp_usb_out); /* detaching stale USB device must NOT clear wireless yield */
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6f + 2);
+        test_bds_event_t cp_unlk_b1b = {0};
+        cp_unlk_b1b.msg_type = 1002u;
+        push_bds_event(&cp_unlk_b1b);
+        push_bds_event(&cp_w_cancel);
+        usleep(20000);
+
+        /* ConnectedDeviceSignal(1) during active WPP preblock (before TCP :5277) clears preblock! */
+        int flt_en_pre = g_bds_filter_enable_calls;
+        int flt_cl_pre = g_bds_filter_clear_calls;
+        int pty_pre = g_pty_open_calls;
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
+        assert(fcntl(g_pty_pair[0], F_SETFL, O_NONBLOCK) == 0);
+        assert(fcntl(g_pty_pair[1], F_SETFL, O_NONBLOCK) == 0);
+        int pfd_pre = g_pty_pair[1];
+        push_bds_event(&spp);
+        wait_cond(&g_bds_filter_enable_calls, flt_en_pre + 1, __LINE__);
+        wait_cond(&g_pty_open_calls, pty_pre + 1, __LINE__);
+        push_bds_event(&flt_echo);
+        push_bds_event(&cp_usb_in);
+        wait_cond(&g_bds_filter_clear_calls, flt_cl_pre + 1, __LINE__);
+        push_bds_event(&flt_echo);
+        close(pfd_pre);
+        push_bds_event(&cp_usb_out);
+        usleep(20000);
     }
 
     assert(aap_destroy_session(&aap_h) == 0);

@@ -411,8 +411,65 @@
   }
   /* OPEN_CONNECT_SPEED_END */
 
+  /* OPEN_CONNECT_WAA_BEGIN */
+  function patchNetmgmt(app) {
+    if (!app || app._ocWaaPatched) { return; }
+    app._ocWaaPatched = true;
+    function rewrite(list) {
+      var items = list && list.items, i, hit = false;
+      for (i = 0; items && i < items.length; i += 1) {
+        if (items[i] && items[i].text1Id === "Apple-CarPlay") {
+          delete items[i].text1Id;
+          items[i].text1 = "CarPlay / Android Auto";
+          hit = true;
+        }
+      }
+      return hit;
+    }
+    function wrap(name) {
+      var orig = app[name];
+      if (typeof orig !== "function") { return; }
+      app[name] = function () {
+        var r = orig.apply(this, arguments);
+        var ctrl = this._currentContextTemplate && this._currentContextTemplate.netmgmtList2Ctrl;
+        if (ctrl && rewrite(ctrl.dataList) && typeof ctrl.updateItems === "function") {
+          ctrl.updateItems(0, ctrl.dataList.itemCount - 1);
+        }
+        return r;
+      };
+    }
+    var tbl = app._contextTable;
+    ["WifiMode2", "WifiMode3"].forEach(function (k) {
+      var cp = tbl && tbl[k] && tbl[k].controlProperties;
+      if (cp && cp.List2Ctrl) { rewrite(cp.List2Ctrl.dataList); }
+    });
+    wrap("_updateMode2");
+    wrap("_updateMode3");
+    if (typeof app._updateNetworkOptionsOffAPWiFiSwitch === "function") {
+      var origSw = app._updateNetworkOptionsOffAPWiFiSwitch;
+      app._updateNetworkOptionsOffAPWiFiSwitch = function () {
+        var r = origSw.apply(this, arguments);
+        var ctrl = this._currentContextTemplate && this._currentContextTemplate.netmgmtList2Ctrl;
+        var row = ctrl && ctrl.dataList && ctrl.dataList.items && ctrl.dataList.items[0];
+        if (row) {
+          var chg = false;
+          if (row.label1Id === "AppleCarPlay") { delete row.label1Id; row.label1 = "CarPlay / AA"; chg = true; }
+          else if (row.label1 === "CarPlay / AA") { delete row.label1; chg = true; }
+          if (chg && typeof ctrl.updateItems === "function") { ctrl.updateItems(0, 0); }
+        }
+        return r;
+      };
+    }
+  }
+  function installWaa() {
+    fw._ocAaWireless = 1;
+    if (fw._appInstances && fw._appInstances.netmgmt) { patchNetmgmt(fw._appInstances.netmgmt); }
+  }
+  /* OPEN_CONNECT_WAA_END */
+
   if (applied[3] || applied[4]) { installNav(); } /* OPEN_CONNECT_NAV_CALL */
   if (applied[5]) { unlockSpeed(); } /* OPEN_CONNECT_SPEED_CALL */
+  installWaa(); /* OPEN_CONNECT_WAA_CALL */
   fw._initApp = function (id) {
     var result = initialize.apply(this, arguments);
     var app;
@@ -427,6 +484,7 @@
         skipApp(app, id, ["Disclaimer"], "_selectCallbackDisclaimer", "Global.Yes");
       }
     }
+    if (id === "netmgmt") { patchNetmgmt(this._appInstances[id]); } /* OPEN_CONNECT_WAA_CALL */
     return result;
   };
 }(framework, [/*OPEN_CONNECT_APPLIED*/]));

@@ -832,3 +832,73 @@ assert.match(f.dialog.props.title,/Settings unavailable/);
 f.pick('done');
 f.homeScreen();f.usb();f.advance(65000);
 assert.match(f.dialog.props.title,/Unable to finish/);
+
+// Direct coverage of runtime.js aaDevices / aaConnect / aaDisconnect transport (B1/M4):
+// verifies ctrl(body, done, ms) wiring, strict integer ID check, error/timeout handling, and abort handle.
+{
+ const x3=fixture(folder,{lateApp:true});x3.install();
+ x3.fw._ocAaWireless=1;
+ let capturedStore=null;
+ const origAttach=x3.ctx.OpenConnectSettings.attach;
+ x3.ctx.OpenConnectSettings.attach=function(fw,app,st){capturedStore=st;return origAttach.call(this,fw,app,st);};
+ x3.nativeSettings();
+ assert.ok(capturedStore && typeof capturedStore.aaDevices==='function');
+
+ // 1) aaDevices happy path + wire format + timeout (10 s) + abort handle.
+ let res=undefined;
+ const abortDev=capturedStore.aaDevices(r=>{res=r;});
+ assert.equal(typeof abortDev,'function');
+ const devReq=x3.requests.at(-1);
+ assert.equal(devReq.body,`${x3.token}|-|aa|devices|-|-`);
+ x3.reply(devReq,{ok:true,aaActive:false,carplayActive:false,hfpDeviceId:0,devices:[{id:3,name:'Pixel 7a',mac:'74:74:46:B0:ED:51',wcp:false,connected:false}]});
+ assert.equal(res && res.ok,true);
+ assert.equal(res.devices.length,1);
+
+ // 2) aaDevices non-200/null error & abort.
+ res=undefined;
+ const abortDev2=capturedStore.aaDevices(r=>{res=r;});
+ abortDev2();
+ assert.equal(res,null);
+
+ // 3) aaConnect strict integer validation rejects string/float/out-of-range without XHR.
+ const beforeBad=x3.requests.length;
+ for(const bad of ['3abc','3',0,100,3.5,null,NaN]){
+  let got='unset';
+  assert.equal(capturedStore.aaConnect(bad,r=>{got=r;}),null);
+  assert.equal(got,null);
+  got='unset';
+  assert.equal(capturedStore.aaDisconnect(bad,r=>{got=r;}),null);
+  assert.equal(got,null);
+ }
+ assert.equal(x3.requests.length,beforeBad);
+
+ // 4) aaConnect valid ID waits > 10 s (18 s budget) without premature timeout and succeeds.
+ res=undefined;
+ const abortConn=capturedStore.aaConnect(3,r=>{res=r;});
+ assert.equal(typeof abortConn,'function');
+ const connReq=x3.requests.at(-1);
+ assert.equal(connReq.body,`${x3.token}|-|aa|connect|3|-`);
+ x3.advance(12000);
+ assert.equal(res,undefined,'aaConnect must not time out at 8-12 s during CarPlay -> AA switch');
+ x3.reply(connReq,{ok:true,id:3,switched:true});
+ assert.equal(JSON.stringify(res),JSON.stringify({ok:true,id:3,switched:true}));
+
+ // 5) aaConnect timeout at 18 s returns null.
+ res=undefined;
+ capturedStore.aaConnect(3,r=>{res=r;});
+ x3.advance(18000);
+ assert.equal(res,null);
+
+ // 6) aaDisconnect valid ID and backend ok:false error -> null.
+ res=undefined;
+ capturedStore.aaDisconnect(3,r=>{res=r;});
+ const discReq=x3.requests.at(-1);
+ assert.equal(discReq.body,`${x3.token}|-|aa|disconnect|3|-`);
+ x3.reply(discReq,{ok:false,error:'disconnect_failed'});
+ assert.equal(res,null);
+
+ res=undefined;
+ capturedStore.aaDisconnect(3,r=>{res=r;});
+ x3.reply(x3.requests.at(-1),{ok:true,id:3});
+ assert.equal(JSON.stringify(res),JSON.stringify({ok:true,id:3}));
+}

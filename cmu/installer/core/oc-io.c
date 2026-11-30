@@ -9,6 +9,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,18 +90,30 @@ void oc_sleep_ms(unsigned ms) {
     (void)nanosleep(&ts,0);
 }
 long oc_fork(void) { pid_t p=fork(); return p<0?-errno:(long)p; }
-static long oc_waitpid(int pid, int *status) {
+long oc_waitpid_sync(int pid, int *status) {
     for (;;) {
         pid_t r=waitpid(pid,status,0);
         if (r<0 && errno==EINTR) continue;
         return r<0?-errno:(long)r;
     }
 }
-static long oc_pipe(int fds[2]) {
+static long oc_waitpid(int pid, int *status) { return oc_waitpid_sync(pid,status); }
+long oc_pipe_cloexec(int fds[2]) {
     if (pipe(fds)<0) return -errno;
     (void)fcntl(fds[0],F_SETFD,FD_CLOEXEC);
     (void)fcntl(fds[1],F_SETFD,FD_CLOEXEC);
     return 0;
+}
+static long oc_pipe(int fds[2]) { return oc_pipe_cloexec(fds); }
+long oc_kill_sig(int pid, int sig) { return kill(pid,sig)<0?-errno:0; }
+int oc_poll_in(int fd, int timeout_ms) {
+    struct pollfd p; p.fd=fd; p.events=POLLIN; p.revents=0;
+    for (;;) {
+        int r=poll(&p,1,timeout_ms);
+        if (r<0 && errno==EINTR) continue;
+        if (r<=0) return r;
+        return (p.revents&(POLLIN|POLLHUP|POLLERR))?1:0;
+    }
 }
 long oc_dup2(int oldfd, int newfd) { return dup2(oldfd,newfd)<0?-errno:0; }
 static long oc_dup(int fd) { int r=dup(fd); return r<0?-errno:r; }
@@ -302,17 +315,30 @@ void oc_sleep_ms(unsigned ms) {
     (void)oc_syscall4(162,(long)&ts,0,0,0);
 }
 long oc_fork(void) { return oc_syscall4(2,0,0,0,0); }
-static long oc_waitpid(int pid, int *status) {
+long oc_waitpid_sync(int pid, int *status) {
     for (;;) {
         long r=oc_syscall4(114,pid,(long)status,0,0);
         if (r==-4) continue;
         return r;
     }
 }
-static long oc_pipe(int fds[2]) {
+static long oc_waitpid(int pid, int *status) { return oc_waitpid_sync(pid,status); }
+long oc_pipe_cloexec(int fds[2]) {
     long r=oc_syscall4(42,(long)fds,0,0,0);
     if (r>=0) { (void)oc_syscall4(55,fds[0],2,1,0); (void)oc_syscall4(55,fds[1],2,1,0); }
     return r;
+}
+static long oc_pipe(int fds[2]) { return oc_pipe_cloexec(fds); }
+long oc_kill_sig(int pid, int sig) { return oc_syscall4(37,pid,sig,0,0); }
+int oc_poll_in(int fd, int timeout_ms) {
+    struct { int fd; short events; short revents; } p;
+    p.fd=fd; p.events=1; p.revents=0;
+    for (;;) {
+        long r=oc_syscall4(168,(long)&p,1,timeout_ms,0);
+        if (r==-4) continue;
+        if (r<=0) return (int)r;
+        return (p.revents&(1|16|8))?1:0;
+    }
 }
 long oc_dup2(int oldfd, int newfd) { return oc_syscall4(63,oldfd,newfd,0,0); }
 static long oc_dup(int fd) { return oc_syscall4(41,fd,0,0,0); }

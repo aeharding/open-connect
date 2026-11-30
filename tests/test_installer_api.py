@@ -1137,3 +1137,269 @@ class InstallerApiNative(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(r.returncode, 0, r.stderr.decode("utf-8", "replace"))
+
+    def test_aa_devices_connect_disconnect_and_usb_rejection(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            root = d / "oc"
+            sess = root / "sessions/session-inst01"
+            usb_sess = root / "sessions/session-usb001"
+            sess.mkdir(parents=True, mode=0o700)
+            usb_sess.mkdir(parents=True, mode=0o700)
+            feat = root / "feature"
+            feat.mkdir(parents=True, mode=0o700)
+            (feat / "aa-wireless.on").write_text("")
+            (root / "runtime").symlink_to(sess)
+            (root / "usb-runtime").symlink_to(usb_sess)
+            tok = "a" * 32
+            (sess / "token").write_text(tok + "\n")
+            (usb_sess / "token").write_text(tok + "\n")
+
+            # Build real 276-byte AvailablePairedListResp records (1 iPhone WCP + 1 Android with quote).
+            def rec(mac_hex, name, dev_id, wcp):
+                b = bytearray(276)
+                b[0:6] = bytes.fromhex(mac_hex)
+                nb = name.encode("utf-8")
+                b[6 : 6 + len(nb)] = nb
+                b[256:260] = dev_id.to_bytes(4, "little")
+                b[260:264] = (0xAF if wcp else 0x6F).to_bytes(4, "little")
+                b[264:268] = (1 if wcp else 0).to_bytes(4, "little")
+                return bytes(b)
+
+            raw_bytes = rec("58e28f4590a9", "iPhone", 1, 1) + rec(
+                "747446b0ed51", 'Pixel "7a"\\Pro', 3, 0
+            )
+            hex_dump = " ".join(f"{x:02x}" for x in raw_bytes)
+            mon_out = (
+                "signal sender=org.freedesktop.DBus member=NameAcquired\n"
+                "signal sender=:1.1 member=AvailablePairedListResp\n"
+                "   uint32 2\n"
+                "   struct {\n"
+                f"      array of bytes [ {hex_dump} ]\n"
+                "   }\n"
+            )
+            calls_log = d / "dbus.log"
+            mon_fail = d / "mon_fail"
+            mon_trunc = d / "mon_trunc"
+            mock_mon = d / "mock-dbus-monitor"
+            mock_mon.write_text(
+                f"""#!/bin/sh
+if [ -f "{mon_fail}" ]; then exit 1; fi
+if [ -f "{mon_trunc}" ]; then
+  printf 'signal sender=:1.1 member=AvailablePairedListResp\\n   uint32 9999999999'
+  exit 0
+fi
+cat <<'EOF'
+{mon_out}EOF
+sleep 2
+"""
+            )
+            mock_mon.chmod(0o755)
+            mock_send = d / "mock-dbus-send"
+            cp_stopped = d / "cp_stopped"
+            hfp_conn = d / "hfp_conn"
+            mock_send.write_text(
+                f"""#!/bin/sh
+echo "$@" >> "{calls_log}"
+case "$*" in
+  *NotifyTerminateCPAndLaunchAADialogResult*)
+    if [ "${{MOCK_CP_STICKY:-0}}" != "1" ]; then touch "{cp_stopped}"; fi
+    echo "   uint32 0" ;;
+  *ConnectRequestHfpAndAvp*)
+    if [ "${{MOCK_HFP_FAIL:-0}}" != "1" ]; then touch "{hfp_conn}"; fi
+    echo "   int32 100" ;;
+  *GetStatusMenuInfo*) echo "   boolean ${{MOCK_AA_ACTIVE:-true}}" ;;
+  *GetConnectDeviceInfo*)
+    if [ "${{MOCK_CP_SPOOF:-0}}" = "1" ]; then
+      printf '   struct {{\\n      string "boolean false"\\n      boolean true\\n   }}\\n'
+    elif [ -f "{cp_stopped}" ]; then echo "   boolean false"
+    else echo "   boolean ${{MOCK_CP_ACTIVE:-false}}"
+    fi ;;
+  *QueryConnectStatus*)
+    if [ "${{MOCK_HFP_TRUNC:-0}}" = "1" ]; then
+      printf '   int32 1\\n   int32 -'
+    elif [ -f "{hfp_conn}" ]; then
+      printf "   int32 1\\n   int32 3\\n   int32 3\\n   int32 100\\n"
+    else
+      printf "   int32 1\\n   int32 ${{MOCK_HFP_STATE:-3}}\\n   int32 ${{MOCK_HFP_ID:-3}}\\n   int32 100\\n"
+    fi ;;
+  *) echo "   int32 100" ;;
+esac
+"""
+            )
+            mock_send.chmod(0o755)
+
+            api = host_api()
+            env = {
+                **os.environ,
+                "OC_HOST_DBUS_SEND": str(mock_send),
+                "OC_HOST_DBUS_MONITOR": str(mock_mon),
+            }
+
+            def post(token_file, body, extra_env=None):
+                req = (
+                    f"POST /control HTTP/1.0\r\n"
+                    f"Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n{body}"
+                ).encode()
+                e = {**env, **(extra_env or {})}
+                res = subprocess.run(
+                    [str(api), str(token_file)],
+                    input=req,
+                    capture_output=True,
+                    env=e,
+                    timeout=20,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr.decode("utf-8", "replace"))
+                hdr, payload = res.stdout.decode("utf-8").split("\r\n\r\n", 1)
+                return hdr, json.loads(payload)
+
+            # 1. Installed session aa|devices parses paired list, JSON-escapes name, and flags connected device.
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-")
+            self.assertIn("200 OK", hdr)
+            self.assertEqual(data["ok"], True)
+            self.assertEqual(data["aaActive"], True)
+            self.assertEqual(data["carplayActive"], False)
+            self.assertEqual(data["hfpDeviceId"], 3)
+            self.assertEqual(len(data["devices"]), 2)
+            self.assertEqual(
+                data["devices"][0],
+                {
+                    "id": 1,
+                    "name": "iPhone",
+                    "mac": "58:E2:8F:45:90:A9",
+                    "wcp": True,
+                    "connected": False,
+                },
+            )
+            self.assertEqual(
+                data["devices"][1],
+                {
+                    "id": 3,
+                    "name": 'Pixel "7a"\\Pro',
+                    "mac": "74:74:46:B0:ED:51",
+                    "wcp": False,
+                    "connected": True,
+                },
+            )
+
+            # 2. aa|connect while CarPlay active calls NotifyTerminateCPAndLaunchAADialogResult,
+            #    connects HFP, waits for HFP Connected, then emits OpenConnectCtl("connect").
+            calls_log.unlink(missing_ok=True)
+            cp_stopped.unlink(missing_ok=True)
+            hfp_conn.unlink(missing_ok=True)
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {
+                    "MOCK_AA_ACTIVE": "false",
+                    "MOCK_CP_ACTIVE": "true",
+                    "MOCK_HFP_STATE": "6",
+                    "MOCK_HFP_ID": "0",
+                },
+            )
+            self.assertIn("200 OK", hdr)
+            self.assertEqual(data, {"ok": True, "id": 3, "switched": True})
+            logged = calls_log.read_text()
+            self.assertIn(
+                "com.jci.aapa.NotifyTerminateCPAndLaunchAADialogResult boolean:true", logged
+            )
+            self.assertIn("com.jci.bca.ConnectRequestHfpAndAvp uint32:3", logged)
+            self.assertIn(
+                "com.jci.aapa.OpenConnectCtl string:connect uint32:3 string:74:74:46:B0:ED:51",
+                logged,
+            )
+            self.assertLess(
+                logged.index("NotifyTerminateCPAndLaunchAADialogResult"),
+                logged.index("ConnectRequestHfpAndAvp"),
+            )
+            self.assertLess(
+                logged.index("ConnectRequestHfpAndAvp"),
+                logged.index("OpenConnectCtl string:connect"),
+            )
+
+            # 3. aa|disconnect emits OpenConnectCtl("disconnect", id, "") and calls DisconnectAll.
+            calls_log.unlink(missing_ok=True)
+            hdr, data = post(sess / "token", f"{tok}|-|aa|disconnect|3|-")
+            self.assertEqual(data, {"ok": True, "id": 3})
+            logged = calls_log.read_text()
+            self.assertIn("com.jci.aapa.OpenConnectCtl string:disconnect uint32:3 string:", logged)
+            self.assertIn("com.jci.bca.DisconnectAll", logged)
+
+            # 4. Failure & security edge cases (B4, B5, I1, I2, I6):
+            # 4a. Phone name containing "boolean false" cannot spoof GetConnectDeviceInfo (I2).
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-", {"MOCK_CP_SPOOF": "1"})
+            self.assertEqual(data["ok"], True)
+            self.assertEqual(data["carplayActive"], True)
+
+            # 4b. Monitor failure or truncated response returns query_failed (not fake empty list, I1/B4).
+            mon_fail.write_text("1")
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-")
+            mon_fail.unlink()
+            self.assertEqual(data, {"ok": False, "error": "query_failed"})
+            mon_trunc.write_text("1")
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-")
+            mon_trunc.unlink()
+            self.assertEqual(data, {"ok": False, "error": "query_failed"})
+
+            # 4c. Truncated int32 in QueryConnectStatus returns hfpDeviceId=0 safely without OOB read (B4).
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-", {"MOCK_HFP_TRUNC": "1"})
+            self.assertEqual(data["ok"], True)
+            self.assertEqual(data["hfpDeviceId"], 0)
+
+            # 4d. CarPlay fails to stop -> carplay_active error and NO OpenConnectCtl("connect") (B5).
+            calls_log.unlink(missing_ok=True)
+            cp_stopped.unlink(missing_ok=True)
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {"MOCK_AA_ACTIVE": "false", "MOCK_CP_ACTIVE": "true", "MOCK_CP_STICKY": "1"},
+            )
+            self.assertEqual(data, {"ok": False, "error": "carplay_active"})
+            self.assertNotIn("OpenConnectCtl string:connect", calls_log.read_text())
+
+            # 4e. HFP fails to connect -> hfp_timeout error and NO OpenConnectCtl("connect") (B5).
+            calls_log.unlink(missing_ok=True)
+            hfp_conn.unlink(missing_ok=True)
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {
+                    "MOCK_AA_ACTIVE": "false",
+                    "MOCK_CP_ACTIVE": "false",
+                    "MOCK_HFP_STATE": "6",
+                    "MOCK_HFP_ID": "0",
+                    "MOCK_HFP_FAIL": "1",
+                },
+            )
+            self.assertEqual(data, {"ok": False, "error": "hfp_timeout"})
+            self.assertNotIn("OpenConnectCtl string:connect", calls_log.read_text())
+
+            # 4f. Closed installed session or missing feature/aa-wireless.on is strictly refused (I6).
+            (sess / "closed").write_text("1\n")
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-")
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+            (sess / "closed").unlink()
+            (feat / "aa-wireless.on").unlink()
+            hdr, data = post(sess / "token", f"{tok}|-|aa|devices|-|-")
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+            (feat / "aa-wireless.on").write_text("")
+
+            # 5. USB session is strictly refused for aa ops.
+            hdr, data = post(usb_sess / "token", f"{tok}|-|aa|devices|-|-")
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+
+            # 6. Invalid device IDs and non-dash fields[1] are rejected with 400.
+            for bad_body in (f"{tok}|-|aa|connect|0|-", f"{tok}|{'b' * 32}|aa|devices|-|-"):
+                req = (
+                    f"POST /control HTTP/1.0\r\nContent-Type: text/plain\r\n"
+                    f"Content-Length: {len(bad_body)}\r\n\r\n{bad_body}"
+                ).encode()
+                r = subprocess.run(
+                    [str(api), str(sess / "token")],
+                    input=req,
+                    capture_output=True,
+                    env=env,
+                    timeout=10,
+                )
+                self.assertIn(b"400 Bad Request", r.stdout)

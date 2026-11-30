@@ -165,6 +165,7 @@ def host_api() -> Path:
             "oc-txn.c",
             "oc-render.c",
             "oc-api.c",
+            "oc-aa-ctl.c",
         )
     ]
     headers = sorted(core_dir.glob("*.h"))

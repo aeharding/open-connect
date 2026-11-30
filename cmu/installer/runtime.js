@@ -495,6 +495,50 @@ var OpenConnect = (function () {
       busy: function () {
         return busy || pending;
       },
+      aaDevices: function (reply) {
+        if (typeof reply !== "function") {
+          return null;
+        }
+        return ctrl(
+          token + "|-|aa|devices|-|-",
+          function (answer) {
+            reply(answer && answer.ok === true && Array.isArray(answer.devices) ? answer : null);
+          },
+          10000
+        );
+      },
+      aaConnect: function (id, reply) {
+        if (typeof reply !== "function") {
+          return null;
+        }
+        if (typeof id !== "number" || Math.floor(id) !== id || !(id > 0 && id < 100)) {
+          reply(null);
+          return null;
+        }
+        return ctrl(
+          token + "|-|aa|connect|" + id + "|-",
+          function (answer) {
+            reply(answer && answer.ok === true ? answer : null);
+          },
+          18000
+        );
+      },
+      aaDisconnect: function (id, reply) {
+        if (typeof reply !== "function") {
+          return null;
+        }
+        if (typeof id !== "number" || Math.floor(id) !== id || !(id > 0 && id < 100)) {
+          reply(null);
+          return null;
+        }
+        return ctrl(
+          token + "|-|aa|disconnect|" + id + "|-",
+          function (answer) {
+            reply(answer && answer.ok === true ? answer : null);
+          },
+          8000
+        );
+      },
       restart: function (leave) {
         return values() && state.restart && !pending && run("restart", null, null, leave);
       }

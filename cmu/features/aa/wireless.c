@@ -253,6 +253,8 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_CARPLAY_SIG_UNLOCK_ADD     1002u
 #define OC_CDRP_REQ_RESET_AA          1003u
 #define OC_CARPLAY_SIG_WIRELESS_STATE 1005u
+#define OC_AA_CTL_DISCONNECT          1006u
+#define OC_AA_CTL_CONNECT             1007u
 #define OC_BDS_SVC_HFP                1u
 #define OC_BDS_SVC_A2DP               2u
 #define OC_BDS_SVC_AA_WIRELESS        15u
@@ -1167,6 +1169,8 @@ static DBusConnection *open_service_dbus(int subscribe, int *fd_out, char unique
     static const char kMatchCarPlay[] = "type='signal',interface='com.jci.carplay'";
     static const char kMatchCdrpReset[] =
         "eavesdrop='true',type='method_call',interface='com.jci.cdrp',member='SetDeviceSettings'";
+    static const char kMatchAaCtl[] =
+        "type='signal',interface='com.jci.aapa',member='OpenConnectCtl'";
 
     *fd_out = -1;
     unique_out[0] = '\0';
@@ -1191,6 +1195,7 @@ static DBusConnection *open_service_dbus(int subscribe, int *fd_out, char unique
             /* Best-effort eavesdrop on Cdrp::ResetAAconnection (SetDeviceSettings index=4)
              * permitted by /etc/dbus-1/service.d/jci_service.conf. */
             (void)dbus_call_add_match(conn, kMatchCdrpReset, 1000);
+            (void)dbus_call_add_match(conn, kMatchAaCtl, 1000);
         }
     }
     int fd = -1;
@@ -1216,6 +1221,61 @@ static int dbus_parse_bds_signal(const char *self_name, DBusMessage *msg, oc_bds
     static const char kCpWdev[] = "WirelessDeviceStatusSignal";
     static const char kCdrpIface[] = "com.jci.cdrp";
     static const char kCdrpSetDev[] = "SetDeviceSettings";
+    static const char kAaIface[] = "com.jci.aapa";
+    static const char kAaCtl[] = "OpenConnectCtl";
+
+    if (dbus_message_is_signal(msg, kAaIface, kAaCtl)) {
+        oc_dbus_iter_t it;
+        if (!dbus_message_iter_init(msg, &it) ||
+            dbus_message_iter_get_arg_type(&it) != OC_DBUS_TYPE_STRING) return 0;
+        const char *act = NULL;
+        dbus_message_iter_get_basic(&it, &act);
+        if (!act) return 0;
+        static const char kDiscAct[] = "disconnect";
+        static const char kConnAct[] = "connect";
+        oc_aa_zero(out, sizeof(*out));
+        if (oc_aa_streq(act, kDiscAct)) out->msg_type = OC_AA_CTL_DISCONNECT;
+        else if (oc_aa_streq(act, kConnAct)) out->msg_type = OC_AA_CTL_CONNECT;
+        else return 0;
+        if (dbus_message_iter_next(&it) &&
+            dbus_message_iter_get_arg_type(&it) == OC_DBUS_TYPE_UINT32) {
+            dbus_message_iter_get_basic(&it, &out->device_id);
+        }
+        if (dbus_message_iter_next(&it) &&
+            dbus_message_iter_get_arg_type(&it) == OC_DBUS_TYPE_STRING) {
+            const char *mac = NULL;
+            dbus_message_iter_get_basic(&it, &mac);
+            if (mac && mac[0]) {
+                uint8_t addr[6];
+                int ok_mac = 1;
+                for (unsigned b = 0; b < 6u; ++b) {
+                    char c0 = mac[b * 3u];
+                    if (!c0) {
+                        ok_mac = 0;
+                        break;
+                    }
+                    char c1 = mac[b * 3u + 1u];
+                    int h0 = (c0 >= '0' && c0 <= '9') ? (c0 - '0')
+                           : (c0 >= 'A' && c0 <= 'F') ? (c0 - 'A' + 10)
+                           : (c0 >= 'a' && c0 <= 'f') ? (c0 - 'a' + 10) : -1;
+                    int h1 = (c1 >= '0' && c1 <= '9') ? (c1 - '0')
+                           : (c1 >= 'A' && c1 <= 'F') ? (c1 - 'A' + 10)
+                           : (c1 >= 'a' && c1 <= 'f') ? (c1 - 'a' + 10) : -1;
+                    if (h0 < 0 || h1 < 0 || (b < 5u ? mac[b * 3u + 2u] != ':' : mac[17] != '\0')) {
+                        ok_mac = 0;
+                        break;
+                    }
+                    addr[b] = (uint8_t)((h0 << 4) | h1);
+                }
+                if (ok_mac) {
+                    oc_aa_copy(out->bd_addr, addr, 6u);
+                    oc_aa_strlcpy(out->bd_addr_str, mac, sizeof(out->bd_addr_str));
+                    out->status = 1u;
+                }
+            }
+        }
+        return 1;
+    }
 
     if (dbus_message_is_method_call(msg, kCdrpIface, kCdrpSetDev)) {
         oc_dbus_iter_t it;
@@ -1461,14 +1521,18 @@ typedef struct {
 
 /* Must be called without holding g_dm_cb_lock or g_wlock (may perform a
  * bounded D-Bus query to com.jci.carplay.GetConnectDeviceInfo). */
-static int sup_carplay_busy(const oc_sup_state_t *st, void *dbus_conn) {
-    if (st->carplay_yield_active) return 1;
+static int sup_carplay_live_active(void *dbus_conn) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
     (void)dbus_conn;
     return mock_carplay_is_active() ? 1 : 0;
 #else
     return dbus_carplay_is_active((DBusConnection *)dbus_conn, 300);
 #endif
+}
+
+static int sup_carplay_busy(const oc_sup_state_t *st, void *dbus_conn) {
+    if (st->carplay_yield_active) return 1;
+    return sup_carplay_live_active(dbus_conn);
 }
 
 static void expire_timers(oc_sup_state_t *st, uint32_t now) {
@@ -1791,8 +1855,39 @@ static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn) {
 static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                              const oc_bds_event_t *ev) {
     expire_timers(st, now_ms());
-    if (ev->msg_type == OC_CDRP_REQ_RESET_AA) {
+    if (ev->msg_type == OC_CDRP_REQ_RESET_AA || ev->msg_type == OC_AA_CTL_DISCONNECT) {
         yield_wifi_for_carplay(st, dbus_conn);
+        return;
+    }
+    if (ev->msg_type == OC_AA_CTL_CONNECT) {
+        if (ev->device_id == 0u || st->pty_fd >= 0) return;
+        pthread_mutex_lock(&g_wlock);
+        int busy = g_wired_active || g_wifi_active;
+        pthread_mutex_unlock(&g_wlock);
+        if (busy) return;
+        if (ev->status != 1u && (!st->has_peer || st->peer_dev_id != ev->device_id || !st->peer_str[0])) {
+            return;
+        }
+        if (sup_carplay_live_active(dbus_conn)) return;
+
+        st->carplay_yield_active = 0;
+        st->has_last_spp = 0;
+        if (ev->status == 1u) {
+            if (!st->has_peer || st->peer_dev_id != ev->device_id) {
+                st->peer_profiles = 0u;
+            }
+            oc_aa_copy(st->peer_addr, ev->bd_addr, 6u);
+            oc_aa_strlcpy(st->peer_str, ev->bd_addr_str, sizeof(st->peer_str));
+            st->peer_dev_id = ev->device_id;
+            st->has_peer = 1;
+        }
+        if (st->has_peer && st->peer_str[0]) {
+            pthread_mutex_lock(&g_wlock);
+            oc_aa_strlcpy(g_last_bt_mac, st->peer_str, sizeof(g_last_bt_mac));
+            pthread_mutex_unlock(&g_wlock);
+            st->connect_tries = 3;
+            st->connect_at_ms = now_ms();
+        }
         return;
     }
     if (ev->msg_type == OC_CARPLAY_SIG_WIRELESS_STATE) {

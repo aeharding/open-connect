@@ -25,7 +25,8 @@ CORE_SRCS = $(SHARED_CORE_SRCS) cmu/installer/core/oc-plan.c \
     cmu/installer/core/oc-store.c cmu/installer/core/oc-boot.c
 API_SRCS = cmu/installer/api.c $(SHARED_CORE_SRCS) cmu/installer/core/oc-root.c \
     cmu/installer/core/oc-access.c cmu/installer/core/oc-txn.c \
-    cmu/installer/core/oc-render.c cmu/installer/core/oc-api.c
+    cmu/installer/core/oc-render.c cmu/installer/core/oc-api.c \
+    cmu/installer/core/oc-aa-ctl.c
 INSTALL_SRCS = cmu/installer/install.c $(SHARED_CORE_SRCS) cmu/installer/core/oc-root.c \
     cmu/installer/core/oc-access.c cmu/installer/core/oc-txn.c \
     cmu/installer/core/oc-render.c cmu/installer/core/oc-compose.c

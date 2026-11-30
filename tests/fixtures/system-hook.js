@@ -534,4 +534,147 @@ for (const skip of [0, 1]) {
         assert.equal(existing.getAtSpeedValue(), false);
     }
 }
+{
+    // Issue #322: OPEN_CONNECT_WAA sets fw._ocAaWireless and rewrites netmgmt AP labels.
+    function makeNetmgmt() {
+        const updates = [];
+        const ctrl = {
+            dataList: {
+                itemCount: 2,
+                items: [
+                    {appData: 0, text1Id: "LOff"},
+                    {appData: 2, text1Id: "Apple-CarPlay"}
+                ]
+            },
+            updateItems(a, b) { updates.push([a, b]); }
+        };
+        const switchCtrl = {
+            dataList: {
+                itemCount: 1,
+                items: [{label1Id: "SOff"}]
+            },
+            updateItems(a, b) { updates.push(["sw", a, b]); }
+        };
+        return {
+            updates,
+            ctrl,
+            switchCtrl,
+            _wifiMode: 2,
+            _currentContextTemplate: {netmgmtList2Ctrl: ctrl},
+            _contextTable: {
+                WifiMode2: {
+                    controlProperties: {
+                        List2Ctrl: {
+                            dataList: {
+                                itemCount: 2,
+                                items: [
+                                    {appData: 0, text1Id: "LOff"},
+                                    {appData: 2, text1Id: "Apple-CarPlay"}
+                                ]
+                            }
+                        }
+                    }
+                },
+                WifiMode3: {
+                    controlProperties: {
+                        List2Ctrl: {
+                            dataList: {
+                                itemCount: 3,
+                                items: [
+                                    {appData: 0, text1Id: "LOff"},
+                                    {appData: 2, text1Id: "Apple-CarPlay"},
+                                    {appData: 1, text1Id: "ConnectedServices"}
+                                ]
+                            }
+                        }
+                    }
+                }
+            },
+            _updateMode2() {
+                this._currentContextTemplate = {netmgmtList2Ctrl: this.ctrl};
+                this.ctrl.dataList = {
+                    itemCount: 2,
+                    items: [
+                        {appData: 0, text1Id: "LOff"},
+                        {appData: 2, text1Id: "Apple-CarPlay"}
+                    ]
+                };
+            },
+            _updateMode3() {
+                this._currentContextTemplate = {netmgmtList2Ctrl: this.ctrl};
+                this.ctrl.dataList = {
+                    itemCount: 3,
+                    items: [
+                        {appData: 0, text1Id: "LOff"},
+                        {appData: 2, text1Id: "Apple-CarPlay"},
+                        {appData: 1, text1Id: "ConnectedServices"}
+                    ]
+                };
+            },
+            _updateNetworkOptionsOffAPWiFiSwitch() {
+                this._currentContextTemplate = {netmgmtList2Ctrl: this.switchCtrl};
+                this.switchCtrl.dataList.items[0].label1Id = this._wifiMode === 2 ? "AppleCarPlay" : "SOff";
+            }
+        };
+    }
+
+    const netApp = makeNetmgmt();
+    const fw = {
+        _appInstances: {},
+        _initApp(id) {
+            if (id === "netmgmt") {
+                this._appInstances.netmgmt = netApp;
+            }
+        }
+    };
+    const box = {framework: fw};
+    vm.createContext(box);
+    vm.runInContext(source.replace("/*OPEN_CONNECT_APPLIED*/", '0,""'), box);
+    assert.equal(fw._ocAaWireless, 1);
+    fw._initApp("netmgmt");
+    assert.equal(netApp._contextTable.WifiMode2.controlProperties.List2Ctrl.dataList.items[1].text1, "CarPlay / Android Auto");
+    assert.equal("text1Id" in netApp._contextTable.WifiMode2.controlProperties.List2Ctrl.dataList.items[1], false);
+    assert.equal(netApp._contextTable.WifiMode3.controlProperties.List2Ctrl.dataList.items[1].text1, "CarPlay / Android Auto");
+    netApp._updateMode2();
+    assert.equal(netApp.ctrl.dataList.items[1].text1, "CarPlay / Android Auto");
+    netApp._updateMode3();
+    assert.equal(netApp.ctrl.dataList.items[1].text1, "CarPlay / Android Auto");
+    netApp._wifiMode = 2;
+    netApp._updateNetworkOptionsOffAPWiFiSwitch();
+    assert.equal(netApp.switchCtrl.dataList.items[0].label1, "CarPlay / AA");
+    assert.equal("label1Id" in netApp.switchCtrl.dataList.items[0], false);
+    netApp._wifiMode = 0;
+    netApp._updateNetworkOptionsOffAPWiFiSwitch();
+    assert.equal(netApp.switchCtrl.dataList.items[0].label1Id, "SOff");
+    assert.equal("label1" in netApp.switchCtrl.dataList.items[0], false);
+}
+
+// Verify every combination of oc-render.c conditional block/call stripping yields syntactically valid JS
+// and leaks zero OPEN_CONNECT_* markers.
+{
+    const flags = ["AA", "SO", "NAV", "SPEED", "WAA"];
+    for (let mask = 0; mask < (1 << flags.length); mask += 1) {
+        const active = {};
+        flags.forEach((f, idx) => { active[f] = !!(mask & (1 << idx)); });
+        const inBlock = {};
+        const kept = [];
+        for (const rawLine of source.split("\n")) {
+            let line = rawLine;
+            let skipLine = false;
+            let markerOnly = false;
+            for (const f of flags) {
+                if (line.includes(`/* OPEN_CONNECT_${f}_BEGIN */`)) { inBlock[f] = true; markerOnly = true; }
+                if (line.includes(`/* OPEN_CONNECT_${f}_END */`)) { inBlock[f] = false; markerOnly = true; }
+                const callTok = `/* OPEN_CONNECT_${f}_CALL */`;
+                if (!active[f] && (inBlock[f] || line.includes(callTok))) { skipLine = true; }
+                line = line.replace(` ${callTok}`, "").replace(callTok, "");
+            }
+            if (markerOnly || skipLine) { continue; }
+            kept.push(line.replace("/*OPEN_CONNECT_APPLIED*/", '1,"",0,0,0,0'));
+        }
+        const out = kept.join("\n");
+        assert.equal(out.includes("OPEN_CONNECT_"), false, `Leaked marker for mask=${mask}`);
+        new vm.Script(out);
+    }
+}
 console.log("System hook preserves source indices, applied policy, late visibility, source order, nav conveniences, reload, app disclaimers and factory Intro");

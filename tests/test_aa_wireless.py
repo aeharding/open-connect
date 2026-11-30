@@ -2180,6 +2180,103 @@ int main(int argc, char **argv) {
         g_aa_warn_on = 0;
     }
 
+    /* 9. OpenConnectCtl ("disconnect" / "connect") signal handling (#322):
+     *    OC_AA_CTL_DISCONNECT (1006) tears down active Wireless AA and arms cooldown;
+     *    OC_AA_CTL_CONNECT (1007) clears cooldown and initiates outbound WPP RFCOMM immediately. */
+    {
+        pthread_mutex_lock(&g_mu);
+        g_ap_started = 1;
+        g_ap_allow_prewarm = 0;
+        g_carplay_active = 0;
+        g_clock_ms = 300000u;
+        int en_before = g_en_calls;
+        int dis_before = g_dis_calls;
+        int conn_before = g_bds_connect_calls;
+        pthread_mutex_unlock(&g_mu);
+
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        test_bds_event_t hfp8 = {0};
+        hfp8.msg_type = 130u;
+        hfp8.status = 100u;
+        hfp8.service_id = 1u;
+        hfp8.service_type = 0x100u;
+        hfp8.device_id = 3u;
+        memcpy(hfp8.bd_addr, (uint8_t[6]){0x74, 0x74, 0x46, 0xb0, 0xed, 0x51}, 6);
+        snprintf(hfp8.bd_addr_str, sizeof(hfp8.bd_addr_str), "74:74:46:B0:ED:51");
+        push_bds_event(&hfp8);
+        uint32_t tcp8_conn[2] = {0x0303u, 0u};
+        g_captured_status_cb(NULL, tcp8_conn);
+        wait_cond(&g_en_calls, en_before + 1, __LINE__);
+
+        /* Manual disconnect tears down AA and blocks passive reconnect during cooldown. */
+        test_bds_event_t ctl_disc = {0};
+        ctl_disc.msg_type = 1006u;
+        push_bds_event(&ctl_disc);
+        wait_cond(&g_dis_calls, dis_before + 1, __LINE__);
+
+        /* Passive TCP reconnect during cooldown is suppressed. */
+        g_captured_status_cb(NULL, tcp8_conn);
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_en_calls == en_before + 1);
+        pthread_mutex_unlock(&g_mu);
+
+        /* Manual connect with mismatched device_id or zero device_id MUST NOT dial stale peer
+         * AND MUST preserve the active yield cooldown against passive TCP reconnect (B5, R2-I1). */
+        test_bds_event_t ctl_zero = {0};
+        ctl_zero.msg_type = 1007u;
+        ctl_zero.device_id = 0u;
+        push_bds_event(&ctl_zero);
+        test_bds_event_t ctl_mismatch = {0};
+        ctl_mismatch.msg_type = 1007u;
+        ctl_mismatch.device_id = 7u;
+        push_bds_event(&ctl_mismatch);
+        usleep(30000);
+        g_captured_status_cb(NULL, tcp8_conn);
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == conn_before);
+        assert(g_en_calls == en_before + 1);
+        pthread_mutex_unlock(&g_mu);
+
+        /* Manual connect with matching device_id clears cooldown and triggers outbound WPP connect. */
+        test_bds_event_t ctl_conn = {0};
+        ctl_conn.msg_type = 1007u;
+        ctl_conn.device_id = 3u;
+        push_bds_event(&ctl_conn);
+        wait_cond(&g_bds_connect_calls, conn_before + 1, __LINE__);
+        g_captured_status_cb(NULL, tcp8_conn);
+        wait_cond(&g_en_calls, en_before + 2, __LINE__);
+        uint32_t tcp8_disc[2] = {0x0300u, 0u};
+        g_captured_status_cb(NULL, tcp8_disc);
+        wait_cond(&g_dis_calls, dis_before + 2, __LINE__);
+        assert(aap_destroy_session(&aap_h) == 0);
+
+        /* Manual connect with has_peer == 0 + authoritative MAC populates peer and dials (B5). */
+        pthread_mutex_lock(&g_mu);
+        g_carplay_active = 1;
+        int conn_cp = g_bds_connect_calls;
+        pthread_mutex_unlock(&g_mu);
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        test_bds_event_t ctl_mac = {0};
+        ctl_mac.msg_type = 1007u;
+        ctl_mac.device_id = 5u;
+        ctl_mac.status = 1u;
+        memcpy(ctl_mac.bd_addr, (uint8_t[6]){0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x05}, 6);
+        snprintf(ctl_mac.bd_addr_str, sizeof(ctl_mac.bd_addr_str), "AA:BB:CC:DD:EE:05");
+        /* While CarPlay active, manual connect is ignored without dialing (M5). */
+        push_bds_event(&ctl_mac);
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == conn_cp);
+        g_carplay_active = 0;
+        pthread_mutex_unlock(&g_mu);
+        /* Once CarPlay inactive, manual connect with MAC populates peer and dials even with has_peer == 0. */
+        push_bds_event(&ctl_mac);
+        wait_cond(&g_bds_connect_calls, conn_cp + 1, __LINE__);
+        assert(aap_destroy_session(&aap_h) == 0);
+    }
+
     for (int i = 0; i < 20; ++i) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         assert(aap_destroy_session(&aap_h) == 0);

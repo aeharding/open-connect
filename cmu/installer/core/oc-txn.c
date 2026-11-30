@@ -879,8 +879,9 @@ static void oc_detach_composed_wireless_mounts(int root) {
     /* On Linux 3.0.35 relfs, unlinking a composed file under /data_persist while it is
      * actively bind-mounted over rootfs returns -EBUSY (cleanup_failed). Once record has
      * transitioned to purge, lazily detach only our known composed wireless bind mounts
-     * sourced from /dev/mmcblk0p2 so oc_rm_tree_cb_cleanup succeeds cleanly on live boots
-     * without touching /tmp/open-connect-orig aliases (sourced from /dev/ffx01p1). */
+     * whose topmost mount is sourced from /dev/mmcblk0p2 (relfs), so oc_rm_tree_cb_cleanup
+     * succeeds cleanly on live boots without touching /tmp/open-connect-orig aliases
+     * (sourced from /dev/ffx01p1) or foreign stacked mounts. */
     static const char *const targets[5]={
         "/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
         "/jci/nms/ap_profiles.xml",
@@ -889,15 +890,19 @@ static void oc_detach_composed_wireless_mounts(int root) {
         "/jci/scripts/jci-fw.sh"
     };
     if (oc_text(root,"proc/self/mounts",oc_mscratch,sizeof oc_mscratch,1)<0) return;
-    char *p=oc_mscratch, *f[6];
-    while (oc_mounts_next(&p,f)>0) {
-        if (!oc_equal(f[0],"/dev/mmcblk0p2") || !oc_equal(f[2],"relfs")) continue;
+    unsigned char top_ours[5]={0,0,0,0,0};
+    char *p=oc_mscratch, *f[6]; int mr;
+    while ((mr=oc_mounts_next(&p,f))>0) {
         for (unsigned i=0; i<5; ++i) {
             if (oc_equal(f[1],targets[i])) {
-                (void)oc_umount_detach(targets[i]);
+                top_ours[i]=(oc_equal(f[0],"/dev/mmcblk0p2") && oc_equal(f[2],"relfs")) ? 1 : 0;
                 break;
             }
         }
+    }
+    if (mr!=0) return;
+    for (unsigned i=0; i<5; ++i) {
+        if (top_ours[i]) (void)oc_umount_detach(targets[i]);
     }
 }
 

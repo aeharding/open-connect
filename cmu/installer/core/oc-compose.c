@@ -576,11 +576,19 @@ static int oc_str_ends_with(const char *s, const char *suf) {
     return sl>=fl && oc_equal(s+(sl-fl),suf);
 }
 
+static int oc_mount_top_is_tmpfs(int root, const char *target) {
+    if (oc_text(root,"proc/self/mounts",oc_mscratch,sizeof oc_mscratch,1)<0) return 0;
+    int top=0, mr; char *p=oc_mscratch, *f[6];
+    while ((mr=oc_mounts_next(&p,f))>0) {
+        if (oc_equal(f[1],target)) top=oc_equal(f[2],"tmpfs") ? 1 : 0;
+    }
+    return mr==0 && top;
+}
+
 static int oc_open_verified_wireless_cfg(int root, unsigned idx, int *dir_out, int *already_out) {
     const OcPin *pin=&oc_wireless_cfg_pins[idx];
     const char *leaf=oc_wcfg_leaves[idx];
     const char *stock_pin=oc_pin_digest(pin->key,pin->digest);
-    const char *out_pin=oc_wcfg_out_pin(idx);
     long fdir=oc_beneath(root,oc_wcfg_parents[idx],OC_DIRECTORY,0);
     if (fdir>=0 && oc_verify_file_sha((int)fdir,leaf,stock_pin,262144)) {
         *dir_out=(int)fdir; *already_out=0;
@@ -591,19 +599,26 @@ static int oc_open_verified_wireless_cfg(int root, unsigned idx, int *dir_out, i
     long tdir=has_rm ? oc_beneath(root,"tmp",OC_DIRECTORY,0) : -1;
     int odir=tdir>=0 ? oc_open_private((int)tdir,"open-connect-orig") : -1;
     if (tdir>=0) (void)oc_close((int)tdir);
-    if (odir>=0 && oc_hash_file_at(odir,leaf,dig,&om) &&
-        om.size<=262144 && om.device==rm.device && oc_equal(dig,stock_pin)) {
-        if (fdir>=0) (void)oc_close((int)fdir);
-        *dir_out=odir; *already_out=0;
-        return 1;
+    int orig_present=0;
+    if (odir>=0) {
+        if (oc_hash_file_at(odir,leaf,dig,&om) &&
+            om.size<=262144 && om.device==rm.device && oc_equal(dig,stock_pin)) {
+            if (fdir>=0) (void)oc_close((int)fdir);
+            *dir_out=odir; *already_out=0;
+            return 1;
+        }
+        if (!oc_absent_at(odir,leaf)) orig_present=1;
+        (void)oc_close(odir);
     }
-    if (odir>=0) (void)oc_close(odir);
     /* Legacy upgrade path from pre-#324 wireless.sh where a live wireless boot
      * bind-mounted a tmpfs copy of the exact already-composed config over rootfs
-     * without creating /tmp/open-connect-orig/<leaf>. Only accepted when the
-     * file is on a non-rootfs device AND matches the exact 256-bit output pin. */
-    if (fdir>=0 && has_rm && oc_hash_file_at((int)fdir,leaf,dig,&om) &&
-        om.size<=262144 && om.device!=rm.device && oc_equal(dig,out_pin)) {
+     * without creating /tmp/open-connect-orig/<leaf>. Refuse whenever an orig alias
+     * exists (failed Branch 2), and require non-rootfs device, owner/group match,
+     * topmost tmpfs mount on pin->path, and exact 256-bit output pin. */
+    if (!orig_present && fdir>=0 && has_rm && oc_hash_file_at((int)fdir,leaf,dig,&om) &&
+        om.size<=262144 && om.device!=rm.device &&
+        om.uid==(unsigned)oc_owner() && om.gid==(unsigned)oc_group() &&
+        oc_mount_top_is_tmpfs(root,pin->path) && oc_equal(dig,oc_wcfg_out_pin(idx))) {
         *dir_out=(int)fdir; *already_out=1;
         return 1;
     }
@@ -618,7 +633,7 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
     unsigned mode=oc_composed_mode(leaf);
     long sfd=oc_openat(sdir,leaf,OC_READ,0);
     OcMeta sm={0};
-    long ofd=sfd>=0 ? oc_openat(work_fd,leaf,OC_RW|OC_CREATE|OC_EXCLUSIVE,mode) : -1;
+    long ofd=sfd>=0 ? oc_openat(work_fd,leaf,OC_WRITE|OC_CREATE|OC_EXCLUSIVE,mode) : -1;
     int ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
         sm.size<=262144;
     if (ok && already_composed) {
@@ -1299,7 +1314,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (data_fd>=0) (void)oc_close(data_fd);
         return cerr(err_out,"unsupported_original");
     }
-    /* Verify live OEM /jci/vui, CarPlay, and WL128x inputs BEFORE mutating packages/ or hardlinking old_pkg. */
+    /* Verify live OEM /jci/vui, CarPlay, WL128x, and wireless config inputs BEFORE mutating packages/ or hardlinking old_pkg. */
     {
         int vdir=oc_open_verified_vui(root);
         if (vdir<0) {

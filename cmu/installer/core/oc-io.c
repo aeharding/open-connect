@@ -210,7 +210,16 @@ const char *oc_pin_digest(const char *key, const char *prod) {
     return prod;
 }
 long oc_umount_detach(const char *target) {
-    (void)target;
+    const char *log_path=getenv("OC_TEST_UMOUNT_LOG");
+    if (log_path && *log_path && target) {
+        int fd=open(log_path,O_WRONLY|O_CREAT|O_APPEND,0600);
+        if (fd>=0) {
+            size_t len=strlen(target);
+            (void)write(fd,target,len);
+            (void)write(fd,"\n",1);
+            close(fd);
+        }
+    }
     return 0;
 }
 int oc_dir_iter(int folder, int (*cb)(const char *name, void *ctx), void *ctx) {
@@ -371,7 +380,8 @@ long oc_readlink(int folder, const char *name, char *out, unsigned capacity) {
 }
 long oc_mode(int fd, unsigned mode) { return oc_syscall4(94,fd,mode,0,0); }
 long oc_fchown(int fd, unsigned uid, unsigned gid) { return oc_syscall4(207,fd,uid,gid,0); }
-long oc_umount_detach(const char *target) { return oc_syscall4(52,(long)target,2,0,0); }
+/* MNT_DETACH (2) | UMOUNT_NOFOLLOW (8) = 10 (Linux >= 2.6.34; CMU kernel is 3.0.35). */
+long oc_umount_detach(const char *target) { return oc_syscall4(52,(long)target,10,0,0); }
 long oc_block(void) {
     oc_u64 mask=20483; /* HUP, INT, TERM, PIPE. */
     return oc_syscall4(175,0,(long)&mask,0,8);

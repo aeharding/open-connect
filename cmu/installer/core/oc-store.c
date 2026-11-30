@@ -287,7 +287,9 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
  * - Requires settled active OC1 with R_BEFORE=-, R_AFTER=-, legacy_undo=-.
  * - Snapshot GC pins R_BASE, R_CURRENT, and validated live selected/access-selected.
  * - Package & composed GC pins R_BACKEND, every surviving snapshot's package/selector,
- *   live runtime/usb-runtime sessions, and live feature/{uia.so,blmjcicarplay.so,wl128x-fw-4-sr.bin,maintenance.js} symlinks.
+ *   live runtime/usb-runtime sessions, and live feature/{uia.so,blmjcicarplay.so,
+ *   wl128x-fw-4-sr.bin,ap_profiles.xml,start_wifi.sh,BdsConfiguration.xml,jci-fw.sh,
+ *   maintenance.js} symlinks.
  * - Fail-closed on any unreadable/unowned surviving snapshot or malformed RAM pointer.
  * - Resumes .prune-* tombstones first; unlinks non-manifest leaves before files.sha256.
  */

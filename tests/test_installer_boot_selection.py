@@ -3070,35 +3070,83 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertEqual(gc_wl2.returncode, 0, gc_wl2.stderr)
                 self.assertFalse(old_wl_cdir.exists(), f"{wl_nm} unpinned composed dir leaked")
 
-            # Legacy v0.3.0-dev.31 composed/<pkg> containing "carplayd" must also be pruned cleanly.
-            leg_pid, _, leg_cdir = self._make_dummy_pkg_and_comp("cp-legacy-17")
-            leg_cpd = b"composed-cp-legacy-17-carplayd\n"
-            (leg_cdir / "carplayd").write_bytes(leg_cpd)
-            (leg_cdir / "carplayd").chmod(0o600)
-            with (leg_cdir / "files.sha256").open("a") as mf:
-                mf.write(f"{sha(leg_cpd)}  carplayd\n")
-            # Legacy 16-file and 17-file composed/<pkg> (pre-#324 origin/main) must also be pruned cleanly.
-            leg16_pid, _, leg16_cdir = self._make_dummy_pkg_and_comp("wl-legacy-16")
-            drop16 = (
+            drop_all_wl = (
                 "wl128x-fw-4-sr.bin",
                 "ap_profiles.xml",
                 "start_wifi.sh",
                 "BdsConfiguration.xml",
                 "jci-fw.sh",
             )
-            for nm in drop16:
+            drop_4_wcfg = (
+                "ap_profiles.xml",
+                "start_wifi.sh",
+                "BdsConfiguration.xml",
+                "jci-fw.sh",
+            )
+            # Legacy v0.3.0-dev.31 17-file composed/<pkg> (16 base + "carplayd") must be pruned cleanly.
+            leg_pid, _, leg_cdir = self._make_dummy_pkg_and_comp("cp-legacy-17")
+            for nm in drop_all_wl:
+                (leg_cdir / nm).unlink()
+            leg_cpd = b"composed-cp-legacy-17-carplayd\n"
+            (leg_cdir / "carplayd").write_bytes(leg_cpd)
+            (leg_cdir / "carplayd").chmod(0o600)
+            (leg_cdir / "files.sha256").write_text(
+                "".join(
+                    line
+                    for line in (leg_cdir / "files.sha256").read_text().splitlines(keepends=True)
+                    if not any(line.endswith(f"  {nm}\n") for nm in drop_all_wl)
+                )
+                + f"{sha(leg_cpd)}  carplayd\n"
+            )
+            # Legacy 16-file composed/<pkg> (pre-WL128x) must be pruned cleanly.
+            leg16_pid, _, leg16_cdir = self._make_dummy_pkg_and_comp("wl-legacy-16")
+            for nm in drop_all_wl:
                 (leg16_cdir / nm).unlink()
             (leg16_cdir / "files.sha256").write_text(
                 "".join(
                     line
                     for line in (leg16_cdir / "files.sha256").read_text().splitlines(keepends=True)
-                    if not any(line.endswith(f"  {nm}\n") for nm in drop16)
+                    if not any(line.endswith(f"  {nm}\n") for nm in drop_all_wl)
                 )
             )
+            # Legacy 17-file composed/<pkg> (pre-#324 origin/main: 16 base + wl128x-fw-4-sr.bin) must be pruned cleanly.
+            leg17_pid, _, leg17_cdir = self._make_dummy_pkg_and_comp("wl-legacy-17")
+            for nm in drop_4_wcfg:
+                (leg17_cdir / nm).unlink()
+            (leg17_cdir / "files.sha256").write_text(
+                "".join(
+                    line
+                    for line in (leg17_cdir / "files.sha256").read_text().splitlines(keepends=True)
+                    if not any(line.endswith(f"  {nm}\n") for nm in drop_4_wcfg)
+                )
+            )
+            # Negative GC mode-enforcement: composed dirs with wrong leaf modes (start_wifi.sh 0600 or
+            # ap_profiles.xml 0700) MUST NOT be pruned by GC until their modes match oc_gc_candidate_owned.
+            _, _, bad_sh_cdir = self._make_dummy_pkg_and_comp("bad-mode-sh")
+            (bad_sh_cdir / "start_wifi.sh").chmod(0o600)
+            _, _, bad_xml_cdir = self._make_dummy_pkg_and_comp("bad-mode-xml")
+            (bad_xml_cdir / "ap_profiles.xml").chmod(0o700)
             gc_res3 = self._run_gc(lock_fd=lf.fileno())
             self.assertEqual(gc_res3.returncode, 0, gc_res3.stderr)
-            self.assertFalse(leg16_cdir.exists())
+            self.assertFalse(
+                leg16_cdir.exists(), f"legacy 16-file composed/{leg16_pid} leaked in GC"
+            )
+            self.assertFalse(
+                leg17_cdir.exists(), f"legacy 17-file composed/{leg17_pid} leaked in GC"
+            )
             self.assertFalse(leg_cdir.exists(), f"legacy 17-file composed/{leg_pid} leaked in GC")
+            self.assertTrue(
+                bad_sh_cdir.is_dir(), "GC pruned composed dir with wrong start_wifi.sh mode 0600"
+            )
+            self.assertTrue(
+                bad_xml_cdir.is_dir(), "GC pruned composed dir with wrong ap_profiles.xml mode 0700"
+            )
+            (bad_sh_cdir / "start_wifi.sh").chmod(0o700)
+            (bad_xml_cdir / "ap_profiles.xml").chmod(0o600)
+            gc_res4 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_res4.returncode, 0, gc_res4.stderr)
+            self.assertFalse(bad_sh_cdir.exists())
+            self.assertFalse(bad_xml_cdir.exists())
 
     def test_touch_mode_3_stages_nng_speed_and_handles_lvds_nvram_and_script_guards(self):
         # 1. touch=3 requires lvds_speed_restriction=disable, stages nng-speed.sh (0600),

@@ -59,7 +59,6 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/tmp/open-connect", str(self.root))
         source = source.replace('test "$(id -u)" = 0', f'test "$(id -u)" = {os.getuid()}')
         source = source.replace("700:0:0", f"700:{os.getuid()}:{os.getgid()}")
-        source = source.replace("600:0:0", f"600:{os.getuid()}:{os.getgid()}")
         source = source.replace("$mode:0:0", f"$mode:{os.getuid()}:{os.getgid()}")
         source = source.replace(" = 36:0:0", f" = 36:{os.getuid()}:{os.getgid()}")
         source = source.replace(

@@ -1699,6 +1699,20 @@ class NativeInstall(unittest.TestCase):
                 (data / "composed" / pkg3 / "uia.so").stat().st_ino,
                 (data / "composed" / pkg2 / "uia.so").stat().st_ino,
             )
+            for wcfg_nm, wcfg_mode in (
+                ("ap_profiles.xml", 0o600),
+                ("start_wifi.sh", 0o700),
+                ("BdsConfiguration.xml", 0o600),
+                ("jci-fw.sh", 0o700),
+            ):
+                self.assertEqual(
+                    (data / "composed" / pkg3 / wcfg_nm).stat().st_ino,
+                    (data / "composed" / pkg2 / wcfg_nm).stat().st_ino,
+                )
+                self.assertEqual(
+                    (data / "composed" / pkg3 / wcfg_nm).stat().st_mode & 0o777,
+                    wcfg_mode,
+                )
 
             pkg3_auto_ino = (data / "composed" / pkg3 / "autostart").stat().st_ino
             pkg3_api_ino = (data / "packages" / pkg3 / "api").stat().st_ino
@@ -1773,14 +1787,20 @@ class NativeInstall(unittest.TestCase):
             self.assertNotEqual(p5c.returncode, 0)
             self.assertEqual(r5c["error"], "wl128x_inputs_changed")
             p_wl.write_bytes(orig_wl)
-            # 6d) Tampered wireless config MUST refuse with wireless_inputs_changed BEFORE mutating packages/!
-            p_ap = root / "jci/nms/ap_profiles.xml"
-            orig_ap = p_ap.read_bytes()
-            p_ap.write_bytes(b"<AP_PROFILES>tampered</AP_PROFILES>\n")
-            p5d, r5d = self._call_api(usb_hook / "api", usb_hook, snap4, "install", env=env)
-            self.assertNotEqual(p5d.returncode, 0)
-            self.assertEqual(r5d["error"], "wireless_inputs_changed")
-            p_ap.write_bytes(orig_ap)
+            # 6d) Tampered wireless configs MUST refuse with wireless_inputs_changed BEFORE mutating packages/!
+            for rel in (
+                "jci/nms/ap_profiles.xml",
+                "jci/scripts/start_wifi.sh",
+                "jci/bds/BdsConfiguration.xml",
+                "jci/scripts/jci-fw.sh",
+            ):
+                p_wcfg = root / rel
+                orig_wcfg = p_wcfg.read_bytes()
+                p_wcfg.write_bytes(b"tampered wireless config\n")
+                p5d, r5d = self._call_api(usb_hook / "api", usb_hook, snap4, "install", env=env)
+                self.assertNotEqual(p5d.returncode, 0)
+                self.assertEqual(r5d["error"], "wireless_inputs_changed")
+                p_wcfg.write_bytes(orig_wcfg)
             # Verify composed modes for all 4 static wireless configs (0600 XML, 0700 .sh)
             self.assertEqual(
                 (data / "composed" / pkg4 / "ap_profiles.xml").stat().st_mode & 0o777, 0o600
@@ -1844,9 +1864,10 @@ class NativeInstall(unittest.TestCase):
             saved_wcfg = []
             for wp, wname in wcfg_shadow:
                 orig_b = wp.read_bytes()
-                saved_wcfg.append((wp, wname, orig_b))
+                comp_b = (data / "composed" / pkg4 / wname).read_bytes()
+                saved_wcfg.append((wp, wname, orig_b, comp_b))
                 (orig_dir / wname).write_bytes(orig_b)
-                wp.write_bytes(b"shadowed by active wireless bind-mount\n")
+                wp.write_bytes(comp_b)
             mounts_p = root / "proc/self/mounts"
             orig_mounts = mounts_p.read_text()
             mounts_p.write_text(
@@ -1869,6 +1890,50 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertNotEqual(p6_xdev.returncode, 0)
             self.assertEqual(r6_xdev["error"], "wl128x_inputs_changed")
+            # Wireless-only cross-device open-connect-orig/<leaf> with realistic composed out_pin at
+            # the live path MUST fail closed with wireless_inputs_changed (never falling through to
+            # legacy Branch 3!).
+            p_wl.write_bytes(orig_wl)
+            p6_wxdev, r6_wxdev = self._call_api(
+                usb_comp / "api", usb_comp, snap4, "install", env=env_wrong_fs
+            )
+            self.assertNotEqual(p6_wxdev.returncode, 0)
+            self.assertEqual(r6_wxdev["error"], "wireless_inputs_changed")
+            # Even with open-connect-orig/<leaf> absent, relfs mount (not tmpfs) MUST refuse Branch 3!
+            (orig_dir / "ap_profiles.xml").unlink()
+            p6_wrel, r6_wrel = self._call_api(
+                usb_comp / "api", usb_comp, snap4, "install", env=env_wrong_fs
+            )
+            self.assertNotEqual(p6_wrel.returncode, 0)
+            self.assertEqual(r6_wrel["error"], "wireless_inputs_changed")
+            # Same-rootfs out_pin (om.device == rm.device) with absent orig alias & tmpfs mount row
+            # MUST still refuse with wireless_inputs_changed!
+            mounts_p.write_text(
+                orig_mounts
+                + "tmpfs /jci/nms/ap_profiles.xml tmpfs rw,relatime 0 0\n"
+                + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
+            )
+            p6_wsame, r6_wsame = self._call_api(
+                usb_comp / "api", usb_comp, snap4, "install", env=env
+            )
+            self.assertNotEqual(p6_wsame.returncode, 0)
+            self.assertEqual(r6_wsame["error"], "wireless_inputs_changed")
+            # Restore full active-AA shadowed state (wl128x + all 4 wireless configs via open-connect-orig)
+            (orig_dir / "ap_profiles.xml").write_bytes(saved_wcfg[0][2])
+            p_wl.write_bytes(b"shadowed by active aa bind-mount\n")
+            mounts_p.write_text(
+                orig_mounts
+                + "/dev/ffx01p1 /tmp/open-connect-orig/wl128x-fw-4-sr.bin relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/ap_profiles.xml relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/nms/ap_profiles.xml relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/start_wifi.sh relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/scripts/start_wifi.sh relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/BdsConfiguration.xml relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/bds/BdsConfiguration.xml relfs rw,noatime 0 0\n"
+                + "/dev/ffx01p1 /tmp/open-connect-orig/jci-fw.sh relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/scripts/jci-fw.sh relfs rw,noatime 0 0\n"
+            )
             # Active Settings status + GC + active-AA upgrade MUST all succeed with the real bind-mount rows!
             p_st, r_st = self._call_api(usb_comp / "api", usb_comp, snap4, "status", env=env)
             self.assertEqual(p_st.returncode, 0, (r_st, p_st.stderr))
@@ -1886,7 +1951,7 @@ class NativeInstall(unittest.TestCase):
                 )
             mounts_p.write_text(orig_mounts)
             orig_alias.unlink()
-            for wp, wname, orig_b in saved_wcfg:
+            for wp, wname, orig_b, _ in saved_wcfg:
                 (orig_dir / wname).unlink()
                 wp.write_bytes(orig_b)
             orig_dir.rmdir()
@@ -2023,6 +2088,184 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(p_sg8.returncode, 0, p_sg8.stderr)
             self.assertEqual(p_sg8.stdout, b"G")
+
+            # 9) Genuine pre-#324 tmpfs legacy fallback (already_composed=1, absent open-connect-orig,
+            #    non-rootfs out_pin, topmost tmpfs mount row) MUST succeed and write exact 0600/0700 modes!
+            usb_leg = ram / "sessions/session-usb167l"
+            shutil.copytree(
+                usb_comp, usb_leg, symlinks=False, ignore=shutil.ignore_patterns("admitted")
+            )
+            usb_leg.chmod(0o700)
+            (usb_leg / "VERSION").write_text("0.3.0-dev.99-legacy\n")
+            (usb_leg / "files.sha256").unlink()
+            (usb_leg / "token").unlink()
+            (usb_leg / "files.sha256").write_text(
+                "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(usb_leg.iterdir()))
+            )
+            (usb_leg / "files.sha256").chmod(0o600)
+            (usb_leg / "token").write_text(TOKEN + "\n")
+            (usb_leg / "token").chmod(0o600)
+            (ram / "usb-runtime").unlink()
+            (ram / "usb-runtime").symlink_to(usb_leg)
+            # Test reuse refusal on wrong mode (start_wifi.sh 0600 instead of 0700) AND legacy fallback!
+            old_sw_ino = (data / "composed" / pkg8 / "start_wifi.sh").stat().st_ino
+            (data / "composed" / pkg8 / "start_wifi.sh").chmod(0o600)
+            leg_targets = [
+                (root / "jci/nms/ap_profiles.xml", "ap_profiles.xml", 0o600),
+                (root / "jci/scripts/start_wifi.sh", "start_wifi.sh", 0o700),
+            ]
+            leg_saved = []
+            for wp, wname, _ in leg_targets:
+                orig_b = wp.read_bytes()
+                comp_b = (data / "composed" / pkg8 / wname).read_bytes()
+                leg_saved.append((wp, wname, orig_b, comp_b))
+                wp.write_bytes(comp_b)
+            mounts_p.write_text(
+                orig_mounts
+                + "tmpfs /jci/nms/ap_profiles.xml tmpfs rw,relatime 0 0\n"
+                + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
+            )
+            p9, r9 = self._call_api(
+                usb_leg / "api", usb_leg, snap8, "install", env={**env, "OC_TOUCH_WRONG_FS": "1"}
+            )
+            mounts_p.write_text(orig_mounts)
+            for wp, _, orig_b, _ in leg_saved:
+                wp.write_bytes(orig_b)
+            self.assertEqual(p9.returncode, 0, (r9, p9.stderr))
+            rec9 = (data / "record").read_text().strip().split("|")
+            pkg9, snap9 = rec9[3], rec9[5]
+            self.assertNotEqual(
+                (data / "composed" / pkg9 / "start_wifi.sh").stat().st_ino, old_sw_ino
+            )
+            for _, wname, _, comp_b in leg_saved:
+                want_mode = 0o700 if wname.endswith(".sh") else 0o600
+                self.assertEqual((data / "composed" / pkg9 / wname).read_bytes(), comp_b)
+                self.assertEqual(
+                    (data / "composed" / pkg9 / wname).stat().st_mode & 0o777, want_mode
+                )
+
+            # 9b) Digest mismatch on an old composed wireless config (simulating an upgrade whose
+            #     previous package had an older ap_profiles.xml transform digest, anchored in its
+            #     snapshot dependencies) MUST refuse reuse at wcfg_pins[k] and recompose fresh inode!
+            usb_leg2 = ram / "sessions/session-usb167m"
+            shutil.copytree(
+                usb_leg, usb_leg2, symlinks=False, ignore=shutil.ignore_patterns("admitted")
+            )
+            usb_leg2.chmod(0o700)
+            (usb_leg2 / "VERSION").write_text("0.3.0-dev.99-digest\n")
+            (usb_leg2 / "files.sha256").unlink()
+            (usb_leg2 / "token").unlink()
+            (usb_leg2 / "files.sha256").write_text(
+                "".join(f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(usb_leg2.iterdir()))
+            )
+            (usb_leg2 / "files.sha256").chmod(0o600)
+            (usb_leg2 / "token").write_text(TOKEN + "\n")
+            (usb_leg2 / "token").chmod(0o600)
+            (ram / "usb-runtime").unlink()
+            (ram / "usb-runtime").symlink_to(usb_leg2)
+            comp9 = data / "composed" / pkg9
+            old_ap_ino = (comp9 / "ap_profiles.xml").stat().st_ino
+            old_ap_bytes = b"<AP_PROFILES>legacy-transform</AP_PROFILES>\n"
+            old_ap_sha = sha(old_ap_bytes)
+            (comp9 / "ap_profiles.xml").write_bytes(old_ap_bytes)
+            (comp9 / "ap_profiles.xml").chmod(0o600)
+            comp9_mf = "".join(
+                f"{sha((comp9 / nm).read_bytes())}  {nm}\n"
+                for nm in sorted(p.name for p in comp9.iterdir() if p.name != "files.sha256")
+            )
+            (comp9 / "files.sha256").write_text(comp9_mf)
+            (comp9 / "files.sha256").chmod(0o600)
+            comp9_mf_sha = sha(comp9_mf.encode())
+            snap9_dir = data / "snapshots" / snap9
+            s9_deps = []
+            for ln in (snap9_dir / "dependencies").read_text().splitlines():
+                if ln.endswith(f"  composed-{pkg9}/ap_profiles.xml"):
+                    s9_deps.append(f"{old_ap_sha}  composed-{pkg9}/ap_profiles.xml")
+                elif ln.endswith(f"  composed-{pkg9}/files.sha256"):
+                    s9_deps.append(f"{comp9_mf_sha}  composed-{pkg9}/files.sha256")
+                else:
+                    s9_deps.append(ln)
+            s9_dep_text = "\n".join(s9_deps) + "\n"
+            (snap9_dir / "dependencies").write_text(s9_dep_text)
+            (snap9_dir / "dependencies").chmod(0o600)
+            s9_plan_old = (snap9_dir / "boot.plan").read_text().splitlines()
+            (snap9_dir / "boot.plan").unlink()
+            (snap9_dir / "files.sha256").unlink()
+            s9_unsealed = [s9_plan_old[0]]
+            for ln in s9_plan_old[1:]:
+                cols = ln.split("|")
+                if cols[0] == f"composed-{pkg9}/ap_profiles.xml":
+                    cols[2] = old_ap_sha
+                elif cols[0] == f"composed-{pkg9}/files.sha256":
+                    cols[2] = comp9_mf_sha
+                elif cols[1] == "@/dependencies":
+                    cols[2] = sha(s9_dep_text.encode())
+                s9_unsealed.append("|".join(cols[:3]))
+            with (snap9_dir / "boot.plan").open("wb") as pl_f:
+                subprocess.run(
+                    [
+                        str(bs_bin),
+                        "seal",
+                        str(root),
+                        f"tmp/mnt/data_persist/open-connect/snapshots/{snap9_dir.name}",
+                    ],
+                    input=("\n".join(s9_unsealed) + "\n").encode(),
+                    stdout=pl_f,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    check=True,
+                )
+            (snap9_dir / "boot.plan").chmod(0o600)
+            s9_mf = "".join(
+                f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(snap9_dir.iterdir())
+            )
+            (snap9_dir / "files.sha256").write_text(s9_mf)
+            (snap9_dir / "files.sha256").chmod(0o600)
+            snap9_alt = sha(s9_mf.encode())
+            snap9_dir.rename(data / "snapshots" / snap9_alt)
+            rec9[5] = snap9_alt
+            (data / "record").write_text("|".join(rec9) + "\n")
+            p9b, r9b = self._call_api(usb_leg2 / "api", usb_leg2, snap9_alt, "install", env=env)
+            self.assertEqual(p9b.returncode, 0, (r9b, p9b.stderr))
+            rec9b = (data / "record").read_text().strip().split("|")
+            pkg9b, snap9b = rec9b[3], rec9b[5]
+            self.assertNotEqual(
+                (data / "composed" / pkg9b / "ap_profiles.xml").stat().st_ino, old_ap_ino
+            )
+            self.assertEqual(
+                (data / "composed" / pkg9b / "ap_profiles.xml").read_bytes(), leg_saved[0][3]
+            )
+
+            # 10) Live active-wireless uninstall: oc_detach_composed_wireless_mounts MUST detach ONLY
+            #     known targets whose topmost mount is /dev/mmcblk0p2 relfs (never /tmp/open-connect-orig
+            #     and never a target with a foreign mount stacked on top)!
+            umount_log = root / "tmp/umount.log"
+            mounts_p.write_text(
+                orig_mounts
+                + "/dev/ffx01p1 /tmp/open-connect-orig/ap_profiles.xml relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/nms/ap_profiles.xml relfs rw,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /jci/scripts/start_wifi.sh relfs rw,noatime 0 0\n"
+                + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
+                + "/dev/mmcblk0p2 /lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin relfs rw,noatime 0 0\n"
+            )
+            p10, r10 = self._call_api(
+                usb_leg2 / "api",
+                usb_leg2,
+                snap9b,
+                "uninstall",
+                env={**env, "OC_TEST_UMOUNT_LOG": str(umount_log)},
+            )
+            mounts_p.write_text(orig_mounts)
+            self.assertEqual(p10.returncode, 0, (r10, p10.stderr))
+            self.assertTrue(r10.get("ok"), r10)
+            self.assertFalse(data.exists())
+            self.assertEqual(
+                umount_log.read_text().splitlines(),
+                [
+                    "/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
+                    "/jci/nms/ap_profiles.xml",
+                ],
+            )
             self.assertFalse((data / "reseal").exists())
 
     def test_usb_preferences_preset_and_settings_export_import_130(self):

@@ -6,7 +6,8 @@
  * /tmp/open-connect/feature/aa-wireless.on.
  *
  * Architecture:
- *  - Stock /jci/bds/BdsConfiguration.xml (RAM bind-mounted by wireless.sh)
+ *  - Composed /jci/bds/BdsConfiguration.xml (bind-mounted by wireless.sh from
+ *    /tmp/open-connect/feature/BdsConfiguration.xml -> composed/<pkg>/)
  *    registers <serialPort id="15"> with Google's AA Wireless RFCOMM UUID
  *    (4de17a00-52cb-11e6-bdf4-0800200c9a66). bds handles SDP + RFCOMM and
  *    exposes connected sessions via com.jci.bds D-Bus signals and /dev/pts/N.

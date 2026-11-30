@@ -811,6 +811,10 @@ def _run_lifecycle_suite(
                 "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
                 "/bin/busybox sh /tmp/open-connect/feature/wireless.sh && "
                 "test -f /tmp/open-connect/feature/wireless-ready && "
+                "test -f /tmp/open-connect-orig/ap_profiles.xml && "
+                "test -f /tmp/open-connect-orig/start_wifi.sh && "
+                "grep -Fq '<beacon_int>40<' /jci/nms/ap_profiles.xml && "
+                "grep -Fq 'ap_ch_is_dominant=1' /jci/scripts/start_wifi.sh && "
                 "cat /tmp/open-connect/feature/wireless-applied && "
                 "cat /tmp/devmgr_config_edit.xml"
             )
@@ -1632,6 +1636,17 @@ def _run_features_suite(
                 ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
                 ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
                 ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
+                ("ap_profiles.xml symlink", "test -L /tmp/open-connect/feature/ap_profiles.xml"),
+                ("start_wifi.sh symlink", "test -L /tmp/open-connect/feature/start_wifi.sh"),
+                (
+                    "BdsConfiguration.xml symlink",
+                    "test -L /tmp/open-connect/feature/BdsConfiguration.xml",
+                ),
+                ("jci-fw.sh symlink", "test -L /tmp/open-connect/feature/jci-fw.sh"),
+                (
+                    "wl128x-fw-4-sr.bin symlink",
+                    "test -L /tmp/open-connect/feature/wl128x-fw-4-sr.bin",
+                ),
                 ("wireless.on absent", "test ! -e /tmp/open-connect/feature/wireless.on"),
                 ("carplay.js staged", "test -f /tmp/open-connect/feature/carplay.js"),
                 ("warning.on staged", "test -f /tmp/open-connect/feature/warning.on"),

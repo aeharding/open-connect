@@ -1649,12 +1649,27 @@ def part_b_full_lifecycle(
         dm_in.write_text(
             "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
             "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+            "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
         )
         r_wa = chroot_run(
             chroot,
             [
                 "/bin/busybox",
                 "awk",
+                "-v",
+                "wireless=1",
+                "-f",
+                f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
+                "/tmp/dm-test.xml",
+            ],
+        )
+        r_wa0 = chroot_run(
+            chroot,
+            [
+                "/bin/busybox",
+                "awk",
+                "-v",
+                "wireless=0",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/tmp/dm-test.xml",
@@ -1665,12 +1680,23 @@ def part_b_full_lifecycle(
             r_wa.returncode == 0
             and "<config><name>bWifiSupport</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>bOOBSupport</name><value>TRUE</value></config>" in r_wa.stdout
+            and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
+            in r_wa.stdout
         ), (r_wa.returncode, r_wa.stdout, r_wa.stderr)
+        assert (
+            r_wa0.returncode == 0
+            and "<config><name>bWifiSupport</name><value>FALSE</value></config>" in r_wa0.stdout
+            and "<config><name>bOOBSupport</name><value>FALSE</value></config>" in r_wa0.stdout
+            and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
+            in r_wa0.stdout
+        ), (r_wa0.returncode, r_wa0.stdout, r_wa0.stderr)
         r_wa_bad = chroot_run(
             chroot,
             [
                 "/bin/busybox",
                 "awk",
+                "-v",
+                "wireless=1",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/etc/devmgr_config_master.xml",

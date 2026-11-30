@@ -234,14 +234,13 @@ static int oc_stage(OcBoot *b) {
             oc_symlink(target,b->stage,"maintenance.js")<0) return 0;
     }
     if (oc_equal(b->flags[8],"1") && !oc_package_copy(b,"carplay.js",b->stage,"carplay.js",0600)) return 0;
-    if (!oc_package_copy(b,"service.sh",b->stage,"service.sh",0600)) return 0;
-    if (cp_w||aa_w) {
-        if (!oc_package_copy(b,"wireless.sh",b->stage,"wireless.sh",0600)||
-            !oc_join(b->scratch,sizeof b->scratch,b->boot,"\n")||
-            !oc_new_text(b->stage,"boot-id",b->scratch,0600)||!oc_new_text(b->stage,"wireless-applied","0\n",0600)) return 0;
-        if (cp_w && (!oc_package_copy(b,"wireless-device.awk",b->stage,"wireless-device.awk",0600)||
-                     !oc_new_text(b->stage,"wireless.on","1\n",0600))) return 0;
-    }
+    if (!oc_package_copy(b,"service.sh",b->stage,"service.sh",0600)||
+        !oc_package_copy(b,"wireless.sh",b->stage,"wireless.sh",0600)||
+        !oc_package_copy(b,"wireless-device.awk",b->stage,"wireless-device.awk",0600)||
+        !oc_join(b->scratch,sizeof b->scratch,b->boot,"\n")||
+        !oc_new_text(b->stage,"boot-id",b->scratch,0600)||
+        !oc_new_text(b->stage,"wireless-applied","0\n",0600)) return 0;
+    if (cp_w && !oc_new_text(b->stage,"wireless.on","1\n",0600)) return 0;
     char version[64];
     if (!oc_saved_text(b->package,&b->pkg,"VERSION",version,sizeof version)||!oc_one_line(version)||!*version) { b->input_failure=1; return 0; }
     for (const char *p=version; *p; ++p) if (!((*p>='0'&&*p<='9')||(*p>='a'&&*p<='z')||(*p>='A'&&*p<='Z')||*p=='.'||*p=='-')) return 0;

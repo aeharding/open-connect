@@ -812,6 +812,7 @@ def _run_lifecycle_suite(
                 "printf '%s\\n' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' "
                 "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
                 "/bin/busybox sh /tmp/open-connect/feature/wireless.sh && "
@@ -829,8 +830,9 @@ def _run_lifecycle_suite(
                 "1",
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
-            ], f"wireless.sh prepare_carplay() failed: {r_wcp_sh.output!r}"
+            ], f"wireless.sh prepare_devmgr() failed: {r_wcp_sh.output!r}"
 
             # Hold ACC=0 >= 3s -> verify real ARMv7 ignition records rec[10] == boot_id
             boot_id_2 = rec2[11]
@@ -1786,19 +1788,36 @@ def _run_features_suite(
                 "printf '%s\\n' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' | "
-                f"/bin/busybox awk -f {wl_awk}"
+                f"/bin/busybox awk -v wireless=1 -f {wl_awk}"
             )
             assert r_awk.returncode == 0 and r_awk.output.splitlines() == [
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
-            ], f"wireless-device.awk positive transform failed: {r_awk.output!r}"
+            ], f"wireless-device.awk wireless=1 transform failed: {r_awk.output!r}"
+            r_awk0 = cmu.exec(
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
+                "'<config><name>Other</name><value>KEEP</value></config>' | "
+                f"/bin/busybox awk -v wireless=0 -f {wl_awk}"
+            )
+            assert r_awk0.returncode == 0 and r_awk0.output.splitlines() == [
+                "<config><name>bWifiSupport</name><value>FALSE</value></config>",
+                "<config><name>bOOBSupport</name><value>FALSE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
+                "<config><name>Other</name><value>KEEP</value></config>",
+            ], f"wireless-device.awk wireless=0 transform failed: {r_awk0.output!r}"
             r_awk_bad = cmu.exec(
                 "printf '%s\\n' "
                 "'<config><name>bWifiSupport</name><value>BAD</value></config>' "
-                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' | "
-                f"/bin/busybox awk -f {wl_awk}"
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' | "
+                f"/bin/busybox awk -v wireless=1 -f {wl_awk}"
             )
             assert r_awk_bad.returncode != 0, "wireless-device.awk should fail on unexpected XML"
 

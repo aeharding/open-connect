@@ -86,7 +86,11 @@ prepare_aa_wireless() {
     bind_composed jci-fw.sh /jci/scripts/jci-fw.sh 700
     bind_composed wl128x-fw-4-sr.bin /lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin 600
 }
-prepare_carplay() {
+is_wireless() { test -f "$R/wireless.on" && test ! -L "$R/wireless.on"; }
+is_aa_wireless() { test -f "$R/aa-wireless.on" && test ! -L "$R/aa-wireless.on"; }
+prepare_devmgr() {
+    local wl=0
+    if is_wireless; then wl=1; fi
     sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || return 1
     sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || return 1
     sha_is /jci/devicemanager/libdevicemanager.so 88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563 || return 1
@@ -98,7 +102,7 @@ prepare_carplay() {
     o=$(stat -c '%u:%g' "$T") || return 1
     (set -C; cat "$T" > "$R/wireless-original.xml") || return 1
     sha_is "$R/wireless-original.xml" "$before" || return 1
-    awk -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || return 1
+    awk -v wireless="$wl" -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || return 1
     chmod "$m" "$R/wireless-new.xml" || return 1
     chown "$o" "$R/wireless-new.xml" || return 1
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1
@@ -106,13 +110,13 @@ prepare_carplay() {
     mv "$R/wireless-new.xml" "$T" || return 1
 }
 prepare() (
-    if (test -f "$R/wireless.on" && test ! -L "$R/wireless.on") || absent "$R/aa-wireless.on"; then
-        prepare_carplay || exit 1
-    fi
-    if test -f "$R/aa-wireless.on" && test ! -L "$R/aa-wireless.on"; then
+    prepare_devmgr || { if is_wireless; then exit 1; fi; }
+    if is_aa_wireless; then
         prepare_aa_wireless
     fi
-    tune_wireless
+    if is_wireless || is_aa_wireless; then
+        tune_wireless
+    fi
 )
 if test "${1:-}" = --prepare; then prepare; exit; fi
 worker=; worker_done=0; group_ready=0
@@ -134,28 +138,29 @@ stop_worker() {
     worker_done=1
 }
 applied_policy() {
-    local sz w o n cr l
+    local sz w o c n cr l
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1
     sz=$(stat -c %s "$T") || return 1
     case "$sz" in ''|*[!0-9]*) return 1;; esac
     test "$sz" -le 65536 || return 1
-    w=0; o=0; n=0; cr=$(printf '\r')
+    w=0; o=0; c=0; n=0; cr=$(printf '\r')
     while IFS= read -r l || test -n "$l"; do
         n=$((n+1)); test "$n" -le 512 || return 1
         l=${l%"$cr"}
         case "$l" in
             *bWifiSupport*) test "$l" = '<config><name>bWifiSupport</name><value>TRUE</value></config>' || return 1; w=$((w+1));;
             *bOOBSupport*) test "$l" = '<config><name>bOOBSupport</name><value>TRUE</value></config>' || return 1; o=$((o+1));;
+            *uiIAPRestartChargingThreshold*) test "$l" = '<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>' || return 1; c=$((c+1));;
         esac
     done < "$T"
-    test "$w:$o" = 1:1
+    test "$w:$o:$c" = 1:1:1
 }
 finish() {
     trap - EXIT
     trap ':' HUP INT TERM
     stop_worker
     applied=0
-    if (test -f "$R/wireless.on" && test ! -L "$R/wireless.on") || absent "$R/aa-wireless.on"; then
+    if is_wireless; then
         if applied_policy; then applied=1; fi
     fi
     absent "$R/wireless-applied.next" || exit 1

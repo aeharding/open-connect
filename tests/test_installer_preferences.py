@@ -389,11 +389,7 @@ class InstallerPreferences(unittest.TestCase):
                 jobs = {node.get("name"): node for node in after}
                 self.assertEqual(
                     len(after),
-                    len(before)
-                    + 1
-                    + wireless
-                    + 2 * bool(wireless and base)
-                    - (0 if satellite else 5),
+                    len(before) + 2 + 2 * bool(wireless and base) - (0 if satellite else 5),
                 )
                 for node in before:
                     expected = copy.deepcopy(node)
@@ -417,6 +413,14 @@ class InstallerPreferences(unittest.TestCase):
                             ET.Element(
                                 "dependency",
                                 {"type": "service", "value": "jciBLMSettings"},
+                            ),
+                        )
+                    if name == "devicemanager":
+                        expected.insert(
+                            0,
+                            ET.Element(
+                                "dependency",
+                                {"type": "service", "value": "open_connect_wireless"},
                             ),
                         )
                     if name == "jciCARPLAY":
@@ -460,7 +464,7 @@ class InstallerPreferences(unittest.TestCase):
                             expected.set("args", "-interface dbus -wcp")
                         if name == "start_network":
                             expected.set("args", "")
-                        if name in ("devicemanager", "start_wifi"):
+                        if name == "start_wifi":
                             expected.insert(
                                 0,
                                 ET.Element(
@@ -753,13 +757,26 @@ class InstallerPreferences(unittest.TestCase):
                             self.compose(ET.tostring(root, encoding="unicode"), default).returncode,
                             0,
                         )
-                # jciBLMSettings with autorun="no" must refuse (would stall jciUSBMGR).
-                disabled_blm = self.profile(wcp).replace(
-                    'name="jciBLMSettings" autorun="yes"',
-                    'name="jciBLMSettings" autorun="no"',
-                    1,
-                )
-                self.assertNotEqual(self.compose(disabled_blm, default).returncode, 0)
+                # jciBLMSettings or jciVBS with autorun="no" must refuse.
+                for dep_svc in ("jciBLMSettings", "jciVBS"):
+                    disabled_dep = self.profile(wcp).replace(
+                        f'name="{dep_svc}" autorun="yes"',
+                        f'name="{dep_svc}" autorun="no"',
+                        1,
+                    )
+                    self.assertNotEqual(self.compose(disabled_dep, default).returncode, 0)
+                # Self-closing or single-line devicemanager must refuse.
+                for bad_dm in (
+                    '<service type="process" name="devicemanager" autorun="yes" reset_board="yes"/>',
+                    '<service type="process" name="devicemanager" autorun="yes" reset_board="yes"></service>',
+                ):
+                    dm_src = self.profile(wcp).replace(
+                        '<service type="process" name="devicemanager" autorun="yes" reset_board="yes">',
+                        bad_dm,
+                        1,
+                    )
+                    for cfg in (default, wireless):
+                        self.assertNotEqual(self.compose(dm_src, cfg).returncode, 0)
                 # Self-closing or single-line jciUSBMGR must refuse under wireless=0 and wireless=1.
                 suffix = ' args="wcp"' if wcp else ""
                 for bad_open in (
@@ -918,7 +935,7 @@ class InstallerPreferences(unittest.TestCase):
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["bds"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["start_network"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["start_wifi"]])
-        self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs["devicemanager"]])
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["devicemanager"]])
 
         # Coexistence mode: wireless=1, aa-wireless=1, service.android-auto=1
         cfg_coex = self.fresh(**{"aa-wireless": "1", "wireless": "1", "service.android-auto": "1"})
@@ -980,7 +997,11 @@ class InstallerPreferences(unittest.TestCase):
         self.assertIsNone(jobs_o["jciAAPA"].get("sched_priority"))
         self.assertIsNone(jobs_o["aap_service"].get("sched_priority"))
         self.assertEqual(jobs_o["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
-        self.assertNotIn("open_connect_wireless", jobs_o)
+        self.assertIn("open_connect_wireless", jobs_o)
+        self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_o["devicemanager"]])
+        self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs_o["bds"]])
+        self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs_o["start_network"]])
+        self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs_o["start_wifi"]])
 
         # Fail closed when blm_nms_svc path is unexpected or sched_priority is already claimed.
         self.assertNotEqual(

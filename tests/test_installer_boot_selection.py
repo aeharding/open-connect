@@ -3404,10 +3404,6 @@ class NativeBootSelection(unittest.TestCase):
                     self.assertEqual(nms_so.read_bytes(), (self.package / "aa-nms.so").read_bytes())
                 else:
                     self.assertFalse(nms_so.exists())
-                self.assertEqual(
-                    (self.ram / "feature/wireless.sh").is_file(), bool(wireless or aa_w)
-                )
+                self.assertTrue((self.ram / "feature/wireless.sh").is_file())
                 self.assertEqual((self.ram / "feature/wireless.on").is_file(), bool(wireless))
-                self.assertEqual(
-                    (self.ram / "feature/wireless-device.awk").is_file(), bool(wireless)
-                )
+                self.assertTrue((self.ram / "feature/wireless-device.awk").is_file())

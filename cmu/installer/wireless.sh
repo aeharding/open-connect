@@ -84,7 +84,7 @@ EOF
     fi
 }
 prepare_aa_wireless() {
-    local bds=/jci/bds/BdsConfiguration.xml fw=/jci/scripts/jci-fw.sh wf=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin t src pkg
+    local bds=/jci/bds/BdsConfiguration.xml fw=/jci/scripts/jci-fw.sh wf=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin od=/tmp/open-connect-orig oa t src pkg
     t=$R/BdsConfiguration.xml
     if test -f "$bds" && test ! -L "$bds" && test "$(readlink -f "$bds")" = "$bds" &&
         absent "$t" && absent "$t.tmp" &&
@@ -114,11 +114,13 @@ prepare_aa_wireless() {
     # Bind-mount the install-composed WL1285Q Soft Gemini Table 6 firmware directly
     # from /tmp/mnt/data_persist/open-connect/composed/<pkg>/ (0 KiB tmpfs, verified by
     # boot-select) when Wireless AA is enabled; Wireless CarPlay-only stays untouched.
-    # Preserve a 0-byte bind-mount alias of the stock rootfs inode at wl128x-orig.bin so
+    # Preserve a 0-byte bind-mount alias of the stock rootfs inode in a private 0700
+    # directory outside /tmp/open-connect (/tmp/open-connect-orig/wl128x-fw-4-sr.bin)
+    # so oc_mounts_mode() keeps rejecting all mounts under /tmp/open-connect while
     # future upgrades can still verify/recompose from the unmodified rootfs image.
     t=$R/wl128x-fw-4-sr.bin
+    oa=$od/wl128x-fw-4-sr.bin
     if test -f "$wf" && test ! -L "$wf" && test "$(readlink -f "$wf")" = "$wf" &&
-        absent "$R/wl128x-orig.bin" &&
         test -L "$t" && src=$(readlink -f "$t") && test -n "$src" &&
         test -f "$src" && test ! -L "$src"; then
         case "$src" in
@@ -126,13 +128,21 @@ prepare_aa_wireless() {
                 pkg=${src#/tmp/mnt/data_persist/open-connect/composed/}
                 pkg=${pkg%/wl128x-fw-4-sr.bin}
                 if hex "$pkg" 64 && test "$(stat -c '%a:%u:%g' "$src")" = 600:0:0; then
-                    if (set -C; : > "$R/wl128x-orig.bin"); then
-                        if /bin/busybox mount -n -o bind "$wf" "$R/wl128x-orig.bin" 2>/dev/null; then
+                    if absent "$od"; then mkdir -m 700 "$od" 2>/dev/null || :; fi
+                    if test -d "$od" && test ! -L "$od" && test "$(readlink -f "$od")" = "$od" &&
+                        test "$(stat -c '%a:%u:%g' "$od")" = 700:0:0 && absent "$oa" &&
+                        (set -C; : > "$oa"); then
+                        if /bin/busybox mount -n -o bind "$wf" "$oa" 2>/dev/null; then
                             if ! /bin/busybox mount -n -o bind "$src" "$wf" 2>/dev/null; then
-                                /bin/busybox umount -n "$R/wl128x-orig.bin" 2>/dev/null || :
-                                rm -f "$R/wl128x-orig.bin"
+                                if /bin/busybox umount -n "$oa" 2>/dev/null; then
+                                    rm -f "$oa" 2>/dev/null || :
+                                    rmdir "$od" 2>/dev/null || :
+                                fi
                             fi
-                        else rm -f "$R/wl128x-orig.bin"; fi
+                        else
+                            rm -f "$oa" 2>/dev/null || :
+                            rmdir "$od" 2>/dev/null || :
+                        fi
                     fi
                 fi;;
         esac

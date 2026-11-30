@@ -551,32 +551,33 @@ static int oc_compose_carplay(int cdir, int work_fd, const char *so_pin) {
             "widthPixel=\"800\"","widthPixel=\"1024\"");
 }
 
-static int oc_open_verified_wl128x(int root, int *fwdir_out, const char **name_out) {
+static int oc_open_verified_wl128x(int root, int *fwdir_out) {
     long fdir=oc_beneath(root,"lib/firmware/ti-connectivity",OC_DIRECTORY,0);
     const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,oc_wl128x_pin.digest);
     if (fdir>=0 && oc_verify_file_sha((int)fdir,"wl128x-fw-4-sr.bin",fw_pin,1048576)) {
         *fwdir_out=(int)fdir;
-        *name_out="wl128x-fw-4-sr.bin";
         return 1;
     }
     if (fdir>=0) (void)oc_close((int)fdir);
     /* Active Wireless AA boots bind-mount composed wl128x over /lib/firmware and preserve
-     * a 0-byte bind-mount alias of the unmodified rootfs inode at feature/wl128x-orig.bin. */
-    OcMeta rm={0}, om={0};
-    long odir=oc_stat(root,&rm)>=0 ? oc_beneath(root,"tmp/open-connect/feature",OC_DIRECTORY,0) : -1;
-    if (odir>=0 && oc_metadata((int)odir,"wl128x-orig.bin",&om)>=0 &&
-        (om.mode&OC_TYPE)==OC_REGULAR && om.device==rm.device &&
-        oc_verify_file_sha((int)odir,"wl128x-orig.bin",fw_pin,1048576)) {
-        *fwdir_out=(int)odir;
-        *name_out="wl128x-orig.bin";
+     * a 0-byte bind-mount alias of the unmodified rootfs inode inside private 0700 root:root
+     * /tmp/open-connect-orig/wl128x-fw-4-sr.bin (outside /tmp/open-connect so oc_mounts_mode
+     * keeps rejecting every mount under OC_RAM). */
+    OcMeta rm={0}, om={0}; char dig[65];
+    long tdir=oc_stock_meta(root,&rm) ? oc_beneath(root,"tmp",OC_DIRECTORY,0) : -1;
+    int odir=tdir>=0 ? oc_open_private((int)tdir,"open-connect-orig") : -1;
+    if (tdir>=0) (void)oc_close((int)tdir);
+    if (odir>=0 && oc_hash_file_at(odir,"wl128x-fw-4-sr.bin",dig,&om) &&
+        om.size<=1048576 && om.device==rm.device && oc_equal(dig,fw_pin)) {
+        *fwdir_out=odir;
         return 1;
     }
-    if (odir>=0) (void)oc_close((int)odir);
+    if (odir>=0) (void)oc_close(odir);
     oc_diag_set("compose",oc_wl128x_pin.path,"wl128x_inputs_changed",0,0);
     return 0;
 }
 
-static int oc_compose_wl128x(int fdir, const char *name, int work_fd, const char *fw_pin) {
+static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
     /* Cap WL1285Q AP-mode Soft Gemini Table 6 (SG_REQ_MGR_AP_BASED_MODE_TABLE) BT ACL
      * serving time to 3 TU (3.07 ms) and extend WLAN EDR serving time to 100 TU (102.4 ms),
      * preserving BT HFP eSCO voice priority (20/25) natively. */
@@ -589,7 +590,7 @@ static int oc_compose_wl128x(int fdir, const char *name, int work_fd, const char
         {0x3f386u,1u,b_03},{0x3f388u,1u,b_03},{0x3f38eu,1u,b_84},{0x3f395u,1u,b_30},
         {0x3f39au,1u,b_84},{0x3f3a1u,1u,b_30}
     };
-    long sfd=oc_openat(fdir,name,OC_READ,0);
+    long sfd=oc_openat(fdir,"wl128x-fw-4-sr.bin",OC_READ,0);
     OcMeta sm={0};
     long ofd=sfd>=0 ? oc_openat(work_fd,"wl128x-fw-4-sr.bin",OC_RW|OC_CREATE|OC_EXCLUSIVE,0600) : -1;
     int ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
@@ -703,7 +704,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     }
     int wfd=oc_open_private(comp_root,wleaf);
     int orig=oc_open_private(data_fd,"originals");
-    long vdir=-1; int cp_cdir=-1; int wl_fdir=-1; const char *wl_name=0;
+    long vdir=-1; int cp_cdir=-1; int wl_fdir=-1;
     const char *ferr=0;
     if (wfd<0 || orig<0) { ferr="compose_create_failed"; goto out; }
 
@@ -715,7 +716,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (!oc_open_verified_carplay(root,&cp_cdir)) { ferr="carplay_inputs_changed"; goto out; }
     const char *cp_so_pin=oc_pin_digest("composed/blmjcicarplay.so",
         "fba1cd3d179160f9920b5a1fb398d43aa0d05bb14d913eabb5d3674809aad8c3");
-    if (!oc_open_verified_wl128x(root,&wl_fdir,&wl_name)) { ferr="wl128x_inputs_changed"; goto out; }
+    if (!oc_open_verified_wl128x(root,&wl_fdir)) { ferr="wl128x_inputs_changed"; goto out; }
     const char *wl_fw_pin=oc_pin_digest("composed/wl128x-fw-4-sr.bin",
         "b8a6db7dd19bc62b9bf52ea6e6fa076556355492f66ee52dbae2a4eecad3a2eb");
 
@@ -728,7 +729,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
         if (!oc_compose_carplay(cp_cdir,wfd,cp_so_pin)) {
             oc_diag_set("compose","carplay","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
         }
-        if (!oc_compose_wl128x(wl_fdir,wl_name,wfd,wl_fw_pin)) {
+        if (!oc_compose_wl128x(wl_fdir,wfd,wl_fw_pin)) {
             oc_diag_set("compose","wl128x-fw-4-sr.bin","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
         }
 
@@ -1101,7 +1102,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (data_fd>=0) (void)oc_close(data_fd);
         return cerr(err_out,"unsupported_original");
     }
-    /* Verify live OEM /jci/vui and CarPlay inputs BEFORE mutating packages/ or hardlinking old_pkg. */
+    /* Verify live OEM /jci/vui, CarPlay, and WL128x inputs BEFORE mutating packages/ or hardlinking old_pkg. */
     {
         int vdir=oc_open_verified_vui(root);
         if (vdir<0) {
@@ -1115,8 +1116,8 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
             return cerr(err_out,"carplay_inputs_changed");
         }
         (void)oc_close(cdir);
-        int fdir=-1; const char *fname=0;
-        if (!oc_open_verified_wl128x(root,&fdir,&fname)) {
+        int fdir=-1;
+        if (!oc_open_verified_wl128x(root,&fdir)) {
             if (data_fd>=0) (void)oc_close(data_fd);
             return cerr(err_out,"wl128x_inputs_changed");
         }

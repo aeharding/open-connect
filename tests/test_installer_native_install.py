@@ -1669,8 +1669,9 @@ class NativeInstall(unittest.TestCase):
 
             # 7) H1 regression (Probe 4): Changing the composer binary ('install') digest MUST
             #    invalidate composed reuse and re-compose fresh inodes! Also prove active-AA
-            #    upgrade recomposes cleanly from feature/wl128x-orig.bin while /lib/firmware/...
-            #    is shadowed by a bind-mount.
+            #    Settings status, GC, and USB upgrade all succeed with realistic bind-mount rows
+            #    in /proc/self/mounts when /tmp/open-connect-orig/wl128x-fw-4-sr.bin preserves
+            #    the stock rootfs inode, and fail closed when cross-device (OC_TOUCH_WRONG_FS=1).
             pkg4_uia_ino = (data / "composed" / pkg4 / "uia.so").stat().st_ino
             usb_comp = ram / "sessions/session-usb167c"
             shutil.copytree(
@@ -1692,14 +1693,46 @@ class NativeInstall(unittest.TestCase):
             (usb_comp / "token").chmod(0o600)
             (ram / "usb-runtime").unlink()
             (ram / "usb-runtime").symlink_to(usb_comp)
-            feat_dir = root / "tmp/open-connect/feature"
-            feat_dir.mkdir(parents=True, exist_ok=True)
-            orig_alias = feat_dir / "wl128x-orig.bin"
+            orig_dir = root / "tmp/open-connect-orig"
+            orig_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            orig_dir.chmod(0o700)
+            orig_alias = orig_dir / "wl128x-fw-4-sr.bin"
             orig_alias.write_bytes(orig_wl)
             p_wl.write_bytes(b"shadowed by active aa bind-mount\n")
+            mounts_p = root / "proc/self/mounts"
+            orig_mounts = mounts_p.read_text()
+            mounts_p.write_text(
+                orig_mounts
+                + "/dev/ffx01p1 /tmp/open-connect-orig/wl128x-fw-4-sr.bin relfs ro,noatime 0 0\n"
+                + "/dev/mmcblk0p2 /lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin relfs rw,noatime 0 0\n"
+            )
+            # Cross-device alias (simulating tmpfs copy instead of rootfs bind-mount) MUST fail closed!
+            env_wrong_fs = {**env, "OC_TOUCH_WRONG_FS": "1"}
+            p6_xdev, r6_xdev = self._call_api(
+                usb_comp / "api", usb_comp, snap4, "install", env=env_wrong_fs
+            )
+            self.assertNotEqual(p6_xdev.returncode, 0)
+            self.assertEqual(r6_xdev["error"], "wl128x_inputs_changed")
+            # Active Settings status + GC + active-AA upgrade MUST all succeed with the real bind-mount rows!
+            p_st, r_st = self._call_api(usb_comp / "api", usb_comp, snap4, "status", env=env)
+            self.assertEqual(p_st.returncode, 0, (r_st, p_st.stderr))
             p6, r6 = self._call_api(usb_comp / "api", usb_comp, snap4, "install", env=env)
+            with (ram / "lock").open("r+b") as lf:
+                import fcntl
+
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                gc_aa = subprocess.run(
+                    [str(bs_bin), "gc", str(root), str(lf.fileno())],
+                    env=env,
+                    pass_fds=(lf.fileno(),),
+                    capture_output=True,
+                    text=True,
+                )
+            mounts_p.write_text(orig_mounts)
             orig_alias.unlink()
+            orig_dir.rmdir()
             p_wl.write_bytes(orig_wl)
+            self.assertEqual(gc_aa.returncode, 0, gc_aa.stderr)
             self.assertEqual(p6.returncode, 0, (r6, p6.stderr))
             rec6 = (data / "record").read_text().strip().split("|")
             pkg6, snap6 = rec6[3], rec6[5]

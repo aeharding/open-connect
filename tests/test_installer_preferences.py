@@ -743,8 +743,8 @@ class InstallerPreferences(unittest.TestCase):
                 self.assertEqual(
                     [d.get("value") for d in jobs["jciUSBMGR"]], ["jciBLMSettings", "keep"]
                 )
-                # Missing/duplicate jciBLMSettings or jciUSBMGR refused even with defaults.
-                for name in ("jciBLMSettings", "jciUSBMGR"):
+                # Missing/duplicate jciBLMSettings, jciUSBMGR, jciVBS, or devicemanager refused even with defaults.
+                for name in ("jciBLMSettings", "jciUSBMGR", "jciVBS", "devicemanager"):
                     for duplicate in (False, True):
                         root = ET.fromstring(self.profile(wcp))
                         node = next(n for n in root if n.get("name") == name)

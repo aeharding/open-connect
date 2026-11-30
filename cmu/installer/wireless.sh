@@ -89,7 +89,7 @@ prepare_aa_wireless() {
 is_wireless() { test -f "$R/wireless.on" && test ! -L "$R/wireless.on"; }
 is_aa_wireless() { test -f "$R/aa-wireless.on" && test ! -L "$R/aa-wireless.on"; }
 prepare_devmgr() {
-    local wl=0
+    local wl=0 before id m o
     if is_wireless; then wl=1; fi
     sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || return 1
     sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || return 1

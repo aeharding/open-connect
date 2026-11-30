@@ -3407,3 +3407,26 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertTrue((self.ram / "feature/wireless.sh").is_file())
                 self.assertEqual((self.ram / "feature/wireless.on").is_file(), bool(wireless))
                 self.assertTrue((self.ram / "feature/wireless-device.awk").is_file())
+                self.assertTrue((self.ram / "feature/boot-id").is_file())
+                self.assertEqual((self.ram / "feature/wireless-applied").read_text(), "0\n")
+
+    def test_audit_refuses_package_missing_unconditional_wireless_helpers(self):
+        for missing in ("wireless.sh", "wireless-device.awk"):
+            with self.subTest(missing=missing):
+                saved = (self.package / missing).read_bytes()
+                try:
+                    (self.package / missing).unlink()
+                    self.manifest(self.package)
+                    self.record[3] = sha((self.package / "files.sha256").read_bytes())
+                    new_pkg = self.data / "packages" / self.record[3]
+                    new_comp = self.data / "composed" / self.record[3]
+                    shutil.copytree(self.package, new_pkg)
+                    shutil.copytree(self.composed, new_comp)
+                    self.save_record()
+                    res = self._run_helper("audit", str(self.root), self.snapshot.name)
+                    self.assertNotEqual(res.returncode, 0)
+                finally:
+                    (self.package / missing).write_bytes(saved)
+                    self.manifest(self.package)
+                    self.record[3] = self.package_id
+                    self.save_record()

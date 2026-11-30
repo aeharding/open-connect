@@ -377,7 +377,7 @@ int oc_load(OcBoot *b) {
     b->composed=oc_open_private(b->data,path);
     if (b->package<0||b->composed<0||
         !oc_load_manifest(b->package,b->record_fields[3],b->package_manifest,sizeof b->package_manifest,&b->pkg)||b->pkg.count>64) return 0;
-    static const char *const mandatory[]={"boot-select","service.sh",
+    static const char *const mandatory[]={"boot-select","service.sh","wireless.sh","wireless-device.awk",
         "ignition","flush","api","install","runtime.js","dialog.js","settings.js","VERSION","INSTANCE",
         "preferences.awk","services.tsv","sm-profile.awk"};
     for (unsigned i=0; i<sizeof mandatory/sizeof *mandatory; ++i) if (!oc_digest(&b->pkg,mandatory[i])) return 0;

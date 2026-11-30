@@ -489,6 +489,47 @@ void *mock_jcidbus_signal_create(const char *path, const char *iface, const char
     return &g_sig_dummy;
 }
 
+static int g_aa_warn_on = 0;
+static int g_aa_agree_calls = 0;
+static int g_aa_agree_fail = 0;
+static int g_sig_send_calls = 0;
+static int g_sig_free_calls = 0;
+int mock_aa_warning_enabled(void) {
+    pthread_mutex_lock(&g_mu);
+    int v = g_aa_warn_on;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+int mock_aa_send_agree(void) {
+    pthread_mutex_lock(&g_mu);
+    if (g_aa_agree_fail) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    ++g_aa_agree_calls;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+int mock_jcidbus_add_boolean_param(void *container, int val) {
+    (void)container;
+    (void)val;
+    return 0;
+}
+int mock_jcidbus_signal_send(void *conn, void *sig) {
+    (void)conn;
+    (void)sig;
+    pthread_mutex_lock(&g_mu);
+    ++g_sig_send_calls;
+    pthread_mutex_unlock(&g_mu);
+    return 0;
+}
+void mock_jcidbus_signal_free(void *sig) {
+    (void)sig;
+    pthread_mutex_lock(&g_mu);
+    ++g_sig_free_calls;
+    pthread_mutex_unlock(&g_mu);
+}
+
 static int g_pty_pair[2] = {-1, -1};
 static int g_pty_open_calls = 0;
 static int g_carplay_active = 0;
@@ -2043,6 +2084,52 @@ int main(int argc, char **argv) {
         g_carplay_active = 0;
         pthread_mutex_unlock(&g_mu);
         assert(aap_destroy_session(&aap_h) == 0);
+    }
+
+    /* 8. Native Android Auto NoteOnUseData bypass (#300): gated strictly on warning=1
+     *    (even when aa-wireless=0 / wired AA), suppresses enable=true and calls agree,
+     *    passes through enable=false (cancel) and warning=0, and fails open on spawn error. */
+    {
+        extern int JCIDBUS_add_boolean_param(void *container, int val);
+        extern int JCIDBUS_signal_send(void *conn, void *sig);
+        extern void JCIDBUS_signal_free(void *sig);
+
+        /* warning=0: passes through */
+        g_aa_warn_on = 0;
+        g_sig_send_calls = 0;
+        g_aa_agree_calls = 0;
+        void *s0 = JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "MDModeDisplayFirstDialog");
+        assert(JCIDBUS_add_boolean_param(s0, 1) == 0);
+        assert(JCIDBUS_signal_send((void *)1, s0) == 0);
+        JCIDBUS_signal_free(s0);
+        assert(g_sig_send_calls == 1 && g_aa_agree_calls == 0);
+
+        /* warning=1, enable=1: suppressed + agree sent (even with g_wireless_on=0) */
+        g_wireless_on = 0;
+        g_aa_warn_on = 1;
+        void *s1 = JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "MDModeDisplayFirstDialog");
+        assert(JCIDBUS_add_boolean_param(s1, 1) == 0);
+        assert(JCIDBUS_signal_send((void *)1, s1) == 0);
+        JCIDBUS_signal_free(s1);
+        assert(g_sig_send_calls == 1 && g_aa_agree_calls == 1);
+
+        /* warning=1, enable=0 (cancel): passes through */
+        void *s2 = JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "MDModeDisplayFirstDialog");
+        assert(JCIDBUS_add_boolean_param(s2, 0) == 0);
+        assert(JCIDBUS_signal_send((void *)1, s2) == 0);
+        JCIDBUS_signal_free(s2);
+        assert(g_sig_send_calls == 2 && g_aa_agree_calls == 1);
+
+        /* spawn failure fails open */
+        g_aa_agree_fail = 1;
+        void *s3 = JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "MDModeDisplayFirstDialog");
+        assert(JCIDBUS_add_boolean_param(s3, 1) == 0);
+        assert(JCIDBUS_signal_send((void *)1, s3) == 0);
+        JCIDBUS_signal_free(s3);
+        assert(g_sig_send_calls == 3 && g_aa_agree_calls == 1);
+        g_aa_agree_fail = 0;
+        g_aa_warn_on = 0;
+        g_wireless_on = 1;
     }
 
     for (int i = 0; i < 20; ++i) {

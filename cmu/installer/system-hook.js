@@ -426,10 +426,6 @@
         app._contextTable.IntroAnimation.contextInFunction = introEntry.bind(app);
         skipApp(app, id, ["Disclaimer"], "_selectCallbackDisclaimer", "Global.Yes");
       }
-    } else if (applied[0] && id === "carplay") {
-      skipApp(this._appInstances[id], id, ["NoteOnUseData", "NoteOnUseDataWCP"], "_dialogSelectCallback", "SelectAgree");
-    } else if (applied[0] && id === "androidauto") {
-      skipApp(this._appInstances[id], id, ["NoteOnUseData"], "_dialogDefaultSelectCallbackNoteOnUseData", "SelectAndroidAuto");
     }
     return result;
   };

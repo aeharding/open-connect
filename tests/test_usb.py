@@ -55,6 +55,7 @@ COMPILED = (
     "ignition",
     "touch-disable.so",
     "carplay-touch.so",
+    "carplay-dialog.so",
     "aa.so",
     "aa-nms.so",
     "native.bin",

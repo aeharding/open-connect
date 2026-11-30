@@ -462,6 +462,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
+            ("carplay-dialog.so", 8192, 8),
             ("aa.so", 49152, 48),
             ("aa-nms.so", 8192, 8),
         )

@@ -417,164 +417,38 @@ for (const skip of [0, 1]) {
     tOff.flushTimers();
     assert.equal(tOff.sent.length, 0);
 
-    // Skip (skip=1): CarPlay wired NoteOnUseData auto-accepts once per contextSeq (including seq=0)
-    // and leaves shared _dialogSelectCallback & StopForSetup untouched.
+    // Skip (skip=1): CarPlay and Android Auto NoteOnUseData dialogs are handled natively
+    // (#300, carplay-dialog.so / aa.so) without JS flashing, so their Opera contexts stay untouched.
     const tOn = appFixture(1);
     assert.equal(tOn.fw._initApp("carplay"), "cp-init");
-    const cp = tOn.fw._appInstances.carplay;
-    assert.equal(cp._contextTable.StopForSetup.displayedFunction, undefined);
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 0};
-    tOn.setCtxt("NoteOnUseData");
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    assert.equal(tOn.sent.length, 0); // deferred until next macrotask
-    assert.equal(tOn.timers.size, 1);
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent, [["carplay", "SelectAgree"]]);
-    assert.equal(cp._connectingDeviceInfo.friendlyName, "Alex's iPhone");
-    assert.equal(cp._connectingDeviceInfo.btMacAddress, null);
-    // Repeated displayedFunction for same contextSeq=0 does not re-fire.
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    assert.equal(tOn.timers.size, 0);
-
-    // Wired CarPlay with _cachedFirstDialogDeviceName === undefined still fires cleanly.
-    cp._cachedFirstDialogDeviceName = undefined;
-    cp._connectingDeviceInfo = {btMacAddress: "aa:bb:cc:dd:ee:ff", friendlyName: "old"};
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 1};
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent[1], ["carplay", "SelectAgree"]);
-    assert.equal(cp._connectingDeviceInfo.friendlyName, undefined);
-    assert.equal(cp._connectingDeviceInfo.btMacAddress, null);
-    cp._cachedFirstDialogDeviceName = "Alex's iPhone";
-
-    // CarPlay wireless NoteOnUseDataWCP preserves original displayed/noLonger callbacks and fires on new seq.
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseDataWCP", contextSeq: 2};
-    tOn.setCtxt("NoteOnUseDataWCP");
-    assert.equal(cp._contextTable.NoteOnUseDataWCP.displayedFunction(), "wcp-ok");
-    assert.deepEqual(tOn.logCalls, ["origWcpDisp"]);
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent[2], ["carplay", "SelectAgree"]);
-
-    // noLongerDisplayedFunction cancels pending auto-accept before timer fires.
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseDataWCP", contextSeq: 3};
-    cp._contextTable.NoteOnUseDataWCP.displayedFunction();
-    assert.equal(tOn.timers.size, 1);
-    cp._contextTable.NoteOnUseDataWCP.noLongerDisplayedFunction();
-    assert.deepEqual(tOn.logCalls, ["origWcpDisp", "origWcpDisp", "origWcpHide"]);
-    assert.equal(tOn.timers.size, 0);
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 3);
-
-    // Manual Disagree via pre-bound Dialog3Ctrl.defaultSelectCallback cancels timer AND suppresses
-    // re-firing if displayedFunction is called again for the same contextSeq.
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 4};
-    tOn.setCtxt("NoteOnUseData");
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    assert.equal(tOn.timers.size, 1);
-    cp._contextTable.NoteOnUseData.controlProperties.Dialog3Ctrl.defaultSelectCallback(null, "SelectDisagree");
-    assert.equal(tOn.timers.size, 0);
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent[3], ["carplay", "SelectDisagree"]);
-    assert.equal(tOn.sent.length, 4);
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    assert.equal(tOn.timers.size, 0);
-
-    // Preemption by backupparking (loadingApp, loadingTmplt, templateChange, _focusStack shift,
-    // getCurrCtxtId mismatch, or foreground switch) keeps timer inert AND does not poison lastSeq
-    // so returning to NoteOnUseData on the same contextSeq still auto-accepts.
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 5};
-    tOn.setCtxt("NoteOnUseData");
-    for (const busyState of ["loadingApp", "loadingTmplt", "templateChange"]) {
-        cp._contextTable.NoteOnUseData.displayedFunction();
-        tOn.setState(busyState);
-        tOn.flushTimers();
-        assert.equal(tOn.sent.length, 4, busyState);
-        tOn.setState("idle");
-    }
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    tOn.setFocus([{id: "backupparking"}, {id: "carplay"}]);
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 4);
-    tOn.setFocus([{id: "carplay"}]);
-
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    tOn.setCtxt("StopForSetup");
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 4);
-    tOn.setCtxt("NoteOnUseData");
-
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    tOn.setApp("backupparking");
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 4);
-    // Return to CarPlay NoteOnUseData with the same contextSeq=5 -> now auto-accepts!
-    tOn.setApp("carplay");
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent[4], ["carplay", "SelectAgree"]);
-    assert.equal(tOn.sent.length, 5);
-
-    // Context change before timer fires (NoteOnUseData -> StopForSetup) stays inert.
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 6};
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    cp._currentContext = {uiaId: "carplay", ctxtId: "StopForSetup", contextSeq: 7};
-    tOn.setCtxt("StopForSetup");
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 5);
-
-    // Reload replaces app instance -> stale timer from old instance stays inert.
-    cp._currentContext = {uiaId: "carplay", ctxtId: "NoteOnUseData", contextSeq: 8};
-    tOn.setCtxt("NoteOnUseData");
-    cp._contextTable.NoteOnUseData.displayedFunction();
-    tOn.fw._initApp("carplay");
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 5);
-
-    // Android Auto NoteOnUseData auto-accepts, supports noLonger cancellation & manual Disagree
-    // suppression, and leaves NoteOnUseAudio / ErrorCondition_* dialogs untouched.
-    tOn.setApp("androidauto");
-    tOn.setCtxt("NoteOnUseData");
     assert.equal(tOn.fw._initApp("androidauto"), "aa-init");
-    const aa = tOn.fw._appInstances.androidauto;
-    assert.equal(aa._contextTable.NoteOnUseAudio.displayedFunction, undefined);
-    assert.equal(aa._contextTable.ErrorCondition_DSU.displayedFunction, undefined);
-    assert.equal(aa._contextTable.ErrorCondition_NVSSU.displayedFunction, undefined);
-    aa._currentContext = {uiaId: "androidauto", ctxtId: "NoteOnUseData", contextSeq: 10};
-    aa._contextTable.NoteOnUseData.displayedFunction();
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent[5], ["androidauto", "SelectAndroidAuto"]);
-
-    aa._currentContext = {uiaId: "androidauto", ctxtId: "NoteOnUseData", contextSeq: 11};
-    aa._contextTable.NoteOnUseData.displayedFunction();
-    aa._contextTable.NoteOnUseData.noLongerDisplayedFunction();
-    tOn.flushTimers();
-    assert.equal(tOn.sent.length, 6);
-
-    aa._currentContext = {uiaId: "androidauto", ctxtId: "NoteOnUseData", contextSeq: 12};
-    aa._contextTable.NoteOnUseData.displayedFunction();
-    aa._contextTable.NoteOnUseData.controlProperties.Dialog3Ctrl.defaultSelectCallback(null, "ChangeDialogNoteOnUseAudio");
-    tOn.flushTimers();
-    assert.deepEqual(tOn.sent[6], ["androidauto", "ChangeDialogNoteOnUseAudio"]);
-    assert.equal(tOn.sent.length, 7);
-    aa._contextTable.NoteOnUseData.displayedFunction();
-    assert.equal(tOn.timers.size, 0);
+    assert.equal(tOn.fw._appInstances.carplay._contextTable.NoteOnUseData.displayedFunction, undefined);
+    assert.equal(tOn.fw._appInstances.androidauto._contextTable.NoteOnUseData.displayedFunction, null);
 
     // Real-car fallback (#282): system/Disclaimer reached via Reverse-at-boot or warm ACC cycle
-    // holds off while backupparking owns focus, then auto-accepts once system/Disclaimer is focused + idle.
+    // holds off while backupparking owns focus or framework is busy, then auto-accepts once
+    // system/Disclaimer is focused + idle, and cancels on noLongerDisplayed or manual Agree.
     tOn.setApp("system");
     tOn.setCtxt("Disclaimer");
     assert.equal(tOn.fw._initApp("system"), "sys-init");
     const sys = tOn.fw._appInstances.system;
     sys._currentContext = {uiaId: "system", ctxtId: "Disclaimer", contextSeq: 20};
+    for (const busyState of ["loadingApp", "loadingTmplt", "templateChange"]) {
+        sys._contextTable.Disclaimer.displayedFunction();
+        tOn.setState(busyState);
+        tOn.flushTimers();
+        assert.equal(tOn.sent.length, 0, busyState);
+        tOn.setState("idle");
+    }
     tOn.setFocus([{id: "backupparking"}, {id: "system"}]);
     assert.equal(sys._contextTable.Disclaimer.displayedFunction(), "disc-ok");
     tOn.flushTimers();
-    assert.equal(tOn.sent.length, 7, "backupparking focus blocks Disclaimer auto-accept");
+    assert.equal(tOn.sent.length, 0, "backupparking focus blocks Disclaimer auto-accept");
     tOn.setFocus([{id: "system"}]);
     sys._contextTable.Disclaimer.displayedFunction();
     tOn.flushTimers();
-    assert.deepEqual(tOn.sent[7], ["common", "Global.Yes"]);
-    assert.equal(tOn.sent.length, 8);
+    assert.deepEqual(tOn.sent[0], ["common", "Global.Yes"]);
+    assert.equal(tOn.sent.length, 1);
     // Repeated displayedFunction for same contextSeq does not re-fire.
     sys._contextTable.Disclaimer.displayedFunction();
     assert.equal(tOn.timers.size, 0);
@@ -584,8 +458,8 @@ for (const skip of [0, 1]) {
     sys._contextTable.Disclaimer.controlProperties.Dialog3Ctrl.defaultSelectCallback(null, "Global.Yes");
     assert.equal(tOn.timers.size, 0);
     tOn.flushTimers();
-    assert.deepEqual(tOn.sent[8], ["common", "Global.Yes"]);
-    assert.equal(tOn.sent.length, 9);
+    assert.deepEqual(tOn.sent[1], ["common", "Global.Yes"]);
+    assert.equal(tOn.sent.length, 2);
 }
 
 // Speed-restriction unlock (touch=3, applied[5] === 1):

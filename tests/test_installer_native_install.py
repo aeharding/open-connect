@@ -290,6 +290,8 @@ class NativeInstall(unittest.TestCase):
         (usb_sess / "touch-disable.so").chmod(0o600)
         (usb_sess / "carplay-touch.so").write_bytes(b"carplay-touch-shim\n")
         (usb_sess / "carplay-touch.so").chmod(0o600)
+        (usb_sess / "carplay-dialog.so").write_bytes(b"carplay-dialog-shim\n")
+        (usb_sess / "carplay-dialog.so").chmod(0o600)
         (usb_sess / "aa.so").write_bytes(b"aa-shim\n")
         (usb_sess / "aa.so").chmod(0o600)
         (usb_sess / "aa-nms.so").write_bytes(b"aa-nms-shim\n")
@@ -480,7 +482,8 @@ class NativeInstall(unittest.TestCase):
             self.assertIn('lowFidelity="FALSE"', (comp_dir / "carplay-eh.xml").read_text())
             self.assertIn('widthPixel="1024"', (comp_dir / "carplay-eh.xml").read_text())
             init_sm = (data / "snapshots" / snap1 / "sm-normal.conf").read_text()
-            self.assertIn('path="/tmp/open-connect/feature/blmjcicarplay.so"', init_sm)
+            # Default install enables warning=1 (carplay-dialog.so loads composed blmjcicarplay.so via RPATH).
+            self.assertIn('path="/tmp/open-connect/feature/carplay-dialog.so"', init_sm)
             self.assertIn('path="/tmp/open-connect/feature/carplayd"', init_sm)
             self.assertIn('path="/tmp/open-connect/feature/aa.so"', init_sm)
             p_ce, r_ce = self._call_api(
@@ -503,9 +506,10 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_aa["aaTouchCurrent"], 1)
             snap_mod = r_aa["revision"]
             snap_sm = (data / "snapshots" / snap_mod / "sm-normal.conf").read_text()
-            self.assertIn('path="/tmp/open-connect/feature/blmjcicarplay.so"', snap_sm)
+            self.assertIn('path="/tmp/open-connect/feature/carplay-dialog.so"', snap_sm)
             self.assertIn('path="/usr/bin/carplayd"', snap_sm)
-            self.assertIn('path="/jci/aapa/blmjciaapa.so"', snap_sm)
+            # warning=1 keeps aa.so active for native NoteOnUseData bypass (#300) even when aa-touch=0.
+            self.assertIn('path="/tmp/open-connect/feature/aa.so"', snap_sm)
             snap_idx = (data / "snapshots" / snap_mod / "index.html").read_text()
             self.assertIn("reorderSources", snap_idx)
             self.assertIn("installNav", snap_idx)
@@ -2740,8 +2744,12 @@ class NativeInstall(unittest.TestCase):
                 (set_sess / nm).chmod(0o700 if nm == "api" else 0o600)
             (ram / "runtime").symlink_to(set_sess)
 
+            p_w0, r_w0 = self._call_api(
+                api_bin, set_sess, snap1, "set", "warning", "1", "0", env=env
+            )
+            self.assertEqual(p_w0.returncode, 0, (r_w0, p_w0.stderr))
             p_off, r_off = self._call_api(
-                api_bin, set_sess, snap1, "set", "aa-touch", "1", "0", env=env
+                api_bin, set_sess, r_w0["revision"], "set", "aa-touch", "1", "0", env=env
             )
             self.assertEqual(p_off.returncode, 0, (r_off, p_off.stderr))
             snap_off = r_off["revision"]

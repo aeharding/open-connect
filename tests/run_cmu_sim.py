@@ -1634,7 +1634,9 @@ def _run_features_suite(
                 ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
                 ("wireless.on absent", "test ! -e /tmp/open-connect/feature/wireless.on"),
                 ("carplay.js staged", "test -f /tmp/open-connect/feature/carplay.js"),
+                ("warning.on staged", "test -f /tmp/open-connect/feature/warning.on"),
                 ("blmjcicarplay.so staged", "test -f /tmp/open-connect/feature/blmjcicarplay.so"),
+                ("carplay-dialog.so staged", "test -f /tmp/open-connect/feature/carplay-dialog.so"),
                 ("carplay-touch.so staged", "test -f /tmp/open-connect/feature/carplay-touch.so"),
                 ("carplayd wrapper staged", "test -f /tmp/open-connect/feature/carplayd"),
                 (
@@ -1660,8 +1662,8 @@ def _run_features_suite(
                     "grep -Fq 'args=\"wcp\"'",
                 ),
                 (
-                    "sm.conf blmjcicarplay.so",
-                    "grep -Fq '/tmp/open-connect/feature/blmjcicarplay.so' "
+                    "sm.conf carplay-dialog.so",
+                    "grep -Fq '/tmp/open-connect/feature/carplay-dialog.so' "
                     "/tmp/open-connect/feature/sm.conf",
                 ),
                 (

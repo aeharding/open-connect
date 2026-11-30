@@ -201,6 +201,7 @@ class NativeBootSelection(unittest.TestCase):
             "flush",
             "touch-disable.so",
             "carplay-touch.so",
+            "carplay-dialog.so",
             "aa.so",
             "aa-nms.so",
             "carplayd-wrap.sh",
@@ -3228,28 +3229,43 @@ class NativeBootSelection(unittest.TestCase):
         self.assertTrue((self.ram / "access-selected").is_file())
 
     def test_aa_touch_stages_only_when_enabled_with_android_auto_service(self):
-        for aa_touch, aa_svc in ((1, 1), (0, 1), (1, 0), (0, 0)):
-            with self.subTest(aa_touch=aa_touch, aa_svc=aa_svc):
+        for aa_touch, aa_svc, warn in (
+            (1, 1, 0),
+            (0, 1, 0),
+            (1, 0, 0),
+            (0, 0, 0),
+            (0, 1, 1),
+            (0, 0, 1),
+        ):
+            with self.subTest(aa_touch=aa_touch, aa_svc=aa_svc, warning=warn):
                 self.setUp()
                 cfg = (
                     (self.snapshot / "config")
                     .read_text()
                     .replace("OC2\n", f"OC2\naa-touch={aa_touch}\n", 1)
                     .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                    .replace("\nwarning=1\n", f"\nwarning={warn}\n", 1)
+                    .replace("\nwarning=0\n", f"\nwarning={warn}\n", 1)
                 )
                 self.change_current("config", cfg)
                 res = self.invoke()
                 self.assertEqual(res.returncode, 0, res.stderr)
                 aa_so = self.ram / "feature/aa.so"
                 aa_touch_on = self.ram / "feature/aa-touch.on"
-                if aa_touch and aa_svc:
-                    self.assertTrue(aa_so.is_file())
+                want_aa_so = bool((aa_touch or warn) and aa_svc)
+                self.assertEqual(aa_so.is_file(), want_aa_so)
+                if want_aa_so:
                     self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)
                     self.assertEqual(aa_so.read_bytes(), (self.package / "aa.so").read_bytes())
-                    self.assertTrue(aa_touch_on.is_file())
-                else:
-                    self.assertFalse(aa_so.exists())
-                    self.assertFalse(aa_touch_on.exists())
+                self.assertEqual(aa_touch_on.is_file(), bool(aa_touch and aa_svc))
+                self.assertEqual((self.ram / "feature/warning.on").is_file(), bool(warn))
+                cp_dlg = self.ram / "feature/carplay-dialog.so"
+                self.assertEqual(cp_dlg.is_file(), bool(warn))
+                if warn:
+                    self.assertEqual(cp_dlg.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        cp_dlg.read_bytes(), (self.package / "carplay-dialog.so").read_bytes()
+                    )
                 self.assertFalse((self.ram / "feature/aa-wireless.on").exists())
                 self.assertFalse((self.ram / "feature/aa-nms.so").exists())
 
@@ -3271,6 +3287,7 @@ class NativeBootSelection(unittest.TestCase):
                     .read_text()
                     .replace("OC2\n", f"OC2\naa-touch={aa_touch}\naa-wireless={aa_wireless}\n", 1)
                     .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                    .replace("\nwarning=1\n", "\nwarning=0\n", 1)
                     .replace("\nwireless=1\n", f"\nwireless={wireless}\n", 1)
                     .replace("\nwireless=0\n", f"\nwireless={wireless}\n", 1)
                 )

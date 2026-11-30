@@ -410,6 +410,10 @@ class InstallerPreferences(unittest.TestCase):
                         name == "blm_ira_pandora" and not pandora
                     ):
                         expected.set("autorun", "no")
+                    if name == "jciCARPLAY":
+                        expected.set("path", "/tmp/open-connect/feature/carplay-dialog.so")
+                    if name == "jciAAPA" and android:
+                        expected.set("path", "/tmp/open-connect/feature/aa.so")
                     if base and name in (
                         "jcidvd",
                         "jciDAB",
@@ -714,10 +718,15 @@ class InstallerPreferences(unittest.TestCase):
         self.assertNotEqual(self.compose(stray, config).returncode, 0)
 
     def test_carplay_enhanced_and_hd_rewrite_paths_and_priority(self):
-        for wcp, wl, ce, ch in itertools.product((False, True), (0, 1), (0, 1), (0, 1)):
-            with self.subTest(wcp=wcp, wireless=wl, carplay_enhanced=ce, carplay_hd=ch):
+        for wcp, wl, ce, ch, warn in itertools.product(
+            (False, True), (0, 1), (0, 1), (0, 1), (0, 1)
+        ):
+            with self.subTest(
+                wcp=wcp, wireless=wl, carplay_enhanced=ce, carplay_hd=ch, warning=warn
+            ):
                 cfg = self.fresh(
                     **{
+                        "warning": str(warn),
                         "wireless": str(wl),
                         "carplay-enhanced": str(ce),
                         "carplay-hd": str(ch),
@@ -728,9 +737,13 @@ class InstallerPreferences(unittest.TestCase):
                 jobs = {n.get("name"): n for n in ET.fromstring(result.stdout)}
                 self.assertEqual(
                     jobs["jciCARPLAY"].get("path"),
-                    "/tmp/open-connect/feature/blmjcicarplay.so"
-                    if (ce or ch)
-                    else "/jci/carplay/blmjcicarplay.so",
+                    "/tmp/open-connect/feature/carplay-dialog.so"
+                    if warn
+                    else (
+                        "/tmp/open-connect/feature/blmjcicarplay.so"
+                        if (ce or ch)
+                        else "/jci/carplay/blmjcicarplay.so"
+                    ),
                 )
                 self.assertEqual(
                     jobs["carplayd"].get("path"),
@@ -763,10 +776,11 @@ class InstallerPreferences(unittest.TestCase):
         )
 
     def test_aa_touch_rewrites_jciaapa_path_and_respects_android_auto_service(self):
-        for wcp, aa_touch, aa_svc in itertools.product((False, True), (0, 1), (0, 1)):
-            with self.subTest(wcp=wcp, aa_touch=aa_touch, aa_svc=aa_svc):
+        for wcp, aa_touch, aa_svc, warn in itertools.product((False, True), (0, 1), (0, 1), (0, 1)):
+            with self.subTest(wcp=wcp, aa_touch=aa_touch, aa_svc=aa_svc, warning=warn):
                 cfg = self.fresh(
                     **{
+                        "warning": str(warn),
                         "aa-touch": str(aa_touch),
                         "service.android-auto": str(aa_svc),
                     }
@@ -777,7 +791,7 @@ class InstallerPreferences(unittest.TestCase):
                 self.assertEqual(
                     jobs["jciAAPA"].get("path"),
                     "/tmp/open-connect/feature/aa.so"
-                    if (aa_touch and aa_svc)
+                    if ((aa_touch or warn) and aa_svc)
                     else "/jci/aapa/blmjciaapa.so",
                 )
                 self.assertIsNone(jobs["jciAAPA"].get("sched_priority"))

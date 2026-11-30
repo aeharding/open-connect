@@ -45,10 +45,11 @@ const char *const oc_root_digests[19]={
     "19a56b9e7b9f7399b152dbc7e8bd8de3fa01f154e45e8981becec6e96d3f70eb"
 };
 const char *const oc_orig_autostart_digest="a8d019650c2a17a50b5ff39435f916c2cbeb3556af128fd913b9714b380e06bd";
-const char *const oc_composed_names[17]={
+const char *const oc_composed_names[21]={
     "autostart","uia.so","mmui.so","mmui.xml","index-on.html","index-off.html",
     "sm-normal-on.conf","sm-normal-off.conf","sm-wcp-on.conf","sm-wcp-off.conf","vui.so","vui.xml",
-    "blmjcicarplay.so","carplay-e.xml","carplay-h.xml","carplay-eh.xml","wl128x-fw-4-sr.bin"
+    "blmjcicarplay.so","carplay-e.xml","carplay-h.xml","carplay-eh.xml","wl128x-fw-4-sr.bin",
+    "ap_profiles.xml","start_wifi.sh","BdsConfiguration.xml","jci-fw.sh"
 };
 const OcPin oc_touch_pins[2]={
     {"touch/devices/svc","/jci/devices/svc-com-jci-cpp-devices.so","e438bef5acb59c65c810df905488c7b1230cce88b20a295dc2da182f78da2695",1},
@@ -69,6 +70,16 @@ const OcPin oc_carplay_pins[3]={
 const OcPin oc_wl128x_pin={
     "wireless/wl128x-fw-4-sr.bin","/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
     "b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6",1
+};
+const OcPin oc_wireless_cfg_pins[4]={
+    {"wireless/ap_profiles.xml","/jci/nms/ap_profiles.xml",
+     "300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534",1},
+    {"wireless/start_wifi.sh","/jci/scripts/start_wifi.sh",
+     "6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce",1},
+    {"wireless/BdsConfiguration.xml","/jci/bds/BdsConfiguration.xml",
+     "33a2450c5c932f2ae3523f21e148effcce7db8341f163f7cb72ac277d96e301d",1},
+    {"wireless/jci-fw.sh","/jci/scripts/jci-fw.sh",
+     "c1f41c3662d88f8bc2619b1799f6a5c50e0d2ba95d6ce2411067da0898ffdaa0",1}
 };
 
 int oc_mounts_next(char **cursor, char *f[6]) {

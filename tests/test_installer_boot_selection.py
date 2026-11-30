@@ -262,9 +262,15 @@ class NativeBootSelection(unittest.TestCase):
             "carplay-h.xml",
             "carplay-eh.xml",
             "wl128x-fw-4-sr.bin",
+            "ap_profiles.xml",
+            "start_wifi.sh",
+            "BdsConfiguration.xml",
+            "jci-fw.sh",
         ]
         for name in names:
             (composed / name).write_text("composed " + name + "\n")
+            if name in ("start_wifi.sh", "jci-fw.sh"):
+                (composed / name).chmod(0o700)
         (composed / "autostart").write_text("installed autostart\n")
         self.manifest(composed)
         self.composed = composed
@@ -2699,12 +2705,16 @@ class NativeBootSelection(unittest.TestCase):
             "carplay-h.xml",
             "carplay-eh.xml",
             "wl128x-fw-4-sr.bin",
+            "ap_profiles.xml",
+            "start_wifi.sh",
+            "BdsConfiguration.xml",
+            "jci-fw.sh",
         )
         rows = []
         for nm in comp_names:
             body = f"composed-{tag}-{nm}\n".encode()
             (cdir / nm).write_bytes(body)
-            (cdir / nm).chmod(0o600)
+            (cdir / nm).chmod(0o700 if nm in ("start_wifi.sh", "jci-fw.sh") else 0o600)
             rows.append(f"{sha(body)}  {nm}\n")
         (cdir / "files.sha256").write_text("".join(rows))
         (cdir / "files.sha256").chmod(0o600)
@@ -3037,40 +3047,106 @@ class NativeBootSelection(unittest.TestCase):
             self.assertEqual(gc_res2.returncode, 0, gc_res2.stderr)
             self.assertFalse(old_cdir.exists())
 
-            # GC must also pin a live feature/wl128x-fw-4-sr.bin symlink to an older composed package.
-            old_wl_pid, _, old_wl_cdir = self._make_dummy_pkg_and_comp("wl-pin")
-            (fdir / "wl128x-fw-4-sr.bin").symlink_to(
-                f"../../mnt/data_persist/open-connect/composed/{old_wl_pid}/wl128x-fw-4-sr.bin"
-            )
-            gc_wl1 = self._run_gc(lock_fd=lf.fileno())
-            self.assertEqual(gc_wl1.returncode, 0, gc_wl1.stderr)
-            self.assertTrue(old_wl_cdir.is_dir())
-            (fdir / "wl128x-fw-4-sr.bin").unlink()
-            gc_wl2 = self._run_gc(lock_fd=lf.fileno())
-            self.assertEqual(gc_wl2.returncode, 0, gc_wl2.stderr)
-            self.assertFalse(old_wl_cdir.exists())
+            # GC must also pin live wireless composed symlinks to an older composed package.
+            for wl_nm in (
+                "wl128x-fw-4-sr.bin",
+                "ap_profiles.xml",
+                "start_wifi.sh",
+                "BdsConfiguration.xml",
+                "jci-fw.sh",
+            ):
+                old_wl_pid, _, old_wl_cdir = self._make_dummy_pkg_and_comp(f"wl-pin-{wl_nm}")
+                link_p = fdir / wl_nm
+                if link_p.exists() or link_p.is_symlink():
+                    link_p.unlink()
+                link_p.symlink_to(
+                    f"../../mnt/data_persist/open-connect/composed/{old_wl_pid}/{wl_nm}"
+                )
+                gc_wl1 = self._run_gc(lock_fd=lf.fileno())
+                self.assertEqual(gc_wl1.returncode, 0, gc_wl1.stderr)
+                self.assertTrue(old_wl_cdir.is_dir(), f"{wl_nm} did not pin composed dir")
+                (fdir / wl_nm).unlink()
+                gc_wl2 = self._run_gc(lock_fd=lf.fileno())
+                self.assertEqual(gc_wl2.returncode, 0, gc_wl2.stderr)
+                self.assertFalse(old_wl_cdir.exists(), f"{wl_nm} unpinned composed dir leaked")
 
-            # Legacy v0.3.0-dev.31 composed/<pkg> containing "carplayd" must also be pruned cleanly.
+            drop_all_wl = (
+                "wl128x-fw-4-sr.bin",
+                "ap_profiles.xml",
+                "start_wifi.sh",
+                "BdsConfiguration.xml",
+                "jci-fw.sh",
+            )
+            drop_4_wcfg = (
+                "ap_profiles.xml",
+                "start_wifi.sh",
+                "BdsConfiguration.xml",
+                "jci-fw.sh",
+            )
+            # Legacy v0.3.0-dev.31 17-file composed/<pkg> (16 base + "carplayd") must be pruned cleanly.
             leg_pid, _, leg_cdir = self._make_dummy_pkg_and_comp("cp-legacy-17")
+            for nm in drop_all_wl:
+                (leg_cdir / nm).unlink()
             leg_cpd = b"composed-cp-legacy-17-carplayd\n"
             (leg_cdir / "carplayd").write_bytes(leg_cpd)
             (leg_cdir / "carplayd").chmod(0o600)
-            with (leg_cdir / "files.sha256").open("a") as mf:
-                mf.write(f"{sha(leg_cpd)}  carplayd\n")
-            # Legacy 16-file composed/<pkg> (pre-wl128x-compose origin/main) must also be pruned cleanly.
+            (leg_cdir / "files.sha256").write_text(
+                "".join(
+                    line
+                    for line in (leg_cdir / "files.sha256").read_text().splitlines(keepends=True)
+                    if not any(line.endswith(f"  {nm}\n") for nm in drop_all_wl)
+                )
+                + f"{sha(leg_cpd)}  carplayd\n"
+            )
+            # Legacy 16-file composed/<pkg> (pre-WL128x) must be pruned cleanly.
             leg16_pid, _, leg16_cdir = self._make_dummy_pkg_and_comp("wl-legacy-16")
-            (leg16_cdir / "wl128x-fw-4-sr.bin").unlink()
+            for nm in drop_all_wl:
+                (leg16_cdir / nm).unlink()
             (leg16_cdir / "files.sha256").write_text(
                 "".join(
                     line
                     for line in (leg16_cdir / "files.sha256").read_text().splitlines(keepends=True)
-                    if not line.endswith("  wl128x-fw-4-sr.bin\n")
+                    if not any(line.endswith(f"  {nm}\n") for nm in drop_all_wl)
                 )
             )
+            # Legacy 17-file composed/<pkg> (pre-#324 origin/main: 16 base + wl128x-fw-4-sr.bin) must be pruned cleanly.
+            leg17_pid, _, leg17_cdir = self._make_dummy_pkg_and_comp("wl-legacy-17")
+            for nm in drop_4_wcfg:
+                (leg17_cdir / nm).unlink()
+            (leg17_cdir / "files.sha256").write_text(
+                "".join(
+                    line
+                    for line in (leg17_cdir / "files.sha256").read_text().splitlines(keepends=True)
+                    if not any(line.endswith(f"  {nm}\n") for nm in drop_4_wcfg)
+                )
+            )
+            # Negative GC mode-enforcement: composed dirs with wrong leaf modes (start_wifi.sh 0600 or
+            # ap_profiles.xml 0700) MUST NOT be pruned by GC until their modes match oc_gc_candidate_owned.
+            _, _, bad_sh_cdir = self._make_dummy_pkg_and_comp("bad-mode-sh")
+            (bad_sh_cdir / "start_wifi.sh").chmod(0o600)
+            _, _, bad_xml_cdir = self._make_dummy_pkg_and_comp("bad-mode-xml")
+            (bad_xml_cdir / "ap_profiles.xml").chmod(0o700)
             gc_res3 = self._run_gc(lock_fd=lf.fileno())
             self.assertEqual(gc_res3.returncode, 0, gc_res3.stderr)
-            self.assertFalse(leg16_cdir.exists())
+            self.assertFalse(
+                leg16_cdir.exists(), f"legacy 16-file composed/{leg16_pid} leaked in GC"
+            )
+            self.assertFalse(
+                leg17_cdir.exists(), f"legacy 17-file composed/{leg17_pid} leaked in GC"
+            )
             self.assertFalse(leg_cdir.exists(), f"legacy 17-file composed/{leg_pid} leaked in GC")
+            self.assertTrue(
+                bad_sh_cdir.is_dir(), "GC pruned composed dir with wrong start_wifi.sh mode 0600"
+            )
+            self.assertTrue(
+                bad_xml_cdir.is_dir(), "GC pruned composed dir with wrong ap_profiles.xml mode 0700"
+            )
+            (bad_sh_cdir / "start_wifi.sh").chmod(0o700)
+            (bad_xml_cdir / "ap_profiles.xml").chmod(0o600)
+            gc_res4 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_res4.returncode, 0, gc_res4.stderr)
+            self.assertFalse(bad_sh_cdir.exists())
+            self.assertFalse(bad_xml_cdir.exists())
 
     def test_touch_mode_3_stages_nng_speed_and_handles_lvds_nvram_and_script_guards(self):
         # 1. touch=3 requires lvds_speed_restriction=disable, stages nng-speed.sh (0600),
@@ -3301,15 +3377,26 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertEqual((self.ram / "feature/aa.so").is_file(), aa_t or aa_w)
                 self.assertEqual((self.ram / "feature/aa-touch.on").is_file(), aa_t)
                 self.assertEqual((self.ram / "feature/aa-wireless.on").is_file(), aa_w)
-                wl_fw = self.ram / "feature/wl128x-fw-4-sr.bin"
-                if aa_w:
-                    self.assertTrue(wl_fw.is_symlink())
-                    self.assertEqual(
-                        wl_fw.readlink().as_posix(),
-                        f"../../mnt/data_persist/open-connect/composed/{self.package_id}/wl128x-fw-4-sr.bin",
-                    )
-                else:
-                    self.assertFalse(wl_fw.exists() or wl_fw.is_symlink())
+                for aa_comp in ("wl128x-fw-4-sr.bin", "BdsConfiguration.xml", "jci-fw.sh"):
+                    lnk = self.ram / "feature" / aa_comp
+                    if aa_w:
+                        self.assertTrue(lnk.is_symlink(), f"{aa_comp} missing symlink")
+                        self.assertEqual(
+                            lnk.readlink().as_posix(),
+                            f"../../mnt/data_persist/open-connect/composed/{self.package_id}/{aa_comp}",
+                        )
+                    else:
+                        self.assertFalse(lnk.exists() or lnk.is_symlink())
+                for wl_comp in ("ap_profiles.xml", "start_wifi.sh"):
+                    lnk = self.ram / "feature" / wl_comp
+                    if wireless or aa_w:
+                        self.assertTrue(lnk.is_symlink(), f"{wl_comp} missing symlink")
+                        self.assertEqual(
+                            lnk.readlink().as_posix(),
+                            f"../../mnt/data_persist/open-connect/composed/{self.package_id}/{wl_comp}",
+                        )
+                    else:
+                        self.assertFalse(lnk.exists() or lnk.is_symlink())
                 nms_so = self.ram / "feature/aa-nms.so"
                 if aa_w and not wireless:
                     self.assertTrue(nms_so.is_file())

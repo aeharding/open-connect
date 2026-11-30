@@ -287,7 +287,9 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
  * - Requires settled active OC1 with R_BEFORE=-, R_AFTER=-, legacy_undo=-.
  * - Snapshot GC pins R_BASE, R_CURRENT, and validated live selected/access-selected.
  * - Package & composed GC pins R_BACKEND, every surviving snapshot's package/selector,
- *   live runtime/usb-runtime sessions, and live feature/{uia.so,blmjcicarplay.so,wl128x-fw-4-sr.bin,maintenance.js} symlinks.
+ *   live runtime/usb-runtime sessions, and live feature/{uia.so,blmjcicarplay.so,
+ *   wl128x-fw-4-sr.bin,ap_profiles.xml,start_wifi.sh,BdsConfiguration.xml,jci-fw.sh,
+ *   maintenance.js} symlinks.
  * - Fail-closed on any unreadable/unowned surviving snapshot or malformed RAM pointer.
  * - Resumes .prune-* tombstones first; unlinks non-manifest leaves before files.sha256.
  */
@@ -400,8 +402,10 @@ static int oc_gc_candidate_owned(int store, oc_u64 store_dev, const char *cname,
             const char *leaf=oc_gc_work.lctx.leaves[i];
             const char *exp=oc_digest(&oc_gc_work.mf,leaf);
             char got[65]; OcMeta lm;
+            unsigned want_mode=(oc_equal(leaf,"start_wifi.sh") || oc_equal(leaf,"jci-fw.sh"))
+                ? (OC_REGULAR|0700) : (OC_REGULAR|0600);
             ok=exp && oc_hash_file_at(cdir,leaf,got,&lm) &&
-                lm.mode==(OC_REGULAR|0600) && lm.device==store_dev &&
+                lm.mode==want_mode && lm.device==store_dev &&
                 lm.uid==(unsigned)owner && lm.gid==(unsigned)group && oc_equal(got,exp);
         }
     }
@@ -683,6 +687,10 @@ int oc_gc_snapshots(const char *root_path, int lock_fd) {
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"uia.so","/composed/","/uia.so") &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"blmjcicarplay.so","/composed/","/blmjcicarplay.so") &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"wl128x-fw-4-sr.bin","/composed/","/wl128x-fw-4-sr.bin") &&
+            oc_gc_pin_feature_link(fdir,b->owner,b->group,"ap_profiles.xml","/composed/","/ap_profiles.xml") &&
+            oc_gc_pin_feature_link(fdir,b->owner,b->group,"start_wifi.sh","/composed/","/start_wifi.sh") &&
+            oc_gc_pin_feature_link(fdir,b->owner,b->group,"BdsConfiguration.xml","/composed/","/BdsConfiguration.xml") &&
+            oc_gc_pin_feature_link(fdir,b->owner,b->group,"jci-fw.sh","/composed/","/jci-fw.sh") &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"maintenance.js","/packages/","/maintenance.js");
         if (fdir>=0 && oc_close(fdir)<0) pkg_safe=0;
     }

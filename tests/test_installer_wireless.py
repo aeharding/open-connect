@@ -59,7 +59,7 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/tmp/open-connect", str(self.root))
         source = source.replace('test "$(id -u)" = 0', f'test "$(id -u)" = {os.getuid()}')
         source = source.replace("700:0:0", f"700:{os.getuid()}:{os.getgid()}")
-        source = source.replace("600:0:0", f"600:{os.getuid()}:{os.getgid()}")
+        source = source.replace("$mode:0:0", f"$mode:{os.getuid()}:{os.getgid()}")
         source = source.replace(" = 36:0:0", f" = 36:{os.getuid()}:{os.getgid()}")
         source = source.replace(
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
@@ -484,74 +484,24 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), XML)
 
     def test_wireless_latency_tuning_applies_only_on_exact_stock_hashes(self):
-        block = (
-            "<wpa_pairwise>2</wpa_pairwise>\n"
-            "<dtim_period>1</dtim_period>\n"
-            "<logger_syslog_level>2</logger_syslog_level>\n"
-            "<logger_stdout_level>2</logger_stdout_level>\n"
-            "<beacon_int>100</beacon_int>\n"
-            "<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]</ht_capab>\n"
-        )
-        ap_xml = (
-            "<AP_PROFILES>\n"
-            f"<AP_SETTINGS_OPEN>\n{block}</AP_SETTINGS_OPEN>\n"
-            f"<AP_SETTINGS_WEP>\n{block}</AP_SETTINGS_WEP>\n"
-            f"<AP_SETTINGS_WPA>\n{block}</AP_SETTINGS_WPA>\n"
-            "</AP_PROFILES>\n"
-        )
-        tuned_block = (
-            "<wpa_pairwise>4</wpa_pairwise>\n"
-            "<dtim_period>1</dtim_period>\n"
-            "<logger_syslog_level>4</logger_syslog_level>\n"
-            "<logger_stdout_level>4</logger_stdout_level>\n"
-            "<beacon_int>40</beacon_int>\n"
-            "<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>\n"
-        )
-        expected_ap = (
-            "<AP_PROFILES>\n"
-            f"<AP_SETTINGS_OPEN>\n{tuned_block}</AP_SETTINGS_OPEN>\n"
-            f"<AP_SETTINGS_WEP>\n{tuned_block}</AP_SETTINGS_WEP>\n"
-            f"<AP_SETTINGS_WPA>\n{tuned_block}</AP_SETTINGS_WPA>\n"
-            "</AP_PROFILES>\n"
-        )
-        start_wifi = (
-            "#!/bin/sh\n"
-            "TESTMODEFILE=/tmp/testmode\n"
-            "if [[ -f $TESTMODEFILE ]] ; then\n"
-            "  echo test\n"
-            "fi\n"
-            "insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko\n"
-            "ifconfig wlan0 up\n"
-            "touch /var/run/start_wifi_ready\n"
-        )
-        expected_sw = (
-            "#!/bin/sh\n"
-            "TESTMODEFILE=/tmp/testmode\n"
-            "if [[ -f $TESTMODEFILE ]] ; then\n"
-            "  echo test\n"
-            "fi\n"
-            "insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
-            "ifconfig wlan0 up\n"
-            "insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
-            "insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
-            "/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
-            "touch /var/run/start_wifi_ready\n"
-        )
-        self.ap_path.write_text(ap_xml)
-        self.sw_path.write_text(start_wifi)
+        pkg_id = "b" * 64
+        pkg_dir = self.composed_root / pkg_id
+        pkg_dir.mkdir(mode=0o700)
+        comp_ap = pkg_dir / "ap_profiles.xml"
+        comp_sw = pkg_dir / "start_wifi.sh"
+        comp_ap.write_text("<AP_PROFILES/>\n")
+        comp_ap.chmod(0o600)
+        comp_sw.write_text("#!/bin/sh\ntouch /var/run/start_wifi_ready\n")
+        comp_sw.chmod(0o700)
+        self.ap_path.write_text("<AP_PROFILES>stock</AP_PROFILES>\n")
+        self.sw_path.write_text("#!/bin/sh\n# stock\n")
 
-        src = self.script.read_text()
-        for old_h, new_text in (
-            ("300183f1fc50f7254b3fc3ac5b86f25b974f68ca255fa0317141b850ad71d534", ap_xml),
-            ("6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b", expected_ap),
-            ("6fd8a5da8eb8fee021c07a18400afcfc907d5141a01993fe9490ec6d6d5f9cce", start_wifi),
-            ("b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9", expected_sw),
-        ):
-            self.assertIn(old_h, src)
-            src = src.replace(old_h, hashlib.sha256(new_text.encode()).hexdigest())
-        self.script.write_text(src)
+        staged_ap = self.feature / "ap_profiles.xml"
+        staged_sw = self.feature / "start_wifi.sh"
+        orig_ap = self.orig_dir / "ap_profiles.xml"
+        orig_sw = self.orig_dir / "start_wifi.sh"
 
-        def reset_run():
+        def reset_run(link=True):
             self.target.write_bytes(XML)
             for name in (
                 "wireless-ready",
@@ -559,46 +509,55 @@ class InstallerWireless(unittest.TestCase):
                 "wireless-ack",
                 "wireless-go",
                 "ap_profiles.xml",
-                "ap_profiles.xml.tmp",
                 "start_wifi.sh",
-                "start_wifi.sh.tmp",
             ):
-                (self.feature / name).unlink(missing_ok=True)
-            for p in (self.mount_log, self.tcp_ll, self.tcp_rm):
+                p = self.feature / name
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            if self.orig_dir.is_symlink():
+                self.orig_dir.unlink()
+            elif self.orig_dir.exists():
+                shutil.rmtree(self.orig_dir)
+            for p in (self.mount_log, self.umount_log, self.tcp_ll, self.tcp_rm):
                 p.unlink(missing_ok=True)
+            if link:
+                staged_ap.symlink_to(comp_ap)
+                staged_sw.symlink_to(comp_sw)
 
+        reset_run()
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assert_released(1)
         self.assertEqual(self.tcp_ll.read_text(), "1\n")
         self.assertEqual(self.tcp_rm.read_text(), "4096 262144 1048576\n")
-        staged_ap = self.feature / "ap_profiles.xml"
-        staged_sw = self.feature / "start_wifi.sh"
-        self.assertEqual(staged_ap.read_text(), expected_ap)
-        self.assertEqual(staged_ap.stat().st_mode & 0o777, 0o644)
-        self.assertEqual(staged_sw.read_text(), expected_sw)
-        self.assertEqual(staged_sw.stat().st_mode & 0o777, 0o755)
-        self.assertIn(f"-n -o bind {staged_ap} {self.ap_path}", self.mount_log.read_text())
-        self.assertIn(f"-n -o bind {staged_sw} {self.sw_path}", self.mount_log.read_text())
+        self.assertTrue(staged_ap.is_symlink())
+        self.assertTrue(staged_sw.is_symlink())
+        self.assertTrue(orig_ap.is_file() and orig_ap.stat().st_size == 0)
+        self.assertTrue(orig_sw.is_file() and orig_sw.stat().st_size == 0)
+        mounts = self.mount_log.read_text().splitlines()
+        self.assertIn(f"-n -o bind {self.ap_path} {orig_ap}", mounts)
+        self.assertIn(f"-n -o bind {comp_ap} {self.ap_path}", mounts)
+        self.assertIn(f"-n -o bind {self.sw_path} {orig_sw}", mounts)
+        self.assertIn(f"-n -o bind {comp_sw} {self.sw_path}", mounts)
 
-        # Mismatched stock hashes must fail closed and skip bind-mounts cleanly.
+        # Wrong modes (0644 instead of 0600/0700) fail closed and skip bind-mounts.
         reset_run()
-        self.ap_path.write_text(ap_xml + "<!-- foreign -->\n")
-        self.sw_path.write_text(start_wifi + "# foreign\n")
-        r_mismatch = self.run_helper()
-        self.assertEqual(r_mismatch.returncode, 0, r_mismatch.stderr)
+        comp_ap.chmod(0o644)
+        comp_sw.chmod(0o600)
+        r_mode = self.run_helper()
+        self.assertEqual(r_mode.returncode, 0, r_mode.stderr)
         self.assert_released(1)
-        self.assertFalse(staged_ap.exists())
-        self.assertFalse(staged_sw.exists())
         self.assertFalse(self.mount_log.exists())
+        comp_ap.chmod(0o600)
+        comp_sw.chmod(0o700)
 
-        # Symlink inputs are refused.
+        # Symlink targets are refused.
         reset_run()
         real_ap = self.root / "real_ap.xml"
         real_sw = self.root / "real_sw.sh"
-        real_ap.write_text(ap_xml)
-        real_sw.write_text(start_wifi)
+        real_ap.write_text("<AP_PROFILES/>\n")
+        real_sw.write_text("#!/bin/sh\n")
         self.ap_path.unlink()
         self.sw_path.unlink()
         self.ap_path.symlink_to(real_ap)
@@ -606,16 +565,14 @@ class InstallerWireless(unittest.TestCase):
         r_sym = self.run_helper()
         self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
         self.assert_released(1)
-        self.assertFalse(staged_ap.exists())
-        self.assertFalse(staged_sw.exists())
         self.assertFalse(self.mount_log.exists())
 
-        # Restore real files: pre-existing staged targets must be preserved untouched.
-        reset_run()
+        # Regular (non-symlink) staged targets are preserved untouched and skipped.
+        reset_run(link=False)
         self.ap_path.unlink()
         self.sw_path.unlink()
-        self.ap_path.write_text(ap_xml)
-        self.sw_path.write_text(start_wifi)
+        self.ap_path.write_text("<AP_PROFILES>stock</AP_PROFILES>\n")
+        self.sw_path.write_text("#!/bin/sh\n# stock\n")
         staged_ap.write_text("foreign-ap\n")
         staged_sw.write_text("foreign-sw\n")
         r_exist = self.run_helper()
@@ -625,33 +582,15 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(staged_sw.read_text(), "foreign-sw\n")
         self.assertFalse(self.mount_log.exists())
 
-        # Post-transform hash mismatch must clean up .tmp and skip bind-mounts.
-        reset_run()
-        saved_script = self.script.read_text()
-        self.script.write_text(
-            saved_script.replace(
-                hashlib.sha256(expected_ap.encode()).hexdigest(), "0" * 64
-            ).replace(hashlib.sha256(expected_sw.encode()).hexdigest(), "0" * 64)
-        )
-        r_badout = self.run_helper()
-        self.assertEqual(r_badout.returncode, 0, r_badout.stderr)
-        self.assert_released(1)
-        self.assertFalse(staged_ap.exists())
-        self.assertFalse((self.feature / "ap_profiles.xml.tmp").exists())
-        self.assertFalse(staged_sw.exists())
-        self.assertFalse((self.feature / "start_wifi.sh.tmp").exists())
-        self.assertFalse(self.mount_log.exists())
-        self.script.write_text(saved_script)
-
-        # Failed mount must roll back staged files while still releasing wireless-ready=1.
+        # Failed mount rolls back orig aliases cleanly while still releasing wireless-ready=1.
         reset_run()
         self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
         self.mount_stub.chmod(0o700)
         r_mntfail = self.run_helper()
         self.assertEqual(r_mntfail.returncode, 0, r_mntfail.stderr)
         self.assert_released(1)
-        self.assertFalse(staged_ap.exists())
-        self.assertFalse(staged_sw.exists())
+        self.assertFalse(orig_ap.exists())
+        self.assertFalse(orig_sw.exists())
 
         # prepare() failure before mv skips tune_wireless() entirely (including TCP sysctls).
         reset_run()
@@ -665,107 +604,74 @@ class InstallerWireless(unittest.TestCase):
         self.assert_released(0)
         self.assertFalse(self.tcp_ll.exists())
         self.assertFalse(self.tcp_rm.exists())
-        self.assertFalse(staged_ap.exists())
-        self.assertFalse(staged_sw.exists())
         self.assertFalse(self.mount_log.exists())
 
     def test_prepare_aa_wireless_independent_and_coexisting_modes(self):
-        bds_xml = (
-            "<bds>\n"
-            '  <btRadio enableRoleSwitch="false" MasterRole="false"/>\n'
-            "  <serviceConfiguration>\n"
-            '    <serialPort id="14" name="Existing"/>\n'
-            "  </serviceConfiguration>\n"
-            "</bds>\n"
-        )
-        expected_bds = (
-            "<bds>\n"
-            '  <btRadio enableRoleSwitch="true" MasterRole="false"/>\n'
-            "  <serviceConfiguration>\n"
-            '    <serialPort id="14" name="Existing"/>\n'
-            '       <serialPort id="15" name="Android Auto Wireless" noOfInstances="1"'
-            ' critical="false" enabled="true" uuidServer="4DE17A0052CB11E6BDF40800200C9A66"'
-            ' uuidClient="4DE17A0052CB11E6BDF40800200C9A66" writeDelay="3"/>\n'
-            "  </serviceConfiguration>\n"
-            "</bds>\n"
-        )
-        jci_fw = (
-            "#!/bin/sh\n"
-            'if [ "WCP" == "$1" ]; then\n'
-            "    $IPTABLES -N wcp_packets\n"
-            "else\n"
-            '    echo "No chain for WCP packets"\n'
-            "fi\n"
-            "$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
-        )
-        expected_fw = (
-            "#!/bin/sh\n"
-            'if [ "WCP" == "$1" ]; then\n'
-            "    $IPTABLES -N wcp_packets\n"
-            "else\n"
-            '    echo "No chain for WCP packets"\n'
-            "        $IPTABLES -N wcp_packets\n"
-            "fi\n"
-            "$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
-            "    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277"
-            " -m state --state NEW -j ACCEPT\n"
-        )
-        self.bds_path.write_text(bds_xml)
-        self.fw_path.write_text(jci_fw)
+        pkg_id = "c" * 64
+        pkg_dir = self.composed_root / pkg_id
+        pkg_dir.mkdir(mode=0o700)
+        comp_bds = pkg_dir / "BdsConfiguration.xml"
+        comp_fw = pkg_dir / "jci-fw.sh"
+        comp_bds.write_text("<bds/>\n")
+        comp_bds.chmod(0o600)
+        comp_fw.write_text("#!/bin/sh\n")
+        comp_fw.chmod(0o700)
+        self.bds_path.write_text("<bds>stock</bds>\n")
+        self.fw_path.write_text("#!/bin/sh\n# stock\n")
 
-        src = self.script.read_text()
-        src = (
-            src.replace(
-                "33a2450c5c932f2ae3523f21e148effcce7db8341f163f7cb72ac277d96e301d",
-                hashlib.sha256(bds_xml.encode()).hexdigest(),
-            )
-            .replace(
-                "17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04",
-                hashlib.sha256(expected_bds.encode()).hexdigest(),
-            )
-            .replace(
-                "c1f41c3662d88f8bc2619b1799f6a5c50e0d2ba95d6ce2411067da0898ffdaa0",
-                hashlib.sha256(jci_fw.encode()).hexdigest(),
-            )
-            .replace(
-                "b2c097a37a9fcab775bba6cac33bba8081c3f64bf43e3a0e27f7da0d2ed1e448",
-                hashlib.sha256(expected_fw.encode()).hexdigest(),
-            )
-        )
-        self.script.write_text(src)
+        staged_bds = self.feature / "BdsConfiguration.xml"
+        staged_fw = self.feature / "jci-fw.sh"
+        orig_bds = self.orig_dir / "BdsConfiguration.xml"
+        orig_fw = self.orig_dir / "jci-fw.sh"
+
+        def reset_aa(cp_on=False, link=True):
+            self.target.write_bytes(XML)
+            for name in (
+                "wireless-ready",
+                "wireless-ack",
+                "wireless-go",
+                "wireless-original.xml",
+                "wireless.on",
+                "aa-wireless.on",
+                "BdsConfiguration.xml",
+                "jci-fw.sh",
+            ):
+                p = self.feature / name
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            if self.orig_dir.is_symlink():
+                self.orig_dir.unlink()
+            elif self.orig_dir.exists():
+                shutil.rmtree(self.orig_dir)
+            self.mount_log.unlink(missing_ok=True)
+            self.umount_log.unlink(missing_ok=True)
+            (self.feature / "wireless-applied").write_text("0\n")
+            (self.feature / "aa-wireless.on").write_text("1\n")
+            if cp_on:
+                (self.feature / "wireless.on").write_text("1\n")
+            if link:
+                staged_bds.symlink_to(comp_bds)
+                staged_fw.symlink_to(comp_fw)
 
         # 1) Independent Wireless AA (aa-wireless.on only, no wireless.on):
         #    leaves devmgr_config_edit.xml untouched, sets wireless-applied=0,
-        #    and bind-mounts BdsConfiguration.xml + jci-fw.sh.
-        (self.feature / "aa-wireless.on").write_text("1\n")
+        #    and bind-mounts composed BdsConfiguration.xml + jci-fw.sh with orig aliases.
+        reset_aa(cp_on=False)
         res = self.run_helper()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assert_released(0)
         self.assertEqual(self.target.read_bytes(), XML)
-        staged_bds = self.feature / "BdsConfiguration.xml"
-        staged_fw = self.feature / "jci-fw.sh"
-        self.assertEqual(staged_bds.read_text(), expected_bds)
-        self.assertEqual(staged_fw.read_text(), expected_fw)
+        self.assertTrue(orig_bds.is_file() and orig_bds.stat().st_size == 0)
+        self.assertTrue(orig_fw.is_file() and orig_fw.stat().st_size == 0)
         mounts = self.mount_log.read_text().splitlines()
-        self.assertIn(f"-n -o bind {staged_bds} {self.bds_path}", mounts)
-        self.assertIn(f"-n -o bind {staged_fw} {self.fw_path}", mounts)
+        self.assertIn(f"-n -o bind {self.bds_path} {orig_bds}", mounts)
+        self.assertIn(f"-n -o bind {comp_bds} {self.bds_path}", mounts)
+        self.assertIn(f"-n -o bind {self.fw_path} {orig_fw}", mounts)
+        self.assertIn(f"-n -o bind {comp_fw} {self.fw_path}", mounts)
 
         # 2) Coexistence mode (wireless.on + aa-wireless.on):
-        #    rewrites devmgr_config_edit.xml AND bind-mounts BdsConfiguration.xml + jci-fw.sh.
-        for name in (
-            "wireless-ready",
-            "wireless-ack",
-            "wireless-go",
-            "wireless-original.xml",
-            "BdsConfiguration.xml",
-            "jci-fw.sh",
-        ):
-            p = self.feature / name
-            if p.exists() or p.is_symlink():
-                p.unlink()
-        self.mount_log.unlink()
-        (self.feature / "wireless-applied").write_text("0\n")
-        (self.feature / "wireless.on").write_text("1\n")
+        #    rewrites devmgr_config_edit.xml AND bind-mounts composed BdsConfiguration.xml + jci-fw.sh.
+        reset_aa(cp_on=True)
         res2 = self.run_helper()
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assert_released(1)
@@ -773,46 +679,15 @@ class InstallerWireless(unittest.TestCase):
             b"<config><name>bWifiSupport</name><value>TRUE</value></config>",
             self.target.read_bytes(),
         )
-        self.assertTrue(staged_bds.is_file())
-        self.assertTrue(staged_fw.is_file())
+        self.assertTrue(orig_bds.is_file())
+        self.assertTrue(orig_fw.is_file())
 
-        def reset_aa_only():
-            for name in (
-                "wireless-ready",
-                "wireless-ack",
-                "wireless-go",
-                "wireless-original.xml",
-                "wireless.on",
-                "BdsConfiguration.xml",
-                "BdsConfiguration.xml.tmp",
-                "jci-fw.sh",
-                "jci-fw.sh.tmp",
-            ):
-                p = self.feature / name
-                if p.exists() or p.is_symlink():
-                    p.unlink()
-            if self.mount_log.exists():
-                self.mount_log.unlink()
-            (self.feature / "wireless-applied").write_text("0\n")
-            (self.feature / "aa-wireless.on").write_text("1\n")
-
-        # 3) Stock SHA-256 mismatch skips bind-mounts cleanly.
-        reset_aa_only()
-        self.bds_path.write_text(bds_xml + "<!-- drifted -->\n")
-        self.fw_path.write_text(jci_fw + "# drifted\n")
-        r_drift = self.run_helper()
-        self.assertEqual(r_drift.returncode, 0, r_drift.stderr)
-        self.assert_released(0)
-        self.assertFalse(staged_bds.exists())
-        self.assertFalse(staged_fw.exists())
-        self.assertFalse(self.mount_log.exists())
-
-        # 4) Symlink inputs are refused cleanly.
-        reset_aa_only()
+        # 3) Symlink target inputs are refused cleanly.
+        reset_aa(cp_on=False)
         bds_real = self.root / "bds_real.xml"
         fw_real = self.root / "fw_real.sh"
-        bds_real.write_text(bds_xml)
-        fw_real.write_text(jci_fw)
+        bds_real.write_text("<bds/>\n")
+        fw_real.write_text("#!/bin/sh\n")
         self.bds_path.unlink()
         self.fw_path.unlink()
         self.bds_path.symlink_to(bds_real)
@@ -820,52 +695,32 @@ class InstallerWireless(unittest.TestCase):
         r_sym = self.run_helper()
         self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
         self.assert_released(0)
-        self.assertFalse(staged_bds.exists())
-        self.assertFalse(staged_fw.exists())
         self.assertFalse(self.mount_log.exists())
 
-        # 5) Pre-existing staged targets are preserved untouched.
-        reset_aa_only()
+        # 4) Wrong composed mode (0644 for XML, 0600 for sh) fails closed.
+        reset_aa(cp_on=False)
         self.bds_path.unlink()
         self.fw_path.unlink()
-        self.bds_path.write_text(bds_xml)
-        self.fw_path.write_text(jci_fw)
-        staged_bds.write_text("foreign-bds\n")
-        staged_fw.write_text("foreign-fw\n")
-        r_pre = self.run_helper()
-        self.assertEqual(r_pre.returncode, 0, r_pre.stderr)
+        self.bds_path.write_text("<bds>stock</bds>\n")
+        self.fw_path.write_text("#!/bin/sh\n# stock\n")
+        comp_bds.chmod(0o644)
+        comp_fw.chmod(0o600)
+        r_badmode = self.run_helper()
+        self.assertEqual(r_badmode.returncode, 0, r_badmode.stderr)
         self.assert_released(0)
-        self.assertEqual(staged_bds.read_text(), "foreign-bds\n")
-        self.assertEqual(staged_fw.read_text(), "foreign-fw\n")
         self.assertFalse(self.mount_log.exists())
+        comp_bds.chmod(0o600)
+        comp_fw.chmod(0o700)
 
-        # 6) Post-transform hash mismatch cleans up .tmp and skips bind-mount.
-        reset_aa_only()
-        saved_src = self.script.read_text()
-        self.script.write_text(
-            saved_src.replace(hashlib.sha256(expected_bds.encode()).hexdigest(), "0" * 64).replace(
-                hashlib.sha256(expected_fw.encode()).hexdigest(), "0" * 64
-            )
-        )
-        r_bad = self.run_helper()
-        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
-        self.assert_released(0)
-        self.assertFalse(staged_bds.exists())
-        self.assertFalse((self.feature / "BdsConfiguration.xml.tmp").exists())
-        self.assertFalse(staged_fw.exists())
-        self.assertFalse((self.feature / "jci-fw.sh.tmp").exists())
-        self.assertFalse(self.mount_log.exists())
-        self.script.write_text(saved_src)
-
-        # 7) Mount failure rolls back staged files cleanly.
-        reset_aa_only()
+        # 5) Mount failure cleans up orig aliases cleanly.
+        reset_aa(cp_on=False)
         self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
         self.mount_stub.chmod(0o700)
         r_mfail = self.run_helper()
         self.assertEqual(r_mfail.returncode, 0, r_mfail.stderr)
         self.assert_released(0)
-        self.assertFalse(staged_bds.exists())
-        self.assertFalse(staged_fw.exists())
+        self.assertFalse(orig_bds.exists())
+        self.assertFalse(orig_fw.exists())
 
     def test_prepare_aa_wireless_bind_mounts_composed_wl128x(self):
         pkg_id = "a" * 64

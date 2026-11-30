@@ -58,6 +58,7 @@ COMPILED = (
     "carplay-dialog.so",
     "aa.so",
     "aa-nms.so",
+    "usbmgr.so",
     "native.bin",
     "branch.bin",
     "sizes.bin",

@@ -377,6 +377,8 @@ class NativeInstall(unittest.TestCase):
         (usb_sess / "aa.so").chmod(0o600)
         (usb_sess / "aa-nms.so").write_bytes(b"aa-nms-shim\n")
         (usb_sess / "aa-nms.so").chmod(0o600)
+        (usb_sess / "usbmgr.so").write_bytes(b"usbmgr-shim\n")
+        (usb_sess / "usbmgr.so").chmod(0o600)
         (usb_sess / "native.bin").write_bytes(b"\x01\x02\x03\x04" * 16)
         (usb_sess / "branch.bin").write_bytes(b"\xeb\x00\x00\x00")
         (usb_sess / "sizes.bin").write_bytes(struct.pack("<II", 0x6F79C + 64, 0x6F79C + 64))
@@ -610,6 +612,33 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("fw._ocAaWireless = 1;", idx_waa_on)
             self.assertIn("patchNetmgmt", idx_waa_on)
             self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_on)
+
+            # Toggling prefer-wireless 0 -> 1 and 1 -> 0 with aa-wireless=1 MUST regenerate
+            # sm-normal.conf / sm-wcp.conf with usbmgr.so and restore stock svcjciusbmgr.so.
+            p_pw_on, r_pw_on = self._call_api(
+                api_bin, set_sess, snap_waa_on, "set", "prefer-wireless", "0", "1", env=env
+            )
+            self.assertEqual(p_pw_on.returncode, 0, (r_pw_on, p_pw_on.stderr))
+            self.assertEqual(r_pw_on["preferWireless"], 1)
+            self.assertEqual(r_pw_on["preferWirelessCurrent"], 0)
+            self.assertTrue(r_pw_on["restart"])
+            snap_pw_on = r_pw_on["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    "/tmp/open-connect/feature/usbmgr.so",
+                    (data / "snapshots" / snap_pw_on / prof).read_text(),
+                )
+            p_pw_off, r_pw_off = self._call_api(
+                api_bin, set_sess, snap_pw_on, "set", "prefer-wireless", "1", "0", env=env
+            )
+            self.assertEqual(p_pw_off.returncode, 0, (r_pw_off, p_pw_off.stderr))
+            self.assertEqual(r_pw_off["preferWireless"], 0)
+            snap_waa_on = r_pw_off["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertNotIn(
+                    "/tmp/open-connect/feature/usbmgr.so",
+                    (data / "snapshots" / snap_waa_on / prof).read_text(),
+                )
 
             p_waa_off, r_waa_off = self._call_api(
                 api_bin, set_sess, snap_waa_on, "set", "aa-wireless", "1", "0", env=env
@@ -2564,6 +2593,7 @@ class NativeInstall(unittest.TestCase):
                 "carplay-hd=1\n"
                 "hold-scroll=1\n"
                 "menu-loop=1\n"
+                "prefer-wireless=0\n"
                 "service.android-auto=0\n"
                 "service.pandora=0\n"
                 "service.siriusxm=1\n"

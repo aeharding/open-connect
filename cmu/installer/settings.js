@@ -14,7 +14,7 @@ var OpenConnectSettings = (function () {
   ];
 
   var own = Object.prototype.hasOwnProperty;
-  var optKeys = ["aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll"];
+  var optKeys = ["aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll", "preferWireless"];
   var verRE = /^[0-9]+(?:\.[0-9]+){1,3}(?:[-.][a-zA-Z0-9.-]+)?$/;
 
   function isBit(value) {
@@ -46,7 +46,7 @@ var OpenConnectSettings = (function () {
         !row ||
         !/^[a-z][a-z0-9-]{0,31}$/.test(row.id) ||
         row.id <= prev ||
-        /^(aa-(?:touch|wireless)|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
+        /^(aa-(?:touch|wireless)|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
         !isBit(row.saved) ||
         (row.current !== null && !isBit(row.current))
       ) {
@@ -692,6 +692,7 @@ var OpenConnectSettings = (function () {
             appData: "wireless"
           });
         }
+        addToggle("Prefer wireless over USB", "preferWireless");
         addEntry(2);
         addToggle("Enhanced CarPlay", "carplayEnhanced");
         addToggle("High-resolution CarPlay", "carplayHd");
@@ -701,6 +702,7 @@ var OpenConnectSettings = (function () {
         var aaOff = !!(row && !row.saved);
         addIntegrations(true);
         addToggle("Wireless Android Auto", "aaWireless", aaOff);
+        addToggle("Prefer wireless over USB", "preferWireless", aaOff);
         addToggle("Touchscreen", "aaTouch", aaOff);
       } else if (index === "unknown") {
         title = prefs.failure === "restart" ? "Restart Mazda Connect" : "Change could not be confirmed";
@@ -1022,6 +1024,20 @@ var OpenConnectSettings = (function () {
               : enabling
                 ? "Enables Wireless Android Auto over Bluetooth and Wi-Fi after restarting Mazda Connect."
                 : "Restores wired-only Android Auto after restarting Mazda Connect.";
+        } else if (item === "preferWireless") {
+          if (!has(values, item) || values[item] === desired) {
+            return;
+          }
+          if (choice === "androidAuto") {
+            row = findService(values, "android-auto");
+            if (row && !row.saved) {
+              return;
+            }
+          }
+          label = "Prefer wireless over USB";
+          text = enabling
+            ? "Keeps USB charge-only for paired wireless iPhones and Android phones (guest iPhones still use wired). Restart to apply."
+            : "Restores stock USB-first behavior for wired CarPlay and Android Auto after restarting Mazda Connect.";
         } else if (item === "carplayEnhanced" || item === "carplayHd") {
           if (!has(values, item) || values[item] === desired) {
             return;

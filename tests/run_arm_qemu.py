@@ -466,6 +466,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("carplay-dialog.so", 8192, 8),
             ("aa.so", 49152, 48),
             ("aa-nms.so", 8192, 8),
+            ("usbmgr.so", 16384, 16),
         )
         for name, max_bytes, max_kb in bin_budgets:
             src = release_dir / name
@@ -1176,6 +1177,9 @@ def part_b_full_lifecycle(
         assert (ram / "feature/aa-touch.on").is_file()
         assert not (ram / "feature/aa-wireless.on").exists()
         assert not (ram / "feature/aa-nms.so").exists()
+        assert not (ram / "feature/usbmgr.so").exists()
+        assert not (ram / "feature/prefer-wireless-cp.on").exists()
+        assert not (ram / "feature/prefer-wireless-aa.on").exists()
         assert not (ram / "feature/wireless.on").exists()
         assert (ram / "feature/wireless.sh").is_file()
         assert (ram / "feature/wireless-device.awk").is_file()

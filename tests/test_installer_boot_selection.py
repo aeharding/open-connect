@@ -204,6 +204,7 @@ class NativeBootSelection(unittest.TestCase):
             "carplay-dialog.so",
             "aa.so",
             "aa-nms.so",
+            "usbmgr.so",
             "carplayd-wrap.sh",
             "nng-speed.sh",
             "api",
@@ -3513,3 +3514,43 @@ class NativeBootSelection(unittest.TestCase):
         # Fixture's original package and snapshot remain untouched and auditable.
         orig = self._run_helper("audit", str(self.root), self.snapshot.name)
         self.assertEqual(orig.returncode, 0, orig.stderr)
+
+    def test_prefer_wireless_stages_usbmgr_and_flags_by_mode(self):
+        for pw, wl, aaw, aa_svc in (
+            (0, 1, 1, 1),
+            (1, 0, 0, 1),
+            (1, 1, 0, 1),
+            (1, 0, 1, 1),
+            (1, 0, 1, 0),
+            (1, 1, 1, 1),
+        ):
+            with self.subTest(pw=pw, wl=wl, aaw=aaw, aa_svc=aa_svc):
+                self.setUp()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("OC2\n", f"OC2\naa-wireless={aaw}\n", 1)
+                    .replace("service-ids=", f"prefer-wireless={pw}\nservice-ids=", 1)
+                    .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                    .replace("\nwarning=1\n", "\nwarning=0\n", 1)
+                    .replace("\nwireless=1\n", f"\nwireless={wl}\n", 1)
+                    .replace("\nwireless=0\n", f"\nwireless={wl}\n", 1)
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                usbmgr_so = self.ram / "feature/usbmgr.so"
+                cp_flag = self.ram / "feature/prefer-wireless-cp.on"
+                aa_flag = self.ram / "feature/prefer-wireless-aa.on"
+                if pw:
+                    self.assertTrue(usbmgr_so.is_file())
+                    self.assertEqual(usbmgr_so.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        usbmgr_so.read_bytes(), (self.package / "usbmgr.so").read_bytes()
+                    )
+                    self.assertEqual(cp_flag.is_file(), bool(wl))
+                    self.assertEqual(aa_flag.is_file(), bool(aaw and aa_svc))
+                else:
+                    self.assertFalse(usbmgr_so.exists())
+                    self.assertFalse(cp_flag.exists())
+                    self.assertFalse(aa_flag.exists())

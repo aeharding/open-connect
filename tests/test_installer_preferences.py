@@ -64,6 +64,7 @@ class InstallerPreferences(unittest.TestCase):
             "metadata": "775:1000:1000",
             "nvram": "disable",
             "package": "a" * 64,
+            "prefer-wireless": "0",
             "service-ids": ",".join(r[0] for r in rows),
             "source-order": "0",
             "touch": "1",
@@ -150,6 +151,7 @@ class InstallerPreferences(unittest.TestCase):
             "source-order",
             "menu-loop",
             "hold-scroll",
+            "prefer-wireless",
         ):
             old = current.replace(f"{key}=0\n".encode(), b"")
             self.assertEqual(self.run_preferences("compose", old).returncode, 0)
@@ -317,7 +319,11 @@ class InstallerPreferences(unittest.TestCase):
                 attributes["path"] = "/jci/nms/blm_nms.so"
                 if wcp:
                     attributes["args"] = "wcp"
-            elif name in ("jciUSBMGR", "jciBCA") and wcp:
+            elif name == "jciUSBMGR":
+                attributes["path"] = "/jci/usbmgr/svcjciusbmgr.so"
+                if wcp:
+                    attributes["args"] = "wcp"
+            elif name == "jciBCA" and wcp:
                 attributes["args"] = "wcp"
             elif name == "bds":
                 attributes["args"] = "-interface dbus" + (" -wcp" if wcp else "")
@@ -779,15 +785,9 @@ class InstallerPreferences(unittest.TestCase):
                         self.assertNotEqual(self.compose(dm_src, cfg).returncode, 0)
                 # Self-closing or single-line jciUSBMGR must refuse under wireless=0 and wireless=1.
                 suffix = ' args="wcp"' if wcp else ""
-                for bad_open in (
-                    f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}/>',
-                    f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}></service>',
-                ):
-                    bad_src = self.profile(wcp).replace(
-                        f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}>',
-                        bad_open,
-                        1,
-                    )
+                open_tag = f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes" path="/jci/usbmgr/svcjciusbmgr.so"{suffix}'
+                for bad_open in (open_tag + "/>", open_tag + "></service>"):
+                    bad_src = self.profile(wcp).replace(open_tag + ">", bad_open, 1)
                     for cfg in (default, wireless):
                         self.assertNotEqual(self.compose(bad_src, cfg).returncode, 0)
                 # Pre-existing jciBLMSettings or non-service dependency on jciUSBMGR must refuse.
@@ -1031,6 +1031,40 @@ class InstallerPreferences(unittest.TestCase):
         jobs = {node.get("name"): node for node in ET.fromstring(result.stdout)}
         self.assertEqual(jobs["optional_leaf"].get("autorun"), "no")
         self.assertEqual(jobs["jciAAPA"].get("autorun"), "yes")
+
+    def test_prefer_wireless_sm_profile_matrix(self):
+        # Matrix: (prefer-wireless, wireless, aa-wireless, aa-svc, wcp_profile) -> expected jciUSBMGR path
+        stock = "/jci/usbmgr/svcjciusbmgr.so"
+        shim = "/tmp/open-connect/feature/usbmgr.so"
+        for pw, wl, aaw, aa_svc, wcp_prof, expected in (
+            ("0", "1", "1", "1", False, stock),
+            ("0", "0", "0", "1", True, stock),
+            ("1", "0", "0", "1", False, stock),
+            ("1", "0", "1", "0", False, stock),
+            ("1", "1", "0", "1", False, shim),
+            ("1", "0", "1", "1", False, shim),
+            ("1", "1", "1", "1", False, shim),
+            ("1", "0", "0", "1", True, shim),  # Factory WCP board
+        ):
+            with self.subTest(pw=pw, wl=wl, aaw=aaw, aa_svc=aa_svc, wcp_prof=wcp_prof):
+                cfg = self.fresh(
+                    **{
+                        "prefer-wireless": pw,
+                        "wireless": wl,
+                        "aa-wireless": aaw,
+                        "service.android-auto": aa_svc,
+                    }
+                )
+                res = self.compose(self.profile(wcp_prof), cfg)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                jobs = {n.get("name"): n for n in ET.fromstring(res.stdout)}
+                self.assertEqual(jobs["jciUSBMGR"].get("path"), expected)
+                self.assertIn("jciBLMSettings", [d.get("value") for d in jobs["jciUSBMGR"]])
+
+        # Fail closed when jciUSBMGR path is unexpected while prefer-wireless would wrap it.
+        cfg_on = self.fresh(**{"prefer-wireless": "1", "wireless": "1"})
+        bad_src = self.profile(False).replace(stock, "/wrong/usbmgr.so")
+        self.assertNotEqual(self.compose(bad_src, cfg_on).returncode, 0)
 
 
 @unittest.skipUnless(BUSYBOX, "BusyBox awk required")

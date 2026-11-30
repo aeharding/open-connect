@@ -191,6 +191,11 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
 /^[ \t]*<service[ \t]/ && sm_name=="jciUSBMGR" {
     if($0~/(\/>|<\/service>)[ \t]*$/) refuse()
     usbmgr_dep++
+    if(prefs["prefer-wireless"]=="1" && ((attribute_count("args") && attribute("args")=="wcp") || aa_wireless)) {
+        if(attribute("path")!="/jci/usbmgr/svcjciusbmgr.so") refuse()
+        put_attribute("path","/tmp/open-connect/feature/usbmgr.so")
+        usbmgr_pw++
+    }
     print
     print "            <dependency type=\"service\" value=\"jciBLMSettings\"/>"
     next
@@ -310,6 +315,7 @@ END {
     if(need_wireless_svc && start_wifi!=1) exit 1
     if(aa_wireless && (bds_aa!=1 || network_aa!=1 || aa_prio!=1 || aap_svc_prio!=1)) exit 1
     if(aa_wireless && prefs["wireless"]!="1" && blm_nms_aa!=1) exit 1
+    if(prefs["prefer-wireless"]=="1" && (prefs["wireless"]=="1" || aa_wireless) && usbmgr_pw!=1) exit 1
     if(prefs["wireless"]=="1") {
         if(mmui!=1 || bds!=1 || network!=1) exit 1
         for(name in wireless_hits) if(wireless_hits[name]!=1) exit 1

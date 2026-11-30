@@ -121,7 +121,12 @@ multi-touch via `touch.c`, Wireless Android Auto via `wireless.c`, and native
 (`blm_nms_svc` interposer used only when `aa-wireless=1` with `wireless=0` so
 stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and
 `features/carplay/` holds the CarPlay multi-touch shim (`carplay-touch.so`) and
-native `DisplayDialogSignal` consent bypass shim (`carplay-dialog.so`).
+native `DisplayDialogSignal` consent bypass shim (`carplay-dialog.so`), and
+`features/usbmgr/` builds `usbmgr.so` (boot-scoped `jciUSBMGR` interposer loaded
+only when `prefer-wireless=1`, keeping paired Wireless CarPlay iPhones and
+AOA-capable Android phones charge-only on USB so active wireless sessions are
+never interrupted while allowing unpaired guest iPhones, flash drives, SD
+readers, and USB Ethernet adapters through).
 `startup/flush.c` provides checked file/directory durability. Its generic
 publication template is bench instrumentation for native file trials.
 

@@ -23,34 +23,35 @@ Suites (``--suite lifecycle|features|all``):
     Phase 4: Trigger-gated USB diagnostic log capture (``open-connect-log`` ->
              sanitized ``open-connect-diagnostics.txt``), installed USB re-plug via
              ``OC_USB_OFFER_V1`` (without legacy ``Opera.Navigate``), ``Cancel`` dismissal,
-             and clean USB ``Uninstall`` restoring exact stock ``/usr/bin/autostart``,
-             ``/usr/bin/runlogin``, and ``/etc/ssh/sshd_config``.
+             ambiguous dual-USB ``.up`` trigger refusal (``sda1`` + ``sdb1``, #214), and
+             clean USB ``Uninstall`` restoring exact stock SHA-256s and directory listings.
 
   ``features``:
     Phase F1: Cold USB install with USB kept across reboot (verifying ``OCUSB1`` same-boot
-              suppression), completion ``Done`` dismissal, fresh USB re-plug ``Reinstall``.
+              suppression), completion ``Done`` dismissal, preempted USB chooser re-queue
+              across HomeScreen -> Settings -> HomeScreen (#286), and ``Reinstall``.
     Phase F2: Live Settings UI feature matrix (``touch=2`` ``touch-disable.so`` composition
               -> ``touch=3`` menus & nav, ``wireless`` round-trip ``0 -> 1 -> 0`` verifying
               ``sm-normal.conf`` WCP composition, ``carplayAutoshow=1``, ``carplayEnhanced=1``,
               ``carplayHd=1``, ``aaTouch=1``, ``aaWireless=1``, ``Audio sources``
               (``sourceOrder=1``, ``Pandora=0``, ``SiriusXM=0``), ``menuLoop=1``,
               ``holdScroll=1``), USB ``Backup & restore`` (``Export preferences`` -> mutate ->
-              ``Import preferences``), and ``Developer options`` (ephemeral ECDSA
+              ``Import preferences``), ``Developer options`` (ephemeral ECDSA
               ``open-connect.pub`` import via guest ``ssh-keygen``, ``SSH`` validating
-              ``/etc/passwd -> /config-mfg/passwd``, and ``UART``) followed by ``Apply
-              changes`` -> ``Restart``.
+              ``/etc/passwd -> /config-mfg/passwd``, and ``UART``), ``About`` dialog, and
+              ``Apply changes`` -> ``Restart``.
     Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
               ``nng-ready``, ``aa.so``, ``aa-touch.on``, ``aa-wireless.on``, ``aa-nms.so``,
               ``open_connect_wireless`` / ``wireless.sh`` execution, ``carplay.js`` +
               ``data-boot`` UUID, ``blmjcicarplay.so``, ``carplay-touch.so``, ``carplayd``
-              wrapper, ``blm_ira_pandora`` disabled, SiriusXM omitted, ``reorderSources``,
-              glibc 2.13 dynamic-link checks including ``touch-disable.so``, ``unlockSpeed()``,
-              ``installNav()``, ``sshd_config``, ``runlogin``), plus simulated power-loss
-              interrupted transaction recovery (``startup-hook.sh`` ->
+              wrapper, ``blm_ira_pandora`` disabled, SiriusXM omitted, UI concealment list +
+              ``reorderSources``, glibc 2.13 dynamic-link checks including ``touch-disable.so``,
+              ``unlockSpeed()``, ``installNav()``, ``sshd_config``, ``runlogin``), plus
+              simulated power-loss interrupted transaction recovery (``startup-hook.sh`` ->
               ``install --boot-recover``).
     Phase F4: Manual Home -> Settings -> ``SystemTab`` -> ``Open Connect`` navigation using
               live ``menuLoop=1`` wrap-around and in-UI Settings ``Uninstall`` (no USB)
-              restoring exact stock SHA-256s.
+              restoring exact stock SHA-256s and pristine ``/usr/bin`` & ``/etc/ssh`` listings.
 """
 
 from __future__ import annotations
@@ -61,6 +62,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -78,6 +80,11 @@ STOCK_FILES = (
     "/usr/bin/autostart",
     "/usr/bin/runlogin",
     "/etc/ssh/sshd_config",
+    "/config-mfg/passwd",
+)
+PRISTINE_DIRS = (
+    "/usr/bin",
+    "/etc/ssh",
 )
 
 
@@ -390,7 +397,22 @@ def _assert_offer_and_no_legacy_nav(cmu, nav_before: int) -> tuple[str, str]:
     return offer_session, offer_token
 
 
-def _assert_clean_stock_post_uninstall(cmu, stock_hashes: dict[str, str]) -> None:
+def _snapshot_guest_dirs(cmu, dirs: tuple[str, ...]) -> dict[str, list[str]]:
+    listings: dict[str, list[str]] = {}
+    for d in dirs:
+        res = cmu.exec(f"ls -1A {d}")
+        assert res.returncode == 0, f"Failed to list {d}: {res.output!r}"
+        entries = sorted(line for line in res.output.splitlines() if line)
+        assert entries, f"Unexpected empty directory listing for {d}"
+        listings[d] = entries
+    return listings
+
+
+def _assert_clean_stock_post_uninstall(
+    cmu,
+    stock_hashes: dict[str, str],
+    stock_listings: dict[str, list[str]],
+) -> None:
     assert cmu.disclaimer_seen, "Expected stock Disclaimer screen to return after uninstall"
     r_chk = cmu.exec(
         "test ! -e /usr/bin/open-connect-boot-select && "
@@ -399,9 +421,18 @@ def _assert_clean_stock_post_uninstall(cmu, stock_hashes: dict[str, str]) -> Non
         "test ! -e /tmp/open-connect"
     )
     assert r_chk.returncode == 0, f"Post-uninstall leftover state found: {r_chk.output!r}"
+    r_find = cmu.exec("find /tmp/mnt/data_persist -maxdepth 2 -name '*open-connect*'")
+    assert r_find.returncode == 0 and not r_find.output.strip(), (
+        f"Unexpected Open Connect remnants in data_persist (rc={r_find.returncode}): "
+        f"{r_find.output!r}"
+    )
     post_hashes = _hash_guest_files(cmu, STOCK_FILES)
     assert post_hashes == stock_hashes, (
         f"Post-uninstall stock file SHA mismatch: {post_hashes!r} vs {stock_hashes!r}"
+    )
+    post_listings = _snapshot_guest_dirs(cmu, PRISTINE_DIRS)
+    assert post_listings == stock_listings, (
+        f"Post-uninstall directory listing drift: {post_listings!r} vs {stock_listings!r}"
     )
 
 
@@ -420,12 +451,13 @@ def _cold_usb_install(
     poll_frame: Path,
     artifacts_dir: Path,
     save_screenshots: bool,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, list[str]]]:
     assert cmu.disclaimer_seen, "Expected stock Disclaimer screen on initial boot"
     stock_hashes = _hash_guest_files(cmu, STOCK_FILES)
     assert all(v != "ABSENT" for v in stock_hashes.values()), (
         f"Missing stock baseline file(s): {stock_hashes!r}"
     )
+    stock_listings = _snapshot_guest_dirs(cmu, PRISTINE_DIRS)
     print(
         f"[install] Stock boot OK (autostart={stock_hashes['/usr/bin/autostart']})",
         flush=True,
@@ -443,7 +475,7 @@ def _cold_usb_install(
     _confirm_dialog_button2(cmu, poll_frame, trigger=False)
     assert cmu.wait_for_reboot_request(timeout=90.0), "USB installer did not request reboot"
     print("[install] Cold USB install completed & requested reboot", flush=True)
-    return stock_hashes
+    return stock_hashes, stock_listings
 
 
 def _run_lifecycle_suite(
@@ -472,7 +504,7 @@ def _run_lifecycle_suite(
         poll_frame = Path(poll_td) / "frame.png"
         try:
             # Phase 1: Stock boot + Cold USB Install
-            stock_hashes = _cold_usb_install(
+            stock_hashes, stock_listings = _cold_usb_install(
                 cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots
             )
             phases["cold_usb_install"] = "ok"
@@ -703,11 +735,40 @@ def _run_lifecycle_suite(
                     "Cancelled USB maintenance session did not release usb-runtime/lock in time"
                 )
 
-            # Re-insert USB and select "Uninstall" (button3: cw, cw, select)
+            # Verify #214 ambiguous dual-USB refusal via the real .up trigger filename
             cmu.eject_usb("sda1")
             time.sleep(0.5)
-            nav_before2 = _count_log(cmu, "__ocUSBLoading")
+            up_files = list(usb_bundle.glob("*.up"))
+            assert (
+                len(up_files) == 1
+                and up_files[0].stem.startswith("$(")
+                and up_files[0].stem.endswith(")")
+            ), f"Expected single $(...).up trigger in USB bundle, got {up_files!r}"
+            up_inner = up_files[0].stem[2:-1]
             cmu.insert_usb(usb_bundle, slot="sda1")
+            cmu.insert_usb(usb_bundle, slot="sdb1")
+            r_both = cmu.exec(
+                "test -f /tmp/mnt/sda1/open-connect/run.sh && "
+                "test -f /tmp/mnt/sdb1/open-connect/run.sh"
+            )
+            assert r_both.returncode == 0, f"Both USB slots should be mounted: {r_both.output!r}"
+            r_dual = cmu.exec(f"HOME=/root /bin/sh -c {shlex.quote(up_inner)}")
+            assert r_dual.returncode == 1 and r_dual.output == "", (
+                f"Dual-USB .up trigger should exit 1 silently when both sda1 and sdb1 match "
+                f"(rc={r_dual.returncode}): {r_dual.output!r}"
+            )
+            r_dual_idle = cmu.exec(
+                "test ! -e /tmp/open-connect/usb-runtime && "
+                "test ! -e /tmp/open-connect/usb-listener"
+            )
+            assert r_dual_idle.returncode == 0, (
+                "Refused dual-USB trigger unexpectedly launched a USB maintenance listener"
+            )
+            cmu.eject_usb("sdb1")
+            time.sleep(0.3)
+
+            # Single-USB re-plug and select "Uninstall" (button3: cw, cw, select)
+            nav_before2 = _count_log(cmu, "__ocUSBLoading")
             h4 = _body_hash(cmu, poll_frame)
             r_usb3 = cmu.trigger_usb_autoupdate("sda1")
             assert r_usb3.returncode == 0, f"Second USB re-plug failed: {r_usb3.output}"
@@ -721,12 +782,12 @@ def _run_lifecycle_suite(
 
             cmu.eject_usb("sda1")
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=True)
-            _assert_clean_stock_post_uninstall(cmu, stock_hashes)
+            _assert_clean_stock_post_uninstall(cmu, stock_hashes, stock_listings)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "07-post-uninstall-home.png")
             phases["usb_diag_cancel_and_uninstall"] = "ok"
             print(
-                "[phase 4] Verified USB diagnostics (#290), OC_USB_OFFER_V1 Cancel, "
-                "& clean Uninstall back to exact stock",
+                "[phase 4] Verified USB diagnostics (#290), OC_USB_OFFER_V1 Cancel, dual-USB "
+                "refusal (#214), & clean Uninstall back to exact stock",
                 flush=True,
             )
         except Exception:
@@ -760,8 +821,9 @@ def _run_features_suite(
     ):
         poll_frame = Path(poll_td) / "frame.png"
         try:
-            # Phase F1: Cold USB install -> reboot with USB kept (OCUSB1 suppression) -> Reinstall
-            stock_hashes = _cold_usb_install(
+            # Phase F1: Cold USB install -> reboot with USB kept (OCUSB1 suppression) ->
+            #           preempted HomeScreen USB re-queue (#286) -> Reinstall
+            stock_hashes, stock_listings = _cold_usb_install(
                 cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots
             )
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=True, auto_agree=False)
@@ -810,24 +872,62 @@ def _run_features_suite(
                 "Same-boot suppressed USB unexpectedly emitted OCUSB| offer log!"
             )
 
-            # Eject & re-insert USB (new devnum) -> OC_USB_OFFER_V1 pops up -> select "Reinstall"
+            # Eject USB, navigate away from HomeScreen into Settings, re-insert USB (new devnum),
+            # verify OC_USB_OFFER_V1 does not clobber Settings and re-queues onto HomeScreen (#286)!
+            h_home_comm = _body_hash(cmu, poll_frame)
             cmu.eject_usb("sda1")
             time.sleep(0.5)
+            n_set = _count_log(cmu, "template transition complete for List2Tmplt")
+            _step_keys(cmu, "cw", 2, delay=0.4)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            h_home_settings = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_new_log(cmu, "template transition complete for List2Tmplt", n_set, timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=8.0)
+            h_settings = _body_hash(cmu, poll_frame)
+
             nav_before = _count_log(cmu, "__ocUSBLoading")
             cmu.insert_usb(usb_bundle, slot="sda1")
-            h_replug = _body_hash(cmu, poll_frame)
             r_replug = cmu.trigger_usb_autoupdate("sda1")
             assert r_replug.returncode == 0, f"USB re-plug failed: {r_replug.output!r}"
-            _wait_for_body_change(cmu, h_replug, poll_frame, timeout=30.0)
-            cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if cmu.exec("test -f /tmp/open-connect/usb-runtime/offer").returncode == 0:
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError("Preempted USB re-plug did not publish usb-runtime/offer")
             _assert_offer_and_no_legacy_nav(cmu, nav_before)
+            # Allow runtime.js backoff + maintenance.js load/XHRs to run and actively defer.
+            time.sleep(3.0)
+            assert _body_hash(cmu, poll_frame) == h_settings, (
+                "USB chooser unexpectedly clobbered Settings screen while HomeScreen was preempted"
+            )
+
+            # Exit top-level Settings via Commander Back -> maintenance.js surfaces queued chooser!
+            n_home = _count_log(cmu, "template transition complete for MainMenuTmplt")
+            cmu.key("back")
+            _wait_new_log(
+                cmu, "template transition complete for MainMenuTmplt", n_home, timeout=20.0
+            )
+            deadline = time.monotonic() + 20.0
+            while time.monotonic() < deadline:
+                if _body_hash(cmu, poll_frame) not in (h_home_comm, h_home_settings):
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError(
+                    "Preempted USB chooser did not re-queue onto HomeScreen after returning (#286)"
+                )
+            cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
 
             # button2 = "Reinstall" (cw + select)
             _confirm_dialog_button2(cmu, poll_frame, trigger=False)
             assert cmu.wait_for_reboot_request(timeout=90.0), "Reinstall did not request reboot"
             phases["ocusb1_suppression_and_reinstall"] = "ok"
             print(
-                "[phase F1] Verified OCUSB1 same-boot USB suppression, Done dismissal, & Reinstall",
+                "[phase F1] Verified OCUSB1 same-boot suppression, Done dismissal, HomeScreen "
+                "USB re-queue (#286), & Reinstall",
                 flush=True,
             )
 
@@ -1111,6 +1211,11 @@ def _run_features_suite(
             _step_keys(cmu, "ccw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             _wait_snapshot_access(cmu, key_present=True, ssh="1", timeout=25.0)
+            # Check /config-mfg/passwd before reboot resets ephemeral tmpfs
+            assert (
+                _hash_guest_files(cmu, ("/config-mfg/passwd",))["/config-mfg/passwd"]
+                == stock_hashes["/config-mfg/passwd"]
+            ), "SSH enablement unexpectedly altered /config-mfg/passwd"
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
             # ccw x1 from row 1 -> row 0 (UART)
@@ -1121,8 +1226,19 @@ def _run_features_suite(
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
 
-            # Row 8: Apply changes (cw x1 from row 7) -> Restart
-            _step_keys(cmu, "cw", 1, delay=0.25)
+            # Row 10: About dialog (cw x3 from row 7 -> row 10) -> open & dismiss OK -> back to 8
+            _step_keys(cmu, "cw", 3, delay=0.25)
+            h_about = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_about, poll_frame, timeout=10.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            h_about_open = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_about_open, poll_frame, timeout=10.0)
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+
+            # Row 8: Apply changes (ccw x2 from row 10) -> Restart
+            _step_keys(cmu, "ccw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=30.0), (
                 "Settings 'Apply changes' did not request reboot after feature matrix"
@@ -1131,7 +1247,8 @@ def _run_features_suite(
             print(
                 "[phase F2] Verified touch=2/3, Wireless CarPlay WCP composition, CarPlay "
                 "auto-show/Enhanced/HD, aaTouch=1, aaWireless=1, Audio sources (sourceOrder, "
-                "Pandora=0, SiriusXM=0), Commander Dial, Backup & restore, & Developer options",
+                "Pandora=0, SiriusXM=0), Commander Dial, Backup & restore, Developer options, "
+                "& About dialog",
                 flush=True,
             )
 
@@ -1212,6 +1329,11 @@ def _run_features_suite(
                     "index.html data-boot UUID",
                     "grep -Eq "
                     "'data-boot=\"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\"' "
+                    "/tmp/open-connect/feature/index.html",
+                ),
+                (
+                    "index.html UI concealment list",
+                    "grep -Fq '\"pandora,satradio,xmaudio,xmdata\"' "
                     "/tmp/open-connect/feature/index.html",
                 ),
                 (
@@ -1334,6 +1456,9 @@ def _run_features_suite(
             assert dev_hashes["/etc/ssh/sshd_config"] != stock_hashes["/etc/ssh/sshd_config"], (
                 "Expected SSH toggle to modify /etc/ssh/sshd_config"
             )
+            assert dev_hashes["/config-mfg/passwd"] == stock_hashes["/config-mfg/passwd"], (
+                "Expected SSH enablement not to alter /config-mfg/passwd"
+            )
 
             # Simulate power-loss interrupted transaction (phase=set, before=cur, after=cur)
             interrupted_rev = rec_f3[2]
@@ -1423,11 +1548,11 @@ def _run_features_suite(
             )
 
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=True)
-            _assert_clean_stock_post_uninstall(cmu, stock_hashes)
+            _assert_clean_stock_post_uninstall(cmu, stock_hashes, stock_listings)
             phases["in_ui_settings_uninstall"] = "ok"
             print(
                 "[phase F4] Verified live menuLoop=1 Settings navigation & in-UI Settings "
-                "Uninstall (no USB) back to exact stock SHA-256s",
+                "Uninstall (no USB) back to pristine stock SHA-256s & directory listings",
                 flush=True,
             )
         except Exception:

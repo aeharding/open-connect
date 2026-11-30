@@ -256,6 +256,9 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_A2DP_PREBLOCK_MS            20000u
 #define OC_BT_ADD_REAPPLY_COOLDOWN_MS  2000u
 #define OC_CARPLAY_YIELD_MS            45000u
+#define OC_AP_PREWARM_RETRY_MS         1000u
+#define OC_AP_PREWARM_WAIT_HANDLE_MS   500u
+#define OC_AP_PREWARM_MAX_TRIES        20
 
 /* AA Wireless RFCOMM message IDs. */
 enum {
@@ -331,6 +334,7 @@ extern int mock_dm_get_device_settings(void *dm_handle, void *dev_handle, uint32
 extern void *mock_jcidbus_signal_create(const char *path, const char *iface, const char *name);
 extern int mock_nms_get_ap_creds(oc_ap_creds_t *out);
 extern int mock_nms_start_ap(void);
+extern int mock_nms_should_prewarm_ap(void);
 extern int mock_bds_send_connect(const uint8_t payload[44]);
 extern int mock_bds_send_disconnect(const uint8_t payload[44]);
 extern int mock_bds_send_connect_filter(const uint8_t payload[184]);
@@ -1324,6 +1328,36 @@ static int ap_creds_equal(const oc_ap_creds_t *a, const oc_ap_creds_t *b) {
            oc_aa_streq(a->bssid, b->bssid);
 }
 
+static int push_ap_info_if_needed(oc_ap_creds_t *pushed_ap, const oc_ap_creds_t *ap) {
+    if (!ap || !ap->ready) return 0;
+    if (ap_creds_equal(pushed_ap, ap)) return 1;
+
+    pthread_mutex_lock(&g_wlock);
+    void *aap = g_aap_handle;
+    pthread_mutex_unlock(&g_wlock);
+
+    oc_aap_update_fn fn = get_aap_update();
+    if (!aap || !fn) return 0;
+
+    static const char kIp[] = "192.168.100.1";
+    oc_aap_update_info_t info;
+    oc_aa_zero(&info, sizeof(info));
+    info.type = 1u;
+    oc_aa_strlcpy(info.ip_address, kIp, sizeof(info.ip_address));
+    info.port = OC_AA_PORT;
+    oc_aa_strlcpy(info.bssid, ap->bssid, sizeof(info.bssid));
+    oc_aa_strlcpy(info.ssid, ap->ssid, sizeof(info.ssid));
+    oc_aa_strlcpy(info.passphrase, ap->passphrase, sizeof(info.passphrase));
+    info.security_mode = OC_AA_SECURITY_WPA2_PSK;
+    info.num_channels = 1u;
+    info.channels[0] = ap->freq_mhz;
+    info.tcp_recv_wind = OC_AA_TCP_RECV_WIND;
+
+    if (fn(aap, &info) != 0) return 0;
+    oc_aa_copy(pushed_ap, ap, sizeof(*pushed_ap));
+    return 1;
+}
+
 static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd,
                                    oc_ap_creds_t *pushed_ap, oc_ap_creds_t *ap_out) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
@@ -1354,33 +1388,7 @@ static int ensure_ap_and_push_info(void *dbus_conn, int stop_fd,
     }
 #endif
     if (!have || !ap_out->ready) return 0;
-
-    if (ap_creds_equal(pushed_ap, ap_out)) return 1;
-
-    pthread_mutex_lock(&g_wlock);
-    void *aap = g_aap_handle;
-    pthread_mutex_unlock(&g_wlock);
-
-    oc_aap_update_fn fn = get_aap_update();
-    if (!aap || !fn) return 0;
-
-    static const char kIp[] = "192.168.100.1";
-    oc_aap_update_info_t info;
-    oc_aa_zero(&info, sizeof(info));
-    info.type = 1u;
-    oc_aa_strlcpy(info.ip_address, kIp, sizeof(info.ip_address));
-    info.port = OC_AA_PORT;
-    oc_aa_strlcpy(info.bssid, ap_out->bssid, sizeof(info.bssid));
-    oc_aa_strlcpy(info.ssid, ap_out->ssid, sizeof(info.ssid));
-    oc_aa_strlcpy(info.passphrase, ap_out->passphrase, sizeof(info.passphrase));
-    info.security_mode = OC_AA_SECURITY_WPA2_PSK;
-    info.num_channels = 1u;
-    info.channels[0] = ap_out->freq_mhz;
-    info.tcp_recv_wind = OC_AA_TCP_RECV_WIND;
-
-    if (fn(aap, &info) != 0) return 0;
-    oc_aa_copy(pushed_ap, ap_out, sizeof(*pushed_ap));
-    return 1;
+    return push_ap_info_if_needed(pushed_ap, ap_out);
 }
 
 static void build_wifi_dev_info(const char *bt_mac) {
@@ -1433,6 +1441,11 @@ typedef struct {
     char dbus_unique_name[64];
     int connect_tries;
     uint32_t connect_at_ms;
+    int ap_prewarm_done;
+    int ap_prewarm_started;
+    int ap_prewarm_armed;
+    int ap_prewarm_tries;
+    uint32_t ap_prewarm_at_ms;
 } oc_sup_state_t;
 
 /* Must be called without holding g_dm_cb_lock or g_wlock (may perform a
@@ -1961,6 +1974,84 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     }
 }
 
+static int sup_should_start_ap_for_prewarm(void *dbus_conn) {
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    (void)dbus_conn;
+    return mock_nms_should_prewarm_ap() ? 1 : 0;
+#else
+    static const char kWirelessFlag[] = "/tmp/open-connect/feature/wireless.on";
+    static const char kBlmNms[] = "com.jci.blm_nms";
+    int fd = open(kWirelessFlag, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (fd >= 0) {
+        close(fd);
+        /* Stock Wireless CarPlay (wireless=1) owns boot AP startup via blm_nms. */
+        return 0;
+    }
+    return dbus_name_has_owner((DBusConnection *)dbus_conn, kBlmNms, 200) == 1 ? 1 : 0;
+#endif
+}
+
+/*
+ * Non-blocking boot AP pre-warm (#321):
+ * - In standalone Wireless AA mode (wireless=0), request wlan0 AP startup as
+ *   soon as com.jci.blm_nms owns its D-Bus name instead of waiting until the
+ *   phone connects WPP RFCOMM (+3-5 s saved).
+ * - In both wireless=0 and wireless=1 modes, push AP credentials into stock
+ *   aap_service as soon as AP is ready so the WPP critical path avoids a
+ *   blocking aap_update_info() call.
+ */
+static void maybe_prewarm_ap(oc_sup_state_t *st, void *dbus_conn) {
+    if (!dbus_conn || st->ap_prewarm_done || st->pushed_ap.ready || st->pty_fd >= 0) return;
+
+    uint32_t now = now_ms();
+    if (st->ap_prewarm_armed && !time_reached(now, st->ap_prewarm_at_ms)) return;
+
+    pthread_mutex_lock(&g_wlock);
+    int busy = g_wired_active || g_wifi_active;
+    void *aap = g_aap_handle;
+    pthread_mutex_unlock(&g_wlock);
+    if (busy) return;
+    if (!aap) {
+        st->ap_prewarm_armed = 1;
+        st->ap_prewarm_at_ms = now + OC_AP_PREWARM_WAIT_HANDLE_MS;
+        return;
+    }
+    if (sup_carplay_busy(st, dbus_conn)) {
+        st->ap_prewarm_done = 1;
+        st->ap_prewarm_armed = 0;
+        return;
+    }
+
+    oc_ap_creds_t ap;
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    int have = mock_nms_get_ap_creds(&ap);
+#else
+    int have = dbus_get_ap_creds((DBusConnection *)dbus_conn, &ap);
+#endif
+    if (have && ap.ready) {
+        if (push_ap_info_if_needed(&st->pushed_ap, &ap)) {
+            oc_aa_copy(&st->ap, &ap, sizeof(st->ap));
+            st->ap_prewarm_done = 1;
+            st->ap_prewarm_armed = 0;
+            return;
+        }
+    } else if (!st->ap_prewarm_started && sup_should_start_ap_for_prewarm(dbus_conn)) {
+#ifdef OC_AA_WIRELESS_HOST_TEST
+        if (mock_nms_start_ap()) st->ap_prewarm_started = 1;
+#else
+        if (dbus_start_ap_async((DBusConnection *)dbus_conn)) st->ap_prewarm_started = 1;
+#endif
+    }
+
+    if (++st->ap_prewarm_tries >= OC_AP_PREWARM_MAX_TRIES) {
+        st->ap_prewarm_done = 1;
+        st->ap_prewarm_armed = 0;
+    } else {
+        st->ap_prewarm_armed = 1;
+        st->ap_prewarm_at_ms = now + OC_AP_PREWARM_RETRY_MS;
+    }
+}
+
 static void maybe_send_outbound_connect(oc_sup_state_t *st, void *dbus_conn) {
     if (!st->has_peer || st->connect_tries <= 0 || st->pty_fd >= 0) return;
     uint32_t now = now_ms();
@@ -2263,6 +2354,8 @@ static void *wireless_supervisor_main(void *arg) {
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
         if (wstop_requested(stop_fd)) break;
+        maybe_prewarm_ap(&st, conn);
+        if (wstop_requested(stop_fd)) break;
         maybe_send_outbound_connect(&st, conn);
 
         oc_wpollfd_t pfds[4];
@@ -2324,6 +2417,13 @@ static void *wireless_supervisor_main(void *arg) {
         if (st.carplay_yield_active) {
             uint32_t now = now_ms();
             int32_t diff = (int32_t)(st.carplay_yield_until_ms - now);
+            if (diff <= 0) timeout_ms = 0;
+            else if (diff < timeout_ms) timeout_ms = (int)diff;
+        }
+        if (dbus_fd >= 0 && !st.ap_prewarm_done && !st.pushed_ap.ready && st.pty_fd < 0 &&
+            st.ap_prewarm_armed) {
+            uint32_t now = now_ms();
+            int32_t diff = (int32_t)(st.ap_prewarm_at_ms - now);
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
         }

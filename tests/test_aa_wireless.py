@@ -289,8 +289,15 @@ int mock_dm_get_device_settings(void *dm_h, void *dev_h, uint32_t *settings) {
 static int g_ap_started = 0;
 static int g_ap_start_calls = 0;
 static int g_ap_start_fail = 0;
+static int g_ap_allow_prewarm = 0;
 static int g_ap_start_attach_wired = 0;
 static uint8_t g_ap_hook_wired_info[2184];
+int mock_nms_should_prewarm_ap(void) {
+    pthread_mutex_lock(&g_mu);
+    int allow = g_ap_allow_prewarm;
+    pthread_mutex_unlock(&g_mu);
+    return allow;
+}
 int mock_nms_start_ap(void) {
     pthread_mutex_lock(&g_mu);
     ++g_ap_start_calls;
@@ -1832,6 +1839,51 @@ int main(int argc, char **argv) {
     }
 
     assert(aap_destroy_session(&aap_h) == 0);
+
+    /* 7. Boot AP pre-warm (#321): standalone wireless=0 starts AP and pushes
+     *    aap_update_info proactively before any WPP/HFP event arrives; skips
+     *    pre-warm while CarPlay is active. */
+    {
+        pthread_mutex_lock(&g_mu);
+        g_ap_started = 0;
+        g_ap_allow_prewarm = 1;
+        g_carplay_active = 0;
+        g_clock_ms = 200000u;
+        int ap_starts_before = g_ap_start_calls;
+        int updates_before = g_update_calls;
+        pthread_mutex_unlock(&g_mu);
+
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        wait_cond(&g_ap_start_calls, ap_starts_before + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 202000u;
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_update_calls, updates_before + 1, __LINE__);
+        assert(g_ap_started == 1);
+        assert(aap_destroy_session(&aap_h) == 0);
+
+        /* When CarPlay is active at boot, pre-warm must not start AP. */
+        pthread_mutex_lock(&g_mu);
+        g_ap_started = 0;
+        g_ap_allow_prewarm = 1;
+        g_carplay_active = 1;
+        g_clock_ms = 210000u;
+        ap_starts_before = g_ap_start_calls;
+        updates_before = g_update_calls;
+        pthread_mutex_unlock(&g_mu);
+
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        usleep(40000);
+        assert(g_ap_start_calls == ap_starts_before);
+        assert(g_update_calls == updates_before);
+        assert(aap_destroy_session(&aap_h) == 0);
+
+        pthread_mutex_lock(&g_mu);
+        g_ap_allow_prewarm = 0;
+        g_carplay_active = 0;
+        pthread_mutex_unlock(&g_mu);
+    }
+
     for (int i = 0; i < 20; ++i) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         assert(aap_destroy_session(&aap_h) == 0);

@@ -98,7 +98,7 @@ Measuring `wlan0` 50 Hz ping RTT to the phone exposed periodic `35–80+ ms` lat
 ### 1. TI WL1285Q Soft Gemini Table 6 (`wl128x-fw-4-sr.bin`)
 Disassembling stock `/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin` (SHA-256 `b1981c5f...`) revealed that the Soft Gemini Table 6 init routine (`0x3f370..0x3f3a4`, straight-line Thumb-2 with zero conditional branches) allocates overly long BT slots relative to WLAN slots during AP operation.
 
-- **Patch (11 bytes, SHA-256 `b1981c5f...` → `b8a6db7d...`):** Tunes Soft Gemini Table 6 to `BT = 3 TU / WL = 100 TU` while leaving BT HFP eSCO voice priority (`20/25` vs WLAN data `15`) intact per static firmware disassembly. At `0x3f37c`, replacing `mov r4, r8` with `movs r4, #100` is both flag- and register-safe because there are no conditional branches and `r4` is unconditionally overwritten at `0x3f3a4` (`movs r4, #25`).
+- **Patch (9 bytes, SHA-256 `b1981c5f...` → `1cb87e0f...`):** Tunes Soft Gemini Table 6 to `BT = [3, 3] TU / WLAN EDR = [20, 100] TU` while leaving BT HFP eSCO voice priority (`20/25` vs WLAN data `15`) intact per static firmware disassembly. Leaving `WLAN EDR min` at stock `20 TU` (instead of PR #317's initial `100 TU`, which starved initial BT SDP+HFP negotiation at boot) recovers `~6.5 s` of cold-boot BT handshake latency (`BT ACL → WPP` drops from `10.25 s` to `3.6–4.1 s`; cold-boot AA launch improves from `56.84 s` median to `48.3–50.6 s`) while preserving `5.65–6.01 ms` avg active AA RTT (`0/40 >35 ms`). At `0x3f37c`, replacing `mov r4, r8` with `movs r4, #100` is both flag- and register-safe because there are no conditional branches and `r4` is unconditionally overwritten at `0x3f3a4` (`movs r4, #25`).
 
 ### 2. Bluetooth role switch (`BdsConfiguration.xml` `enableRoleSwitch="true"`)
 Stock `/jci/bds/BdsConfiguration.xml` (SHA-256 `33a2450c...`) sets `enableRoleSwitch="false"`, forcing Android phones into BT `role:peripheral` where BlueGo repeatedly wakes the ACL out of `sniff` into `active[0x00]`.
@@ -126,7 +126,7 @@ During manual testing, placing the Pixel 7a directly on top of the unshielded be
 Our first prototype patched `wl128x-fw-4-sr.bin` (364 KiB) into `/tmp` at runtime in `wireless.sh`. Adversarial review (Gemini 4 Neon Round 1) caught two architectural problems: it violated the owner's `0 KiB` runtime `tmpfs` growth goal, and it exposed Wireless CarPlay-only boots to an AA-only firmware patch.
 
 ### Install-time `composed/<pkg>/wl128x-fw-4-sr.bin`
-- `oc-compose.c` now verifies stock `/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin` (`b1981c5f...`) and writes the 11-byte patched firmware (`b8a6db7d...`) once at install time into `/tmp/mnt/data_persist/open-connect/composed/<pkg>/wl128x-fw-4-sr.bin`.
+- `oc-compose.c` now verifies stock `/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin` (`b1981c5f...`) and writes the 9-byte patched firmware (`1cb87e0f...`, updated from PR #317's 11-byte `b8a6db7d...` in `#321`) once at install time into `/tmp/mnt/data_persist/open-connect/composed/<pkg>/wl128x-fw-4-sr.bin`.
 - `oc-boot.c` stages a **`0 KiB` symlink** at `/tmp/open-connect/feature/wl128x-fw-4-sr.bin` **only when `aa-wireless=1 && service.android-auto=1`**. Wireless CarPlay-only boots remain completely untouched.
 - `oc-store.c` pins the composed symlink during garbage collection while keeping backward compatibility with legacy 16-file `composed/<pkg>` directories.
 

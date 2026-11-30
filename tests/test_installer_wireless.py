@@ -977,6 +977,17 @@ class InstallerWireless(unittest.TestCase):
 
     def test_aa_only_nonfatal_devmgr_failure_and_applied_policy_threshold_checks(self):
         # 1) wireless=0, aa-wireless=1: failing prepare_devmgr must NOT abort prepare_aa_wireless/tune_wireless.
+        pkg_dir = self.composed_root / ("d" * 64)
+        pkg_dir.mkdir(mode=0o700, exist_ok=True)
+        comp_bds = pkg_dir / "BdsConfiguration.xml"
+        comp_bds.write_text("<bds/>\n")
+        comp_bds.chmod(0o600)
+        self.bds_path.write_text("<bds>stock</bds>\n")
+        staged_bds = self.feature / "BdsConfiguration.xml"
+        if staged_bds.exists() or staged_bds.is_symlink():
+            staged_bds.unlink()
+        staged_bds.symlink_to(comp_bds)
+        self.mount_log.unlink(missing_ok=True)
         (self.feature / "wireless.on").unlink(missing_ok=True)
         (self.feature / "aa-wireless.on").write_text("1\n")
         bad_xml = XML.replace(b"<value>90</value>", b"<value>bad</value>")
@@ -987,8 +998,13 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assert_released(0)
         self.assertEqual(self.target.read_bytes(), bad_xml)
+        self.assertIn(
+            f"-n -o bind {comp_bds} {self.bds_path}",
+            self.mount_log.read_text().splitlines(),
+        )
         self.assertEqual(self.tcp_ll.read_text(), "1\n")
         self.assertEqual(self.tcp_rm.read_text(), "4096 262144 1048576\n")
+        staged_bds.unlink()
 
         # 2) wireless=1: applied_policy() must reject unrewritten/missing/duplicate threshold
         #    even when bWifiSupport=TRUE and bOOBSupport=TRUE (e.g. factory WCP XML).

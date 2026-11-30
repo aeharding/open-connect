@@ -173,6 +173,7 @@ typedef struct {
     uint32_t service_type;
     uint32_t status;
     char pty_path[24];
+    char serial[64];
 } test_bds_event_t;
 
 typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
@@ -1215,12 +1216,22 @@ int main(int argc, char **argv) {
     usleep(50000);
     /* Must NOT send UnlockAddSignal while CarPlay owns the lock! */
     assert(g_bca_unlock_calls == bca_unlocks_cp && g_bca_lock_state == 1);
-    /* CarPlay finishes and emits UnlockAddSignal (1002). */
+    /* CarPlay finishes and emits UnlockAddSignal (1002); AA must NOT re-lock ADD. */
+    int bca_locks_cp = g_bca_lock_calls;
     push_bds_event(&cp_unlock);
     usleep(30000);
+    assert(g_bca_lock_calls == bca_locks_cp);
     pthread_mutex_lock(&g_mu);
     g_bca_lock_state = 0;
     pthread_mutex_unlock(&g_mu);
+    /* CarPlay connect attempt completes/cancels -> clears yield for next test. */
+    {
+        test_bds_event_t cp_done = {0};
+        cp_done.msg_type = 1005u; /* OC_CARPLAY_SIG_WIRELESS_STATE */
+        cp_done.status = 1u;
+        push_bds_event(&cp_done);
+        usleep(20000);
+    }
 
     /* 4a2. Ambiguous lock flush drop (rc == -1 while receiver applied gs_isADDLock = 1;
      *      Astra R2 Blocker #2): disconnect MUST still unlock receiver back to 0. */
@@ -1715,6 +1726,13 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&g_mu);
     g_bca_lock_state = 0;
     pthread_mutex_unlock(&g_mu);
+    {
+        test_bds_event_t cp_done = {0};
+        cp_done.msg_type = 1005u; /* OC_CARPLAY_SIG_WIRELESS_STATE */
+        cp_done.status = 1u;
+        push_bds_event(&cp_done);
+        usleep(20000);
+    }
 
     /* 6b. aap_stop_session while active & locked unlocks jciBCA immediately, then clean destroy + stress. */
     int en_6b = g_en_calls;
@@ -1894,6 +1912,146 @@ int main(int argc, char **argv) {
         wait_cond(&g_en_calls, en_before_cp + 3, __LINE__);
         g_captured_status_cb(NULL, tcp_disc);
         wait_cond(&g_dis_calls, dis_6d + 4, __LINE__);
+    }
+
+    /* 6e. #343: Manual Wireless CarPlay Connect (BLM_CARPLAY LockAddSignal -> UnlockAddSignal)
+     *     while Wireless AA is active yields Wireless AA immediately WITHOUT unlocking
+     *     underneath CarPlay and WITHOUT re-locking on UnlockAddSignal; CDRP SetDeviceSettings
+     *     index=1 also yields cleanly with jciBCA unlocked before dis_cb. */
+    {
+        int en_6e = g_en_calls;
+        int dis_6e = g_dis_calls;
+        int lk_6e = g_bca_lock_calls;
+        int unlk_6e = g_bca_unlock_calls;
+        int flt_cl_6e = g_bds_filter_clear_calls;
+
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_6e + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+
+        /* BLM_CARPLAY sends LockAddSignal on user Connect/Enable/Add New Device. */
+        test_bds_event_t cp_lk = {0};
+        cp_lk.msg_type = 1001u; /* OC_CARPLAY_SIG_LOCK_ADD */
+        push_bds_event(&cp_lk);
+        wait_cond(&g_dis_calls, dis_6e + 1, __LINE__);
+        wait_cond(&g_bds_filter_clear_calls, flt_cl_6e + 1, __LINE__);
+        usleep(30000);
+        /* Must NOT emit UnlockAddSignal underneath CarPlay! */
+        assert(g_bca_unlock_calls == unlk_6e && g_bca_lock_state == 1);
+
+        /* CarPlay releases LockAddSignal 50 ms later (carplay_connect_device_cb) so jciBCA
+         * can start WcpConnectRequest: AA must NOT re-emit LockAddSignal! */
+        test_bds_event_t cp_unlk = {0};
+        cp_unlk.msg_type = 1002u; /* OC_CARPLAY_SIG_UNLOCK_ADD */
+        pthread_mutex_lock(&g_mu);
+        g_bca_lock_state = 0;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&cp_unlk);
+        usleep(40000);
+        assert(g_bca_lock_calls == lk_6e + 1 && g_bca_lock_state == 0);
+
+        /* Passive Pixel TCP :5277 reconnect during CarPlay handshake is suppressed. */
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6e + 1);
+
+        /* CarPlay connect cancelled/failed clears yield -> Wireless AA recovers. */
+        test_bds_event_t cp_fail = {0};
+        cp_fail.msg_type = 1005u;
+        cp_fail.status = 1u;
+        push_bds_event(&cp_fail);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 2, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_6e + 2, __LINE__);
+
+        /* CDRP SetDeviceSettings(index=1) also yields cleanly with jciBCA unlocked before dis_cb. */
+        test_bds_event_t cdrp_en = {0};
+        cdrp_en.msg_type = 1003u; /* OC_CDRP_REQ_RESET_AA */
+        cdrp_en.status = 1u;
+        push_bds_event(&cdrp_en);
+        wait_cond(&g_dis_calls, dis_6e + 2, __LINE__);
+        wait_cond(&g_bca_unlock_calls, unlk_6e + 1, __LINE__);
+        assert(g_dis_bca_locked[dis_6e + 1] == 0 && g_bca_lock_state == 0);
+
+        /* Unrelated USB disconnect (carplay_usb_attached == 0) must NOT clear wireless yield. */
+        test_bds_event_t usb_other = {0};
+        usb_other.msg_type = 1008u; /* OC_CDRP_SIG_CONNECTED_DEVICE */
+        usb_other.status = 0u;
+        strcpy(usb_other.serial, "USB_STICK");
+        push_bds_event(&usb_other);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6e + 2);
+
+        push_bds_event(&cp_fail);
+        usleep(20000);
+    }
+
+    /* 6f. #342: Wired CarPlay USB attach (CDRP ConnectedDeviceSignal index=1) while Wireless AA
+     *     is active yields AA immediately (before SessionActiveCP), ignores unrelated USB
+     *     disconnects, and clears yield immediately when the wired CarPlay device unplugs. */
+    {
+        int en_6f = g_en_calls;
+        int dis_6f = g_dis_calls;
+        int lk_6f = g_bca_lock_calls;
+        int unlk_6f = g_bca_unlock_calls;
+        int flt_cl_6f = g_bds_filter_clear_calls;
+
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6f + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_6f + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+
+        /* Wired CarPlay iPhone attached on USB Port 1 (DevEnableCapsCb -> index=1). */
+        test_bds_event_t cp_usb_in = {0};
+        cp_usb_in.msg_type = 1008u; /* OC_CDRP_SIG_CONNECTED_DEVICE */
+        cp_usb_in.status = 1u;
+        strcpy(cp_usb_in.serial, "IPHONE_GUEST_1");
+        push_bds_event(&cp_usb_in);
+        wait_cond(&g_dis_calls, dis_6f + 1, __LINE__);
+        wait_cond(&g_bds_filter_clear_calls, flt_cl_6f + 1, __LINE__);
+        wait_cond(&g_bca_unlock_calls, unlk_6f + 1, __LINE__);
+        assert(g_dis_bca_locked[dis_6f] == 0 && g_bca_lock_state == 0);
+
+        /* Passive Pixel TCP :5277 reconnect is suppressed while wired CarPlay starts. */
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6f + 1);
+
+        /* Unplugging a different USB device (Port 2 flash drive) does NOT clear wired CarPlay yield. */
+        test_bds_event_t usb_port2_out = {0};
+        usb_port2_out.msg_type = 1008u;
+        usb_port2_out.status = 0u;
+        strcpy(usb_port2_out.serial, "FLASH_PORT2");
+        push_bds_event(&usb_port2_out);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        usleep(30000);
+        assert(g_en_calls == en_6f + 1);
+
+        /* Unplugging the wired CarPlay iPhone clears yield immediately -> AA recovers. */
+        test_bds_event_t cp_usb_out = {0};
+        cp_usb_out.msg_type = 1008u;
+        cp_usb_out.status = 0u;
+        strcpy(cp_usb_out.serial, "IPHONE_GUEST_1");
+        push_bds_event(&cp_usb_out);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6f + 2, __LINE__);
+        g_captured_status_cb(NULL, tcp_disc);
+        wait_cond(&g_dis_calls, dis_6f + 2, __LINE__);
     }
 
     assert(aap_destroy_session(&aap_h) == 0);

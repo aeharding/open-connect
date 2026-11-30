@@ -365,6 +365,7 @@ def build_arm_test_bins(out_dir: Path) -> dict[str, Path]:
             core / "oc-txn.c",
             core / "oc-render.c",
             core / "oc-api.c",
+            core / "oc-aa-ctl.c",
         ],
         "install": [
             ASSETS / "install.c",

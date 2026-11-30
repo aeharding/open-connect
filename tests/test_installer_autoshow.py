@@ -38,7 +38,7 @@ class PageBudgets(unittest.TestCase):
     def test_each_authored_inode_fits_its_allocated_pages(self):
         caps = {
             "carplay.js": 8192,
-            "settings.js": 65536,
+            "settings.js": 73728,
             "runtime.js": 32768,
             "maintenance.js": 32768,
             "dialog.js": 16384,

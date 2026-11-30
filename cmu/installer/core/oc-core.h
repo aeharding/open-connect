@@ -106,9 +106,14 @@ static inline int oc_nonroot_allowed(void) { return 0; }
 #endif
 void oc_sleep_ms(unsigned ms);
 long oc_fork(void);
+long oc_pipe_cloexec(int fds[2]);
+long oc_waitpid_sync(int pid, int *status);
+long oc_kill_sig(int pid, int sig);
+int oc_poll_in(int fd, int timeout_ms);
 long oc_dup2(int oldfd, int newfd);
 long oc_execve(const char *path, char *const argv[], char *const envp[]);
 void oc_exit(int code);
+int oc_aa_ctl_handle(const char *action, const char *id_str);
 int oc_split_parent_leaf(const char *path, char *parent, unsigned cap, const char **leaf_out);
 long oc_mkdir(int fd, const char *name, unsigned mode);
 long oc_unlink(int fd, const char *name);

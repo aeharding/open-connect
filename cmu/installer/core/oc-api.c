@@ -856,7 +856,7 @@ static __attribute__((noinline)) int oc_apply_prefs_change(
     int t3_chg=oc_equal(old_t,"3")!=oc_equal(api_snap_a.prefs.touch,"3");
     int need_mmui=w_chg||b_chg||svc_changed, need_plugins=b_chg||svc_changed;
     int need_sm=(oc_equal(old_t,"2")!=oc_equal(api_snap_a.prefs.touch,"2"))||t3_chg||w_chg||b_chg||wl_chg||aa_chg||aaw_chg||ce_chg||ch_chg||svc_changed;
-    int need_index=t3_chg||w_chg||b_chg||svc_changed||as_chg||so_chg||ml_chg||hs_chg;
+    int need_index=t3_chg||w_chg||b_chg||svc_changed||as_chg||so_chg||ml_chg||hs_chg||aaw_chg;
 
     char new_cfg[1024], wnonce[33], work_leaf[48];
     if (!oc_prefs_write(cat,&api_snap_a.prefs,new_cfg,sizeof new_cfg) ||

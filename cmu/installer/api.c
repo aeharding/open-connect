@@ -50,6 +50,27 @@ static int linked(const char *p,char *value,unsigned cap) {
     if(n<=0||(unsigned)n>=cap-1)return 0;
     value[n]=0;return 1;
 }
+static int installed_session(const char *token_path) {
+    char path[512], check[512];
+    unsigned home=parent_len(token_path,oc_length(token_path));
+    unsigned root=parent_len(token_path,parent_len(token_path,home));
+    if(!root||!path_join(path,sizeof path,token_path,root,"/runtime")||
+       !linked(path,check,sizeof check)||oc_length(check)!=home||!oc_prefix(token_path,check))return 0;
+    return !session_closed(token_path);
+}
+static int aa_wireless_enabled(const char *token_path) {
+    char path[512]; OcMeta m;
+    unsigned home=parent_len(token_path,oc_length(token_path));
+    unsigned root=parent_len(token_path,parent_len(token_path,home));
+    if(!root||!path_join(path,sizeof path,token_path,root,"/feature/aa-wireless.on"))return 0;
+    return oc_metadata(OC_CWD,path,&m)==0 && (m.mode&OC_TYPE)==OC_REGULAR;
+}
+static int aa_dev_id_ok(const char *s) {
+    if(!s||!s[0]||s[0]=='0')return 0;
+    unsigned n=0;
+    for(;s[n];++n)if(s[n]<'0'||s[n]>'9'||n>=2)return 0;
+    return n>0;
+}
 /* Discovery only: the runner offers one immutable pair after its final entry
  * checks. The installed listener never executes shell or takes the writer lock.
  * Capture one canonical session, then fence the pointer before returning it. */
@@ -154,6 +175,13 @@ static int run(int argc,char **argv) {
         int touch=oc_equal(fields[3],"touch");
         if(!n||!(touch?oc_touch_mode(fields[4]):oc_bit(fields[4]))||
            !(touch?oc_touch_mode(fields[5]):oc_bit(fields[5])))goto bad;
+    }else if(oc_equal(op,"aa")){
+        if(!oc_equal(fields[1],"-"))goto bad;
+        if(oc_equal(fields[3],"devices")){
+            if(!oc_equal(fields[4],"-")||!oc_equal(fields[5],"-"))goto bad;
+        }else if(oc_equal(fields[3],"connect")||oc_equal(fields[3],"disconnect")){
+            if(!aa_dev_id_ok(fields[4])||!oc_equal(fields[5],"-"))goto bad;
+        }else goto bad;
     }else{
         if(!oc_equal(op,"status")&&!oc_equal(op,"install")&&!oc_equal(op,"uninstall")&&
            !oc_equal(op,"restart")&&!oc_equal(op,"dismiss")&&!oc_equal(op,"recover")&&
@@ -171,6 +199,13 @@ static int run(int argc,char **argv) {
         return 0;
     }
     if(oc_equal(op,"status")&&oc_equal(fields[3],"media")) { media_offer(argv[1]);return 0; }
+    if(oc_equal(op,"aa")) {
+        if(!installed_session(argv[1]) || !aa_wireless_enabled(argv[1])) {
+            send_text("{\"ok\":false,\"error\":\"invalid_request\"}\n");
+            return 0;
+        }
+        return oc_aa_ctl_handle(fields[3],fields[4])?0:1;
+    }
     int handled=oc_api_handle(argv[1],fields[1],op,fields[3],fields[4],fields[5]);
     if(handled!=OC_API_FALLBACK)return handled==OC_API_DONE?0:1;
     send_text("{\"ok\":false,\"error\":\"backend_unavailable\"}\n");return 1;

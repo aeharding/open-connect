@@ -514,6 +514,40 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("reorderSources", snap_idx)
             self.assertIn("installNav", snap_idx)
             self.assertIn(",1,1,1]));", snap_idx)
+            self.assertNotIn("_ocAaWireless", snap_idx)
+            self.assertNotIn("patchNetmgmt", snap_idx)
+
+            # Toggling aa-wireless 0 -> 1 and 1 -> 0 MUST re-render index.html (B3)
+            # with syntactically valid JS and zero leaked markers in both states (B2).
+            p_waa_on, r_waa_on = self._call_api(
+                api_bin, set_sess, snap_mod, "set", "aa-wireless", "0", "1", env=env
+            )
+            self.assertEqual(p_waa_on.returncode, 0, (r_waa_on, p_waa_on.stderr))
+            self.assertEqual(r_waa_on["aaWireless"], 1)
+            snap_waa_on = r_waa_on["revision"]
+            idx_waa_on = (data / "snapshots" / snap_waa_on / "index.html").read_text()
+            self.assertIn("fw._ocAaWireless = 1;", idx_waa_on)
+            self.assertIn("patchNetmgmt", idx_waa_on)
+            self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_on)
+
+            p_waa_off, r_waa_off = self._call_api(
+                api_bin, set_sess, snap_waa_on, "set", "aa-wireless", "1", "0", env=env
+            )
+            self.assertEqual(p_waa_off.returncode, 0, (r_waa_off, p_waa_off.stderr))
+            self.assertEqual(r_waa_off["aaWireless"], 0)
+            snap_mod = r_waa_off["revision"]
+            idx_waa_off = (data / "snapshots" / snap_mod / "index.html").read_text()
+            self.assertNotIn("_ocAaWireless", idx_waa_off)
+            self.assertNotIn("patchNetmgmt", idx_waa_off)
+            self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_off)
+            if shutil.which("node"):
+                for html in (snap_idx, idx_waa_on, idx_waa_off):
+                    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+                    subprocess.run(
+                        ["node", "-e", "new (require('node:vm').Script)(process.argv[1])", script],
+                        check=True,
+                        timeout=5,
+                    )
 
             # 3) Upgrade from active via a second USB session (different VERSION) -> preserves touch=0, carplay-autoshow=1, source-order=1, menu-loop=1 & hold-scroll=1!
             usb2 = ram / "sessions/session-usb200"

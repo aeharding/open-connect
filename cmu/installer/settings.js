@@ -204,6 +204,29 @@ var OpenConnectSettings = (function () {
     );
   }
 
+  function discardTmplt(t) {
+    if (t) {
+      t.cleanUp();
+      if (t.divElt.parentNode) {
+        t.divElt.parentNode.removeChild(t.divElt);
+      }
+    }
+  }
+
+  function msgOk(fw, title, text, done) {
+    return dialogs.message(fw, title, text, {button1: {label: "OK", appData: "done"}}, done);
+  }
+
+  function msgAsk(fw, title, text, label, actionData, done) {
+    return dialogs.message(
+      fw,
+      title,
+      text,
+      {button1: {label: "Cancel", appData: "cancel"}, button2: {label: label, appData: actionData}},
+      done
+    );
+  }
+
   function inTab(fw) {
     return (
       settingsApp(fw.getCurrentApp()) &&
@@ -500,9 +523,7 @@ var OpenConnectSettings = (function () {
     var oldDisplay = host.divElt.style.display;
     var tab = fw.getCurrCtxtId();
 
-    function okMsg(title, text, done) {
-      return dialogs.message(fw, title, text, {button1: {label: "OK", appData: "done"}}, done);
-    }
+    function okMsg(title, text, done) { return msgOk(fw, title, text, done); }
 
     function current() {
       return !closed && !leaving && fw._currTmpltInstance === host && inTab(fw) && fw.getCurrCtxtId() === tab;
@@ -519,14 +540,7 @@ var OpenConnectSettings = (function () {
       }
     }
 
-    function discard(tmplt) {
-      if (tmplt) {
-        tmplt.cleanUp();
-        if (tmplt.divElt.parentNode) {
-          tmplt.divElt.parentNode.removeChild(tmplt.divElt);
-        }
-      }
-    }
+    var discard = discardTmplt;
 
     function close() {
       if (closed) {
@@ -554,16 +568,7 @@ var OpenConnectSettings = (function () {
     }
 
     function ask(title, text, confirmLabel, actionData, done) {
-      return dialogs.message(
-        fw,
-        title,
-        text,
-        {
-          button1: {label: "Cancel", appData: "cancel"},
-          button2: {label: confirmLabel, appData: actionData}
-        },
-        done
-      );
+      return msgAsk(fw, title, text, confirmLabel, actionData, done);
     }
 
     function render(index, focus, back) {
@@ -1319,6 +1324,460 @@ var OpenConnectSettings = (function () {
     return close;
   }
 
+  function openAaDevices(fw, app, store, onSync) {
+    var host = fw._currTmpltInstance;
+    if (active || !inTab(fw) || !host || !host.list2Ctrl || !isFn(store.aaDevices)) {
+      return false;
+    }
+    if (typeof ocCarPlay !== "undefined" && ocCarPlay) {
+      ocCarPlay.cancel();
+    }
+
+    var page = null;
+    var dismiss = null;
+    var moving = null;
+    var closed = false;
+    var leaving = false;
+    var busy = false;
+    var pendingId = 0;
+    var state = null;
+    var gen = 0;
+    var refreshTimer = null;
+    var abortReq = null;
+    var focusAppData = null;
+    var undo = [];
+    var parent = host.divElt.parentNode;
+    var oldDisplay = host.divElt.style.display;
+    var tab = fw.getCurrCtxtId();
+
+    function current() {
+      return !closed && !leaving && fw._currTmpltInstance === host && inTab(fw) && fw.getCurrCtxtId() === tab;
+    }
+
+    function clearRefresh() {
+      if (refreshTimer) {
+        clearTimeout(refreshTimer);
+        refreshTimer = null;
+      }
+    }
+
+    function cancelReq() {
+      if (abortReq) {
+        var fn = abortReq;
+        abortReq = null;
+        fn();
+      }
+    }
+
+    function close() {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      gen += 1;
+      clearRefresh();
+      cancelReq();
+      if (isFn(onSync)) {
+        onSync(null);
+      }
+      if (moving) {
+        moving(true);
+      }
+      if (dismiss) {
+        dismiss();
+      }
+      while (undo.length) {
+        undo.pop()();
+      }
+      discardTmplt(page);
+      host.divElt.style.display = oldDisplay;
+      if (fw.common._openConnectPage === close) {
+        delete fw.common._openConnectPage;
+      }
+      active = false;
+    }
+
+    function listDevs() {
+      return state && Array.isArray(state.devices)
+        ? state.devices.filter(function (d) { return d && !d.wcp; })
+        : [];
+    }
+
+    function render() {
+      if (closed) {
+        return false;
+      }
+      if (moving) {
+        moving(true);
+      }
+      var rows = [];
+      var i;
+      var focus = 0;
+
+      function info(text, appData, disabled) {
+        rows.push({
+          text1: text,
+          itemStyle: "style01",
+          hasCaret: false,
+          disabled: !!disabled,
+          appData: appData || "none"
+        });
+      }
+
+      if (!state) {
+        info("Loading devices...", "none", true);
+      } else if (state.error) {
+        info("Unable to load devices", "none", true);
+        info("Retry", "retry", busy);
+      } else {
+        var list = listDevs();
+        if (!list.length) {
+          info("No paired Android devices", "none", true);
+        } else {
+          list.forEach(function (d) {
+            var connecting = pendingId === d.id;
+            rows.push({
+              text1: d.name || d.mac || "Device " + d.id,
+              label1: d.connected ? "Connected" : connecting ? "Connecting..." : "",
+              itemStyle: "style06",
+              labelWidth: "normal",
+              hasCaret: false,
+              disabled: busy || connecting,
+              appData: "dev:" + d.id
+            });
+          });
+        }
+        if (app && app._cachedAndroidAutoDisable === false) {
+          rows.push({
+            text1: "Enable Android Auto",
+            itemStyle: "styleOnOff",
+            value: app._cachedAndroidAutoChecked === 1 ? 1 : 2,
+            hasCaret: false,
+            disabled: !!app._cachedAndroidAutoCheckedDisable || busy,
+            appData: "stockToggle"
+          });
+        }
+      }
+
+      var keptFocus = -1;
+      if (focusAppData) {
+        for (i = 0; i < rows.length; i += 1) {
+          if (rows[i].appData === focusAppData && !rows[i].disabled) {
+            keptFocus = i;
+            break;
+          }
+        }
+      }
+      if (keptFocus >= 0) {
+        focus = keptFocus;
+      } else {
+        for (i = 0; i < rows.length; i += 1) {
+          if (!rows[i].disabled) {
+            focus = i;
+            break;
+          }
+        }
+      }
+
+      var offscreen = fw._offscreenTemplateParent;
+      var next;
+      try {
+        next = fw.instantiateTemplate("syssettings", offscreen || parent, "List2Tmplt", {
+          List2Ctrl: {
+            titleConfiguration: "listTitle",
+            title: { text1: "Android Auto", titleStyle: "style02" },
+            smallItemText: true,
+            focussedItem: focus,
+            toggleMinChangeInterval: 0,
+            dataList: { itemCountKnown: true, itemCount: rows.length, items: rows },
+            selectCallback: select
+          }
+        });
+      } catch (e) {
+        return false;
+      }
+      if (!next) {
+        return false;
+      }
+      var old = page || host;
+      page = next;
+
+      function focusPage() {
+        next.handleControllerEvent("acceptFocusInit");
+        next.handleControllerEvent(fw.multicontroller.getMode());
+      }
+
+      if (offscreen && old === host) {
+        moving = slide(
+          old,
+          next,
+          false,
+          function (cancelled) {
+            moving = null;
+            host.divElt.style.display = "none";
+            if (!cancelled && !closed && page === next) {
+              focusPage();
+            }
+          },
+          undefined,
+          parent
+        );
+      } else {
+        if (next.divElt.parentNode !== parent) {
+          parent.appendChild(next.divElt);
+        }
+        if (old === host) {
+          host.divElt.style.display = "none";
+        } else {
+          discardTmplt(old);
+        }
+        focusPage();
+      }
+      return true;
+    }
+
+    function load() {
+      var g = ++gen;
+      clearRefresh();
+      cancelReq();
+      var req = store.aaDevices(function (res) {
+        if (abortReq === req) {
+          abortReq = null;
+        }
+        if (closed || g !== gen) {
+          return;
+        }
+        state = res && res.ok === true && Array.isArray(res.devices) ? res : { error: true };
+        if (
+          pendingId &&
+          !state.error &&
+          state.devices.some(function (d) { return d && d.id === pendingId && d.connected; })
+        ) {
+          pendingId = 0;
+        }
+        if (!dismiss) {
+          render();
+        }
+      });
+      abortReq = isFn(req) ? req : null;
+    }
+
+    function armRefresh(g, ms) {
+      clearRefresh();
+      refreshTimer = setTimeout(function () {
+        refreshTimer = null;
+        if (closed || g !== gen) {
+          return;
+        }
+        if (dismiss || busy) {
+          armRefresh(g, 1000);
+          return;
+        }
+        pendingId = 0;
+        load();
+      }, ms);
+    }
+
+    function select(ctrl, item, params) {
+      if (!current() || !page || ctrl !== page.list2Ctrl || dismiss || busy) {
+        return;
+      }
+      if (moving) {
+        moving(false);
+      }
+      focusAppData = typeof item === "string" ? item : focusAppData;
+      if (item === "retry") {
+        state = null;
+        render();
+        load();
+        return;
+      }
+      if (item === "stockToggle" && app && app._cachedAndroidAutoDisable === false) {
+        var v = params && params.additionalData === 1 ? 1 : 2;
+        app._cachedAndroidAutoChecked = v;
+        app._cachedAndroidAutoCheckedDisable = true;
+        fw.sendEventToMmui("syssettings", "SetAndroidAuto", { payload: { enable: v === 1 ? "On" : "Off" } });
+        render();
+        return;
+      }
+      if (typeof item !== "string" || item.indexOf("dev:") !== 0) {
+        return;
+      }
+      var id = parseInt(item.slice(4), 10);
+      var dev = listDevs().filter(function (d) { return d.id === id; })[0];
+      if (!dev || pendingId === dev.id) {
+        return;
+      }
+      var label = String(dev.name || dev.mac || "phone");
+      if (label.length > 36) {
+        label = label.slice(0, 33) + "...";
+      }
+      if (dev.connected) {
+        if (!isFn(store.aaDisconnect)) {
+          return;
+        }
+        dismiss = msgAsk(
+          fw,
+          "Disconnect Android Auto?",
+          "Disconnects " + label + " from Android Auto.",
+          "Disconnect",
+          "apply",
+          function (act) {
+            dismiss = null;
+            if (act !== "apply" || !current()) {
+              return;
+            }
+            var g = ++gen;
+            clearRefresh();
+            cancelReq();
+            busy = true;
+            pendingId = 0;
+            render();
+            var req = store.aaDisconnect(dev.id, function (res) {
+              if (abortReq === req) {
+                abortReq = null;
+              }
+              if (closed || g !== gen) {
+                return;
+              }
+              busy = false;
+              if (!res || res.ok !== true) {
+                render();
+                dismiss = msgOk(
+                  fw,
+                  "Unable to disconnect",
+                  "Could not disconnect Android Auto. Try again.",
+                  function () {
+                    dismiss = null;
+                    if (current()) {
+                      load();
+                    }
+                  }
+                );
+                return;
+              }
+              load();
+            });
+            abortReq = isFn(req) ? req : null;
+          }
+        );
+        return;
+      }
+      if (!isFn(store.aaConnect)) {
+        return;
+      }
+      var sw = !!(state && state.carplayActive);
+      dismiss = msgAsk(
+        fw,
+        sw ? "Switch to Android Auto?" : "Connect Android Auto?",
+        sw
+          ? "Disconnects Apple CarPlay and connects " + label + "."
+          : "Connects " + label + " to Wireless Android Auto.",
+        "Connect",
+        "apply",
+        function (act) {
+          dismiss = null;
+          if (act !== "apply" || !current()) {
+            return;
+          }
+          var g = ++gen;
+          clearRefresh();
+          cancelReq();
+          busy = true;
+          pendingId = dev.id;
+          render();
+          var req = store.aaConnect(dev.id, function (res) {
+            if (abortReq === req) {
+              abortReq = null;
+            }
+            if (closed || g !== gen) {
+              return;
+            }
+            busy = false;
+            if (!res || res.ok !== true) {
+              pendingId = 0;
+              render();
+              dismiss = msgOk(
+                fw,
+                "Unable to connect",
+                "Could not start Wireless Android Auto. Try again.",
+                function () {
+                  dismiss = null;
+                }
+              );
+              return;
+            }
+            render();
+            armRefresh(g, 6000);
+          });
+          abortReq = isFn(req) ? req : null;
+        }
+      );
+    }
+
+    active = true;
+    fw.common._openConnectPage = close;
+    if (isFn(onSync)) {
+      onSync(function () {
+        if (!closed && !busy && !dismiss && current()) {
+          render();
+        }
+      });
+    }
+    if (!render()) {
+      close();
+      return false;
+    }
+
+    var transition = fw.common.getCommonTransitionData;
+    var input = host.handleControllerEvent;
+    var send = fw.sendEventToMmui;
+    undo.push(
+      replace(fw.common, "getCommonTransitionData", function () {
+        close();
+        return transition.apply(this, arguments);
+      })
+    );
+    undo.push(
+      replace(host, "handleControllerEvent", function (event) {
+        if (leaving && event === "goBack") {
+          return;
+        }
+        if (!current()) {
+          close();
+          return input.apply(this, arguments);
+        }
+        return page.handleControllerEvent.apply(page, arguments);
+      })
+    );
+    undo.push(
+      replace(fw, "sendEventToMmui", function (appId, event) {
+        if (leaving || /^(Global.Intent|SelectHome|SelectNavigation)/.test(event)) {
+          close();
+        }
+        if (current() && appId === "common" && (event === "Global.GoBack" || event === "Global.MenuUp")) {
+          if (dismiss) {
+            dismiss("cancel");
+          } else {
+            if (moving) {
+              moving(true);
+            }
+            leaving = true;
+            if (fw._offscreenTemplateParent) {
+              moving = slide(page, host, true, close, oldDisplay, parent);
+            } else {
+              close();
+            }
+          }
+          return;
+        }
+        return send.apply(this, arguments);
+      })
+    );
+    load();
+    return close;
+  }
+
   function attach(fw, app, store) {
     function currentTemplate() {
       return app._currentContextTemplate;
@@ -1471,8 +1930,158 @@ var OpenConnectSettings = (function () {
       return result;
     });
 
+    var aaRowId = "oc_aa_devices";
+    var closeAaPage = null;
+    var syncAaPage = null;
+    var undoDevReady = null;
+    var undoDevStatus = null;
+    var relDevList = null;
+    var devCtrl = null;
+    var origAaRow = null;
+    var devTab = app._contextTable && app._contextTable.DevicesTab;
+
+    function restoreAaRow(repaintRow) {
+      if (!origAaRow) {
+        return;
+      }
+      var snap = origAaRow;
+      origAaRow = null;
+      var row = snap.item;
+      row.appData = snap.appData;
+      row.itemStyle = snap.itemStyle;
+      if (snap.hasCaretOwn) {
+        row.hasCaret = snap.hasCaret;
+      } else {
+        delete row.hasCaret;
+      }
+      row.disabled = snap.disabled;
+      if (repaintRow && snap.ctrl && isFn(snap.ctrl.updateItems)) {
+        snap.ctrl.updateItems(snap.idx, snap.idx);
+      }
+    }
+
+    function bindDevList() {
+      var host = currentTemplate();
+      if (!host || !host.list2Ctrl || host.list2Ctrl === devCtrl) {
+        return;
+      }
+      if (relDevList) {
+        relDevList();
+      }
+      devCtrl = host.list2Ctrl;
+      var ctrl = devCtrl;
+      var origSel = ctrl.properties && ctrl.properties.selectCallback;
+      var undoSel = isFn(origSel)
+        ? replace(ctrl.properties, "selectCallback", function (s, v) {
+            if (s === ctrl && v === aaRowId) {
+              if (!app._disableSpeedRestricted) {
+                var c = openAaDevices(fw, app, store, function (fn) {
+                  syncAaPage = fn;
+                });
+                if (c) {
+                  closeAaPage = c;
+                }
+              }
+              return;
+            }
+            return origSel.apply(this, arguments);
+          })
+        : null;
+      relDevList = function () {
+        if (closeAaPage) {
+          closeAaPage();
+          closeAaPage = null;
+        }
+        syncAaPage = null;
+        if (undoSel) {
+          undoSel();
+          undoSel = null;
+        }
+        devCtrl = null;
+        relDevList = null;
+      };
+    }
+
+    function applyAaRow() {
+      var tmplt = currentTemplate();
+      var ctrl = tmplt && tmplt.list2Ctrl;
+      var items = ctrl && ctrl.dataList && ctrl.dataList.items;
+      var idx = app._IndexOfAndroidAuto;
+      if (!items || !app._currentContext || app._currentContext.ctxtId !== "DevicesTab" || !(idx >= 0) || !items[idx]) {
+        return;
+      }
+      bindDevList();
+      var row = items[idx];
+      if (!origAaRow || origAaRow.item !== row) {
+        if (origAaRow) {
+          restoreAaRow(false);
+        }
+        origAaRow = {
+          item: row,
+          ctrl: ctrl,
+          idx: idx,
+          appData: row.appData,
+          itemStyle: row.itemStyle,
+          hasCaretOwn: Object.prototype.hasOwnProperty.call(row, "hasCaret"),
+          hasCaret: row.hasCaret,
+          disabled: row.disabled
+        };
+      } else {
+        origAaRow.ctrl = ctrl;
+        origAaRow.idx = idx;
+      }
+      row.appData = aaRowId;
+      row.itemStyle = "style01";
+      row.hasCaret = false;
+      row.disabled = !!app._disableSpeedRestricted;
+      if (isFn(ctrl.updateItems)) {
+        ctrl.updateItems(idx, idx);
+      }
+    }
+
+    if (fw._ocAaWireless && isFn(store.aaDevices) && devTab) {
+      if (isFn(devTab.readyFunction)) {
+        var origDevReady = devTab.readyFunction;
+        undoDevReady = replace(devTab, "readyFunction", function () {
+          var r = origDevReady.apply(this, arguments);
+          applyAaRow();
+          return r;
+        });
+      }
+      if (isFn(app._SetDevicesTabStatus)) {
+        var origDevStatus = app._SetDevicesTabStatus;
+        undoDevStatus = replace(app, "_SetDevicesTabStatus", function () {
+          var r = origDevStatus.apply(this, arguments);
+          applyAaRow();
+          if (syncAaPage) {
+            syncAaPage();
+          }
+          return r;
+        });
+      }
+      if (fw.getCurrCtxtId() === "DevicesTab" && fw._currTmpltInstance === currentTemplate()) {
+        applyAaRow();
+      }
+    }
+
     return function detach() {
       undoReady();
+      if (relDevList) {
+        relDevList();
+      }
+      if (undoDevReady) {
+        undoDevReady();
+        undoDevReady = null;
+      }
+      if (undoDevStatus) {
+        undoDevStatus();
+        undoDevStatus = null;
+      }
+      var onDevices = fw.getCurrCtxtId() === "DevicesTab" && fw._currTmpltInstance === currentTemplate();
+      restoreAaRow(onDevices);
+      if (onDevices && isFn(app._SetDevicesTabStatus)) {
+        app._SetDevicesTabStatus();
+      }
       if (releaseList) {
         releaseList(currentTemplate() && currentTemplate().list2Ctrl === listCtrl);
       }

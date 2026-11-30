@@ -135,6 +135,7 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
         if (oc_equal(p->svc_ids[i],"pandora") && oc_equal(p->svc_vals[i],"0")) pandora_off=1;
         if (oc_equal(p->svc_ids[i],"siriusxm") && oc_equal(p->svc_vals[i],"0")) sxm_off=1;
     }
+    int is_waa=oc_equal(p->aa_wireless,"1") && !aa_off;
     char h[160]; h[0]=0;
     if (is_base) (void)oc_join(h,sizeof h,h,"stitcher,dab,tv,aharadio,dvd,");
     if (pandora_off) (void)oc_join(h,sizeof h,h,"pandora,");
@@ -143,7 +144,7 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
     if (ag) (void)oc_join(h,sizeof h,h,"androidauto,");
     unsigned hlen=oc_length(h);
     if (hlen && h[hlen-1]==',') h[--hlen]=0;
-    int nd=is_warn || hlen>0 || is_so || is_nav || is_sp;
+    int nd=is_warn || hlen>0 || is_so || is_nav || is_sp || is_waa;
 
     if (nd && !oc_verified_text(pkg_fd,"system-hook.js",oc_digest(pkg_mf,"system-hook.js"),oc_rmem.hook_buf,sizeof oc_rmem.hook_buf)) return 0;
     if (is_base && !oc_verified_text(pkg_fd,"base-logging.js",oc_digest(pkg_mf,"base-logging.js"),oc_rmem.log_buf,sizeof oc_rmem.log_buf)) return 0;
@@ -174,7 +175,7 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
         if (oc_rfind(line,"framework.init();")) {
             ++hk;
             if (nd) {
-                int ab=0, sb=0, nb=0, spb=0;
+                int ab=0, sb=0, nb=0, spb=0, wb=0;
                 char *hp=oc_rmem.hook_buf;
                 while (ok && *hp) {
                     char *hl=hp;
@@ -188,6 +189,8 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
                     if (oc_rfind(hl,"/* OPEN_CONNECT_NAV_END */")) { nb=0; continue; }
                     if (oc_rfind(hl,"/* OPEN_CONNECT_SPEED_BEGIN */")) { spb=1; continue; }
                     if (oc_rfind(hl,"/* OPEN_CONNECT_SPEED_END */")) { spb=0; continue; }
+                    if (oc_rfind(hl,"/* OPEN_CONNECT_WAA_BEGIN */")) { wb=1; continue; }
+                    if (oc_rfind(hl,"/* OPEN_CONNECT_WAA_END */")) { wb=0; continue; }
                     char *call_pos=oc_rfind(hl," /* OPEN_CONNECT_AA_CALL */");
                     unsigned call_len=27;
                     if (!call_pos) { call_pos=oc_rfind(hl,"/* OPEN_CONNECT_AA_CALL */"); call_len=26; }
@@ -204,6 +207,10 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
                     unsigned sp_len=30;
                     if (!sp_pos) { sp_pos=oc_rfind(hl,"/* OPEN_CONNECT_SPEED_CALL */"); sp_len=29; }
                     if (!is_sp && (spb || sp_pos!=0)) continue;
+                    char *waa_pos=oc_rfind(hl," /* OPEN_CONNECT_WAA_CALL */");
+                    unsigned waa_len=28;
+                    if (!waa_pos) { waa_pos=oc_rfind(hl,"/* OPEN_CONNECT_WAA_CALL */"); waa_len=27; }
+                    if (!is_waa && (wb || waa_pos!=0)) continue;
                     char *ap_pos=oc_rfind(hl,"/*OPEN_CONNECT_APPLIED*/");
                     while (*hl==' '||*hl=='\t') ++hl;
                     unsigned at=0;
@@ -212,6 +219,7 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
                         if (so_pos && s==so_pos) { s+=so_len; so_pos=0; continue; }
                         if (nav_pos && s==nav_pos) { s+=nav_len; nav_pos=0; continue; }
                         if (sp_pos && s==sp_pos) { s+=sp_len; sp_pos=0; continue; }
+                        if (waa_pos && s==waa_pos) { s+=waa_len; waa_pos=0; continue; }
                         if (ap_pos && s==ap_pos) {
                             char tail[12]; tail[0]=0;
                             if (is_sp) {

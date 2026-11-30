@@ -10,7 +10,7 @@ out=$1
 case "$out" in /*) ;; *) out=$PWD/$out;; esac
 test -f "$out/api" || { echo 'Build with make release.' >&2; exit 1; }
 # Each staged inode has its own tmpfs anti-bloat guardrail; raise deliberately rather than code-golfing.
-for limit in dialog.js:16384 runtime.js:32768 maintenance.js:32768 settings.js:65536 carplay.js:8192 loader.js:8192 system-hook.js:15872 service.sh:24576 wireless.sh:16384 usb-service.sh:8192 run.sh:8192 session.sh:16384 startup-hook.sh:16384 carplayd-wrap.sh:4096 nng-speed.sh:4096 preferences.awk:8192 ui-profile.awk:8192 sm-profile.awk:16384 ui-modules.tsv:12288; do
+for limit in dialog.js:16384 runtime.js:32768 maintenance.js:32768 settings.js:73728 carplay.js:8192 loader.js:8192 system-hook.js:15872 service.sh:24576 wireless.sh:16384 usb-service.sh:8192 run.sh:8192 session.sh:16384 startup-hook.sh:16384 carplayd-wrap.sh:4096 nng-speed.sh:4096 preferences.awk:8192 ui-profile.awk:8192 sm-profile.awk:16384 ui-modules.tsv:12288; do
     name=${limit%:*}; bytes=${limit#*:}
     test "$(wc -c < "cmu/installer/$name")" -le "$bytes" || {
         echo "$name exceeds its RAM page budget ($bytes bytes)." >&2; exit 1;

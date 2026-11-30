@@ -723,4 +723,196 @@ confirm("done");
 back();
 assert.equal(pages.at(-1).ctrl.dataList.items[pages.at(-1).ctrl.focussedItem].appData, "backup");
 back();
+idle();
+
+// Issue #322: Settings -> Devices -> Android Auto submenu when Wireless AA is active.
+{
+  let devCb = null, connCalls = [], discCalls = [], stockSelects = [], devUpdates = 0, mmuiSent = [];
+  const devItems = [
+    {appData: "SelectBluetooth", itemStyle: "style01", text1Id: "Bluetooth"},
+    {appData: "SelectAppleCarPlay", itemStyle: "style01", text1Id: "CarPlayApple"},
+    {appData: "SetAndroidAuto", itemStyle: "styleOnOff", text1Id: "AndroidAuto", value: 1, disabled: false},
+    {appData: "SelectNetworkManagement", itemStyle: "style01", text1Id: "NetworkManagement"}
+  ];
+  const devListCtrl = {
+    dataList: {itemCountKnown: true, itemCount: 4, items: devItems},
+    properties: {
+      selectCallback(s, v) { stockSelects.push(v); }
+    },
+    setDataList(d) { this.dataList = d; },
+    updateItems() { devUpdates += 1; }
+  };
+  const devHost = {
+    divElt: element(parent),
+    list2Ctrl: devListCtrl,
+    handleControllerEvent() {}
+  };
+  const sysTab = {readyFunction() {}};
+  const devTab = {readyFunction() {}};
+  const devApp = {
+    _currentContext: {ctxtId: "DevicesTab"},
+    _currentContextTemplate: devHost,
+    _IndexOfAndroidAuto: 2,
+    _disableSpeedRestricted: false,
+    _cachedAndroidAutoDisable: false,
+    _cachedAndroidAutoChecked: 1,
+    _cachedAndroidAutoCheckedDisable: false,
+    _contextTable: {SystemTab: sysTab, DevicesTab: devTab},
+    _SetDevicesTabStatus() {
+      devItems[2].appData = "SetAndroidAuto";
+      devItems[2].itemStyle = "styleOnOff";
+      devItems[2].disabled = false;
+    }
+  };
+  const origCtxt = fw.getCurrCtxtId;
+  const origTmplt = fw._currTmpltInstance;
+  const origSendMmui = fw.sendEventToMmui;
+  fw._ocAaWireless = 1;
+  fw.getCurrCtxtId = () => "DevicesTab";
+  fw._currTmpltInstance = devHost;
+  fw.sendEventToMmui = (a, e, p) => { mmuiSent.push([a, e, p]); };
+  const aaStore = {
+    ...store,
+    aaDevices(cb) { devCb = cb; },
+    aaConnect(id, cb) { connCalls.push([id, cb]); },
+    aaDisconnect(id, cb) { discCalls.push([id, cb]); }
+  };
+  const detachDev = settings.attach(fw, devApp, aaStore);
+  assert.equal(devItems[2].appData, "oc_aa_devices");
+  assert.equal(devItems[2].itemStyle, "style01");
+  assert.equal(devItems[2].disabled, false);
+  assert.ok(devUpdates >= 1);
+
+  // Stock Bluetooth click still reaches original callback.
+  devListCtrl.properties.selectCallback(devListCtrl, "SelectBluetooth");
+  assert.deepEqual(stockSelects, ["SelectBluetooth"]);
+
+  // 1) Fast aaDevices reply BEFORE slide animation finishes must settle moving cleanly (B6).
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Loading devices...");
+  assert.ok(devCb);
+  // Reply immediately before settle() — must not leak animation or call endTransitionTo on cleaned template.
+  devCb(null);
+  settle();
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Unable to load devices");
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].appData, "retry");
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "retry");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Loading devices...");
+
+  // 2) Successful load filters out wcp:true iPhones and renders Pixel 7a, Pixel 8 + stock Enable toggle.
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: true,
+    hfpDeviceId: 0,
+    devices: [
+      {id: 1, name: "iPhone", mac: "58:E2:8F:45:90:A9", wcp: true, connected: false},
+      {id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: false},
+      {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false}
+    ]
+  });
+  let aaDevCtrl = pages.at(-1).ctrl;
+  assert.deepEqual(Array.from(aaDevCtrl.dataList.items, r => r.appData), ["dev:3", "dev:4", "stockToggle"]);
+  assert.equal(aaDevCtrl.dataList.items[0].text1, "Pixel 7a");
+
+  // 3) Connect failure re-renders rows enabled and displays Unable to connect.
+  aaDevCtrl.selectCallback(aaDevCtrl, "dev:3");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  assert.match(modal.props.text1, /Disconnects Apple CarPlay and connects Pixel 7a/);
+  assert.ok(modal.props.text1.length <= 125);
+  confirm("apply");
+  assert.equal(connCalls.length, 1);
+  assert.equal(connCalls[0][0], 3);
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Connecting...");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
+  connCalls[0][1](null);
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
+  assert.equal(modal.props.title, "Unable to connect");
+  confirm("done");
+
+  // 4) Connect success disables connecting row so duplicate taps are blocked; cancelling a
+  //    second-device dialog or opening a modal while refreshTimer fires defers refresh instead
+  //    of stranding pendingId or clobbering the open modal (R2-I2, Minor #4).
+  aaDevCtrl = pages.at(-1).ctrl;
+  aaDevCtrl.selectCallback(aaDevCtrl, "dev:3");
+  confirm("apply");
+  connCalls[1][1]({ok: true, id: 3, switched: true});
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Connecting...");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
+  // Open confirmation dialog on second device while refreshTimer is armed, fire timer -> modal
+  // stays intact and refreshTimer reschedules; then cancel modal and fire timer -> load() runs!
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:4");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  const devCbBeforeModal = devCb;
+  devCb = null;
+  idle();
+  assert.equal(devCb, null, "refreshTimer must not call load() behind an open modal");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  confirm("cancel");
+  idle();
+  assert.ok(devCb, "refreshTimer must fire after cancelled modal instead of stranding Connecting...");
+  devCb = devCbBeforeModal;
+
+  // Refresh as connected -> Back closes cleanly and aborts pending request.
+  back();
+  assert.equal(devHost.divElt.style.display, "");
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  const staleCb = devCb;
+  back();
+  staleCb({ok: true, aaActive: true, carplayActive: false, hfpDeviceId: 3, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]});
+  assert.equal(fw.common._openConnectPage, undefined);
+
+  // 5) aaDisconnect error re-renders rows enabled BEFORE msgOk even when msgOk declines (I3, Minor #4).
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  settle();
+  devCb({ok: true, aaActive: true, carplayActive: false, hfpDeviceId: 3, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]});
+  aaDevCtrl = pages.at(-1).ctrl;
+  assert.equal(aaDevCtrl.dataList.items[0].label1, "Connected");
+  aaDevCtrl.selectCallback(aaDevCtrl, "dev:3");
+  assert.equal(modal.props.title, "Disconnect Android Auto?");
+  confirm("apply");
+  assert.equal(discCalls.length, 1);
+  // Force msgOk to decline via active VUI help dialog -> rows must still be re-enabled!
+  fw.common._vuiHelpDialog = {};
+  discCalls[0][1](null);
+  delete fw.common._vuiHelpDialog;
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
+
+  // Also verify stockToggle during Connecting... does not strand refreshTimer (R2-I2).
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  back();
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  settle();
+  devCb({ok: true, aaActive: false, carplayActive: false, hfpDeviceId: 0, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]});
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:3");
+  confirm("apply");
+  connCalls[2][1]({ok: true, id: 3, switched: false});
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "stockToggle", {additionalData: 2});
+  assert.equal(mmuiSent.length, 1);
+  assert.equal(mmuiSent[0][0], "syssettings");
+  assert.equal(mmuiSent[0][1], "SetAndroidAuto");
+  assert.equal(mmuiSent[0][2].payload.enable, "Off");
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].disabled, true);
+  devApp._cachedAndroidAutoCheckedDisable = false;
+  devApp._SetDevicesTabStatus();
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].disabled, false);
+  assert.equal(pages.at(-1).ctrl.focussedItem, 1);
+  devCb = null;
+  idle();
+  assert.ok(devCb, "stockToggle during Connecting... must not strand refreshTimer");
+
+  // 7) Detach while OFF DevicesTab (e.g. SystemTab) without mock _SetDevicesTabStatus rewriting fields
+  //    MUST still restore the exact snapshotted DevicesTab Android Auto row fields (B7).
+  devApp._SetDevicesTabStatus = function () {};
+  fw.getCurrCtxtId = () => "SystemTab";
+  detachDev();
+  assert.equal(devItems[2].appData, "SetAndroidAuto");
+  assert.equal(devItems[2].itemStyle, "styleOnOff");
+  assert.equal(devItems[2].disabled, false);
+  assert.equal(Object.prototype.hasOwnProperty.call(devItems[2], "hasCaret"), false);
+  delete fw._ocAaWireless;
+  fw.getCurrCtxtId = origCtxt;
+  fw._currTmpltInstance = origTmplt;
+  fw.sendEventToMmui = origSendMmui;
+}
 console.log("Reorganized native menus preserve defaults, confirmations, wire keys, restart state and Back focus");

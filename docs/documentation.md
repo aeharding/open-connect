@@ -133,7 +133,8 @@ Applies. Keep the exact memory metric, comparison configuration and outstanding
 qualification in Notes.
 
 Keep Menu short: **Open Connect** for top-level settings, **Open Connect →
-CarPlay & Android Auto** for phone settings, **Open Connect → Audio sources**
+Apple CarPlay** for CarPlay settings, **Open Connect → Android Auto** for
+Android Auto settings, **Open Connect → Audio sources**
 for audio settings, **Open Connect → Commander Dial** for Commander settings,
 and **Open Connect → Backup & restore** for preference export/import. The
 overview uses **Settings → System → Open Connect**.

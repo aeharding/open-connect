@@ -591,9 +591,13 @@ var OpenConnectSettings = (function () {
         });
       }
 
-      function addToggle(label, key) {
+      function addToggle(label, key, disabled) {
         if (has(values, key)) {
-          rows.push(toggleItem(label, values[key], key));
+          var itemRow = toggleItem(label, values[key], key);
+          if (disabled) {
+            itemRow.disabled = true;
+          }
+          rows.push(itemRow);
         }
       }
 
@@ -643,14 +647,18 @@ var OpenConnectSettings = (function () {
         addToggle("Startup optimizations", "base");
         if (
           has(values, "wireless") ||
-          has(values, "aaTouch") ||
-          has(values, "aaWireless") ||
           has(values, "carplayAutoshow") ||
           has(values, "carplayEnhanced") ||
-          has(values, "carplayHd") ||
-          findService(values, "android-auto")
+          has(values, "carplayHd")
         ) {
-          addAction("CarPlay & Android Auto", "phone", true);
+          addAction("Apple CarPlay", "carplay", true);
+        }
+        if (
+          findService(values, "android-auto") ||
+          has(values, "aaWireless") ||
+          has(values, "aaTouch")
+        ) {
+          addAction("Android Auto", "androidAuto", true);
         }
         if (values.services || has(values, "pandora") || has(values, "sourceOrder")) {
           addAction("Audio sources", "sources", true);
@@ -667,8 +675,8 @@ var OpenConnectSettings = (function () {
         addAction("Apply changes", "restart", false, !canRestart());
         addAction("Uninstall", "uninstall", false, !isFn(store.uninstall));
         addAction("About", "about");
-      } else if (index === "phone") {
-        title = "CarPlay & Android Auto";
+      } else if (index === "carplay") {
+        title = "Apple CarPlay";
         if (has(values, "wireless")) {
           rows.push({
             text1: "Wireless CarPlay" + (values.wirelessFactory ? " (factory enabled)" : ""),
@@ -682,9 +690,13 @@ var OpenConnectSettings = (function () {
         addEntry(2);
         addToggle("Enhanced CarPlay", "carplayEnhanced");
         addToggle("High-resolution CarPlay", "carplayHd");
+      } else if (index === "androidAuto") {
+        title = "Android Auto";
+        row = findService(values, "android-auto");
+        var aaOff = !!(row && !row.saved);
         addIntegrations(true);
-        addToggle("Android Auto touchscreen", "aaTouch");
-        addToggle("Wireless Android Auto", "aaWireless");
+        addToggle("Wireless Android Auto", "aaWireless", aaOff);
+        addToggle("Touchscreen", "aaTouch", aaOff);
       } else if (index === "unknown") {
         title = prefs.failure === "restart" ? "Restart Mazda Connect" : "Change could not be confirmed";
         addAction("Return to Mazda Settings", 0);
@@ -914,11 +926,11 @@ var OpenConnectSettings = (function () {
       var toggleVal = params && params.additionalData;
       var values, enabling, desired, row, label, text;
 
-      if (choice === null && /^(developer|phone|sources|dial|backup)$/.test(item)) {
+      if (choice === null && /^(developer|carplay|androidAuto|sources|dial|backup)$/.test(item)) {
         render(item, 0);
         return;
       }
-      if ((choice === "phone" && item === 2) || (choice === "sources" && item === 3)) {
+      if ((choice === "carplay" && item === 2) || (choice === "sources" && item === 3)) {
         values = prefs.values();
         if (values) {
           render(item, values[entries[item].key]);
@@ -966,7 +978,8 @@ var OpenConnectSettings = (function () {
       }
 
       if (
-        choice === "phone" ||
+        choice === "carplay" ||
+        choice === "androidAuto" ||
         choice === "sources" ||
         (choice === "dial" && (item === "menuLoop" || item === "holdScroll")) ||
         (choice === null && item === "base")
@@ -991,7 +1004,8 @@ var OpenConnectSettings = (function () {
               (values.base ? " Delays Mazda Navigation about 20 s." : "")
             : "Restores the original CarPlay behavior after restarting Mazda Connect.";
         } else if (item === "aaTouch" || item === "aaWireless") {
-          if (!has(values, item) || values[item] === desired) {
+          row = findService(values, "android-auto");
+          if ((row && !row.saved) || !has(values, item) || values[item] === desired) {
             return;
           }
           label = item === "aaTouch" ? "Android Auto touchscreen" : "Wireless Android Auto";
@@ -1145,6 +1159,9 @@ var OpenConnectSettings = (function () {
         return;
       }
       if (choice === null) {
+        if (item !== 0 && item !== 1) {
+          return;
+        }
         values = prefs.values();
         if (values && has(values, entries[item].key)) {
           render(item, values[entries[item].key]);
@@ -1278,7 +1295,7 @@ var OpenConnectSettings = (function () {
           if (dismiss) {
             dismiss("cancel");
           } else if (choice !== null && choice !== "unknown") {
-            render(choice === 2 ? "phone" : choice === 3 ? "sources" : null, choice, true);
+            render(choice === 2 ? "carplay" : choice === 3 ? "sources" : null, choice, true);
           } else {
             if (choice === "unknown") {
               prefs.failure = null;

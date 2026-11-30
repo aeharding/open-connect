@@ -725,8 +725,8 @@ def _run_lifecycle_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=5.0)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "05-settings-toggled.png")
 
-            # Scroll from row 2 ("Startup optimizations") down 6 rows to row 8 ("Apply changes")
-            _step_keys(cmu, "cw", 6, delay=0.25)
+            # Scroll from row 2 ("Startup optimizations") down 7 rows to row 9 ("Apply changes")
+            _step_keys(cmu, "cw", 7, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=30.0), (
                 "Settings 'Apply changes' -> 'Restart' did not request reboot"
@@ -1339,7 +1339,7 @@ def _run_features_suite(
             cur_snap = rec_t[5]
             _leave_submenu(cmu, poll_frame)
 
-            # Row 3: CarPlay & Android Auto (cw x3 from row 0)
+            # Row 3: Apple CarPlay (cw x3 from row 0)
             _step_keys(cmu, "cw", 3, delay=0.25)
             _open_submenu(cmu, poll_frame)
             # Row 0: Wireless CarPlay (defaults to 0; round-trip 0 -> 1 -> 0 and inspect
@@ -1403,9 +1403,21 @@ def _run_features_suite(
             )
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 5: Android Auto touchscreen (#299; defaults to 1; cw x2 past row 4)
-            # Round-trip 1 -> 0 -> 1 to exercise both disable & re-enable
-            _step_keys(cmu, "cw", 2, delay=0.25)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 4: Android Auto (cw x1 from row 3)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            # Row 1: Wireless Android Auto (defaults to 0; cw x1 past row 0 Android Auto -> enable)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("aa-wireless=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 2: Touchscreen (#299; defaults to 1; cw x1 from row 1 -> round-trip 1 -> 0 -> 1)
+            _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=0",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
@@ -1414,17 +1426,9 @@ def _run_features_suite(
             rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 6: Wireless Android Auto (defaults to 0; cw x1 from row 5 -> enable)
-            _step_keys(cmu, "cw", 1, delay=0.25)
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            rec_t, _ = _wait_snapshot_config(
-                cmu, ("aa-wireless=1",), prev_snap=cur_snap, timeout=20.0
-            )
-            cur_snap = rec_t[5]
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
-            # Row 4: Audio sources (cw x1 from row 3)
+            # Row 5: Audio sources (cw x1 from row 4)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
             # Row 0: Source order -> Phone & media first (no confirm dialog)
@@ -1455,7 +1459,7 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
-            # Row 5: Commander Dial (cw x1 from row 4)
+            # Row 6: Commander Dial (cw x1 from row 5)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
             # Row 0: Wrap-around menus & lists (menuLoop=1)
@@ -1475,7 +1479,7 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
-            # Row 6: Backup & restore (cw x1 from row 5)
+            # Row 7: Backup & restore (cw x1 from row 6)
             cmu.insert_usb(None, slot="sda1", preset="empty")
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
@@ -1512,15 +1516,15 @@ def _run_features_suite(
             _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_exp_prog)
             _leave_submenu(cmu, poll_frame)
 
-            # Mutate Row 2 ("Startup optimizations", ccw x4) to base=1, then restore via Import!
-            _step_keys(cmu, "ccw", 4, delay=0.25)
+            # Mutate Row 2 ("Startup optimizations", ccw x5 from row 7) to base=1, then restore via Import!
+            _step_keys(cmu, "ccw", 5, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_t, _ = _wait_snapshot_config(cmu, ("base=1",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
-            # Return to Row 6 ("Backup & restore", cw x4 from row 2) -> Row 1 ("Import preferences")
-            _step_keys(cmu, "cw", 4, delay=0.25)
+            # Return to Row 7 ("Backup & restore", cw x5 from row 2) -> Row 1 ("Import preferences")
+            _step_keys(cmu, "cw", 5, delay=0.25)
             _open_submenu(cmu, poll_frame)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
@@ -1550,7 +1554,7 @@ def _run_features_suite(
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
 
-            # Row 7: Developer options (cw x1 from row 6) -> Import public key + SSH + UART (#274)
+            # Row 8: Developer options (cw x1 from row 7) -> Import public key + SSH + UART (#274)
             key_usb_dir = Path(poll_td) / "usb-key"
             key_usb_dir.mkdir()
             _generate_ephemeral_ecdsa_pub(key_usb_dir / "open-connect.pub")
@@ -1585,7 +1589,7 @@ def _run_features_suite(
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
 
-            # Row 10: About dialog (cw x3 from row 7 -> row 10) -> open & dismiss OK -> back to 8
+            # Row 11: About dialog (cw x3 from row 8 -> row 11) -> open & dismiss OK -> back to 9
             _step_keys(cmu, "cw", 3, delay=0.25)
             h_about = _body_hash(cmu, poll_frame)
             cmu.key("select")
@@ -1596,7 +1600,7 @@ def _run_features_suite(
             _wait_for_body_change(cmu, h_about_open, poll_frame, timeout=10.0)
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
-            # Row 8: Apply changes (ccw x2 from row 10) -> Restart
+            # Row 9: Apply changes (ccw x2 from row 11) -> Restart
             _step_keys(cmu, "ccw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=30.0), (
@@ -2101,7 +2105,7 @@ def _run_features_suite(
             _step_keys(cmu, "ccw", 2, delay=0.3)
             _open_submenu(cmu, poll_frame)
 
-            # Inside Open Connect Settings (row 0): ccw wraps -> row 10 About, ccw -> Uninstall!
+            # Inside Open Connect Settings (row 0): ccw wraps -> row 11 About, ccw -> row 10 Uninstall!
             _step_keys(cmu, "ccw", 2, delay=0.3)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=90.0), (

@@ -5,7 +5,7 @@ Connect your iPhone to CarPlay without plugging in a USB cable. Open Connect ena
 <dl class="oc-spec">
   <div>
     <dt>Menu</dt>
-    <dd><span class="oc-nav-path" data-walkthrough="wireless-carplay">Open Connect → CarPlay &amp; Android Auto</span></dd>
+    <dd><span class="oc-nav-path" data-walkthrough="wireless-carplay">Open Connect → Apple CarPlay</span></dd>
   </div>
   <div>
     <dt>Default</dt>
@@ -42,7 +42,7 @@ Connect your iPhone to CarPlay without plugging in a USB cable. Open Connect ena
 
 If Wireless CarPlay is already active (factory enabled, or already turned on with no restart pending), jump straight to step 3.
 
-1. Open **<span class="oc-nav-path" data-walkthrough="wireless-setup">Mazda Settings → System → Open Connect → CarPlay &amp; Android Auto</span>**. Turn on **Wireless CarPlay** and confirm **Enable**.
+1. Open **<span class="oc-nav-path" data-walkthrough="wireless-setup">Mazda Settings → System → Open Connect → Apple CarPlay</span>**. Turn on **Wireless CarPlay** and confirm **Enable**.
 2. Select [**Apply changes**](apply-changes.md) in Open Connect and confirm **Restart**. Keep the car on until Mazda Connect restarts.
 3. Open **Mazda Settings → Devices → Wi-Fi** and select **Apple CarPlay**.
 

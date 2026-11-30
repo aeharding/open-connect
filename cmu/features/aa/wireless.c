@@ -169,12 +169,13 @@ typedef struct {
     uint32_t u[16];
 } oc_dbus_iter_t;
 
-#define OC_DBUS_TYPE_BYTE   ((int)'y')
-#define OC_DBUS_TYPE_INT32  ((int)'i')
-#define OC_DBUS_TYPE_UINT32 ((int)'u')
-#define OC_DBUS_TYPE_STRING ((int)'s')
-#define OC_DBUS_TYPE_ARRAY  ((int)'a')
-#define OC_DBUS_TYPE_STRUCT ((int)'r')
+#define OC_DBUS_TYPE_BYTE    ((int)'y')
+#define OC_DBUS_TYPE_BOOLEAN ((int)'b')
+#define OC_DBUS_TYPE_INT32   ((int)'i')
+#define OC_DBUS_TYPE_UINT32  ((int)'u')
+#define OC_DBUS_TYPE_STRING  ((int)'s')
+#define OC_DBUS_TYPE_ARRAY   ((int)'a')
+#define OC_DBUS_TYPE_STRUCT  ((int)'r')
 
 extern void dbus_error_init(oc_dbus_error_t *err);
 extern void dbus_error_free(oc_dbus_error_t *err);
@@ -197,6 +198,7 @@ extern DBusMessage *dbus_message_new_signal(
 extern const char *dbus_message_get_sender(DBusMessage *msg);
 extern void dbus_message_unref(DBusMessage *msg);
 extern uint32_t dbus_message_is_signal(DBusMessage *msg, const char *iface, const char *name);
+extern uint32_t dbus_message_is_method_call(DBusMessage *msg, const char *iface, const char *method);
 extern uint32_t dbus_message_iter_init(DBusMessage *msg, oc_dbus_iter_t *iter);
 extern void dbus_message_iter_init_append(DBusMessage *msg, oc_dbus_iter_t *iter);
 extern uint32_t dbus_message_iter_append_basic(oc_dbus_iter_t *iter, int type, const void *val);
@@ -237,19 +239,23 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_BDS_SIG_SET_FILTER      127u
 #define OC_BDS_SIG_CONNECTED       130u
 #define OC_BDS_SIG_DISCONNECTED    131u
-#define OC_CARPLAY_SIG_LOCK_ADD    1001u
-#define OC_CARPLAY_SIG_UNLOCK_ADD  1002u
-#define OC_BDS_SVC_HFP             1u
-#define OC_BDS_SVC_A2DP            2u
-#define OC_BDS_SVC_AA_WIRELESS     15u
-#define OC_BDS_SVCTYPE_SPP         0x4000u
-#define OC_BDS_FILTER_SVC_A2DP     16u
-#define OC_BDS_STATUS_OK           100u
+#define OC_CARPLAY_SIG_LOCK_ADD       1001u
+#define OC_CARPLAY_SIG_UNLOCK_ADD     1002u
+#define OC_CDRP_REQ_RESET_AA          1003u
+#define OC_CARPLAY_SIG_WIRELESS_STATE 1005u
+#define OC_BDS_SVC_HFP                1u
+#define OC_BDS_SVC_A2DP               2u
+#define OC_BDS_SVC_AA_WIRELESS        15u
+#define OC_BDS_SVCTYPE_SPP            0x4000u
+#define OC_BDS_FILTER_SVC_A2DP        16u
+#define OC_BDS_STATUS_OK              100u
 
 #define OC_SPP_COOLDOWN_MS             15000u
 #define OC_A2DP_REAPPLY_COOLDOWN_MS    500u
 #define OC_A2DP_ACK_TTL_MS             3000u
+#define OC_A2DP_PREBLOCK_MS            20000u
 #define OC_BT_ADD_REAPPLY_COOLDOWN_MS  2000u
+#define OC_CARPLAY_YIELD_MS            45000u
 
 /* AA Wireless RFCOMM message IDs. */
 enum {
@@ -329,6 +335,7 @@ extern int mock_bds_send_connect(const uint8_t payload[44]);
 extern int mock_bds_send_disconnect(const uint8_t payload[44]);
 extern int mock_bds_send_connect_filter(const uint8_t payload[184]);
 extern int mock_bca_set_add_lock(void *conn, int lock);
+extern int mock_carplay_is_active(void);
 extern int mock_open_pty(const char *path);
 extern void *mock_dbus_open(int subscribe, int *fd_out);
 extern int mock_dbus_is_connected(void *conn);
@@ -1008,14 +1015,107 @@ static int dbus_call_daemon_sync(DBusConnection *conn, int timeout_ms) {
 }
 
 /*
+ * End-to-end FIFO barrier with com.jci.bca on /tmp/dbus_service_socket (#319):
+ * jciBCA reads UnlockAddSignal -> BCA_UnlockAddSignal_cb -> BCA_PostMessage(67)
+ * on its single service-bus thread before processing a subsequent Introspect
+ * call on the same connection. Waiting for Introspect guarantees msg 67
+ * (gs_isADDLock = 0) is already queued ahead of any AAPA_BTPairingRequest
+ * emitted on blmjciaapa.so's separate D-Bus connection.
+ */
+static int dbus_call_bca_sync(DBusConnection *conn, int timeout_ms) {
+    static const char kDest[] = "com.jci.bca";
+    static const char kPath[] = "/com/jci/bca";
+    static const char kIface[] = "org.freedesktop.DBus.Introspectable";
+    static const char kMethod[] = "Introspect";
+
+    DBusMessage *msg = dbus_message_new_method_call(kDest, kPath, kIface, kMethod);
+    if (!msg) return 0;
+    DBusMessage *reply = dbus_send_reply_bounded(conn, msg, timeout_ms);
+    dbus_message_unref(msg);
+    if (!reply) return 0;
+    dbus_message_unref(reply);
+    return 1;
+}
+
+/*
+ * Check whether bus name `name` currently has an owner on dbus-daemon.
+ * Returns: 1 = owned (service alive), 0 = no owner (service absent), -1 = error.
+ */
+static int dbus_name_has_owner(DBusConnection *conn, const char *name, int timeout_ms) {
+    static const char kDest[] = "org.freedesktop.DBus";
+    static const char kPath[] = "/org/freedesktop/DBus";
+    static const char kMethod[] = "NameHasOwner";
+
+    DBusMessage *msg = dbus_message_new_method_call(kDest, kPath, kDest, kMethod);
+    if (!msg) return -1;
+    oc_dbus_iter_t it;
+    dbus_message_iter_init_append(msg, &it);
+    if (!dbus_message_iter_append_basic(&it, OC_DBUS_TYPE_STRING, &name)) {
+        dbus_message_unref(msg);
+        return -1;
+    }
+    DBusMessage *reply = dbus_send_reply_bounded(conn, msg, timeout_ms);
+    dbus_message_unref(msg);
+    if (!reply) return -1;
+    int res = -1;
+    if (dbus_message_iter_init(reply, &it) &&
+        dbus_message_iter_get_arg_type(&it) == OC_DBUS_TYPE_BOOLEAN) {
+        uint32_t v = 0;
+        dbus_message_iter_get_basic(&it, &v);
+        res = v ? 1 : 0;
+    }
+    dbus_message_unref(reply);
+    return res;
+}
+
+/*
+ * Authoritative query to com.jci.carplay.GetConnectDeviceInfo on
+ * /tmp/dbus_service_socket (#326). Reply struct is ((su)(ssuusss)bb) where
+ * field 2 is isActiveCPSession (true for any active wired or wireless CarPlay
+ * session; verified in blmjcicarplay.so CarPlaySMList::GetConnectDeviceInfo
+ * 0x13d0e8). Fail-open (0) if com.jci.carplay is unavailable.
+ */
+static int dbus_carplay_is_active(DBusConnection *conn, int timeout_ms) {
+    static const char kDest[] = "com.jci.carplay";
+    static const char kPath[] = "/com/jci/carplay";
+    static const char kMethod[] = "GetConnectDeviceInfo";
+
+    if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
+    DBusMessage *msg = dbus_message_new_method_call(kDest, kPath, kDest, kMethod);
+    if (!msg) return 0;
+    DBusMessage *rep = dbus_send_reply_bounded(conn, msg, timeout_ms);
+    dbus_message_unref(msg);
+    if (!rep) return 0;
+
+    int active = 0;
+    oc_dbus_iter_t it, st;
+    if (dbus_message_iter_init(rep, &it) &&
+        dbus_message_iter_get_arg_type(&it) == OC_DBUS_TYPE_STRUCT) {
+        dbus_message_iter_recurse(&it, &st);
+        if (dbus_message_iter_get_arg_type(&st) == OC_DBUS_TYPE_STRUCT &&
+            dbus_message_iter_next(&st) &&
+            dbus_message_iter_get_arg_type(&st) == OC_DBUS_TYPE_STRUCT &&
+            dbus_message_iter_next(&st) &&
+            dbus_message_iter_get_arg_type(&st) == OC_DBUS_TYPE_BOOLEAN) {
+            uint32_t v = 0;
+            dbus_message_iter_get_basic(&st, &v);
+            active = v ? 1 : 0;
+        }
+    }
+    dbus_message_unref(rep);
+    return active;
+}
+
+/*
  * Pause/resume jciBCA background auto-connect polling (ADD) for other paired
  * devices via its stock /com/jci/carplay LockAddSignal / UnlockAddSignal
  * subscription on /tmp/dbus_service_socket (gs_isADDLock in svcjcibca.so).
  *
  * Returns:
  *   1 : sent and confirmed (lock: bounded flush on live conn; unlock: bounded
- *       flush + FIFO GetId reply from dbus-daemon proves UnlockAddSignal was
- *       received & routed)
+ *       flush + FIFO Introspect reply from com.jci.bca proving jciBCA queued
+ *       BCA_PostMessage(67) before returning, with daemon GetId fallback if
+ *       com.jci.bca is unavailable)
  *  -1 : ambiguous (lock only: queued on socket before bounded flush timed out
  *       or observed disconnect; jciBCA may have applied the lock, so caller
  *       must retain unlock obligation)
@@ -1036,18 +1136,23 @@ static int dbus_bca_set_add_lock(DBusConnection *conn, int lock) {
     if (lock) {
         return dbus_flush_bounded(conn, 500) ? 1 : -1;
     }
-    /* Strict FIFO on a single Unix stream socket: bounded flush + an
-     * org.freedesktop.DBus.GetId reply from dbus-daemon proves UnlockAddSignal
-     * was read and routed before replying. (Mazda v74 dbus-daemon 1.6.x does
-     * not expose Peer.Ping on /org/freedesktop/DBus, whereas GetId is handled
-     * directly by the bus.) */
-    return dbus_call_daemon_sync(conn, 500) ? 1 : 0;
+    if (dbus_call_bca_sync(conn, 500)) return 1;
+    /* Only fall back to daemon GetId when com.jci.bca has no bus owner; if
+     * com.jci.bca is live and timed out under load, leave unlock pending so
+     * we never report confirmed before jciBCA drains UnlockAddSignal (#319). */
+    static const char kBcaName[] = "com.jci.bca";
+    if (dbus_name_has_owner(conn, kBcaName, 500) == 0) {
+        return dbus_call_daemon_sync(conn, 500) ? 1 : 0;
+    }
+    return 0;
 }
 
 static DBusConnection *open_service_dbus(int subscribe, int *fd_out, char unique_out[64]) {
     static const char kBusAddr[] = "unix:path=/tmp/dbus_service_socket";
     static const char kMatchBds[] = "type='signal',interface='com.jci.bds'";
     static const char kMatchCarPlay[] = "type='signal',interface='com.jci.carplay'";
+    static const char kMatchCdrpReset[] =
+        "eavesdrop='true',type='method_call',interface='com.jci.cdrp',member='SetDeviceSettings'";
 
     *fd_out = -1;
     unique_out[0] = '\0';
@@ -1068,6 +1173,11 @@ static DBusConnection *open_service_dbus(int subscribe, int *fd_out, char unique
     if (ok && subscribe) {
         ok = dbus_call_add_match(conn, kMatchBds, 1000) &&
              dbus_call_add_match(conn, kMatchCarPlay, 1000);
+        if (ok) {
+            /* Best-effort eavesdrop on Cdrp::ResetAAconnection (SetDeviceSettings index=4)
+             * permitted by /etc/dbus-1/service.d/jci_service.conf. */
+            (void)dbus_call_add_match(conn, kMatchCdrpReset, 1000);
+        }
     }
     int fd = -1;
     if (!ok || !dbus_connection_get_is_connected(conn) ||
@@ -1089,6 +1199,25 @@ static int dbus_parse_bds_signal(const char *self_name, DBusMessage *msg, oc_bds
     static const char kCpIface[] = "com.jci.carplay";
     static const char kCpLock[] = "LockAddSignal";
     static const char kCpUnlock[] = "UnlockAddSignal";
+    static const char kCpWdev[] = "WirelessDeviceStatusSignal";
+    static const char kCdrpIface[] = "com.jci.cdrp";
+    static const char kCdrpSetDev[] = "SetDeviceSettings";
+
+    if (dbus_message_is_method_call(msg, kCdrpIface, kCdrpSetDev)) {
+        oc_dbus_iter_t it;
+        if (!dbus_message_iter_init(msg, &it) ||
+            dbus_message_iter_get_arg_type(&it) != OC_DBUS_TYPE_UINT32) return 0;
+        uint32_t idx = 0;
+        dbus_message_iter_get_basic(&it, &idx);
+        /* Cdrp::ResetAAconnection (blmjcicarplay.so 0x16c4b0) calls
+         * CDRP_SetDeviceSettings(index=4, serialId, len) solely on explicit
+         * user-confirmed CARPLAY_TerminateAASession. */
+        if (idx != 4u) return 0;
+        oc_aa_zero(out, sizeof(*out));
+        out->msg_type = OC_CDRP_REQ_RESET_AA;
+        out->status = idx;
+        return 1;
+    }
 
     if (dbus_message_is_signal(msg, kCpIface, kCpLock) ||
         dbus_message_is_signal(msg, kCpIface, kCpUnlock)) {
@@ -1098,6 +1227,22 @@ static int dbus_parse_bds_signal(const char *self_name, DBusMessage *msg, oc_bds
         out->msg_type = dbus_message_is_signal(msg, kCpIface, kCpLock)
                             ? OC_CARPLAY_SIG_LOCK_ADD
                             : OC_CARPLAY_SIG_UNLOCK_ADD;
+        return 1;
+    }
+
+    if (dbus_message_is_signal(msg, kCpIface, kCpWdev)) {
+        oc_dbus_iter_t it, st;
+        if (!dbus_message_iter_init(msg, &it) ||
+            dbus_message_iter_get_arg_type(&it) != OC_DBUS_TYPE_STRUCT) return 0;
+        dbus_message_iter_recurse(&it, &st);
+        if (dbus_message_iter_get_arg_type(&st) != OC_DBUS_TYPE_STRING) return 0;
+        if (!dbus_message_iter_next(&st) ||
+            dbus_message_iter_get_arg_type(&st) != OC_DBUS_TYPE_UINT32) return 0;
+        uint32_t s = 0;
+        dbus_message_iter_get_basic(&st, &s);
+        oc_aa_zero(out, sizeof(*out));
+        out->msg_type = OC_CARPLAY_SIG_WIRELESS_STATE;
+        out->status = s;
         return 1;
     }
 
@@ -1270,10 +1415,12 @@ typedef struct {
     int a2dp_blocked;
     int a2dp_need_reapply;
     int a2dp_cooldown_armed;
+    int a2dp_preblock_active;
     uint8_t a2dp_blocked_addr[6];
     uint32_t a2dp_filter_acks;
     uint32_t a2dp_ack_expire_ms;
     uint32_t a2dp_reapply_ms;
+    uint32_t a2dp_preblock_until_ms;
     int bt_add_locked;
     int bt_add_maybe_locked;
     int bt_add_need_reapply;
@@ -1281,10 +1428,24 @@ typedef struct {
     int bt_add_cooldown_armed;
     uint32_t bt_add_reapply_ms;
     int carplay_add_locked;
+    int carplay_yield_active;
+    uint32_t carplay_yield_until_ms;
     char dbus_unique_name[64];
     int connect_tries;
     uint32_t connect_at_ms;
 } oc_sup_state_t;
+
+/* Must be called without holding g_dm_cb_lock or g_wlock (may perform a
+ * bounded D-Bus query to com.jci.carplay.GetConnectDeviceInfo). */
+static int sup_carplay_busy(const oc_sup_state_t *st, void *dbus_conn) {
+    if (st->carplay_yield_active) return 1;
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    (void)dbus_conn;
+    return mock_carplay_is_active() ? 1 : 0;
+#else
+    return dbus_carplay_is_active((DBusConnection *)dbus_conn, 300);
+#endif
+}
 
 static void expire_timers(oc_sup_state_t *st, uint32_t now) {
     if (st->has_last_spp && time_reached(now, st->last_spp_until_ms)) {
@@ -1296,8 +1457,14 @@ static void expire_timers(oc_sup_state_t *st, uint32_t now) {
     if (st->a2dp_filter_acks > 0u && time_reached(now, st->a2dp_ack_expire_ms)) {
         st->a2dp_filter_acks = 0u;
     }
+    if (st->a2dp_preblock_active && time_reached(now, st->a2dp_preblock_until_ms)) {
+        st->a2dp_preblock_active = 0;
+    }
     if (st->bt_add_cooldown_armed && time_reached(now, st->bt_add_reapply_ms)) {
         st->bt_add_cooldown_armed = 0;
+    }
+    if (st->carplay_yield_active && time_reached(now, st->carplay_yield_until_ms)) {
+        st->carplay_yield_active = 0;
     }
 }
 
@@ -1353,11 +1520,17 @@ static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
     expire_timers(st, now);
 
     pthread_mutex_lock(&g_wlock);
-    int wifi_only = g_wifi_active && !g_wired_active;
+    int wired = g_wired_active;
+    int wifi_only = g_wifi_active && !wired;
     int bt_ready = g_wifi_bt_ready;
     pthread_mutex_unlock(&g_wlock);
 
-    int want_block = wifi_only && st->has_peer;
+    int carplay_busy = st->carplay_yield_active;
+    if (wired || wifi_only || carplay_busy) {
+        st->a2dp_preblock_active = 0;
+    }
+    int want_block = !wired && !carplay_busy && st->has_peer &&
+                     (wifi_only || st->a2dp_preblock_active);
 
     if (want_block) {
         int peer_changed = st->a2dp_blocked && !addr_equal(st->a2dp_blocked_addr, st->peer_addr);
@@ -1401,7 +1574,7 @@ static void sync_a2dp_policy(oc_sup_state_t *st, void *dbus_conn) {
      * preventing bca_disconnectProfileForAndroidAuto from sending
      * BTPairingResult(true) and leaving the Mazda Home screen AA icon hidden.
      */
-    int want_add_lock = wifi_only && bt_ready && !st->carplay_add_locked;
+    int want_add_lock = wifi_only && bt_ready && !st->carplay_add_locked && !carplay_busy;
     if (want_add_lock &&
         (!st->bt_add_locked || (st->bt_add_need_reapply && !st->bt_add_cooldown_armed))) {
         pthread_mutex_lock(&g_wlock);
@@ -1549,9 +1722,80 @@ static void pump_pty_rx(oc_sup_state_t *st, int stop_fd) {
     }
 }
 
+/*
+ * Cleanly yield an active Wireless AA session when the user explicitly
+ * confirms switching to Apple CarPlay (Cdrp::ResetAAconnection ->
+ * CDRP_SetDeviceSettings(index=4)). Releases the A2DP filter and jciBCA
+ * ADDLock (with FIFO barrier) BEFORE invoking DevMgrDisabledCapCb so
+ * blmjciaapa.so emits AOASessionStatus(false) only after gs_isADDLock == 0,
+ * allowing libjciuiacarplay.so -> ConnectDevice -> LockAddSignal cleanly.
+ */
+static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn) {
+    st->carplay_yield_active = 1;
+    st->carplay_yield_until_ms = now_ms() + OC_CARPLAY_YIELD_MS;
+    st->a2dp_preblock_active = 0;
+    st->connect_tries = 0;
+    close_pty(st);
+
+    /* Clear A2DP filter & unlock jciBCA before disabling AA so CarPlay's
+     * LockAddSignal never races AA's unlock (Neon R1 B4). */
+    sync_a2dp_policy(st, dbus_conn);
+
+    pthread_mutex_lock(&g_dm_cb_lock);
+    pthread_mutex_lock(&g_wlock);
+    int was_wifi = g_wifi_active;
+    void *dm_h = g_dm_handle;
+    void *dm_ctx = g_dm_ctx;
+    oc_dm_disabled_cb_t dis_cb = g_dm_disabled_cb;
+    g_wifi_active = 0;
+    g_wifi_pending_start = 0;
+    g_wifi_eligible = 0;
+    g_wifi_bt_ready = 0;
+    g_tcp_connected = 0;
+    g_pending_ev = OC_WEV_NONE;
+    ++g_wifi_gen;
+    pthread_mutex_unlock(&g_wlock);
+
+    if (was_wifi && dis_cb && dm_h) {
+        uint8_t detach[8];
+        oc_aa_zero(detach, sizeof(detach));
+        dis_cb(dm_h, g_wifi_dev_info, detach, dm_ctx);
+    }
+    pthread_mutex_unlock(&g_dm_cb_lock);
+}
+
 static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                              const oc_bds_event_t *ev) {
     expire_timers(st, now_ms());
+    if (ev->msg_type == OC_CDRP_REQ_RESET_AA) {
+        yield_wifi_for_carplay(st, dbus_conn);
+        return;
+    }
+    if (ev->msg_type == OC_CARPLAY_SIG_WIRELESS_STATE) {
+        /* carplayWirelesDeviceState_e (verified in blmjcicarplay.so):
+         *   2 = CarPlayReady::CarPlaySessionStart (starting Wi-Fi handshake)
+         *   3 = SessionActiveNotify / start result (active; GetConnectDeviceInfo
+         *       now authoritatively reports isActiveCPSession == true)
+         *   1 = CancelConnecting / NotFound / Failed / error
+         *   4 = DisplayDialogResult declined */
+        if (ev->status == 2u) {
+            /* Ignore passive wireless CarPlay search while AA is already active;
+             * active AA only yields on explicit OC_CDRP_REQ_RESET_AA (Neon R1 I4). */
+            pthread_mutex_lock(&g_wlock);
+            int wifi = g_wifi_active;
+            pthread_mutex_unlock(&g_wlock);
+            if (!wifi) {
+                st->carplay_yield_active = 1;
+                st->carplay_yield_until_ms = now_ms() + OC_CARPLAY_YIELD_MS;
+                st->connect_tries = 0;
+                st->a2dp_preblock_active = 0;
+                close_pty(st);
+            }
+        } else if (ev->status == 1u || ev->status == 3u || ev->status == 4u) {
+            st->carplay_yield_active = 0;
+        }
+        return;
+    }
     if (ev->msg_type == OC_CARPLAY_SIG_LOCK_ADD) {
         /* Stock CarPlay now owns the shared gs_isADDLock; drop AA's lock
          * tracking so AA neither re-locks across a reconnect gap nor unlocks
@@ -1570,7 +1814,7 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     }
     if (ev->msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
         st->carplay_add_locked = 0;
-        if (st->bt_add_locked) {
+        if (st->bt_add_locked && !st->carplay_yield_active) {
             st->bt_add_need_reapply = 1;
         }
         return;
@@ -1586,17 +1830,19 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     if (ev->msg_type == OC_BDS_SIG_CONNECTED && ev->status == OC_BDS_STATUS_OK) {
         if (ev->service_id == OC_BDS_SVC_AA_WIRELESS &&
             ev->service_type == OC_BDS_SVCTYPE_SPP) {
+            int cp_busy = sup_carplay_busy(st, dbus_conn);
             pthread_mutex_lock(&g_wlock);
             int wired = g_wired_active;
             int wifi = g_wifi_active;
-            int foreign_active = wifi && !wired && st->has_peer && st->peer_dev_id != ev->device_id;
-            if (!wired && !foreign_active && ev->bd_addr_str[0]) {
+            int foreign_active = (wifi || st->a2dp_preblock_active) && !wired &&
+                                 st->has_peer && st->peer_dev_id != ev->device_id;
+            if (!wired && !foreign_active && !cp_busy && ev->bd_addr_str[0]) {
                 oc_aa_strlcpy(g_last_bt_mac, ev->bd_addr_str, sizeof(g_last_bt_mac));
             }
             pthread_mutex_unlock(&g_wlock);
             if (foreign_active) return;
             st->connect_tries = 0;
-            if (wired) {
+            if (wired || cp_busy) {
                 close_pty(st);
                 return;
             }
@@ -1607,34 +1853,63 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             oc_aa_strlcpy(st->peer_str, ev->bd_addr_str, sizeof(st->peer_str));
             st->peer_dev_id = ev->device_id;
             st->has_peer = 1;
-            if (!valid_pty_path(ev->pty_path)) return;
+            /* Install AVDTP (A2DP) blocklist immediately on WPP RFCOMM startup
+             * (#320) before AP bringup/TCP :5277 so jciBCA never flashes
+             * "Bluetooth Audio Connected" -> "Audio Disconnected". */
+            st->a2dp_preblock_active = 1;
+            st->a2dp_preblock_until_ms = now_ms() + OC_A2DP_PREBLOCK_MS;
+            sync_a2dp_policy(st, dbus_conn);
+            if (!valid_pty_path(ev->pty_path)) {
+                st->a2dp_preblock_active = 0;
+                sync_a2dp_policy(st, dbus_conn);
+                return;
+            }
             close_pty(st);
-            if (!ensure_ap_and_push_info(dbus_conn, stop_fd, &st->pushed_ap, &st->ap)) return;
+            if (!ensure_ap_and_push_info(dbus_conn, stop_fd, &st->pushed_ap, &st->ap)) {
+                st->a2dp_preblock_active = 0;
+                sync_a2dp_policy(st, dbus_conn);
+                return;
+            }
             pthread_mutex_lock(&g_wlock);
             wired = g_wired_active;
             pthread_mutex_unlock(&g_wlock);
-            if (wired || wstop_requested(stop_fd)) return;
+            if (wired || sup_carplay_busy(st, dbus_conn) || wstop_requested(stop_fd)) {
+                st->a2dp_preblock_active = 0;
+                sync_a2dp_policy(st, dbus_conn);
+                return;
+            }
 #ifdef OC_AA_WIRELESS_HOST_TEST
             st->pty_fd = mock_open_pty(ev->pty_path);
 #else
             st->pty_fd = open_raw_pty(ev->pty_path);
 #endif
-            if (st->pty_fd < 0) return;
+            if (st->pty_fd < 0) {
+                st->a2dp_preblock_active = 0;
+                sync_a2dp_policy(st, dbus_conn);
+                return;
+            }
             uint8_t frame[96];
             size_t n = waa_build_start_req(frame, sizeof(frame));
             if (n == 0 || !write_pty_all(st->pty_fd, stop_fd, frame, n)) {
                 close_pty(st);
+                st->a2dp_preblock_active = 0;
+                sync_a2dp_policy(st, dbus_conn);
                 return;
             }
+            /* Re-arm full 20 s preblock TTL after AP bringup + WifiStartRequest
+             * succeed so slow AP startup never shortens the Wi-Fi join window. */
+            st->a2dp_preblock_until_ms = now_ms() + OC_A2DP_PREBLOCK_MS;
             st->has_last_spp = 1;
             st->last_spp_dev_id = ev->device_id;
             st->last_spp_until_ms = now_ms() + OC_SPP_COOLDOWN_MS;
         } else if (ev->service_id == OC_BDS_SVC_HFP || ev->service_id == OC_BDS_SVC_A2DP) {
+            int cp_busy = sup_carplay_busy(st, dbus_conn);
             pthread_mutex_lock(&g_wlock);
             int wired = g_wired_active;
             int wifi = g_wifi_active;
-            int foreign_active = wifi && !wired && st->has_peer && st->peer_dev_id != ev->device_id;
-            if (!foreign_active && ev->bd_addr_str[0]) {
+            int foreign_active = (wifi || st->a2dp_preblock_active) && !wired &&
+                                 st->has_peer && st->peer_dev_id != ev->device_id;
+            if (!foreign_active && !cp_busy && ev->bd_addr_str[0]) {
                 oc_aa_strlcpy(g_last_bt_mac, ev->bd_addr_str, sizeof(g_last_bt_mac));
             }
             pthread_mutex_unlock(&g_wlock);
@@ -1651,12 +1926,13 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             st->peer_profiles |= pbit;
             st->has_peer = 1;
 
-            if (wifi && !wired && ev->service_id == OC_BDS_SVC_A2DP) {
+            if (!wired && (wifi || st->a2dp_preblock_active) && ev->service_id == OC_BDS_SVC_A2DP) {
                 if (st->a2dp_blocked) {
                     send_bds_a2dp_disconnect(dbus_conn, st->peer_dev_id);
                     st->a2dp_need_reapply = 1;
                 }
-            } else if (!wired && !wifi && st->pty_fd < 0 && st->connect_tries == 0) {
+            } else if (!wired && !wifi && !cp_busy && st->pty_fd < 0 &&
+                       st->connect_tries == 0) {
                 int cooling = st->has_last_spp && st->last_spp_dev_id == ev->device_id;
                 if (!cooling) {
                     st->connect_tries = 2;
@@ -1674,6 +1950,12 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             st->peer_profiles &= ~pbit;
             if (st->peer_profiles == 0u) {
                 st->connect_tries = 0;
+                /* Do not let our own A2DP disconnect self-cancel preblock on an
+                 * A2DP-only peer or when HFP connected before L_jciAAPA started
+                 * (Neon R1 I1); only clear preblock on HFP disconnect. */
+                if (ev->service_id == OC_BDS_SVC_HFP) {
+                    st->a2dp_preblock_active = 0;
+                }
             }
         }
     }
@@ -1683,6 +1965,10 @@ static void maybe_send_outbound_connect(oc_sup_state_t *st, void *dbus_conn) {
     if (!st->has_peer || st->connect_tries <= 0 || st->pty_fd >= 0) return;
     uint32_t now = now_ms();
     if (!time_reached(now, st->connect_at_ms)) return;
+    if (sup_carplay_busy(st, dbus_conn)) {
+        st->connect_tries = 0;
+        return;
+    }
 
     pthread_mutex_lock(&g_wlock);
     int busy = g_wired_active || g_wifi_active;
@@ -1871,11 +2157,12 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
         }
 
         if (want_en) {
-            /* Release AA's previous jciBCA ADD lock before enabling a replacement
-             * session so the replacement's StartBtConnection / BTPairingResult is
-             * never stalled by a leftover lock. Drop g_dm_cb_lock around D-Bus I/O. */
+            /* Release AA's previous jciBCA ADD lock and check CarPlay active
+             * state AFTER draining D-Bus signals (Neon R1 B2.2) so a CarPlay
+             * takeover arriving during unlock cannot be clobbered. Drop
+             * g_dm_cb_lock around all D-Bus I/O. */
+            pthread_mutex_unlock(&g_dm_cb_lock);
             if (sup_bt_add_held(st)) {
-                pthread_mutex_unlock(&g_dm_cb_lock);
                 drain_dbus_signals(st, conn_io, dbus_fd_io, stop_fd, 0);
                 if (!wstop_requested(stop_fd)) {
                     if (!(*conn_io)) {
@@ -1887,7 +2174,15 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                     }
                     sync_a2dp_policy(st, *conn_io);
                 }
-                pthread_mutex_lock(&g_dm_cb_lock);
+            }
+            int cp_busy = sup_carplay_busy(st, *conn_io);
+            pthread_mutex_lock(&g_dm_cb_lock);
+            if (cp_busy) {
+                pthread_mutex_lock(&g_wlock);
+                g_tcp_connected = 0;
+                pthread_mutex_unlock(&g_wlock);
+                pthread_mutex_unlock(&g_dm_cb_lock);
+                continue;
             }
             if (sup_bt_add_held(st)) {
                 /* Unlock did not succeed yet: keep the replacement enable pending
@@ -2017,6 +2312,18 @@ static void *wireless_supervisor_main(void *arg) {
             st.bt_add_cooldown_armed) {
             uint32_t now = now_ms();
             int32_t diff = (int32_t)(st.bt_add_reapply_ms - now);
+            if (diff <= 0) timeout_ms = 0;
+            else if (diff < timeout_ms) timeout_ms = (int)diff;
+        }
+        if (st.a2dp_preblock_active) {
+            uint32_t now = now_ms();
+            int32_t diff = (int32_t)(st.a2dp_preblock_until_ms - now);
+            if (diff <= 0) timeout_ms = 0;
+            else if (diff < timeout_ms) timeout_ms = (int)diff;
+        }
+        if (st.carplay_yield_active) {
+            uint32_t now = now_ms();
+            int32_t diff = (int32_t)(st.carplay_yield_until_ms - now);
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
         }
@@ -2345,7 +2652,9 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
         if (en_cb && ((g_bt_add_held || g_bt_add_unlock_pending) || g_wired_pending_count > 0u)) {
             deferred = wired_pending_enqueue_locked(real_h, dm_handle, dev_info, ctx);
         }
-        if (had_wifi || deferred) wake_supervisor_locked();
+        /* Always wake supervisor on wired attach so any active WPP A2DP
+         * preblock clears immediately without waiting for the 500 ms poll. */
+        wake_supervisor_locked();
     }
     pthread_mutex_unlock(&g_wlock);
 

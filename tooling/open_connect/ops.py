@@ -561,7 +561,8 @@ class BenchWatcher:
         self.uart_bytes_captured = 0
         self.boot_summaries: list[dict[str, object]] = []
         self._uart_thread: threading.Thread | None = None
-        self._boot_states: dict[str, dict[str, object]] = {}
+        self._active_boot: dict[str, object] | None = None
+        self._seen_boot_ids: set[str] = set()
 
     def record_event(self, kind: str, **fields: object) -> None:
         entry = {"ts_utc": utc_now(), "kind": kind, **fields}
@@ -850,8 +851,33 @@ class BenchWatcher:
         self, boot_id: str, uptime_s: float | None, deadline: float | None
     ) -> float:
         """Stream running_log for boot_id; returns elapsed seconds of the stream."""
-        is_new_boot = boot_id not in self._boot_states
+        probe_mono = time.monotonic()
+        prev = self._active_boot
+        is_reattach = False
+        if prev is not None and prev["boot_id"] == boot_id:
+            prev_uptime = prev.get("_last_uptime_s")
+            prev_start_mono = prev.get("_boot_start_mono")
+            if (
+                uptime_s is not None
+                and isinstance(prev_uptime, (int, float))
+                and isinstance(prev_start_mono, (int, float))
+            ):
+                new_start_mono = probe_mono - uptime_s
+                # Linux 3.0.35 on the i.MX6 can emit identical /proc/sys/kernel/random/boot_id
+                # UUIDs on separate cold boots due to tiny early-boot entropy. Only treat a
+                # matching boot_id as a same-boot SSH reattach when it matches the immediately
+                # preceding boot, uptime has not reset backwards, and estimated boot start time
+                # has not jumped forward across a reboot.
+                is_reattach = (uptime_s >= float(prev_uptime) - 2.0) and (
+                    (new_start_mono - float(prev_start_mono)) <= 15.0
+                )
+            else:
+                is_reattach = True
+
+        is_new_boot = not is_reattach
         if is_new_boot:
+            boot_id_collision = boot_id in self._seen_boot_ids
+            self._seen_boot_ids.add(boot_id)
             self.boot_index += 1
             boot_dir = self.bundle / f"boot-{self.boot_index:03d}-{boot_id[:8]}"
             boot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -860,6 +886,8 @@ class BenchWatcher:
                 "boot_id": boot_id,
                 "boot_dir": boot_dir,
                 "first_uptime_s": uptime_s,
+                "_last_uptime_s": uptime_s,
+                "_boot_start_mono": (probe_mono - uptime_s) if uptime_s is not None else None,
                 "lines_seen": 0,
                 "trigger_seq": 0,
                 "triggers": [],
@@ -869,18 +897,28 @@ class BenchWatcher:
                 "post_reboot_harvest": None,
                 "reattach_count": 0,
             }
-            self._boot_states[boot_id] = state
+            if boot_id_collision:
+                state["boot_id_collision"] = True
+            self._active_boot = state
             self.boot_summaries.append(state)
-            self.record_event(
-                "boot_connected",
-                boot_index=self.boot_index,
-                boot_id=boot_id,
-                uptime_s=uptime_s,
-            )
+            ev_fields: dict[str, object] = {
+                "boot_index": self.boot_index,
+                "boot_id": boot_id,
+                "uptime_s": uptime_s,
+            }
+            if boot_id_collision:
+                ev_fields["boot_id_collision"] = True
+            self.record_event("boot_connected", **ev_fields)
         else:
-            state = self._boot_states[boot_id]
+            assert prev is not None
+            state = prev
             boot_dir = state["boot_dir"]
             assert isinstance(boot_dir, Path)
+            if uptime_s is not None:
+                prev_u = state.get("_last_uptime_s")
+                state["_last_uptime_s"] = (
+                    max(float(prev_u), uptime_s) if isinstance(prev_u, (int, float)) else uptime_s
+                )
             state["reattach_count"] = int(state["reattach_count"]) + 1
             self.record_event(
                 "boot_reattach",
@@ -1135,7 +1173,13 @@ class BenchWatcher:
                 for t in bg_threads + trigger_threads:
                     t.join(timeout=2.0)
 
-        serializable = {k: v for k, v in state.items() if k != "boot_dir"}
+        if uptime_s is not None:
+            cur_u = state.get("_last_uptime_s")
+            est_end = uptime_s + stream_elapsed
+            state["_last_uptime_s"] = (
+                max(float(cur_u), est_end) if isinstance(cur_u, (int, float)) else est_end
+            )
+        serializable = {k: v for k, v in state.items() if k != "boot_dir" and not k.startswith("_")}
         (boot_dir / "boot_summary.json").write_text(
             json.dumps(serializable, indent=2) + "\n", encoding="utf-8"
         )
@@ -1217,7 +1261,10 @@ class BenchWatcher:
             if (self.boot_index > 0 or self.uart_bytes_captured > 0)
             else "no_boot_observed"
         )
-        clean_boots = [{k: v for k, v in b.items() if k != "boot_dir"} for b in self.boot_summaries]
+        clean_boots = [
+            {k: v for k, v in b.items() if k != "boot_dir" and not k.startswith("_")}
+            for b in self.boot_summaries
+        ]
         summary: dict[str, object] = {
             "outcome": outcome,
             "host": self.host,

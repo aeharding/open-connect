@@ -872,21 +872,21 @@ assert.match(f.dialog.props.title,/Unable to finish/);
  }
  assert.equal(x3.requests.length,beforeBad);
 
- // 4) aaConnect valid ID waits > 10 s (18 s budget) without premature timeout and succeeds.
+ // 4) aaConnect valid ID waits > 16 s (22 s budget) without premature timeout and succeeds.
  res=undefined;
  const abortConn=capturedStore.aaConnect(3,r=>{res=r;});
  assert.equal(typeof abortConn,'function');
  const connReq=x3.requests.at(-1);
  assert.equal(connReq.body,`${x3.token}|-|aa|connect|3|-`);
- x3.advance(12000);
- assert.equal(res,undefined,'aaConnect must not time out at 8-12 s during CarPlay -> AA switch');
+ x3.advance(16000);
+ assert.equal(res,undefined,'aaConnect must not time out at 12-16 s during CarPlay -> AA switch');
  x3.reply(connReq,{ok:true,id:3,switched:true});
  assert.equal(JSON.stringify(res),JSON.stringify({ok:true,id:3,switched:true}));
 
- // 5) aaConnect timeout at 18 s returns null.
+ // 5) aaConnect timeout at 22 s returns null.
  res=undefined;
  capturedStore.aaConnect(3,r=>{res=r;});
- x3.advance(18000);
+ x3.advance(22000);
  assert.equal(res,null);
 
  // 6) aaDisconnect valid ID and backend ok:false error -> null.

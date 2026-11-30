@@ -1198,6 +1198,7 @@ sleep 2
             mock_send = d / "mock-dbus-send"
             cp_stopped = d / "cp_stopped"
             hfp_conn = d / "hfp_conn"
+            hfp_polls = d / "hfp_polls"
             mock_send.write_text(
                 f"""#!/bin/sh
 echo "$@" >> "{calls_log}"
@@ -1206,7 +1207,8 @@ case "$*" in
     if [ "${{MOCK_CP_STICKY:-0}}" != "1" ]; then touch "{cp_stopped}"; fi
     echo "   uint32 0" ;;
   *ConnectRequestHfpAndAvp*)
-    if [ "${{MOCK_HFP_FAIL:-0}}" != "1" ]; then touch "{hfp_conn}"; fi
+    rm -f "{hfp_polls}"
+    if [ "${{MOCK_HFP_FAIL:-0}}" != "1" ] && [ "${{MOCK_HFP_DELAY_POLLS:-0}}" = "0" ]; then touch "{hfp_conn}"; fi
     echo "   int32 100" ;;
   *GetStatusMenuInfo*) echo "   boolean ${{MOCK_AA_ACTIVE:-true}}" ;;
   *GetConnectDeviceInfo*)
@@ -1218,6 +1220,16 @@ case "$*" in
   *QueryConnectStatus*)
     if [ "${{MOCK_HFP_TRUNC:-0}}" = "1" ]; then
       printf '   int32 1\\n   int32 -'
+    elif [ "${{MOCK_HFP_DELAY_POLLS:-0}}" != "0" ]; then
+      n=0
+      if [ -f "{hfp_polls}" ]; then n=$(cat "{hfp_polls}"); fi
+      n=$((n + 1))
+      printf '%s\\n' "$n" > "{hfp_polls}"
+      if [ "$n" -gt "${{MOCK_HFP_DELAY_POLLS}}" ]; then
+        printf "   int32 1\\n   int32 3\\n   int32 3\\n   int32 100\\n"
+      else
+        printf "   int32 1\\n   int32 6\\n   int32 0\\n   int32 100\\n"
+      fi
     elif [ -f "{hfp_conn}" ]; then
       printf "   int32 1\\n   int32 3\\n   int32 3\\n   int32 100\\n"
     else
@@ -1358,9 +1370,35 @@ esac
             self.assertEqual(data, {"ok": False, "error": "carplay_active"})
             self.assertNotIn("OpenConnectCtl string:connect", calls_log.read_text())
 
-            # 4e. HFP fails to connect -> hfp_timeout error and NO OpenConnectCtl("connect") (B5).
+            # 4e-delay. Slow HFP connect (25 polls = 6.25 s under WL1285Q BT/Wi-Fi coex)
+            # succeeds instead of prematurely failing at the old 20-poll (5 s) limit.
+            calls_log.unlink(missing_ok=True)
+            cp_stopped.unlink(missing_ok=True)
+            hfp_conn.unlink(missing_ok=True)
+            hfp_polls.unlink(missing_ok=True)
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {
+                    "MOCK_AA_ACTIVE": "false",
+                    "MOCK_CP_ACTIVE": "true",
+                    "MOCK_HFP_STATE": "6",
+                    "MOCK_HFP_ID": "0",
+                    "MOCK_HFP_DELAY_POLLS": "25",
+                    "OC_HOST_POLL_MS": "10",
+                },
+            )
+            self.assertEqual(data, {"ok": True, "id": 3, "switched": True})
+            self.assertIn(
+                "com.jci.aapa.OpenConnectCtl string:connect uint32:3 string:74:74:46:B0:ED:51",
+                calls_log.read_text(),
+            )
+
+            # 4e. HFP fails to connect after full 48-poll (12 s) budget -> hfp_timeout error
+            # and NO OpenConnectCtl("connect") (B5).
             calls_log.unlink(missing_ok=True)
             hfp_conn.unlink(missing_ok=True)
+            hfp_polls.unlink(missing_ok=True)
             hdr, data = post(
                 sess / "token",
                 f"{tok}|-|aa|connect|3|-",
@@ -1370,10 +1408,14 @@ esac
                     "MOCK_HFP_STATE": "6",
                     "MOCK_HFP_ID": "0",
                     "MOCK_HFP_FAIL": "1",
+                    "OC_HOST_POLL_MS": "10",
                 },
             )
             self.assertEqual(data, {"ok": False, "error": "hfp_timeout"})
-            self.assertNotIn("OpenConnectCtl string:connect", calls_log.read_text())
+            fail_log = calls_log.read_text()
+            self.assertNotIn("OpenConnectCtl string:connect", fail_log)
+            # 1 initial query + 48 wait-loop polls = 49 QueryConnectStatus calls.
+            self.assertEqual(fail_log.count("com.jci.bca.QueryConnectStatus"), 49)
 
             # 4f. Closed installed session or missing feature/aa-wireless.on is strictly refused (I6).
             (sess / "closed").write_text("1\n")

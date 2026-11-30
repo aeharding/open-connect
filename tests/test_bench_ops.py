@@ -417,6 +417,99 @@ class BenchOpsTests(unittest.TestCase):
             b1 = bundle / f"boot-001-{BOOT1[:8]}"
             self.assertEqual(len((b1 / "running_log.log").read_text().splitlines()), 3)
 
+    def test_boot_id_collision_across_reboots_starts_new_boot_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "collision-run"
+            # Sequence covering all 3 Linux 3.0.35 cold-boot boot_id collision shapes:
+            # 1) BOOT1 (uptime 34.10)
+            # 2) BOOT2 (uptime 33.50) - normal new boot
+            # 3) BOOT1 (uptime 33.22) - collides with non-adjacent BOOT1 after intervening boot
+            # 4) BOOT1 (uptime 32.90) - consecutive collision with lower uptime
+            # 5) BOOT1 (uptime 45.00, +90 s wall clock) - consecutive collision with higher uptime
+            probes = [
+                (f"{BOOT1}\n34.10 5.00\n", 1000.0),
+                (f"{BOOT2}\n33.50 5.00\n", 1100.0),
+                (f"{BOOT1}\n33.22 5.00\n", 1200.0),
+                (f"{BOOT1}\n32.90 5.00\n", 1300.0),
+                (f"{BOOT1}\n45.00 5.00\n", 1400.0),
+            ]
+            probe_i = {"i": 0}
+            now_mono = {"t": 1000.0}
+            tail_cmds: list[str] = []
+            sync_calls = {"n": 0}
+
+            def fake_run_ssh(host: str, cfg: Path | None, cmd: str, **_kw: object):
+                if "boot_id /proc/uptime" in cmd:
+                    if probe_i["i"] >= len(probes):
+                        watcher.stop_event.set()
+                        return 255, "", "done"
+                    out, t_val = probes[probe_i["i"]]
+                    now_mono["t"] = t_val
+                    probe_i["i"] += 1
+                    return 0, out, ""
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\n===ERR_OK===\n10 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                if "date -u -s" in cmd:
+                    sync_calls["n"] += 1
+                    return 0, "BEFORE=1970-01-01T00:00:34Z\nAFTER=2026-11-30T10:00:00Z\n", ""
+                return 0, f"=== BOOT_ID ===\n{BOOT1}\n=== UPTIME ===\n35.00 5.00\n", ""
+
+            def fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
+                tail_cmds.append(cmd[-1])
+                p = MagicMock()
+                p.stdout = io.BytesIO(b"boot-line-1\nboot-line-2\n")
+                p.poll.return_value = 0
+                p.returncode = 0
+                p.wait.return_value = 0
+                return p
+
+            watcher = ops.BenchWatcher(
+                host="cmu-bench",
+                ssh_config=None,
+                bundle=bundle,
+                services=["L_jciAAPA"],
+                do_sync_time=True,
+            )
+            with (
+                patch.object(ops, "run_ssh", side_effect=fake_run_ssh),
+                patch.object(ops.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(ops.time, "monotonic", side_effect=lambda: now_mono["t"]),
+            ):
+                summary = watcher.run()
+
+            self.assertEqual(summary["boots_observed"], 5)
+            self.assertEqual(sync_calls["n"], 5)
+            # Every collided cold boot must start fresh at tail -n +1 -f (never skip early lines).
+            self.assertEqual(len(tail_cmds), 5)
+            for tc in tail_cmds:
+                self.assertIn("tail -n +1 -f", tc)
+            # Verify separate boot directories and boot_id_collision markers on boots 3, 4, 5.
+            boots = summary["boots"]
+            self.assertEqual([b["boot_index"] for b in boots], [1, 2, 3, 4, 5])
+            self.assertNotIn("boot_id_collision", boots[0])
+            self.assertNotIn("boot_id_collision", boots[1])
+            for idx in (2, 3, 4):
+                self.assertTrue(boots[idx].get("boot_id_collision"))
+                bdir = bundle / f"boot-{idx + 1:03d}-{BOOT1[:8]}"
+                self.assertEqual(len((bdir / "running_log.log").read_text().splitlines()), 2)
+                bjson = json.loads((bdir / "boot_summary.json").read_text())
+                self.assertNotIn("_last_uptime_s", bjson)
+                self.assertNotIn("_boot_start_mono", bjson)
+            events = [
+                json.loads(line)
+                for line in (bundle / "events.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            self.assertFalse(any(e["kind"] == "boot_reattach" for e in events))
+            collided_events = [
+                e for e in events if e["kind"] == "boot_connected" and e.get("boot_id_collision")
+            ]
+            self.assertEqual([e["boot_index"] for e in collided_events], [3, 4, 5])
+
     def test_harvest_preserves_state_on_unavail_and_failed_delta_and_downloads_new_tarball(
         self,
     ) -> None:

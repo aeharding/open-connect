@@ -31,8 +31,8 @@ const fw = {getCurrentApp: () => "syssettings", getCurrCtxtId: () => "SystemTab"
         ctrl.updateItems = (first,last) => {
             assert.ok(first>=0&&last>=first&&last<ctrl.dataList.items.length);
         };
-        pages.push({ctrl, list2Ctrl: ctrl, divElt: element(offscreen), events: [],
-            cleanUp() { this.cleaned = true; }, handleControllerEvent(e) { this.events.push(e); return "consumed"; }});
+        pages.push({ctrl, list2Ctrl: ctrl, divElt: element(offscreen), events: [], cleanUps: 0,
+            cleanUp() { this.cleaned = true; this.cleanUps += 1; }, handleControllerEvent(e) { this.events.push(e); return "consumed"; }});
         return pages.at(-1);
     }};
 let values = {touch: 1, warning: 0}, reply;
@@ -771,9 +771,10 @@ idle();
   fw.getCurrCtxtId = () => "DevicesTab";
   fw._currTmpltInstance = devHost;
   fw.sendEventToMmui = (a, e, p) => { mmuiSent.push([a, e, p]); };
+  let devAborts = 0;
   const aaStore = {
     ...store,
-    aaDevices(cb) { devCb = cb; },
+    aaDevices(cb) { devCb = cb; return () => { devAborts += 1; }; },
     aaConnect(id, cb) { connCalls.push([id, cb]); },
     aaDisconnect(id, cb) { discCalls.push([id, cb]); }
   };
@@ -851,15 +852,43 @@ idle();
   confirm("cancel");
   idle();
   assert.ok(devCb, "refreshTimer must fire after cancelled modal instead of stranding Connecting...");
+  // R3-I1: User taps dev:4 while armRefresh's load() XHR is in flight; load() resolves behind
+  // the open modal, then user cancels -> cancelled modal must flush deferred render!
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:4");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  devCb({
+    ok: true,
+    aaActive: true,
+    carplayActive: false,
+    hfpDeviceId: 3,
+    devices: [
+      {id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true},
+      {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false}
+    ]
+  });
+  confirm("cancel");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Connected");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
   devCb = devCbBeforeModal;
 
-  // Refresh as connected -> Back closes cleanly and aborts pending request.
+  // R3-B1: Reply arriving mid-slide-out (after Global.GoBack, before settle()) must NOT
+  // instantiate an orphaned List2Tmplt over DevicesTab or call cleanUp() twice.
   back();
   assert.equal(devHost.divElt.style.display, "");
   devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
-  const staleCb = devCb;
-  back();
-  staleCb({ok: true, aaActive: true, carplayActive: false, hfpDeviceId: 3, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]});
+  settle();
+  const staleSlideCb = devCb;
+  const slidePage = pages.at(-1);
+  const pagesBeforeSlide = pages.length;
+  const abortsBeforeBack = devAborts;
+  fw.sendEventToMmui("common", "Global.GoBack");
+  assert.equal(devAborts, abortsBeforeBack + 1, "Global.GoBack must abort in-flight aaDevices immediately");
+  staleSlideCb({ok: true, aaActive: true, carplayActive: false, hfpDeviceId: 3, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]});
+  settle();
+  assert.equal(pages.length, pagesBeforeSlide, "Mid-slide-out reply must not instantiate an orphaned page");
+  assert.equal(slidePage.cleanUps, 1, "Closing page must cleanUp exactly once");
+  assert.equal(slidePage.divElt.parentNode, null, "Closed page must be detached from DOM");
+  assert.equal(devHost.divElt.style.display, "");
   assert.equal(fw.common._openConnectPage, undefined);
 
   // 5) aaDisconnect error re-renders rows enabled BEFORE msgOk even when msgOk declines (I3, Minor #4).

@@ -1338,6 +1338,7 @@ var OpenConnectSettings = (function () {
     var moving = null;
     var closed = false;
     var leaving = false;
+    var dirty = false;
     var busy = false;
     var pendingId = 0;
     var state = null;
@@ -1404,12 +1405,16 @@ var OpenConnectSettings = (function () {
     }
 
     function render() {
-      if (closed) {
+      if (closed || leaving) {
         return false;
       }
       if (moving) {
         moving(true);
       }
+      if (closed || leaving) {
+        return false;
+      }
+      dirty = false;
       var rows = [];
       var i;
       var focus = 0;
@@ -1544,7 +1549,7 @@ var OpenConnectSettings = (function () {
         if (abortReq === req) {
           abortReq = null;
         }
-        if (closed || g !== gen) {
+        if (closed || leaving || g !== gen) {
           return;
         }
         state = res && res.ok === true && Array.isArray(res.devices) ? res : { error: true };
@@ -1557,6 +1562,8 @@ var OpenConnectSettings = (function () {
         }
         if (!dismiss) {
           render();
+        } else {
+          dirty = true;
         }
       });
       abortReq = isFn(req) ? req : null;
@@ -1566,7 +1573,7 @@ var OpenConnectSettings = (function () {
       clearRefresh();
       refreshTimer = setTimeout(function () {
         refreshTimer = null;
-        if (closed || g !== gen) {
+        if (closed || leaving || g !== gen) {
           return;
         }
         if (dismiss || busy) {
@@ -1625,6 +1632,9 @@ var OpenConnectSettings = (function () {
           function (act) {
             dismiss = null;
             if (act !== "apply" || !current()) {
+              if (dirty && current()) {
+                render();
+              }
               return;
             }
             var g = ++gen;
@@ -1637,23 +1647,25 @@ var OpenConnectSettings = (function () {
               if (abortReq === req) {
                 abortReq = null;
               }
-              if (closed || g !== gen) {
+              if (closed || leaving || g !== gen) {
                 return;
               }
               busy = false;
               if (!res || res.ok !== true) {
                 render();
-                dismiss = msgOk(
-                  fw,
-                  "Unable to disconnect",
-                  "Could not disconnect Android Auto. Try again.",
-                  function () {
-                    dismiss = null;
-                    if (current()) {
-                      load();
+                if (!closed && !leaving) {
+                  dismiss = msgOk(
+                    fw,
+                    "Unable to disconnect",
+                    "Could not disconnect Android Auto. Try again.",
+                    function () {
+                      dismiss = null;
+                      if (current()) {
+                        load();
+                      }
                     }
-                  }
-                );
+                  );
+                }
                 return;
               }
               load();
@@ -1678,6 +1690,9 @@ var OpenConnectSettings = (function () {
         function (act) {
           dismiss = null;
           if (act !== "apply" || !current()) {
+            if (dirty && current()) {
+              render();
+            }
             return;
           }
           var g = ++gen;
@@ -1690,21 +1705,26 @@ var OpenConnectSettings = (function () {
             if (abortReq === req) {
               abortReq = null;
             }
-            if (closed || g !== gen) {
+            if (closed || leaving || g !== gen) {
               return;
             }
             busy = false;
             if (!res || res.ok !== true) {
               pendingId = 0;
               render();
-              dismiss = msgOk(
-                fw,
-                "Unable to connect",
-                "Could not start Wireless Android Auto. Try again.",
-                function () {
-                  dismiss = null;
-                }
-              );
+              if (!closed && !leaving) {
+                dismiss = msgOk(
+                  fw,
+                  "Unable to connect",
+                  "Could not start Wireless Android Auto. Try again.",
+                  function () {
+                    dismiss = null;
+                    if (dirty && current()) {
+                      render();
+                    }
+                  }
+                );
+              }
               return;
             }
             render();
@@ -1719,8 +1739,12 @@ var OpenConnectSettings = (function () {
     fw.common._openConnectPage = close;
     if (isFn(onSync)) {
       onSync(function () {
-        if (!closed && !busy && !dismiss && current()) {
-          render();
+        if (!closed && !leaving && !busy && current()) {
+          if (dismiss) {
+            dirty = true;
+          } else {
+            render();
+          }
         }
       });
     }
@@ -1763,6 +1787,9 @@ var OpenConnectSettings = (function () {
               moving(true);
             }
             leaving = true;
+            gen += 1;
+            clearRefresh();
+            cancelReq();
             if (fw._offscreenTemplateParent) {
               moving = slide(page, host, true, close, oldDisplay, parent);
             } else {

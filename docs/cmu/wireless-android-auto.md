@@ -26,21 +26,21 @@ flowchart LR
     Touch -->|"Filtered/coalesced MT frames"| AAPA
 ```
 
-### Observed cold-start snapshots (unmatched `n=1`/`n=2` bench logs, 40 s cold ACC cycles)
+### Observed cold-start timings (40 s cold ACC cycles)
 
-| Milestone | Wireless AA (Pixel 7a, `n=1` snapshot) | Wireless CarPlay (iPhone SE, `n=2` snapshots) |
+| Milestone / Cohort | Wireless AA (Pixel 7a) | Wireless CarPlay (iPhone SE) |
 | --- | ---: | ---: |
-| `BDS` ready | ~25.0 s | ~25 s |
-| `NMSWIFI` ready | ~32.5 s | ~32 s |
-| BT WPP RFCOMM connected | ~42.9 s | — |
-| `wlan0` AP up & projection TCP connected | ~49.4 s (`:5277`) | ~36–38 s |
-| First visible projection video | **~53.1 s** | **~39 s** |
+| `BDS` ready (`n=1` snapshot) | ~25.0 s | ~25 s |
+| `NMSWIFI` ready (`n=1` snapshot) | ~32.5 s | ~32 s |
+| BT WPP RFCOMM connected (`n=1` snapshot) | ~42.9 s | — |
+| `wlan0` AP up & projection TCP connected (`n=1`/`n=2` snapshot) | ~49.4 s (`:5277`) | ~36–38 s |
+| Post-Wave-1–3 10-boot dual-phone soak (`#318`, `menu_true` / active projection) | **48.42 s median** (`47.80–50.23 s`, Boots 2–4) | **41.60–43.39 s** (Boots 6–7, 9–10) |
 
-*(A separate PR #317 bench boot reached AA TCP `5277` `ESTABLISHED` at `+52 s`. Matched `>= 5`-boot cohorts are tracked in [#321](https://github.com/aeharding/open-connect/issues/321) and [#9](https://github.com/aeharding/open-connect/issues/9).)*
-
-**Implemented optimizations ([#320](https://github.com/aeharding/open-connect/issues/320), [#321](https://github.com/aeharding/open-connect/issues/321)):**
-- Installing BlueGo's AVDTP blocklist immediately on WPP RFCOMM startup (`#320`) eliminated the "Bluetooth Audio Connected" → "Audio Disconnected" banner flash (`0` flashes across all post-fix cold boots).
-- Restoring Soft Gemini Table 6 `WLAN EDR min` to stock `20 TU` (`BT=[3,3]`, `WLAN EDR=[20,100]`) and proactively pre-warming the `wlan0` AP / `aap_update_info()` at boot (`#321`) cut cold-boot AA launch (`menu_true`) from `56.84 s` median (pre-#321 baseline, `n=3` connected `wireless=1` boots) down to `49.90 s` median (`48.28–50.61 s`, `n=4` connected `wireless=1` boots) and `47.48 s` (`n=1` standalone `wireless=0, aa-wireless=1` boot).
+**Implemented optimizations & Wave 1–2 validation ([#320](https://github.com/aeharding/open-connect/issues/320), [#321](https://github.com/aeharding/open-connect/issues/321), [#318](https://github.com/aeharding/open-connect/issues/318)):**
+- Installing BlueGo's AVDTP blocklist immediately on WPP RFCOMM startup (`#320`, PR #329) eliminated the "Bluetooth Audio Connected" → "Audio Disconnected" banner flash (`0` flashes across all post-fix cold boots and explicit switches) without blocking non-AA Bluetooth A2DP when AA is inactive.
+- Restoring Soft Gemini Table 6 `WLAN EDR min` to stock `20 TU` (`BT=[3,3]`, `WLAN EDR=[20,100]`) and proactively pre-warming the `wlan0` AP / `aap_update_info()` at boot (`#321`, PR #331) cut cold-boot AA launch (`menu_true`) from `56.84 s` median (pre-#321 baseline, `n=3` connected `wireless=1` boots) down to `49.90 s` median (`48.28–50.61 s`, `n=4` connected `wireless=1` boots; `48.42 s` median in the subsequent 10-boot dual-phone soak `#318`) and `47.48 s` (`n=1` standalone `wireless=0, aa-wireless=1` boot).
+- Active 5 Hz RTT on merged Waves 1–3 (`#318`): Wireless AA held `avg=7.54 ms`, `p50=5.25 ms`, `p95=22.32 ms`, `max=61.45 ms`, `3/100 >35 ms`, **`0/100 >100 ms`** (`0%` loss); Wireless CarPlay held `avg=12.78 ms`, `p50=4.56 ms`, `p95=40.81–45.57 ms`, `max=47.21 ms`, `19/160 >35 ms`, **`0/160 >100 ms`** (`0%` loss).
+- Steady-state PSS (including `#300` `carplay-dialog.so` and unified `aa.so`): CarPlay active `L_jciCARPLAY=4,021 KiB`, `L_jciAAPA=3,021 KiB`, `aap_service=1,642 KiB`, `BdsMainThread=6,965 KiB`, `L_jciBCA=2,312 KiB`; AA active `L_jciCARPLAY=4,083 KiB`, `L_jciAAPA=3,125 KiB`, `aap_service=5,269 KiB`, `BdsMainThread=7,162 KiB`, `L_jciBCA=2,447 KiB`.
 
 ---
 
@@ -121,44 +121,63 @@ Stock `/jci/bds/BdsConfiguration.xml` (SHA-256 `33a2450c...`) sets `enableRoleSw
 ### 4. Bench near-field RF overload trap
 During manual testing, placing the Pixel 7a directly on top of the unshielded bench CMU receiver (`RSSI: -5..-6 dBm`) caused deterministic `onDebugErrorAlert 12` (beacon miss) disconnects within seconds. Attenuating CMU `txpower` (`20 → 5 dBm`, shifting Pixel RSSI from `-5` to `-17 dBm`) or moving the phone to car-like distance (`-32..-45 dBm`) stopped all drops immediately. **Bench rule:** keep test phones at `-30..-45 dBm` (`~0.3–1 m`), never directly touching the bare CMU antenna.
 
----
+### 5. Wave 3 empirical RF, fling, and CarPlay evaluations ([#323](https://github.com/aeharding/open-connect/issues/323), [#325](https://github.com/aeharding/open-connect/issues/325))
 
-## Install-time composition and strict root-mount invariants (PR #317)
+Four candidate RF/touch knobs were tested one-at-a-time on live `cmu-bench` hardware against the baseline (`beacon_int=40`, `CCK+OFDM`, `ap_max_inactivity=5`), and all four were empirically rejected:
 
-Our first prototype patched `wl128x-fw-4-sr.bin` (364 KiB) into `/tmp` at runtime in `wireless.sh`. Adversarial review (Gemini 4 Neon Round 1) caught two architectural problems: it violated the owner's `0 KiB` runtime `tmpfs` growth goal, and it exposed Wireless CarPlay-only boots to an AA-only firmware patch.
-
-### Install-time `composed/<pkg>/wl128x-fw-4-sr.bin`
-- `oc-compose.c` now verifies stock `/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin` (`b1981c5f...`) and writes the 9-byte patched firmware (`1cb87e0f...`, updated from PR #317's 11-byte `b8a6db7d...` in `#321`) once at install time into `/tmp/mnt/data_persist/open-connect/composed/<pkg>/wl128x-fw-4-sr.bin`.
-- `oc-boot.c` stages a **`0 KiB` symlink** at `/tmp/open-connect/feature/wl128x-fw-4-sr.bin` **only when `aa-wireless=1 && service.android-auto=1`**. Wireless CarPlay-only boots remain completely untouched.
-- `oc-store.c` pins the composed symlink during garbage collection while keeping backward compatibility with legacy 16-file `composed/<pkg>` directories.
-
-### Why the stock rootfs alias MUST live outside `/tmp/open-connect/`
-Bind-mounting composed `wl128x-fw-4-sr.bin` directly over `/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin` shadows the stock rootfs file (`b1981c5f...`) for the rest of the boot. Without an alias to the original rootfs inode, any live upgrade during an active Wireless AA boot fails with `wl128x_inputs_changed`.
-
-- **Pitfall caught both live on the bench CMU and in Neon Round 2 review:** Placing the 0-byte bind-mount alias inside `/tmp/open-connect/feature/wl128x-orig.bin` tripped `oc_mounts_mode()` (`oc-guard.c`), which strictly forbids **any** mount point equal to `/tmp/open-connect` or prefixed with `/tmp/open-connect/` — causing live reinstalls to fail with `root_mount_changed`.
-- **Clean solution:** `prepare_aa_wireless()` creates a private `0700` directory **outside** `/tmp/open-connect` (`/tmp/open-connect-orig`), creates a 0-byte mountpoint file `/tmp/open-connect-orig/wl128x-fw-4-sr.bin`, bind-mounts the unmodified stock rootfs inode there first, and only then bind-mounts the composed firmware over `/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin` (with explicit `if`/`else` `umount`/`rm`/`rmdir` rollback on failure).
-- **Atomic verification in `oc-compose.c`:** `oc_open_verified_wl128x()` verifies `/tmp` (`O_NOFOLLOW | O_DIRECTORY`), opens `/tmp/open-connect-orig` via `oc_open_private()` (`0700`, `oc_owner():oc_group()`), and hashes `wl128x-fw-4-sr.bin` atomically via `oc_hash_file_at()` while enforcing `OC_REGULAR`, `size <= 1 MiB`, `om.device == stock_root.device` (`oc_stock_meta()`), and exact stock SHA-256 `b1981c5f...`.
-- **Verified live on the bench CMU:** Running native `install` directly on top of an active Wireless AA boot (without unmounting anything) returned `0`, kept `/dev/ffx01p1 / relfs ro,noatime`, and left AA TCP `5277` `ESTABLISHED`.
-- **Expected live Uninstall behavior (pending end-to-end bench check):** A standalone Linux 3.0.35 VFS check confirmed `unlink()` and `rmdir()` succeed on a mounted bind-mount source, so live Uninstall while Wireless AA is active is expected to work cleanly; full end-to-end live `uninstall` verification over active Wireless AA is tracked in [#318](https://github.com/aeharding/open-connect/issues/318).
-
----
-
-## Bluetooth coexistence, device switching, and open follow-ups
-
-[PR #309](https://github.com/aeharding/open-connect/pull/309) paused `jciBCA`'s background BT auto-connect polling during active Wireless AA via `/com/jci/carplay` `LockAddSignal` / `UnlockAddSignal`. Live bench operation uncovered two edge cases and led to a clear device-switching contract:
-
-1. **Rapid-reconnect `ADDLock` race ([#319](https://github.com/aeharding/open-connect/issues/319)):** If a new AA TCP `0x303` arrives ~1 ms after session teardown while `jciBCA` still holds `ADDLock`, `BTPairingResult` stalls and `GetStatusMenuInfo` stays `false` (leaving the AA Home button grayed out) until `UnlockAddSignal` fires.
-2. **Wireless AA → Wireless CarPlay manual switch timeout ([#326](https://github.com/aeharding/open-connect/issues/326)):** While Wireless AA is active, tapping **Connect** on an iPhone in `Settings → Devices → Apple CarPlay` hits `BLM_CARPLAY` / `libjciuiacarplay.so`'s AA-active check and `NotifyLockAddStatus: Invalid state`, spinning until the 30 s connect timeout.
-3. **Owner switching policy ([#322](https://github.com/aeharding/open-connect/issues/322), [#326](https://github.com/aeharding/open-connect/issues/326), [#327](https://github.com/aeharding/open-connect/issues/327)):**
-   - **Passive arrival** (another paired phone coming into range) must **never** clobber an active CarPlay or Android Auto session.
-   - **Explicit user intent** (tapping **Connect** in Mazda's Apple CarPlay or planned Android Auto Settings menu, or manually initiating from the phone) must cleanly yield the active session, release locks/filters, and complete the switch seamlessly.
-
-### Remaining backlog & untested limits
-
-| Track | Issues | Summary |
+| Candidate knob | Result on live `cmu-bench` | Decision |
 | --- | --- | --- |
-| Wave 1 — Reliability & UX | [#319](https://github.com/aeharding/open-connect/issues/319), [#326](https://github.com/aeharding/open-connect/issues/326), [#320](https://github.com/aeharding/open-connect/issues/320), [#321](https://github.com/aeharding/open-connect/issues/321), [#322](https://github.com/aeharding/open-connect/issues/322), [#327](https://github.com/aeharding/open-connect/issues/327), [#300](https://github.com/aeharding/open-connect/issues/300) | Fix `ADDLock` rapid-reconnect & AA→CarPlay handoff, install AVDTP blocklist at WPP RFCOMM startup (remove BT Audio flash), pre-start `wlan0` AP to cut AA cold boot toward CarPlay's ~39 s, restructure AA/CarPlay Settings & add CarPlay-parity Settings AA menu, and bypass `NoteOnUseData` disclaimer. |
-| Wave 2 — Automated soak & voice qualification | [#318](https://github.com/aeharding/open-connect/issues/318) | Multi-boot dual-phone (Pixel 7a + iPhone SE) automated cold-boot & switching soak, live active-AA `uninstall` check, plus **untested live HFP eSCO voice calls and A2DP audio** under Table 6 (`BT=3/WL=100`) + `enableRoleSwitch="true"`. |
-| Wave 3 — RF/touch & installer polish | [#323](https://github.com/aeharding/open-connect/issues/323), [#324](https://github.com/aeharding/open-connect/issues/324), [#325](https://github.com/aeharding/open-connect/issues/325) | One-knob RF experiments (OFDM-only rates, `ap_max_inactivity=300`, `beacon_int=40` vs `100`, scan-probe fling smoothing, plus optional mild `txpower` evaluation), expanding `composed/` to remaining static configs, and evaluating Table 6 + `carplay-touch.so` throttling for Wireless CarPlay. |
+| 1. OFDM-only `supported_rates` in `ap_profiles.xml` | `nms.so` does not emit a `<basic_rates>` XML tag, so `hostapd` exits `rc=1` in a crash loop when CCK rates are removed (`NO_BASIC_RC=1`, `WITH_BASIC_RC=0`). Both test phones already sustain `72.2 MBit/s MCS 7 short GI` with `0%` loss. | **Rejected** |
+| 2. `ap_max_inactivity=300` in `ap_profiles.xml` | `blm_nms.so` programmatically overrides `ap_max_inactivity=5` via `NMS_AP_Profile_t` regardless of XML value; `0` `reason=4` inactivity drops observed. | **Rejected (no-op)** |
+| 3. `beacon_int=100` vs `40` | Degraded Wireless AA (`avg 7.54 → 8.55 ms`, `p95 22.32 → 31.99 ms`) and made iPhone SE Wireless CarPlay **3.1× worse** (`avg 12.78 → 40.28 ms`, `p95 45.57 → 130.65 ms`, `>100 ms: 0 → 8/60`). | **Rejected** (keep `40`) |
+| 4. Pre-`UP` `MOVE` pacing in `touch.c` | Active AA RTT already has `0/100` packets `>100 ms` after restoring `WLAN EDR min = 20 TU`; delaying `MOVE`/`UP` would add latency without fixing an active defect. | **Rejected** |
 
-**Untested limits:** Live Bluetooth HFP eSCO voice calls, concurrent Bluetooth A2DP playback under the Table 6 / role-switch configuration, end-to-end live `uninstall` over active Wireless AA, and real-car driving validation remain open and are tracked in [#318](https://github.com/aeharding/open-connect/issues/318).
+For Wireless CarPlay (`#325`), a matched iPhone SE A/B test (`-40..-44 dBm`, `72.2 MBit/s MCS 7 short GI`, `n=160` pings each) compared stock CarPlay-only (`wireless=1, aa-wireless=0`: `p50=4.62 ms`, `avg=14.55 ms`, `p95=44.69–48.73 ms`, `max=59.64 ms`, `>35 ms = 29/160`, `>100 ms = 0`) against coexistence (`wireless=1, aa-wireless=1`: `p50=4.56 ms`, `avg=12.78 ms`, `p95=40.81–45.57 ms`, `max=47.21 ms`, `>35 ms = 19/160`, `>100 ms = 0`). Because Wireless CarPlay disables Bluetooth during active sessions and already exhibits `0/160 >100 ms` stalls stock, Table 6 + `enableRoleSwitch="true"` stays scoped to `aa-wireless=1`. Auditing `carplay-touch.so` confirmed it already performs pure link-rate in-flight HTTP/1.1 coalescing with zero fixed timer throttle (while repairing stock `carplayd`'s 1-finger multi-touch bug), so no change is needed.
+
+---
+
+## Install-time composition, strict root-mount invariants, and live uninstall (PR #317 & PR #334)
+
+Our first prototype patched `wl128x-fw-4-sr.bin` (364 KiB) into `/tmp` at runtime in `wireless.sh`. Adversarial review (Gemini 4 Neon Round 1) caught two architectural problems: it violated the owner's `0 KiB` runtime `tmpfs` growth goal, and it exposed Wireless CarPlay-only boots to an AA-only firmware patch. In Wave 3C ([#324](https://github.com/aeharding/open-connect/issues/324), [PR #334](https://github.com/aeharding/open-connect/pull/334)), we extended this exact pattern to all **five** static wireless files.
+
+### Install-time `composed/<pkg>/` for all 5 static wireless assets (`#324`)
+- `oc-compose.c` verifies the stock rootfs inputs at install time and writes all five static wireless outputs once into `/tmp/mnt/data_persist/open-connect/composed/<pkg>/` (expanding `oc_composed_names` to 21 entries):
+  - `ap_profiles.xml` (`0600`, `beacon_int=40`, `ht_capab`, `wpa_pairwise=4`, log levels) and `start_wifi.sh` (`0700`, `ap_ch_is_dominant=1`) — symlinked (`0 KiB tmpfs`) by `oc-boot.c` whenever `wireless=1 || aa-wireless=1`.
+  - `BdsConfiguration.xml` (`0600`, `<serialPort id="15">` + `enableRoleSwitch="true"`), `jci-fw.sh` (`0700`, `wlan0` TCP `5277` + `wcp_packets` chain), and `wl128x-fw-4-sr.bin` (`0600`, 9-byte Soft Gemini Table 6 patch `b1981c5f...` → `1cb87e0f...`) — symlinked (`0 KiB tmpfs`) by `oc-boot.c` **only when `aa-wireless=1 && service.android-auto=1`**. Wireless CarPlay-only boots remain completely untouched by AA patches.
+- `wireless.sh` dropped from `12,908 B` (4 pages) to `8,276 B` (3 pages), replacing all runtime `openssl`/`sed`/`awk`/`sh -n` pipelines with a single `bind_composed <name> <target> <mode>` helper and eliminating ~16 KiB of runtime `tmpfs` copies.
+- `oc-store.c` pins all five wireless `feature/*` symlinks during GC, enforces exact `0700` vs `0600` composed modes in `oc_gc_candidate_owned`, and retains backward-compatible GC cleanup of legacy 16-file and 17-file `composed/<pkg>` directories.
+
+### Why stock rootfs aliases MUST live outside `/tmp/open-connect/`
+Bind-mounting composed wireless files directly over rootfs shadows the stock files for the rest of the boot. Without an alias to each original rootfs inode, a live upgrade during an active wireless boot fails with `wl128x_inputs_changed` or `wireless_inputs_changed`.
+
+- **Pitfall caught live on `cmu-bench` and in Neon review:** Placing 0-byte bind-mount aliases inside `/tmp/open-connect/feature/` tripped `oc_mounts_mode()` (`oc-guard.c`), which forbids **any** mount point equal to or beneath `/tmp/open-connect` — causing live reinstalls to fail with `root_mount_changed`.
+- **Clean solution:** `bind_composed()` creates a private `0700` directory **outside** `/tmp/open-connect` (`/tmp/open-connect-orig`), creates a 0-byte mountpoint file `/tmp/open-connect-orig/<name>`, bind-mounts the unmodified stock rootfs inode there first, and only then bind-mounts the composed file from `/dev/mmcblk0p2` over the rootfs target (with explicit `umount`/`rm`/`rmdir` rollback on failure).
+- **Atomic verification in `oc-compose.c`:** `oc_open_verified_wl128x()` and `oc_open_verified_wireless_cfg()` open `/tmp/open-connect-orig` via `oc_open_private()` (`0700`, `oc_owner():oc_group()`) and verify `OC_REGULAR`, size limit, `om.device == stock_root.device` (`oc_stock_meta()`), and exact stock SHA-256. For one-way live upgrades from pre-`#324` wireless boots (which bind-mounted `tmpfs` copies of the 4 configs without `/tmp/open-connect-orig/<leaf>`), `oc_open_verified_wireless_cfg()` accepts a fallback only when `/tmp/open-connect-orig/<leaf>` is absent, `om.device != rm.device`, `uid`/`gid` match `oc_owner()`/`oc_group()`, the topmost `/proc/self/mounts` entry on the target is `tmpfs`, and the bytes match the exact 256-bit composed output pin.
+
+### Real-hardware `relfs` `-EBUSY` discovery and live `uninstall` fix (Wave 2 + PR #334)
+An earlier standalone `tmpfs` check suggested `unlink()` succeeds on an active bind-mount source, **but** live Wave 2 `uninstall` testing over active Wireless AA on `cmu-bench` caught a real Linux 3.0.35 `relfs` difference: `/data_persist` (`relfs`) returns **`-EBUSY`** when unlinking a composed file that is actively bind-mounted over rootfs, leaving `uninstall` with `{"ok":false,"error":"cleanup_failed"}` (`record = OC1|purge`).
+
+- **Fix (`oc-txn.c`, `oc-io.c`, PR #334):** After `record` transitions durably to `purge` in `oc_uninstall_cleanup()` and before `oc_rm_tree_cb_cleanup()`, `oc_detach_composed_wireless_mounts()` scans `/proc/self/mounts` to EOF (`mr == 0`), identifies which of the 5 known wireless target paths have `/dev/mmcblk0p2` (`relfs`) as their **topmost** mount, and lazily detaches only those via freestanding ARMv7 `umount2(target, MNT_DETACH | UMOUNT_NOFOLLOW)` (syscall `52`, flags `10`, Linux ≥ 2.6.34). `/tmp/open-connect-orig/*` aliases (sourced from `/dev/ffx01p1`) and any foreign stacked mounts are left untouched.
+- **Verified live on `cmu-bench` and in CI ARMv7 QEMU Step B5:** Active-wireless `uninstall` now returns `{"ok":true}` on the first try, detaches all 5 composed mounts, deletes `/data_persist/open-connect` immediately, preserves `/dev/ffx01p1 / relfs ro,noatime`, and cold-boots cleanly to pristine stock.
+
+---
+
+## Bluetooth coexistence, device switching, and Wave 1–3 completion
+
+[PR #309](https://github.com/aeharding/open-connect/pull/309) paused `jciBCA`'s background BT auto-connect polling during active Wireless AA via `/com/jci/carplay` `LockAddSignal` / `UnlockAddSignal`. Waves 1–3 resolved every follow-up edge case and completed the CarPlay-parity device-switching UX:
+
+1. **Rapid-reconnect `ADDLock` FIFO barrier ([#319](https://github.com/aeharding/open-connect/issues/319), PR #329):** `UnlockAddSignal` now confirms end-to-end receipt by `jciBCA`'s single service-bus reader thread via a bounded `org.freedesktop.DBus.Introspectable.Introspect` barrier before delivering any replacement `DevMgrEnabledCapCb`, eliminating the ~1 ms rapid-reconnect `BTPairingResult` stall.
+2. **Bidirectional AA ↔ CarPlay switching without passive clobbering ([#326](https://github.com/aeharding/open-connect/issues/326), [#322](https://github.com/aeharding/open-connect/issues/322), PR #329, PR #332):**
+   - **Passive arrival** of another paired phone never clobbers an active CarPlay or Android Auto session (verified with 10–15 s holds in `#318`).
+   - **Explicit user intent** switches seamlessly in both directions: tapping **Connect** in Mazda's `Settings → Devices → Apple CarPlay` triggers `Cdrp::ResetAAconnection` (`com.jci.cdrp.SetDeviceSettings` index `4`), causing `aa.so` to release its A2DP filter and `ADDLock` immediately (`16.02 s` live switch); tapping **Connect** in our new native `Settings → Devices → Android Auto` menu (`#322`, `oc-aa-ctl.c` + `runtime.js` + `system-hook.js` + `wireless.c`) switches cleanly from active CarPlay to Wireless AA (`11.54 s` live switch).
+3. **Settings UX & disclaimer bypass ([#327](https://github.com/aeharding/open-connect/issues/327), [#300](https://github.com/aeharding/open-connect/issues/300), PR #330, PR #333):** Split Open Connect Settings into dedicated **Apple CarPlay** and **Android Auto** submenus, and bypassed Mazda's `NoteOnUseData` / `NoteOnUseDataWCP` consent dialogs natively in `carplay-dialog.so` and `aa.so` when **Skip safety warning** is enabled.
+
+### Completed Wave 1–3 summary
+
+| Track | Issues & PRs | Outcome |
+| --- | --- | --- |
+| Wave 1 — Reliability & UX | [#319](https://github.com/aeharding/open-connect/issues/319), [#320](https://github.com/aeharding/open-connect/issues/320), [#326](https://github.com/aeharding/open-connect/issues/326) (PR #329); [#327](https://github.com/aeharding/open-connect/issues/327) (PR #330); [#321](https://github.com/aeharding/open-connect/issues/321) (PR #331); [#322](https://github.com/aeharding/open-connect/issues/322) (PR #332); [#300](https://github.com/aeharding/open-connect/issues/300) (PR #333) | **Done & live-verified.** All 7 issues resolved, Neon-approved, CI-green, and merged. |
+| Wave 2 — Automated dual-phone soak & lifecycle | [#318](https://github.com/aeharding/open-connect/issues/318) | **Done.** 10-boot cold ACC soak, active 5 Hz RTT, PSS, bidirectional switching, non-AA A2DP proof, and live upgrade/uninstall all verified on `cmu-bench` (catching & fixing the `relfs` `-EBUSY` uninstall bug). |
+| Wave 3 — RF/CarPlay studies & composed configs | [#323](https://github.com/aeharding/open-connect/issues/323), [#325](https://github.com/aeharding/open-connect/issues/325), [#324](https://github.com/aeharding/open-connect/issues/324) (PR #334) | **Done.** All 4 RF/touch knobs empirically tested & rejected; matched iPhone SE CarPlay A/B + `carplay-touch.so` audit completed; all 5 static wireless configs moved to install-time `composed/<pkg>/` with `MNT_DETACH \| UMOUNT_NOFOLLOW` live uninstall. |
+
+**Remaining real-world validation limits:** Neither bench phone has a cellular SIM inserted (Pixel 7a `gsm.sim.state=ABSENT,NOT_READY`, iPhone SE `kCTSIMSupportSIMStatusNotInserted`), so live cellular Bluetooth HFP eSCO voice calls under Table 6 (`BT=[3,3]`, `WLAN EDR=[20,100]`, eSCO priority `20/25` preserved per static firmware disassembly) + `enableRoleSwitch="true"`, along with real-car driving validation, remain pending real-car / SIM-equipped testing.

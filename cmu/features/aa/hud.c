@@ -127,6 +127,7 @@ typedef struct {
 } oc_hdbus_error_t;
 
 typedef struct {
+    void *p[16];
     uint32_t u[16];
 } oc_hdbus_iter_t;
 
@@ -162,7 +163,9 @@ extern uint32_t dbus_message_iter_close_container(oc_hdbus_iter_t *iter, oc_hdbu
 
 #define OC_HPOLL_STOP (OC_HPOLLIN | OC_HPOLLHUP | OC_HPOLLERR | OC_HPOLLNVAL)
 #define OC_HUD_COALESCE_MS 50u
+#ifndef OC_HUD_RECONNECT_MS
 #define OC_HUD_RECONNECT_MS 2000u
+#endif
 
 /* Verified Mazda v74 libaap_interface.so nav_cb event IDs (0x500..0x502). */
 enum {
@@ -460,6 +463,7 @@ static void map_aa_distance(int32_t dist_meters, int32_t dist_e3, uint32_t aa_un
 }
 
 #ifdef OC_AA_HUD_HOST_TEST
+static void copy_road_bounded(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len);
 uint32_t oc_test_hud_map_turn(uint32_t turn_event, uint32_t turn_side,
                               int32_t turn_angle, int32_t turn_number) {
     return map_aa_turn(turn_event, turn_side, turn_angle, turn_number);
@@ -467,6 +471,9 @@ uint32_t oc_test_hud_map_turn(uint32_t turn_event, uint32_t turn_side,
 void oc_test_hud_map_distance(int32_t dist_meters, int32_t dist_e3, uint32_t aa_unit,
                               uint16_t *tenths_out, uint8_t *unit_out) {
     map_aa_distance(dist_meters, dist_e3, aa_unit, tenths_out, unit_out);
+}
+void oc_test_hud_copy_road(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len) {
+    copy_road_bounded(dst, src, len);
 }
 #endif
 
@@ -490,16 +497,92 @@ static void hud_clear_state_locked(void) {
     hud_wake_locked();
 }
 
+/*
+ * Copy a bounded, RFC 3629 + libdbus-1 valid UTF-8 street name into dst.
+ * Replaces ASCII line/tab controls with a single collapsed space, strips other
+ * ASCII control bytes, skips invalid/overlong/surrogate/noncharacter sequences,
+ * and truncates cleanly at a UTF-8 codepoint boundary <= OC_HUD_STREET_CAP - 1
+ * so libdbus-1 DBUS_TYPE_STRING validation can never abort or drop the socket.
+ */
 static void copy_road_bounded(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len) {
-    size_t i = 0u;
+    size_t out = 0u;
+    const size_t max_out = OC_HUD_STREET_CAP - 1u;
     if (src && len > 0u) {
-        size_t lim = (len < (OC_HUD_STREET_CAP - 1u)) ? (size_t)len : (OC_HUD_STREET_CAP - 1u);
-        while (i < lim && src[i] != '\0') {
-            dst[i] = src[i];
-            ++i;
+        size_t lim = (len < (OC_HUD_STREET_CAP * 4u)) ? (size_t)len : (OC_HUD_STREET_CAP * 4u);
+        size_t pos = 0u;
+        int pending_sp = 0;
+        while (pos < lim) {
+            uint8_t b0 = (uint8_t)src[pos];
+            if (b0 == 0u) break;
+
+            if (b0 < 0x80u) {
+                ++pos;
+                if (b0 == (uint8_t)'\r' || b0 == (uint8_t)'\n' || b0 == (uint8_t)'\t') {
+                    if (out > 0u) pending_sp = 1;
+                    continue;
+                }
+                if (b0 < 0x20u || b0 == 0x7fu) continue;
+                size_t need_sp = (pending_sp && out > 0u && dst[out - 1u] != ' ') ? 1u : 0u;
+                if (out + need_sp + 1u > max_out) break;
+                if (need_sp) dst[out++] = ' ';
+                pending_sp = 0;
+                dst[out++] = (char)b0;
+                continue;
+            }
+
+            size_t seq_len = 0u;
+            if (b0 >= 0xC2u && b0 <= 0xDFu) {
+                if (pos + 1u < lim) {
+                    uint8_t b1 = (uint8_t)src[pos + 1u];
+                    if ((b1 & 0xC0u) == 0x80u) seq_len = 2u;
+                }
+            } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+                if (pos + 2u < lim) {
+                    uint8_t b1 = (uint8_t)src[pos + 1u];
+                    uint8_t b2 = (uint8_t)src[pos + 2u];
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                                      ((uint32_t)(b1 & 0x3Fu) << 6) |
+                                      (uint32_t)(b2 & 0x3Fu);
+                        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu) &&
+                            !(cp >= 0xFDD0u && cp <= 0xFDEFu) && (cp & 0xFFFEu) != 0xFFFEu) {
+                            seq_len = 3u;
+                        }
+                    }
+                }
+            } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+                if (pos + 3u < lim) {
+                    uint8_t b1 = (uint8_t)src[pos + 1u];
+                    uint8_t b2 = (uint8_t)src[pos + 2u];
+                    uint8_t b3 = (uint8_t)src[pos + 3u];
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
+                        (b3 & 0xC0u) == 0x80u) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                                      ((uint32_t)(b1 & 0x3Fu) << 12) |
+                                      ((uint32_t)(b2 & 0x3Fu) << 6) |
+                                      (uint32_t)(b3 & 0x3Fu);
+                        if (cp >= 0x10000u && cp <= 0x10FFFFu && (cp & 0xFFFEu) != 0xFFFEu) {
+                            seq_len = 4u;
+                        }
+                    }
+                }
+            }
+
+            if (seq_len == 0u) {
+                ++pos;
+                continue;
+            }
+            size_t need_sp = (pending_sp && out > 0u && dst[out - 1u] != ' ') ? 1u : 0u;
+            if (out + need_sp + seq_len > max_out) break;
+            if (need_sp) dst[out++] = ' ';
+            pending_sp = 0;
+            for (size_t k = 0u; k < seq_len; ++k) {
+                dst[out++] = src[pos + k];
+            }
+            pos += seq_len;
         }
     }
-    dst[i] = '\0';
+    dst[out] = '\0';
 }
 
 static void oc_aa_nav_cb(void *ctx, const void *data) {
@@ -566,18 +649,15 @@ static void oc_aa_nav_cb(void *ctx, const void *data) {
 }
 
 #ifndef OC_AA_HUD_HOST_TEST
-static int hdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
-    if (!conn) return 0;
+static int hdbus_wait_writable(DBusConnection *conn, int timeout_ms) {
+    if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
     int fd = -1;
     if (!dbus_connection_get_unix_fd(conn, &fd) || fd < 0) return 0;
     uint32_t deadline = hud_now_ms() + (uint32_t)timeout_ms;
-    while (dbus_connection_has_messages_to_send(conn)) {
-        if (!dbus_connection_read_write(conn, 0)) return 0;
-        if (!dbus_connection_has_messages_to_send(conn)) break;
-        if (!dbus_connection_get_is_connected(conn)) return 0;
+    for (;;) {
         uint32_t now = hud_now_ms();
-        int32_t rem = (int32_t)(deadline - now);
-        if (rem <= 0) return 0;
+        if (hud_time_reached(now, deadline)) return 0;
+        int rem = (int)(deadline - now);
         oc_hpollfd_t pfd;
         pfd.fd = fd;
         pfd.events = OC_HPOLLOUT;
@@ -588,15 +668,29 @@ static int hdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
             return 0;
         }
         if (r == 0) return 0;
+        if (pfd.revents & (OC_HPOLLERR | OC_HPOLLHUP | OC_HPOLLNVAL)) return 0;
+        if (pfd.revents & OC_HPOLLOUT) return 1;
+    }
+}
+
+static int hdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
+    if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
+    uint32_t deadline = hud_now_ms() + (uint32_t)timeout_ms;
+    while (dbus_connection_has_messages_to_send(conn)) {
+        if (!dbus_connection_get_is_connected(conn)) return 0;
+        uint32_t now = hud_now_ms();
+        if (hud_time_reached(now, deadline)) return 0;
+        if (!hdbus_wait_writable(conn, (int)(deadline - now))) return 0;
+        if (!dbus_connection_read_write(conn, 0)) return 0;
     }
     /* Drain any queued replies so libdbus memory stays O(1) over long drives. */
-    (void)dbus_connection_read_write(conn, 0);
+    if (!dbus_connection_read_write(conn, 0)) return 0;
     for (;;) {
         DBusMessage *in = dbus_connection_pop_message(conn);
         if (!in) break;
         dbus_message_unref(in);
     }
-    return 1;
+    return dbus_connection_get_is_connected(conn) ? 1 : 0;
 }
 
 static DBusConnection *hdbus_open(void) {
@@ -608,11 +702,19 @@ static DBusConnection *hdbus_open(void) {
     oc_hdbus_error_t err;
     dbus_error_init(&err);
     DBusConnection *c = dbus_connection_open_private(kAddr, &err);
-    if (dbus_error_is_set(&err)) dbus_error_free(&err);
-    if (!c) return NULL;
+    if (!c || dbus_error_is_set(&err)) {
+        dbus_error_free(&err);
+        if (c) {
+            dbus_connection_close(c);
+            dbus_connection_unref(c);
+        }
+        return NULL;
+    }
+    dbus_error_free(&err);
 
     DBusMessage *msg = dbus_message_new_method_call(kDbus, kPath, kDbus, kHello);
-    if (!msg) {
+    if (!msg || !hdbus_wait_writable(c, 1000)) {
+        if (msg) dbus_message_unref(msg);
         dbus_connection_close(c);
         dbus_connection_unref(c);
         return NULL;
@@ -620,12 +722,14 @@ static DBusConnection *hdbus_open(void) {
     dbus_error_init(&err);
     DBusMessage *reply = dbus_connection_send_with_reply_and_block(c, msg, 1000, &err);
     dbus_message_unref(msg);
-    if (dbus_error_is_set(&err)) dbus_error_free(&err);
-    if (!reply) {
+    if (!reply || dbus_error_is_set(&err)) {
+        dbus_error_free(&err);
+        if (reply) dbus_message_unref(reply);
         dbus_connection_close(c);
         dbus_connection_unref(c);
         return NULL;
     }
+    dbus_error_free(&err);
     dbus_message_unref(reply);
     return c;
 }
@@ -715,50 +819,80 @@ typedef struct {
 
 static oc_hud_worker_arg_t g_hud_worker_arg;
 
-static void hud_emit_frame(void **conn_io, uint32_t *retry_at_io, int *has_sent_io,
-                           oc_hud_frame_t *last_sent, uint8_t *sync_counter,
-                           uint32_t maneuver, uint16_t dist_tenths, uint8_t dist_unit,
-                           const char street[OC_HUD_STREET_CAP], int is_clear) {
+static int hud_retry_timeout_ms(int retry_pending, uint32_t retry_at) {
+    if (!retry_pending) return -1;
+    int32_t rem = (int32_t)(retry_at - hud_now_ms());
+    return (rem > 0) ? (int)rem : 1;
+}
+
+static void hud_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retry_at_io,
+                           int *has_sent_io, int *last_valid_io, oc_hud_frame_t *last_sent,
+                           uint8_t *sync_counter, uint32_t maneuver, uint16_t dist_tenths,
+                           uint8_t dist_unit, const char street[OC_HUD_STREET_CAP], int is_clear) {
     if (is_clear && !(*has_sent_io)) return;
 
-    int street_changed = (!(*has_sent_io) || !oc_aa_streq(last_sent->street, street));
+    int street_changed = (!(*last_valid_io) || !oc_aa_streq(last_sent->street, street));
+    uint8_t next_sync = *sync_counter;
     uint8_t sync_bit = 0u;
     if (!is_clear && street[0]) {
-        if (street_changed || *sync_counter == 0u) {
-            *sync_counter = (*sync_counter >= 7u) ? 1u : (uint8_t)(*sync_counter + 1u);
+        if (street_changed || next_sync == 0u) {
+            next_sync = (next_sync >= 7u) ? 1u : (uint8_t)(next_sync + 1u);
         }
-        sync_bit = *sync_counter;
+        sync_bit = next_sync;
     } else if (is_clear) {
-        *sync_counter = 0u;
+        next_sync = 0u;
         sync_bit = 0u;
     }
 
-    if (*has_sent_io && last_sent->maneuver == maneuver &&
+    if (*last_valid_io && last_sent->maneuver == maneuver &&
         last_sent->dist_tenths == dist_tenths && last_sent->dist_unit == dist_unit &&
         last_sent->sync_bit == sync_bit && !street_changed) {
+        if (is_clear) {
+            *sync_counter = 0u;
+            *has_sent_io = 0;
+            *last_valid_io = 0;
+            *retry_pending_io = 0;
+            pthread_mutex_lock(&g_hud_lock);
+            g_hud_ever_sent = 0;
+            pthread_mutex_unlock(&g_hud_lock);
+        }
         return;
     }
 
+    uint32_t now = hud_now_ms();
+    if (*retry_pending_io && !hud_time_reached(now, *retry_at_io)) return;
+
 #ifdef OC_AA_HUD_HOST_TEST
     (void)conn_io;
-    if (*retry_at_io != 0u && !hud_time_reached(hud_now_ms(), *retry_at_io)) return;
     int ok1 = mock_hud_send_msg1(maneuver, dist_tenths, dist_unit, 0u, 0u, sync_bit);
     int ok2 = 1;
     if (ok1 && (street_changed || is_clear)) {
         ok2 = mock_hud_send_msg2(street, sync_bit);
     }
     if (ok1 && ok2) {
-        *retry_at_io = 0u;
+        *retry_pending_io = 0;
+        *sync_counter = next_sync;
         last_sent->maneuver = maneuver;
         last_sent->dist_tenths = dist_tenths;
         last_sent->dist_unit = dist_unit;
         last_sent->sync_bit = sync_bit;
         oc_aa_strlcpy(last_sent->street, street, sizeof(last_sent->street));
         *has_sent_io = is_clear ? 0 : 1;
+        *last_valid_io = is_clear ? 0 : 1;
         pthread_mutex_lock(&g_hud_lock);
         g_hud_ever_sent = *has_sent_io;
         pthread_mutex_unlock(&g_hud_lock);
     } else {
+        if (ok1 && !is_clear) {
+            *has_sent_io = 1;
+            *last_valid_io = 0;
+            pthread_mutex_lock(&g_hud_lock);
+            g_hud_ever_sent = 1;
+            pthread_mutex_unlock(&g_hud_lock);
+        } else if (ok1 && is_clear) {
+            *last_valid_io = 0;
+        }
+        *retry_pending_io = 1;
         *retry_at_io = hud_now_ms() + OC_HUD_RECONNECT_MS;
     }
 #else
@@ -770,34 +904,46 @@ static void hud_emit_frame(void **conn_io, uint32_t *retry_at_io, int *has_sent_
             *conn_io = NULL;
             c = NULL;
         }
-        uint32_t now = hud_now_ms();
-        if (*retry_at_io != 0u && !hud_time_reached(now, *retry_at_io)) return;
         c = hdbus_open();
         if (!c) {
-            *retry_at_io = now + OC_HUD_RECONNECT_MS;
+            *retry_pending_io = 1;
+            *retry_at_io = hud_now_ms() + OC_HUD_RECONNECT_MS;
             return;
         }
         *conn_io = c;
-        *retry_at_io = 0u;
     }
 
-    int ok = hdbus_send_msg1(c, maneuver, dist_tenths, dist_unit, sync_bit);
-    if (ok && (street_changed || is_clear)) {
-        ok = hdbus_send_msg2(c, street, sync_bit);
+    int ok1 = hdbus_send_msg1(c, maneuver, dist_tenths, dist_unit, sync_bit);
+    int ok2 = 1;
+    if (ok1 && (street_changed || is_clear)) {
+        ok2 = hdbus_send_msg2(c, street, sync_bit);
     }
-    if (!ok) {
+    if (!ok1 || !ok2) {
+        if (ok1 && !is_clear) {
+            *has_sent_io = 1;
+            *last_valid_io = 0;
+            pthread_mutex_lock(&g_hud_lock);
+            g_hud_ever_sent = 1;
+            pthread_mutex_unlock(&g_hud_lock);
+        } else if (ok1 && is_clear) {
+            *last_valid_io = 0;
+        }
         dbus_connection_close(c);
         dbus_connection_unref(c);
         *conn_io = NULL;
+        *retry_pending_io = 1;
         *retry_at_io = hud_now_ms() + OC_HUD_RECONNECT_MS;
         return;
     }
+    *retry_pending_io = 0;
+    *sync_counter = next_sync;
     last_sent->maneuver = maneuver;
     last_sent->dist_tenths = dist_tenths;
     last_sent->dist_unit = dist_unit;
     last_sent->sync_bit = sync_bit;
     oc_aa_strlcpy(last_sent->street, street, sizeof(last_sent->street));
     *has_sent_io = is_clear ? 0 : 1;
+    *last_valid_io = is_clear ? 0 : 1;
     pthread_mutex_lock(&g_hud_lock);
     g_hud_ever_sent = *has_sent_io;
     pthread_mutex_unlock(&g_hud_lock);
@@ -810,8 +956,10 @@ static void *hud_worker_main(void *arg) {
     int wake_fd = wa->wake_fd;
 
     void *conn = NULL;
+    int retry_pending = 0;
     uint32_t retry_at = 0u;
     int has_sent = 0;
+    int last_valid = 0;
     uint8_t sync_counter = 0u;
     oc_hud_frame_t last_sent;
     oc_aa_zero(&last_sent, sizeof(last_sent));
@@ -843,28 +991,33 @@ static void *hud_worker_main(void *arg) {
             if (has_sent) {
                 char empty[OC_HUD_STREET_CAP];
                 empty[0] = '\0';
-                hud_emit_frame(&conn, &retry_at, &has_sent, &last_sent, &sync_counter,
-                               OC_HUD_ICON_NONE, 0u, OC_HUD_UNIT_NONE, empty, 1);
-                if (has_sent && retry_at != 0u) {
-                    timeout_ms = (int)OC_HUD_RECONNECT_MS;
+                hud_emit_frame(&conn, &retry_pending, &retry_at, &has_sent, &last_valid,
+                               &last_sent, &sync_counter, OC_HUD_ICON_NONE, 0u,
+                               OC_HUD_UNIT_NONE, empty, 1);
+                if (has_sent && retry_pending) {
+                    timeout_ms = hud_retry_timeout_ms(retry_pending, retry_at);
                 }
             }
-            if (!has_sent) seen_seq = seq;
+            if (!has_sent) {
+                retry_pending = 0;
+                seen_seq = seq;
+            }
         } else if (waiting_dist && !hud_time_reached(now, wait_until)) {
             int32_t rem = (int32_t)(wait_until - now);
             timeout_ms = (rem > 0) ? (int)rem : 1;
-        } else if (seq != seen_seq || !has_sent || waiting_dist) {
-            hud_emit_frame(&conn, &retry_at, &has_sent, &last_sent, &sync_counter,
-                           maneuver, dist_tenths, dist_unit, street, 0);
+        } else if (seq != seen_seq || !has_sent || !last_valid || waiting_dist || retry_pending) {
+            hud_emit_frame(&conn, &retry_pending, &retry_at, &has_sent, &last_valid,
+                           &last_sent, &sync_counter, maneuver, dist_tenths, dist_unit,
+                           street, 0);
             if (waiting_dist) {
                 pthread_mutex_lock(&g_hud_lock);
                 if (g_desired_seq == seq) g_waiting_dist = 0;
                 pthread_mutex_unlock(&g_hud_lock);
             }
-            if (retry_at == 0u) {
+            if (!retry_pending) {
                 seen_seq = seq;
             } else {
-                timeout_ms = (int)OC_HUD_RECONNECT_MS;
+                timeout_ms = hud_retry_timeout_ms(retry_pending, retry_at);
             }
         }
 
@@ -890,9 +1043,10 @@ static void *hud_worker_main(void *arg) {
     if (has_sent) {
         char empty[OC_HUD_STREET_CAP];
         empty[0] = '\0';
-        retry_at = 0u;
-        hud_emit_frame(&conn, &retry_at, &has_sent, &last_sent, &sync_counter,
-                       OC_HUD_ICON_NONE, 0u, OC_HUD_UNIT_NONE, empty, 1);
+        retry_pending = 0;
+        hud_emit_frame(&conn, &retry_pending, &retry_at, &has_sent, &last_valid,
+                       &last_sent, &sync_counter, OC_HUD_ICON_NONE, 0u,
+                       OC_HUD_UNIT_NONE, empty, 1);
     }
 #ifndef OC_AA_HUD_HOST_TEST
     if (conn) {
@@ -903,13 +1057,12 @@ static void *hud_worker_main(void *arg) {
     return NULL;
 }
 
-static int set_pipe_flags(int fds[2]) {
+static void set_pipe_flags(int fds[2]) {
     for (int i = 0; i < 2; ++i) {
         (void)fcntl(fds[i], OC_HF_SETFD, OC_HFD_CLOEXEC);
         int fl = fcntl(fds[i], OC_HF_GETFL, 0);
         if (fl >= 0) (void)fcntl(fds[i], OC_HF_SETFL, fl | OC_HO_NONBLOCK);
     }
-    return 1;
 }
 
 static void stop_hud_worker_locked(void) {
@@ -994,8 +1147,8 @@ void oc_aa_hud_after_create(void *handle) {
         pthread_mutex_unlock(&g_hud_life_lock);
         return;
     }
-    (void)set_pipe_flags(sp);
-    (void)set_pipe_flags(wp);
+    set_pipe_flags(sp);
+    set_pipe_flags(wp);
 
     pthread_mutex_lock(&g_hud_lock);
     g_hud_stop_pipe[0] = sp[0];
@@ -1011,6 +1164,7 @@ void oc_aa_hud_after_create(void *handle) {
     g_desired_dist_tenths = 0u;
     g_desired_dist_unit = OC_HUD_UNIT_NONE;
     g_desired_street[0] = '\0';
+    g_hud_ever_sent = 0;
     g_hud_worker_arg.stop_fd = sp[0];
     g_hud_worker_arg.wake_fd = wp[0];
     pthread_mutex_unlock(&g_hud_lock);

@@ -3572,7 +3572,7 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 aa_so = self.ram / "feature/aa.so"
                 hud_flag = self.ram / "feature/hud-nav.on"
-                self.assertEqual(hud_flag.is_file(), bool(hud))
+                self.assertEqual(hud_flag.is_file(), bool(hud and aa_svc))
                 if hud and aa_svc:
                     self.assertTrue(aa_so.is_file())
                     self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)

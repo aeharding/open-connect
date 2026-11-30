@@ -95,6 +95,7 @@ typedef struct {
 /* Exact unsigned 32-bit division without libgcc __aeabi_uidiv helpers. */
 static inline uint32_t oc_hud_div_u32(uint32_t n, uint32_t d) {
     if (d == 0u) return 0u;
+    if (d >= 0x80000000u) return (n >= d) ? 1u : 0u;
     uint32_t q = 0u;
     uint32_t r = 0u;
     for (int bit = 31; bit >= 0; --bit) {

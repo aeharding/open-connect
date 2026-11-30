@@ -126,7 +126,7 @@ static int oc_oc2_decode(char *text, int active, OcPrefs *out, char svc_digest[6
 }
 
 int oc_config(char *text, char **f, int active, char svc_digest[65]) {
-    for (unsigned i=8; i<18; ++i) f[i]="0";
+    for (unsigned i=8; i<19; ++i) f[i]="0";
     OcPrefs p;
     if (!oc_oc2_decode(text,active,&p,svc_digest)) return 0;
     f[0]=p.package; f[1]=p.touch; f[2]=p.warning; f[3]=p.nvram; f[4]=p.metadata;

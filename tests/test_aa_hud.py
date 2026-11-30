@@ -40,11 +40,37 @@ extern uint32_t oc_test_hud_map_turn(uint32_t turn_event, uint32_t turn_side,
                                      int32_t turn_angle, int32_t turn_number);
 extern void oc_test_hud_map_distance(int32_t dist_meters, int32_t dist_e3, uint32_t aa_unit,
                                      uint16_t *tenths_out, uint8_t *unit_out);
+extern void oc_test_hud_copy_road(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len);
 
 /* Public symbols exported by touch.c */
 extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
 extern int aap_stop_session(void *handle);
 extern int aap_destroy_session(void *handle);
+
+/* Mock wireless callback wrapper (tests combined in-place cbs_buf wrapping + rollback) */
+static int g_wireless_wrap_on = 0;
+static void *g_wireless_saved_cb = NULL;
+static int g_wireless_restore_calls = 0;
+static void *g_wireless_restored_val = NULL;
+static void mock_wireless_status_cb(void *ctx, uint32_t st) { (void)ctx; (void)st; }
+
+void *oc_aa_wireless_wrap_cbs(void *cbs, void *buf[OC_AAP_CBS_WORDS], void **prev_cb_out) {
+    if (prev_cb_out) *prev_cb_out = NULL;
+    if (!cbs || !g_wireless_wrap_on) return cbs;
+    if (cbs != (void *)buf) memcpy(buf, cbs, OC_AAP_CBS_WORDS * sizeof(void *));
+    if (prev_cb_out) *prev_cb_out = g_wireless_saved_cb;
+    g_wireless_saved_cb = buf[0];
+    buf[0] = (void *)mock_wireless_status_cb;
+    return (void *)buf;
+}
+void oc_aa_wireless_restore_cb(void *prev_cb) {
+    ++g_wireless_restore_calls;
+    g_wireless_restored_val = prev_cb;
+    g_wireless_saved_cb = prev_cb;
+}
+void oc_aa_wireless_after_create(void *handle) { (void)handle; }
+void oc_aa_wireless_on_stop(void *handle) { (void)handle; }
+void oc_aa_wireless_before_destroy(void *handle) { (void)handle; }
 
 /* Stubs required by touch.c under OC_AA_HOST_TEST */
 static int g_touch_on = 0;
@@ -104,6 +130,7 @@ static pthread_cond_t g_rec_cv = PTHREAD_COND_INITIALIZER;
 static hud_rec_t g_recs[128];
 static int g_rec_count = 0;
 static int g_fail_msg1 = 0;
+static int g_fail_msg2 = 0;
 
 int mock_hud_send_msg1(uint32_t maneuver, uint16_t dist_tenths, uint8_t dist_unit,
                        uint16_t speed_limit, uint8_t speed_unit, uint8_t sync_bit) {
@@ -130,6 +157,11 @@ int mock_hud_send_msg1(uint32_t maneuver, uint16_t dist_tenths, uint8_t dist_uni
 
 int mock_hud_send_msg2(const char *street, uint8_t sync_bit) {
     pthread_mutex_lock(&g_rec_mu);
+    if (g_fail_msg2 > 0) {
+        --g_fail_msg2;
+        pthread_mutex_unlock(&g_rec_mu);
+        return 0;
+    }
     assert(g_rec_count < 128);
     hud_rec_t *r = &g_recs[g_rec_count++];
     memset(r, 0, sizeof(*r));
@@ -145,6 +177,7 @@ static void reset_recs(void) {
     pthread_mutex_lock(&g_rec_mu);
     g_rec_count = 0;
     g_fail_msg1 = 0;
+    g_fail_msg2 = 0;
     pthread_mutex_unlock(&g_rec_mu);
 }
 
@@ -312,6 +345,130 @@ static void test_turn_and_distance_mapping(void) {
     /* Both invalid -> None */
     oc_test_hud_map_distance(-1, -1, 0, &d, &u);
     assert(d == 0u && u == OC_HUD_UNIT_NONE);
+
+    /* oc_hud_div_u32 high-bit divisors (>= 0x80000000u) */
+    assert(oc_hud_div_u32(0x7fffffffu, 0x80000000u) == 0u);
+    assert(oc_hud_div_u32(0x80000000u, 0x80000000u) == 1u);
+    assert(oc_hud_div_u32(0xffffffffu, 0x80000000u) == 1u);
+    assert(oc_hud_div_u32(0xfffffffeu, 0xffffffffu) == 0u);
+    assert(oc_hud_div_u32(0xffffffffu, 0xffffffffu) == 1u);
+}
+
+static void assert_valid_dbus_utf8(const char *s) {
+    const unsigned char *p = (const unsigned char *)s;
+    size_t n = strlen(s);
+    assert(n < OC_HUD_STREET_CAP);
+    size_t i = 0;
+    while (i < n) {
+        unsigned char b0 = p[i];
+        assert(b0 >= 0x20u && b0 != 0x7fu);
+        if (b0 < 0x80u) {
+            ++i;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            assert(i + 1 < n && (p[i + 1] & 0xC0u) == 0x80u);
+            i += 2;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            assert(i + 2 < n && (p[i + 1] & 0xC0u) == 0x80u && (p[i + 2] & 0xC0u) == 0x80u);
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                          ((uint32_t)(p[i + 1] & 0x3Fu) << 6) |
+                          (uint32_t)(p[i + 2] & 0x3Fu);
+            assert(cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu) &&
+                   !(cp >= 0xFDD0u && cp <= 0xFDEFu) && (cp & 0xFFFEu) != 0xFFFEu);
+            i += 3;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            assert(i + 3 < n && (p[i + 1] & 0xC0u) == 0x80u &&
+                   (p[i + 2] & 0xC0u) == 0x80u && (p[i + 3] & 0xC0u) == 0x80u);
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                          ((uint32_t)(p[i + 1] & 0x3Fu) << 12) |
+                          ((uint32_t)(p[i + 2] & 0x3Fu) << 6) |
+                          (uint32_t)(p[i + 3] & 0x3Fu);
+            assert(cp >= 0x10000u && cp <= 0x10FFFFu && (cp & 0xFFFEu) != 0xFFFEu);
+            i += 4;
+        } else {
+            assert(0 && "invalid UTF-8 lead byte");
+        }
+    }
+}
+
+static void test_utf8_and_control_sanitization(void) {
+    char dst[OC_HUD_STREET_CAP];
+
+    /* 2-byte UTF-8 ('é' = C3 A9) straddling byte 63: 62 'a' + 2-byte 'é' -> truncates to 62 'a' */
+    char *b2 = (char *)malloc(64);
+    assert(b2 != NULL);
+    memset(b2, 'a', 62);
+    b2[62] = (char)0xC3;
+    b2[63] = (char)0xA9;
+    oc_test_hud_copy_road(dst, b2, 64u);
+    free(b2);
+    assert_valid_dbus_utf8(dst);
+    assert(strlen(dst) == 62u);
+
+    /* 3-byte UTF-8 (en-dash E2 80 93) straddling byte 63: 61 'b' + 3 bytes -> truncates to 61 */
+    char *b3 = (char *)malloc(64);
+    assert(b3 != NULL);
+    memset(b3, 'b', 61);
+    b3[61] = (char)0xE2;
+    b3[62] = (char)0x80;
+    b3[63] = (char)0x93;
+    oc_test_hud_copy_road(dst, b3, 64u);
+    free(b3);
+    assert_valid_dbus_utf8(dst);
+    assert(strlen(dst) == 61u);
+
+    /* 3-byte UTF-8 fitting exact 63 bytes: 60 'b' + 3 bytes -> keeps all 63 bytes */
+    char *b3_fit = (char *)malloc(63);
+    assert(b3_fit != NULL);
+    memset(b3_fit, 'b', 60);
+    b3_fit[60] = (char)0xE2;
+    b3_fit[61] = (char)0x80;
+    b3_fit[62] = (char)0x99;
+    oc_test_hud_copy_road(dst, b3_fit, 63u);
+    free(b3_fit);
+    assert_valid_dbus_utf8(dst);
+    assert(strlen(dst) == 63u);
+
+    /* 4-byte UTF-8 (F0 9F 9A 97) straddling byte 63: 60 'c' + 4 bytes -> truncates to 60 */
+    char *b4 = (char *)malloc(64);
+    assert(b4 != NULL);
+    memset(b4, 'c', 60);
+    b4[60] = (char)0xF0;
+    b4[61] = (char)0x9F;
+    b4[62] = (char)0x9A;
+    b4[63] = (char)0x97;
+    oc_test_hud_copy_road(dst, b4, 64u);
+    free(b4);
+    assert_valid_dbus_utf8(dst);
+    assert(strlen(dst) == 60u);
+
+    /* Malformed sequences: overlongs, surrogates, >U+10FFFF, noncharacters, stray continuations */
+    const unsigned char bad[] = {
+        'O', 'k',
+        0xC0, 0xAF,                   /* overlong 2-byte */
+        0xE0, 0x80, 0xAF,             /* overlong 3-byte */
+        0xF0, 0x80, 0x80, 0xAF,       /* overlong 4-byte */
+        0xED, 0xA0, 0x80,             /* UTF-16 high surrogate U+D800 */
+        0xED, 0xBF, 0xBF,             /* UTF-16 low surrogate U+DFFF */
+        0xF4, 0x90, 0x80, 0x80,       /* > U+10FFFF */
+        0xEF, 0xB7, 0x90,             /* noncharacter U+FDD0 */
+        0xEF, 0xBF, 0xBE,             /* noncharacter U+FFFE */
+        0x80, 0xBF, 0xFE, 0xFF,       /* stray continuations & invalid leads */
+        '-', 0xC3, 0xA9,              /* valid 'é' */
+        0xE2, 0x80                    /* truncated 3-byte at buffer end */
+    };
+    char *bad_heap = (char *)malloc(sizeof(bad));
+    assert(bad_heap != NULL);
+    memcpy(bad_heap, bad, sizeof(bad));
+    oc_test_hud_copy_road(dst, bad_heap, (uint32_t)sizeof(bad));
+    free(bad_heap);
+    assert_valid_dbus_utf8(dst);
+    assert(strcmp(dst, "Ok-\xC3\xA9") == 0);
+
+    /* Control characters: leading/trailing/repeated \r\n\t collapsed; other controls stripped */
+    const char *ctrl = "\n\r\tMain\r\n\tSt\x07\x1b\x7f!\r\n";
+    oc_test_hud_copy_road(dst, ctrl, (uint32_t)strlen(ctrl));
+    assert_valid_dbus_utf8(dst);
+    assert(strcmp(dst, "Main St!") == 0);
 }
 
 static void test_xml_splicing_matrix(const char *dir) {
@@ -543,11 +700,159 @@ static void test_nav_cb_lifecycle_coalescing_and_asan_road(void) {
     assert(g_recs[base + 1].kind == 2 && g_recs[base + 1].street[0] == '\0');
 }
 
+static void orig_status_cb(void *ctx, uint32_t st) { (void)ctx; (void)st; }
+
+static void test_combined_wireless_hud_wrap_and_rollback(void) {
+    void *cbs[OC_AAP_CBS_WORDS];
+    memset(cbs, 0, sizeof(cbs));
+    cbs[0] = (void *)orig_status_cb;
+    cbs[10] = (void *)orig_nav_cb;
+    cbs[18] = (void *)(uintptr_t)0x55667788u;
+
+    g_wireless_wrap_on = 1;
+    g_wireless_saved_cb = (void *)(uintptr_t)0x1111u;
+    g_wireless_restore_calls = 0;
+    g_wireless_restored_val = NULL;
+    g_hud_on = 1;
+    g_touch_on = 0;
+
+    /* Both wireless (slot 0) and HUD (slot 10) wrap in-place on cbs_buf; slot 18 preserved */
+    void *h = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h) == 0);
+    assert(g_captured_cbs[0] == (void *)mock_wireless_status_cb);
+    assert(g_captured_cbs[10] != NULL && g_captured_cbs[10] != (void *)orig_nav_cb);
+    assert(g_captured_cbs[18] == (void *)(uintptr_t)0x55667788u);
+    assert(aap_destroy_session(&h) == 0);
+
+    /* Failed aap_create_session rolls back BOTH wireless and HUD saved callbacks */
+    void *prev_w = g_wireless_saved_cb;
+    g_wireless_restore_calls = 0;
+    g_create_rc = -1;
+    h = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h) == -1);
+    assert(g_wireless_restore_calls == 1);
+    assert(g_wireless_restored_val == prev_w);
+    g_create_rc = 0;
+    g_wireless_wrap_on = 0;
+}
+
+static void test_retry_backoff_partial_emit_and_edge_cases(void) {
+    void *cbs[OC_AAP_CBS_WORDS];
+    memset(cbs, 0, sizeof(cbs));
+    cbs[10] = (void *)orig_nav_cb;
+    g_hud_on = 1;
+    g_touch_on = 0;
+    reset_recs();
+
+    void *h = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h) == 0);
+    nav_cb_fn wrapped = (nav_cb_fn)g_captured_cbs[10];
+
+    /* 1. g_fail_msg1=1 triggers backoff retry without advancing SyncBit past 1 */
+    pthread_mutex_lock(&g_rec_mu);
+    g_fail_msg1 = 1;
+    pthread_mutex_unlock(&g_rec_mu);
+    t_nav_turn_t t1 = { 0x0501u, "Retry Rd", 8u, 1u, 4u, NULL, 0u, -1, -1 };
+    t_nav_dist_t d1 = { 0x0502u, 400, 20, 400000, 1u };
+    wrapped(NULL, &t1);
+    wrapped(NULL, &d1);
+    assert(wait_recs(2, 1000) == 2);
+    assert(g_recs[0].kind == 1 && g_recs[0].maneuver == OC_HUD_ICON_TURN_LEFT &&
+           g_recs[0].sync_bit == 1u);
+    assert(g_recs[1].kind == 2 && strcmp(g_recs[1].street, "Retry Rd") == 0 &&
+           g_recs[1].sync_bit == 1u);
+
+    /* 2. Non-empty -> empty street clears street with SyncBit=0 + Msg2("", 0) */
+    t_nav_turn_t t_empty = { 0x0501u, "", 0u, 2u, 4u, NULL, 0u, -1, -1 };
+    wrapped(NULL, &t_empty);
+    wrapped(NULL, &d1);
+    assert(wait_recs(4, 1000) == 4);
+    assert(g_recs[2].kind == 1 && g_recs[2].maneuver == OC_HUD_ICON_TURN_RIGHT &&
+           g_recs[2].sync_bit == 0u);
+    assert(g_recs[3].kind == 2 && g_recs[3].street[0] == '\0' && g_recs[3].sync_bit == 0u);
+
+    /* 3. Handle mismatch on stop/destroy must NOT clear or stop active session */
+    void *other = (void *)(uintptr_t)0xDEADBEEFu;
+    assert(aap_stop_session(&other) == 0);
+    assert(aap_destroy_session(&other) == 0);
+    sleep_ms(30);
+    assert(wait_recs(5, 10) == 4);
+
+    /* 4. Re-create session without prior destroy cleanly clears old HUD and restarts */
+    void *h2 = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h2) == 0);
+    assert(wait_recs(6, 1000) == 6);
+    assert(g_recs[4].kind == 1 && g_recs[4].maneuver == 0u && g_recs[4].sync_bit == 0u);
+    assert(g_recs[5].kind == 2 && g_recs[5].street[0] == '\0');
+    wrapped = (nav_cb_fn)g_captured_cbs[10];
+
+    /* 5. Distance-before-turn ordering: Active -> Distance -> Turn flushes after coalesce */
+    t_nav_status_t st_act = { 0x0500u, 1u };
+    wrapped(NULL, &st_act);
+    wrapped(NULL, &d1);
+    sleep_ms(20);
+    assert(wait_recs(7, 10) == 6);
+    wrapped(NULL, &t1);
+    assert(wait_recs(8, 1000) == 8);
+    assert(g_recs[6].kind == 1 && g_recs[6].maneuver == OC_HUD_ICON_TURN_LEFT &&
+           g_recs[6].dist_unit == OC_HUD_UNIT_NONE && g_recs[6].sync_bit == 1u);
+    assert(g_recs[7].kind == 2 && strcmp(g_recs[7].street, "Retry Rd") == 0);
+    assert(aap_destroy_session(&h2) == 0);
+    assert(g_rec_count == 10);
+
+    /* 6. Partial emit failure on FIRST maneuver (msg1 succeeds, msg2 fails):
+     *    immediate aap_destroy_session BEFORE retry expires MUST still emit zero-clear! */
+    reset_recs();
+    void *h3 = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h3) == 0);
+    wrapped = (nav_cb_fn)g_captured_cbs[10];
+    pthread_mutex_lock(&g_rec_mu);
+    g_fail_msg2 = 1;
+    pthread_mutex_unlock(&g_rec_mu);
+    wrapped(NULL, &t1);
+    wrapped(NULL, &d1);
+    assert(wait_recs(1, 1000) == 1); /* msg1 succeeded, msg2 failed */
+    assert(g_recs[0].kind == 1 && g_recs[0].maneuver == OC_HUD_ICON_TURN_LEFT);
+    assert(aap_destroy_session(&h3) == 0);
+    assert(g_rec_count == 3);
+    assert(g_recs[1].kind == 1 && g_recs[1].maneuver == 0u && g_recs[1].sync_bit == 0u);
+    assert(g_recs[2].kind == 2 && g_recs[2].street[0] == '\0' && g_recs[2].sync_bit == 0u);
+
+    /* 7. Partial emit failure followed by NavStatus(INACTIVE) clears once retry expires */
+    reset_recs();
+    void *h4 = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h4) == 0);
+    wrapped = (nav_cb_fn)g_captured_cbs[10];
+    pthread_mutex_lock(&g_rec_mu);
+    g_fail_msg2 = 1;
+    pthread_mutex_unlock(&g_rec_mu);
+    wrapped(NULL, &t1);
+    wrapped(NULL, &d1);
+    assert(wait_recs(1, 1000) == 1);
+    t_nav_status_t st_off = { 0x0500u, 2u };
+    wrapped(NULL, &st_off);
+    assert(wait_recs(3, 1000) == 3);
+    assert(g_recs[1].kind == 1 && g_recs[1].maneuver == 0u && g_recs[1].sync_bit == 0u);
+    assert(g_recs[2].kind == 2 && g_recs[2].street[0] == '\0' && g_recs[2].sync_bit == 0u);
+
+    /* 8. All-zero turn (UNKNOWN + empty street + no dist) followed by INACTIVE resets has_sent */
+    t_nav_turn_t t_zero = { 0x0501u, "", 0u, 3u, 0u, NULL, 0u, -1, -1 };
+    wrapped(NULL, &t_zero);
+    assert(wait_recs(5, 1000) == 5);
+    wrapped(NULL, &st_off);
+    sleep_ms(30);
+    assert(aap_destroy_session(&h4) == 0);
+    assert(g_rec_count == 5); /* already zero on HUD -> no redundant teardown clear */
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     test_turn_and_distance_mapping();
+    test_utf8_and_control_sanitization();
     test_xml_splicing_matrix(argv[1]);
     test_nav_cb_lifecycle_coalescing_and_asan_road();
+    test_combined_wireless_hud_wrap_and_rollback();
+    test_retry_backoff_partial_emit_and_edge_cases();
     puts("AA HUD host tests PASSED");
     return 0;
 }
@@ -565,7 +870,9 @@ int main(int argc, char **argv) {
                 "-Werror",
                 "-fsanitize=address,undefined",
                 "-DOC_AA_TOUCH_HOST_TEST",
+                "-DOC_AA_WIRELESS_HOST_TEST",
                 "-DOC_AA_HUD_HOST_TEST",
+                "-DOC_HUD_RECONNECT_MS=80u",
                 f"-I{ROOT / 'cmu/features/aa'}",
                 str(harness),
                 str(ROOT / "cmu/features/aa/hud.c"),

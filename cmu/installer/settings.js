@@ -1046,11 +1046,9 @@ var OpenConnectSettings = (function () {
           if (!has(values, item) || values[item] === desired) {
             return;
           }
-          if (choice === "androidAuto") {
-            row = findService(values, "android-auto");
-            if (row && !row.saved) {
-              return;
-            }
+          row = findService(values, "android-auto");
+          if (row && !row.saved) {
+            return;
           }
           label = "HUD navigation";
           text = enabling

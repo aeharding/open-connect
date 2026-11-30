@@ -67,6 +67,8 @@ Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behav
 - **Full-color J78 HUD:** additionally displays the next street/guidance name synced with each maneuver.
 - Clears the HUD automatically when navigation ends, Android Auto stops, or the phone disconnects. This option is disabled while **Android Auto** itself is turned off.
 
+Live bench verification on `74.00.324A NA` confirmed `<navigation>` `ENUM` negotiation in `aap_service` and end-to-end `libaap_interface.so` SysV IPC → `aa.so` → `com.jci.vbs.navi` `SetHUDDisplayMsgReq`/`SetHUD_Display_Msg2` delivery (`9/9` `VBS_OK` replies). Live phone GPS route generation and visual inspection on a physical Active Driving Display remain pending real-car qualification.
+
 ## Change the setting
 
 Turn **Android Auto** off and confirm **Disable** if you don’t use it. Turn it back on and confirm **Enable** to restore built-in support after a full restart.

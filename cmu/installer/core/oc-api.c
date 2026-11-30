@@ -1094,7 +1094,7 @@ static __attribute__((noinline)) int oc_handle_import_prefs(OcApiCtx *c) {
         if (oc_run_cmd(bs_path,a_argv,-1,0,0,-1)!=0) return api_err(c,"state_changed");
         return oc_api_emit_ctx(c,0,0);
     }
-    return oc_apply_prefs_change(c,bs_path,&cat,old_t,old_w,old_b,old_wl,old_aa,old_aaw,old_as,old_ce,old_ch,old_so,old_ml,old_hs,old_pw,old_hn,cur_nvram,(chg&16384u)!=0);
+    return oc_apply_prefs_change(c,bs_path,&cat,old_t,old_w,old_b,old_wl,old_aa,old_aaw,old_as,old_ce,old_ch,old_so,old_ml,old_hs,old_hn,old_pw,cur_nvram,(chg&16384u)!=0);
 }
 
 /* Native USB fence: verify active pinned Settings session matches boot-selected package. */

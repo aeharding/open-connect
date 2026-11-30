@@ -2788,6 +2788,32 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(p_pw_im1.returncode, 0, (r_pw_im1, p_pw_im1.stderr))
             self.assertEqual(r_pw_im1["preferWireless"], 1)
+            snap4_pw1 = r_pw_im1["revision"]
+
+            # Settings import|prefs swapping hud-nav and prefer-wireless (1/1 -> 0/1 -> 1/0 -> 0/1 -> 1/1)
+            # catches any transposed old_hn/old_pw argument in oc_handle_import_prefs().
+            cur_rev = snap4_pw1
+            for hn_val, pw_val in ((0, 1), (1, 0), (0, 1), (1, 1)):
+                (vol / "open-connect.prefs").write_text(
+                    f"OCPREFS1\nhud-nav={hn_val}\nprefer-wireless={pw_val}\n"
+                )
+                p_sw, r_sw = self._call_api(
+                    api_bin, set_sess, cur_rev, "import", "prefs", env=env_wl
+                )
+                self.assertEqual(p_sw.returncode, 0, (hn_val, pw_val, r_sw, p_sw.stderr))
+                self.assertEqual(r_sw["hudNav"], hn_val)
+                self.assertEqual(r_sw["preferWireless"], pw_val)
+                self.assertNotEqual(r_sw["revision"], cur_rev)
+                cur_rev = r_sw["revision"]
+                self.assertEqual(
+                    subprocess.run(
+                        [str(bs_bin), "audit", str(root), cur_rev],
+                        env=env_wl,
+                        capture_output=True,
+                    ).returncode,
+                    0,
+                )
+            r_pw_im1 = r_sw
             snap4 = r_pw_im1["revision"]
             self.assertIn(
                 "/tmp/open-connect/feature/usbmgr.so",

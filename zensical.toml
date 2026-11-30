@@ -79,6 +79,7 @@ nav = [
       { "Findings" = "reverse-engineering.md" },
       { "Firmware 74 integration" = "cmu/firmware74.md" },
       { "Wireless CarPlay" = "cmu/wireless-carplay.md" },
+      { "Wireless Android Auto" = "cmu/wireless-android-auto.md" },
       { "Factory Reset" = "cmu/factory-reset.md" }
     ] }
   ] }

@@ -22,6 +22,7 @@ complete firmware specification.
 - [Why does restoring a file require keeping its original inode alive?](../reverse-engineering.md#why-the-original-login-needs-a-hardlink)
 - [How do USB launch, SD bench storage and wired CarPlay coexist?](../reverse-engineering.md#v74-usb-launch-and-sd-bench-storage)
 - [How does Mazda select wireless CarPlay and Wi-Fi modes?](wireless-carplay.md)
+- [How does native Wireless Android Auto handle startup, touch, and 2.4 GHz coexistence?](wireless-android-auto.md)
 - [What does Mazda Factory Reset delete?](factory-reset.md)
 
 The [architecture discussion](../extension-architecture.md) distinguishes the

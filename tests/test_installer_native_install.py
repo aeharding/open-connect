@@ -168,9 +168,7 @@ class NativeInstall(unittest.TestCase):
             (0x3F382, b"\x03"),
             (0x3F386, b"\x03"),
             (0x3F388, b"\x03"),
-            (0x3F38E, b"\x84"),
             (0x3F395, b"\x30"),
-            (0x3F39A, b"\x84"),
             (0x3F3A1, b"\x30"),
         ):
             wl_fw_exp[off : off + len(rep)] = rep

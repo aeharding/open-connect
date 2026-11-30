@@ -579,16 +579,15 @@ static int oc_open_verified_wl128x(int root, int *fwdir_out) {
 
 static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
     /* Cap WL1285Q AP-mode Soft Gemini Table 6 (SG_REQ_MGR_AP_BASED_MODE_TABLE) BT ACL
-     * serving time to 3 TU (3.07 ms) and extend WLAN EDR serving time to 100 TU (102.4 ms),
-     * preserving BT HFP eSCO voice priority (20/25) natively. */
+     * serving time to 3 TU (3.07 ms) and extend WLAN EDR max serving time to 100 TU
+     * (102.4 ms) while keeping WLAN EDR min at stock 20 TU so idle AP startup does not
+     * starve initial BT SDP/HFP negotiation (#321), preserving BT HFP eSCO priority natively. */
     static const oc_u8 b_03[1]={0x03};
     static const oc_u8 b_wl[2]={0x64,0x24};
-    static const oc_u8 b_84[1]={0x84};
     static const oc_u8 b_30[1]={0x30};
-    static const struct { unsigned off, len; const void *data; } fw_p[10]={
+    static const struct { unsigned off, len; const void *data; } fw_p[8]={
         {0x3f372u,1u,b_03},{0x3f37cu,2u,b_wl},{0x3f380u,1u,b_03},{0x3f382u,1u,b_03},
-        {0x3f386u,1u,b_03},{0x3f388u,1u,b_03},{0x3f38eu,1u,b_84},{0x3f395u,1u,b_30},
-        {0x3f39au,1u,b_84},{0x3f3a1u,1u,b_30}
+        {0x3f386u,1u,b_03},{0x3f388u,1u,b_03},{0x3f395u,1u,b_30},{0x3f3a1u,1u,b_30}
     };
     long sfd=oc_openat(fdir,"wl128x-fw-4-sr.bin",OC_READ,0);
     OcMeta sm={0};
@@ -596,7 +595,7 @@ static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
     int ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
         sm.size<=1048576 && oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size);
     if (sfd>=0 && oc_close((int)sfd)<0) ok=0;
-    for (unsigned i=0; ok && i<10; ++i)
+    for (unsigned i=0; ok && i<8; ++i)
         ok=oc_patch_mem_at((int)ofd,(unsigned)sm.size,fw_p[i].off,fw_p[i].data,fw_p[i].len);
     if (ok) ok=oc_mode((int)ofd,0600)>=0 && oc_sync((int)ofd)>=0;
     if (ofd>=0 && oc_close((int)ofd)<0) ok=0;
@@ -718,7 +717,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
         "fba1cd3d179160f9920b5a1fb398d43aa0d05bb14d913eabb5d3674809aad8c3");
     if (!oc_open_verified_wl128x(root,&wl_fdir)) { ferr="wl128x_inputs_changed"; goto out; }
     const char *wl_fw_pin=oc_pin_digest("composed/wl128x-fw-4-sr.bin",
-        "b8a6db7dd19bc62b9bf52ea6e6fa076556355492f66ee52dbae2a4eecad3a2eb");
+        "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc");
 
     OcManifest reused_mf;
     int reused=oc_try_reuse_composed(data_fd,root_path,wleaf,wfd,&pmf,

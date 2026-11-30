@@ -286,6 +286,9 @@ int mock_dm_get_device_settings(void *dm_h, void *dev_h, uint32_t *settings) {
     return 1;
 }
 
+static int g_now_calls = 0;
+static int g_now_at_ap_start = 0;
+static int g_now_at_ap_get = 0;
 static int g_ap_started = 0;
 static int g_ap_start_calls = 0;
 static int g_ap_start_fail = 0;
@@ -301,6 +304,7 @@ int mock_nms_should_prewarm_ap(void) {
 int mock_nms_start_ap(void) {
     pthread_mutex_lock(&g_mu);
     ++g_ap_start_calls;
+    g_now_at_ap_start = g_now_calls;
     int fail = g_ap_start_fail;
     int attach = g_ap_start_attach_wired;
     g_ap_start_attach_wired = 0;
@@ -316,6 +320,7 @@ static int g_ap_get_calls = 0;
 int mock_nms_get_ap_creds(test_ap_creds_t *out) {
     pthread_mutex_lock(&g_mu);
     ++g_ap_get_calls;
+    g_now_at_ap_get = g_now_calls;
     int on = g_ap_started;
     pthread_mutex_unlock(&g_mu);
     memset(out, 0, sizeof(*out));
@@ -583,6 +588,7 @@ static void push_bds_event(const test_bds_event_t *ev) {
 static uint32_t g_clock_ms = 1000u;
 uint32_t mock_now_ms(void) {
     pthread_mutex_lock(&g_mu);
+    ++g_now_calls;
     uint32_t v = g_clock_ms;
     pthread_mutex_unlock(&g_mu);
     return v;
@@ -1865,8 +1871,16 @@ int main(int argc, char **argv) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         wait_cond(&g_ap_start_calls, ap_starts_before + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
+        int snap_start = g_now_at_ap_start;
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_now_calls, snap_start + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
         g_clock_ms = 202000u;
         pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
         wait_cond(&g_update_calls, updates_before + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         assert(g_ap_started == 1);
@@ -1886,6 +1900,10 @@ int main(int argc, char **argv) {
 
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         wait_cond(&g_ap_get_calls, gets_before + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        int snap_get = g_now_at_ap_get;
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_now_calls, snap_get + 1, __LINE__);
         usleep(20000);
         pthread_mutex_lock(&g_mu);
         assert(g_ap_start_calls == ap_starts_before);
@@ -1893,6 +1911,10 @@ int main(int argc, char **argv) {
         g_ap_started = 1;
         g_clock_ms = 212000u;
         pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
         wait_cond(&g_update_calls, updates_before + 1, __LINE__);
         /* Now WPP connects and must reuse pushed_ap without another aap_update_info. */
         assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
@@ -1925,25 +1947,51 @@ int main(int argc, char **argv) {
         g_carplay_active = 0;
         g_clock_ms = 220000u;
         gets_before = g_ap_get_calls;
+        int en_before_7c = g_en_calls;
         pthread_mutex_unlock(&g_mu);
 
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         wait_cond(&g_ap_get_calls, gets_before + 1, __LINE__);
-        /* Attach wired AA while ap_prewarm_armed == 1, then advance clock past retry. */
+        pthread_mutex_lock(&g_mu);
+        snap_get = g_now_at_ap_get;
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_now_calls, snap_get + 1, __LINE__);
+        /* Attach wired AA (handle at dev_info + 4) while ap_prewarm_armed == 1,
+         * then advance clock past retry and wake poll(). Must retire cleanly without
+         * spinning poll(..., 0) or probing AP creds again. */
         uint8_t wired7[2184] = {0};
         void *wired7_h = (void *)(uintptr_t)0x7777u;
-        memcpy(wired7, &wired7_h, sizeof(wired7_h));
+        memcpy(wired7 + 4, &wired7_h, sizeof(wired7_h));
         g_reg_en_cb(dm_h, wired7, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7c + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         int gets_after_wired = g_ap_get_calls;
+        int now_after_wired = g_now_calls;
         g_clock_ms = 225000u;
         pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        usleep(40000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_ap_get_calls == gets_after_wired);
+        assert(g_now_calls - now_after_wired < 50);
+        pthread_mutex_unlock(&g_mu);
+        /* Detach wired AA and wake past another retry window: pre-warm stays retired. */
+        uint8_t wired7_cause[8] = {0};
+        g_reg_dis_cb(dm_h, wired7, wired7_cause, g_reg_ctx);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 230000u;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
         usleep(40000);
         pthread_mutex_lock(&g_mu);
         assert(g_ap_get_calls == gets_after_wired);
         pthread_mutex_unlock(&g_mu);
-        uint8_t wired7_cause[8] = {0};
-        g_reg_dis_cb(dm_h, wired7, wired7_cause, g_reg_ctx);
         assert(aap_destroy_session(&aap_h) == 0);
 
         /* 7d: CarPlay active at boot skips pre-warm */
@@ -1951,7 +1999,7 @@ int main(int argc, char **argv) {
         g_ap_started = 0;
         g_ap_allow_prewarm = 1;
         g_carplay_active = 1;
-        g_clock_ms = 230000u;
+        g_clock_ms = 235000u;
         ap_starts_before = g_ap_start_calls;
         updates_before = g_update_calls;
         pthread_mutex_unlock(&g_mu);
@@ -1976,12 +2024,17 @@ int main(int argc, char **argv) {
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
         for (int t = 1; t <= 20; ++t) {
             wait_cond(&g_ap_get_calls, gets_before + t, __LINE__);
+            if (t < 20) {
+                pthread_mutex_lock(&g_mu);
+                int snap_t = g_now_at_ap_get;
+                pthread_mutex_unlock(&g_mu);
+                wait_cond(&g_now_calls, snap_t + 1, __LINE__);
+            }
             pthread_mutex_lock(&g_mu);
             g_clock_ms = 240000u + (uint32_t)t * 1500u;
             pthread_mutex_unlock(&g_mu);
             char wb = 1;
-            ssize_t wr = write(g_dbus_pipe[1], &wb, 1);
-            (void)wr;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
         }
         usleep(40000);
         pthread_mutex_lock(&g_mu);

@@ -2384,8 +2384,8 @@ static void *wireless_supervisor_main(void *arg) {
             sync_a2dp_policy(&st, conn);
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
-            if (wstop_requested(stop_fd)) break;
         }
+        if (wstop_requested(stop_fd)) break;
         maybe_send_outbound_connect(&st, conn);
 
         oc_wpollfd_t pfds[4];

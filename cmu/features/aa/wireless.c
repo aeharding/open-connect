@@ -2346,26 +2346,38 @@ static void sup_dbus_close(void **conn_io, int *fd_io, char unique_out[64]) {
     unique_out[0] = '\0';
 }
 
+static int is_yielding_dbus_event(const oc_bds_event_t *ev) {
+    return ev->msg_type == OC_CDRP_REQ_RESET_AA || ev->msg_type == OC_AA_CTL_DISCONNECT ||
+           (ev->msg_type == OC_CDRP_SIG_CONNECTED_DEVICE && ev->status == 1u);
+}
+
 static void dispatch_dbus_batch(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                                 const oc_bds_event_t *batch, uint32_t count, int carplay_only) {
     for (uint32_t i = 0u; i < count; ++i) {
-        if (!carplay_only && wstop_requested(stop_fd)) break;
-        /* If CDRP SetDeviceSettings(index=1) and CarPlay LockAddSignal landed in
-         * the same D-Bus read burst (Enable CarPlay ON), record CarPlay's ADD lock
-         * before yielding so AA never unlocks underneath CarPlay (Neon R1 M1). */
-        if (!carplay_only && batch[i].msg_type == OC_CDRP_REQ_RESET_AA &&
-            batch[i].status == 1u) {
+        if (!carplay_only && wstop_requested(stop_fd)) {
+            /* Do not discard already-popped CarPlay ADD-lock transitions during
+             * teardown; finish scanning the prefetched batch in carplay_only mode. */
+            carplay_only = 1;
+        }
+        if (carplay_only) {
+            if (batch[i].msg_type == OC_CARPLAY_SIG_LOCK_ADD ||
+                batch[i].msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
+                handle_bds_event(st, dbus_conn, stop_fd, &batch[i], 0);
+            }
+            continue;
+        }
+        /* If a yielding event and CarPlay LockAddSignal landed in the same
+         * D-Bus read burst (e.g. Enable CarPlay ON), record CarPlay's ADD lock
+         * before yielding so AA never unlocks underneath CarPlay (Neon R1 M1 / R2 M1). */
+        if (is_yielding_dbus_event(&batch[i])) {
             for (uint32_t j = i + 1u; j < count; ++j) {
                 if (batch[j].msg_type == OC_CARPLAY_SIG_LOCK_ADD) {
                     record_carplay_add_lock(st);
                     break;
                 }
-                if (batch[j].msg_type == OC_CARPLAY_SIG_UNLOCK_ADD) {
-                    break;
-                }
             }
         }
-        handle_bds_event(st, dbus_conn, stop_fd, &batch[i], !carplay_only);
+        handle_bds_event(st, dbus_conn, stop_fd, &batch[i], 1);
     }
 }
 
@@ -2385,7 +2397,6 @@ static void drain_dbus_signals(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
         }
         if (n == 0u) break;
         dispatch_dbus_batch(st, *conn_io, stop_fd, batch, n, carplay_only);
-        if (n < 8u) break;
     }
     if (!mock_dbus_is_connected(*conn_io)) {
         sup_dbus_close(conn_io, dbus_fd_io, st->dbus_unique_name);
@@ -2409,7 +2420,6 @@ static void drain_dbus_signals(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
         }
         if (n == 0u) break;
         dispatch_dbus_batch(st, c, stop_fd, batch, n, carplay_only);
-        if (n < 8u) break;
     }
     if (!rw_ok || !dbus_connection_get_is_connected(c)) {
         sup_dbus_close(conn_io, dbus_fd_io, st->dbus_unique_name);

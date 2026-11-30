@@ -546,11 +546,28 @@ void mock_jcidbus_signal_free(void *sig) {
 static int g_pty_pair[2] = {-1, -1};
 static int g_pty_open_calls = 0;
 static int g_carplay_active = 0;
+static int g_cp_active_pause = 0;
+static int g_cp_active_in_flight = 0;
+static const test_bds_event_t *g_cp_active_silent_push = NULL;
+static void push_bds_event_silent(const test_bds_event_t *ev);
 
 int mock_carplay_is_active(void) {
     pthread_mutex_lock(&g_mu);
+    const test_bds_event_t *silent = g_cp_active_silent_push;
+    g_cp_active_silent_push = NULL;
+    if (g_cp_active_pause) {
+        g_cp_active_in_flight = 1;
+        pthread_cond_broadcast(&g_cb_cv);
+        while (g_cp_active_pause) {
+            pthread_cond_wait(&g_cb_cv, &g_mu);
+        }
+        g_cp_active_in_flight = 0;
+    }
     int v = g_carplay_active;
     pthread_mutex_unlock(&g_mu);
+    if (silent) {
+        push_bds_event_silent(silent);
+    }
     return v;
 }
 
@@ -630,11 +647,17 @@ int mock_dbus_pop_bds_event(void *conn_v, test_bds_event_t *out) {
     return 1;
 }
 
-static void push_bds_event(const test_bds_event_t *ev) {
+static void push_bds_event_silent(const test_bds_event_t *ev) {
+    /* Enqueue without signaling g_dbus_pipe[1], simulating libdbus buffering an
+     * arriving signal into userspace during a synchronous RPC so poll() won't wake. */
     pthread_mutex_lock(&g_mu);
     g_bds_q[g_bds_tail] = *ev;
     g_bds_tail = (g_bds_tail + 1) % 16;
     pthread_mutex_unlock(&g_mu);
+}
+
+static void push_bds_event(const test_bds_event_t *ev) {
+    push_bds_event_silent(ev);
     char b = 1;
     assert(write(g_dbus_pipe[1], &b, 1) == 1);
 }
@@ -2026,8 +2049,9 @@ int main(int argc, char **argv) {
         push_bds_event(&cp_fail);
         usleep(20000);
 
-        /* M1: Batched [SetDeviceSettings(index=1), LockAddSignal] landing in the same
-         * D-Bus read burst (Enable CarPlay ON) yields AA WITHOUT unlocking underneath CarPlay. */
+        /* M1 + R2-M1: Batched [SetDeviceSettings(index=1), UNLOCK_ADD, LOCK_ADD] AND
+         * [ConnectedDeviceSignal(1), LOCK_ADD] landing in the same D-Bus read burst yield
+         * AA WITHOUT unlocking underneath CarPlay. */
         g_captured_status_cb(NULL, tcp_conn);
         wait_cond(&g_en_calls, en_6e + 3, __LINE__);
         assert(aap_start_session(&aap_h, start_info) == 0);
@@ -2043,8 +2067,9 @@ int main(int argc, char **argv) {
         assert(g_bca_lock_state == 1);
         int unlk_m1 = g_bca_unlock_calls;
         int lk_m1 = g_bca_lock_calls;
-        /* Queue BOTH SetDeviceSettings(1) AND LockAddSignal while supervisor is paused! */
+        /* Queue [SetDeviceSettings(1), UNLOCK_ADD, LOCK_ADD] while supervisor is paused! */
         push_bds_event(&cdrp_en);
+        push_bds_event(&cp_unlk);
         push_bds_event(&cp_lk);
         pthread_mutex_lock(&g_mu);
         g_lock_pause = 0;
@@ -2060,15 +2085,97 @@ int main(int argc, char **argv) {
         usleep(20000);
         assert(g_bca_lock_calls == lk_m1);
 
+        /* R2-B2: Signal buffered into libdbus userspace during a <8-event dispatch_dbus_batch
+         * synchronous RPC (without POLLIN on dbus_fd) is drained before drain_dbus_signals returns! */
+        push_bds_event(&cp_fail);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 4, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        int lk_b2 = g_bca_lock_calls;
+        wait_cond(&g_bca_lock_calls, lk_b2 + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+        int unlk_b2 = g_bca_unlock_calls;
+        /* Trigger HFP (batch size 1 < 8) which calls mock_carplay_is_active(); inside that
+         * RPC, silently enqueue cp_lk (no pipe write!). Next loop iteration must drain it! */
+        pthread_mutex_lock(&g_mu);
+        g_cp_active_silent_push = &cp_lk;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&hfp);
+        wait_cond(&g_dis_calls, dis_6e + 4, __LINE__);
+        assert(g_bca_unlock_calls == unlk_b2 && g_bca_lock_state == 1);
+        pthread_mutex_lock(&g_mu);
+        g_bca_lock_state = 0;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&cp_unlk);
+        usleep(20000);
+
+        /* R2-B1: Teardown stop_fd firing while dispatch_dbus_batch is inside batch[0] MUST NOT
+         * discard already-popped batch[1] = OC_CARPLAY_SIG_LOCK_ADD (teardown must keep CarPlay lock). */
+        push_bds_event(&cp_fail);
+        usleep(20000);
+        g_captured_status_cb(NULL, tcp_conn);
+        wait_cond(&g_en_calls, en_6e + 5, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        int lk_b1 = g_bca_lock_calls;
+        wait_cond(&g_bca_lock_calls, lk_b1 + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+        int unlk_b1 = g_bca_unlock_calls;
+        /* Pause inside mock_carplay_is_active (called by batch[0] = hfp), queue [hfp, cp_lk]
+         * in one burst while g_lock_pause? Even simpler: pause inside mock_carplay_is_active
+         * after queueing BOTH hfp and cp_lk together! */
+        pthread_mutex_lock(&g_mu);
+        g_cp_active_pause = 1;
+        g_cp_active_in_flight = 0;
+        /* Push both into queue before waking pipe so drain_dbus_signals pops both into batch[0..1]! */
+        g_bds_q[g_bds_tail] = hfp;
+        g_bds_tail = (g_bds_tail + 1) % 16;
+        g_bds_q[g_bds_tail] = cp_lk;
+        g_bds_tail = (g_bds_tail + 1) % 16;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char b1_wake = 1;
+            assert(write(g_dbus_pipe[1], &b1_wake, 1) == 1);
+        }
+        pthread_mutex_lock(&g_mu);
+        while (!g_cp_active_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+        pthread_mutex_unlock(&g_mu);
+        /* Both hfp (batch[0]) and cp_lk (batch[1]) are popped; fire aap_destroy_session NOW! */
+        pthread_t b1_td;
+        assert(pthread_create(&b1_td, NULL, destroy_thread, &aap_h) == 0);
+        for (int i = 0; i < 200 && !oc_test_stop_pipe_ready(); ++i) usleep(1000);
+        assert(oc_test_stop_pipe_ready());
+        pthread_mutex_lock(&g_mu);
+        g_cp_active_pause = 0;
+        pthread_cond_broadcast(&g_cb_cv);
+        pthread_mutex_unlock(&g_mu);
+        assert(pthread_join(b1_td, NULL) == 0);
+        /* Teardown MUST have processed batch[1] = cp_lk and preserved CarPlay's lock! */
+        assert(g_bca_unlock_calls == unlk_b1 && g_bca_lock_state == 1);
+        pthread_mutex_lock(&g_mu);
+        g_bca_lock_state = 0;
+        pthread_mutex_unlock(&g_mu);
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        push_bds_event(&hfp);
+        usleep(20000);
+        /* Re-arm yield via LockAddSignal -> UnlockAddSignal to test 45 s TTL & OC_AA_CTL_CONNECT recovery. */
+        push_bds_event(&cp_lk);
+        push_bds_event(&cp_unlk);
+        usleep(20000);
+
         /* Recovery after LockAddSignal -> UnlockAddSignal via 45 s yield TTL expiry. */
         pthread_mutex_lock(&g_mu);
         g_clock_ms += 46000u;
         pthread_mutex_unlock(&g_mu);
         g_captured_status_cb(NULL, tcp_conn);
-        wait_cond(&g_en_calls, en_6e + 4, __LINE__);
+        wait_cond(&g_en_calls, en_6e + 6, __LINE__);
         /* Re-yield via LockAddSignal -> UnlockAddSignal, then recover via OC_AA_CTL_CONNECT. */
         push_bds_event(&cp_lk);
-        wait_cond(&g_dis_calls, dis_6e + 4, __LINE__);
+        wait_cond(&g_dis_calls, dis_6e + 5, __LINE__);
         push_bds_event(&cp_unlk);
         usleep(20000);
         int conn_6e_ctl = g_bds_connect_calls;
@@ -2079,9 +2186,9 @@ int main(int argc, char **argv) {
         wait_cond(&g_bds_connect_calls, conn_6e_ctl + 1, __LINE__);
         /* Clear active connect_tries before 6f. */
         g_captured_status_cb(NULL, tcp_conn);
-        wait_cond(&g_en_calls, en_6e + 5, __LINE__);
+        wait_cond(&g_en_calls, en_6e + 7, __LINE__);
         g_captured_status_cb(NULL, tcp_disc);
-        wait_cond(&g_dis_calls, dis_6e + 5, __LINE__);
+        wait_cond(&g_dis_calls, dis_6e + 6, __LINE__);
     }
 
     /* 6f. #342: Wired CarPlay USB attach (CDRP ConnectedDeviceSignal index=1) while Wireless AA

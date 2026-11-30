@@ -142,6 +142,7 @@ class InstallerWireless(unittest.TestCase):
         self.tcp_rm = self.root / "tcp_rmem"
         self.ap_path = self.root / "ap_profiles.xml"
         self.sw_path = self.root / "start_wifi.sh"
+        self.wf_path = self.root / "wl128x-fw-4-sr.bin"
         self.bds_path = self.root / "BdsConfiguration.xml"
         self.fw_path = self.root / "jci-fw.sh"
         self.mount_log = self.root / "mounts.log"
@@ -154,6 +155,9 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/proc/sys/net/ipv4/tcp_rmem", str(self.tcp_rm))
         source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
         source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
+        source = source.replace(
+            "/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin", str(self.wf_path)
+        )
         source = source.replace("/jci/bds/BdsConfiguration.xml", str(self.bds_path))
         source = source.replace("/jci/scripts/jci-fw.sh", str(self.fw_path))
         source = source.replace("/bin/busybox mount ", shlex.quote(str(self.mount_stub)) + " ")
@@ -653,6 +657,7 @@ class InstallerWireless(unittest.TestCase):
     def test_prepare_aa_wireless_independent_and_coexisting_modes(self):
         bds_xml = (
             "<bds>\n"
+            '  <btRadio enableRoleSwitch="false" MasterRole="false"/>\n'
             "  <serviceConfiguration>\n"
             '    <serialPort id="14" name="Existing"/>\n'
             "  </serviceConfiguration>\n"
@@ -660,6 +665,7 @@ class InstallerWireless(unittest.TestCase):
         )
         expected_bds = (
             "<bds>\n"
+            '  <btRadio enableRoleSwitch="true" MasterRole="false"/>\n'
             "  <serviceConfiguration>\n"
             '    <serialPort id="14" name="Existing"/>\n'
             '       <serialPort id="15" name="Android Auto Wireless" noOfInstances="1"'
@@ -699,7 +705,7 @@ class InstallerWireless(unittest.TestCase):
                 hashlib.sha256(bds_xml.encode()).hexdigest(),
             )
             .replace(
-                "c6683ceadeab050c18dbaa4336b7a3477d3322cdaf13448fa6f7ba00302a9a6d",
+                "17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04",
                 hashlib.sha256(expected_bds.encode()).hexdigest(),
             )
             .replace(
@@ -845,3 +851,101 @@ class InstallerWireless(unittest.TestCase):
         self.assert_released(0)
         self.assertFalse(staged_bds.exists())
         self.assertFalse(staged_fw.exists())
+
+    def test_tune_wireless_patches_wl128x_firmware_table6(self):
+        # Synthetic 260 KiB firmware image with exact stock bytes at the 10 Table 6 offsets (11 bytes).
+        stock = bytearray(262144)
+        for off, b in (
+            (258930, b"\x28"),
+            (258940, b"\x44\x46"),
+            (258944, b"\x06"),
+            (258946, b"\x06"),
+            (258950, b"\x06"),
+            (258952, b"\x06"),
+            (258958, b"\x81"),
+            (258965, b"\xc0"),
+            (258970, b"\x81"),
+            (258977, b"\xc0"),
+        ):
+            stock[off : off + len(b)] = b
+        expected = bytearray(stock)
+        for off, b in (
+            (258930, b"\x03"),
+            (258940, b"\x64\x24"),
+            (258944, b"\x03"),
+            (258946, b"\x03"),
+            (258950, b"\x03"),
+            (258952, b"\x03"),
+            (258958, b"\x84"),
+            (258965, b"\x30"),
+            (258970, b"\x84"),
+            (258977, b"\x30"),
+        ):
+            expected[off : off + len(b)] = b
+
+        self.wf_path.write_bytes(stock)
+        src = self.script.read_text()
+        for old_h, blob in (
+            ("b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6", stock),
+            ("b8a6db7dd19bc62b9bf52ea6e6fa076556355492f66ee52dbae2a4eecad3a2eb", expected),
+        ):
+            self.assertIn(old_h, src)
+            src = src.replace(old_h, hashlib.sha256(blob).hexdigest())
+        self.script.write_text(src)
+
+        staged = self.feature / "wl128x-fw-4-sr.bin"
+
+        def reset_run():
+            self.target.write_bytes(XML)
+            for name in (
+                "wireless-ready",
+                "wireless-original.xml",
+                "wireless-ack",
+                "wireless-go",
+                "wl128x-fw-4-sr.bin",
+                "wl128x-fw-4-sr.bin.tmp",
+            ):
+                (self.feature / name).unlink(missing_ok=True)
+            self.mount_log.unlink(missing_ok=True)
+
+        # 1) Exact stock hash -> patches exact 11 bytes, chmod 644, bind-mounts.
+        r = self.run_helper()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assert_released(1)
+        self.assertEqual(staged.read_bytes(), bytes(expected))
+        self.assertEqual(staged.stat().st_mode & 0o777, 0o644)
+        self.assertIn(f"-n -o bind {staged} {self.wf_path}", self.mount_log.read_text())
+
+        # 2) Mismatched stock hash -> fails closed with no staged file or bind-mount.
+        reset_run()
+        self.wf_path.write_bytes(bytes(stock) + b"\x00")
+        r_bad = self.run_helper()
+        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        self.assert_released(1)
+        self.assertFalse(staged.exists())
+        self.assertFalse((self.feature / "wl128x-fw-4-sr.bin.tmp").exists())
+        self.assertFalse(self.mount_log.exists())
+
+        # 3) Symlink input is refused.
+        reset_run()
+        real_wf = self.root / "real_wl128x.bin"
+        real_wf.write_bytes(stock)
+        self.wf_path.unlink()
+        self.wf_path.symlink_to(real_wf)
+        r_sym = self.run_helper()
+        self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
+        self.assert_released(1)
+        self.assertFalse(staged.exists())
+        self.assertFalse(self.mount_log.exists())
+
+        # 4) Mount failure cleans up staged file cleanly.
+        reset_run()
+        self.wf_path.unlink()
+        self.wf_path.write_bytes(stock)
+        self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
+        self.mount_stub.chmod(0o700)
+        r_mfail = self.run_helper()
+        self.assertEqual(r_mfail.returncode, 0, r_mfail.stderr)
+        self.assert_released(1)
+        self.assertFalse(staged.exists())

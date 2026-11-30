@@ -41,7 +41,7 @@ saved_boot=$(cat "$R/boot-id") || exit 1
 uuid "$live_boot" && uuid "$saved_boot" && test -n "$live_boot" && test "$live_boot" = "$saved_boot" || exit 1
 absent "$R/wireless-ready"
 tune_wireless() {
-    local ap=/jci/nms/ap_profiles.xml sw=/jci/scripts/start_wifi.sh t
+    local ap=/jci/nms/ap_profiles.xml sw=/jci/scripts/start_wifi.sh wf=/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin t
     { printf '1\n' > /proc/sys/net/ipv4/tcp_low_latency; } 2>/dev/null || :
     { printf '4096 262144 1048576\n' > /proc/sys/net/ipv4/tcp_rmem; } 2>/dev/null || :
     t=$R/ap_profiles.xml
@@ -82,6 +82,32 @@ EOF
             else rm -f "$t.tmp"; fi
         fi
     fi
+    # Cap WL1285Q AP-mode Soft Gemini Table 6 (SG_REQ_MGR_AP_BASED_MODE_TABLE) BT ACL
+    # serving time from 12..35 TU (12..36 ms) to 3 TU (3.07 ms) and extend WLAN EDR
+    # minimum/maximum serving time from 50 TU to 100 TU (102.4 ms). Preserves BT HFP
+    # eSCO voice priority (20/25) natively while eliminating ~40-72 ms AP touch/video stalls.
+    t=$R/wl128x-fw-4-sr.bin
+    if test -f "$wf" && test ! -L "$wf" && test "$(readlink -f "$wf")" = "$wf" &&
+        absent "$t" && absent "$t.tmp" &&
+        sha_is "$wf" b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6; then
+        if (set -C; : > "$t.tmp"); then
+            if cat "$wf" > "$t.tmp" &&
+                printf '\003' | dd of="$t.tmp" bs=1 seek=258930 conv=notrunc 2>/dev/null &&
+                printf '\144\044' | dd of="$t.tmp" bs=1 seek=258940 conv=notrunc 2>/dev/null &&
+                printf '\003' | dd of="$t.tmp" bs=1 seek=258944 conv=notrunc 2>/dev/null &&
+                printf '\003' | dd of="$t.tmp" bs=1 seek=258946 conv=notrunc 2>/dev/null &&
+                printf '\003' | dd of="$t.tmp" bs=1 seek=258950 conv=notrunc 2>/dev/null &&
+                printf '\003' | dd of="$t.tmp" bs=1 seek=258952 conv=notrunc 2>/dev/null &&
+                printf '\204' | dd of="$t.tmp" bs=1 seek=258958 conv=notrunc 2>/dev/null &&
+                printf '\060' | dd of="$t.tmp" bs=1 seek=258965 conv=notrunc 2>/dev/null &&
+                printf '\204' | dd of="$t.tmp" bs=1 seek=258970 conv=notrunc 2>/dev/null &&
+                printf '\060' | dd of="$t.tmp" bs=1 seek=258977 conv=notrunc 2>/dev/null &&
+                sha_is "$t.tmp" b8a6db7dd19bc62b9bf52ea6e6fa076556355492f66ee52dbae2a4eecad3a2eb &&
+                chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
+                /bin/busybox mount -n -o bind "$t" "$wf" 2>/dev/null || rm -f "$t"
+            else rm -f "$t.tmp"; fi
+        fi
+    fi
 }
 prepare_aa_wireless() {
     local bds=/jci/bds/BdsConfiguration.xml fw=/jci/scripts/jci-fw.sh t
@@ -90,9 +116,9 @@ prepare_aa_wireless() {
         absent "$t" && absent "$t.tmp" &&
         sha_is "$bds" 33a2450c5c932f2ae3523f21e148effcce7db8341f163f7cb72ac277d96e301d; then
         if (set -C; : > "$t.tmp"); then
-            if awk '/^[ \t]*<\/serviceConfiguration>$/ { print "       <serialPort id=\"15\" name=\"Android Auto Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"4DE17A0052CB11E6BDF40800200C9A66\" uuidClient=\"4DE17A0052CB11E6BDF40800200C9A66\" writeDelay=\"3\"/>" } { print }' \
+            if awk '{ sub(/enableRoleSwitch="false"/, "enableRoleSwitch=\"true\"") } /^[ \t]*<\/serviceConfiguration>$/ { print "       <serialPort id=\"15\" name=\"Android Auto Wireless\" noOfInstances=\"1\" critical=\"false\" enabled=\"true\" uuidServer=\"4DE17A0052CB11E6BDF40800200C9A66\" uuidClient=\"4DE17A0052CB11E6BDF40800200C9A66\" writeDelay=\"3\"/>" } { print }' \
                 "$bds" > "$t.tmp" &&
-                sha_is "$t.tmp" c6683ceadeab050c18dbaa4336b7a3477d3322cdaf13448fa6f7ba00302a9a6d &&
+                sha_is "$t.tmp" 17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04 &&
                 chmod 644 "$t.tmp" && mv "$t.tmp" "$t"; then
                 /bin/busybox mount -n -o bind "$t" "$bds" 2>/dev/null || rm -f "$t"
             else rm -f "$t.tmp"; fi

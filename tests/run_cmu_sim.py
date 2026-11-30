@@ -459,10 +459,11 @@ def _make_bumped_usb_bundle(src_bundle: Path, dst_bundle: Path) -> tuple[str, st
     ver_path = pkg_dir / "VERSION"
     orig_ver = ver_path.read_text(encoding="utf-8").strip()
     new_ver = f"{orig_ver}.1"
+    assert len(new_ver) <= 62, f"Bumped VERSION exceeds 62-char cap: {new_ver!r}"
     ver_path.write_text(f"{new_ver}\n", encoding="utf-8")
     rows: list[str] = []
     for entry in sorted(pkg_dir.iterdir(), key=lambda p: p.name):
-        if entry.name == "files.sha256" or not entry.is_file():
+        if entry.name == "files.sha256" or entry.is_symlink() or not entry.is_file():
             continue
         digest = hashlib.sha256(entry.read_bytes()).hexdigest()
         rows.append(f"{digest}  {entry.name}\n")
@@ -494,8 +495,8 @@ def _eval_opera_probe(
     )
     nav_arg = shlex.quote(f"string:{js_uri}")
     cmd = (
-        "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh && "
-        "cat <<'OCEOF' > /tmp/.oc-probe.sh\n"
+        "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh || exit 1\n"
+        "cat <<'OCEOF' > /tmp/.oc-probe.sh || exit 1\n"
         "#!/bin/sh\n"
         "IFS= read -r req || exit 0\n"
         "printf '%s\\n' \"$req\" > /tmp/.oc-probe.tmp && "
@@ -503,18 +504,20 @@ def _eval_opera_probe(
         "printf 'HTTP/1.1 204 No Content\\r\\n"
         "Access-Control-Allow-Origin: *\\r\\nConnection: close\\r\\n\\r\\n'\n"
         "OCEOF\n"
-        "chmod 700 /tmp/.oc-probe.sh && "
+        "chmod 700 /tmp/.oc-probe.sh || exit 1\n"
         f"/bin/busybox tcpsvd -E -c 1 127.0.0.1 {port} /tmp/.oc-probe.sh >/dev/null 2>&1 &\n"
         "pid=$!\n"
-        "trap 'kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; "
+        'trap \'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; '
         "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh' EXIT\n"
+        "trap 'exit 1' HUP INT TERM\n"
         "i=0; while [ $i -lt 30 ]; do "
-        f"grep -q ':{port_hex} 00000000:0000 0A ' /proc/net/tcp && break; "
+        f"grep -q ' 0100007F:{port_hex} 00000000:0000 0A ' /proc/net/tcp && break; "
         "/bin/busybox usleep 100000 2>/dev/null || /bin/busybox sleep 1; i=$((i+1)); done\n"
+        f"grep -q ' 0100007F:{port_hex} 00000000:0000 0A ' /proc/net/tcp || exit 1\n"
         "dbus-send --address=unix:path=/tmp/dbus_hmi_socket --type=method_call "
         "--print-reply --reply-timeout=5000 "
         "--dest=com.jci.OPERA_IHU_PRIMARY /com/jci/OPERA_IHU_PRIMARY "
-        f"com.jci.opera_IHU_PRIMARY.Navigate {nav_arg} >/dev/null\n"
+        f"com.jci.opera_IHU_PRIMARY.Navigate {nav_arg} >/dev/null 2>&1 || exit 1\n"
         "i=0; while [ $i -lt 50 ]; do "
         "[ -f /tmp/.oc-probe ] && break; "
         "/bin/busybox usleep 200000 2>/dev/null || /bin/busybox sleep 1; i=$((i+1)); done\n"
@@ -753,12 +756,16 @@ def _run_lifecycle_suite(
 
             # Next boot after clean ACC-off must automatically recover Open Connect + NVRAM
             # even on a real-car door-open boot where ACC_Sense=0 from millisecond 0 (#289)!
-            cmu.reboot(
-                ready_timeout=boot_timeout,
+            # Stock Mazda stays in pre-ACC standby (screen off) while ACC_Sense=0, so boot
+            # with wait_home=False, verify Open Connect recovery & #288 seen_on guard while
+            # ACC_Sense stays 0, then raise ACC_Sense=1 (ignition ON) to bring up HomeScreen.
+            cmu.session.reboot(
+                wait_home=False,
                 keep_usb=False,
                 auto_agree=False,
                 initial_acc=0,
             )
+            _wait_listener(cmu, timeout=30.0)
             rec_rec = _read_record_fields(cmu)
             assert rec_rec[1] == "active" and rec_rec[9] == "2", (
                 f"Expected ACC-off door-open recovery to restore budget=2, got {rec_rec}"
@@ -775,12 +782,25 @@ def _run_lifecycle_suite(
             )
             # #288: ignition's seen_on guard must NOT record ACC-off while ACC has stayed 0
             # since boot (even past the 3s sustained-OFF threshold) until ACC transitions ON.
+            # Also verify ignition.lock is held so the check cannot pass vacuously if ignition died.
             time.sleep(4.5)
             rec_door = _read_record_fields(cmu)
             assert rec_door[10] == "-", (
                 f"ignition prematurely recorded ACC-off on door-open ACC=0 boot (#288): {rec_door}"
             )
+            r_ig_alive = cmu.exec("! /bin/busybox flock -n /tmp/open-connect/ignition.lock true")
+            assert r_ig_alive.returncode == 0, (
+                "Expected ignition observer to remain alive holding ignition.lock on ACC=0 boot"
+            )
             cmu.set_acc(1)
+            if not cmu.session._home_ev.wait(timeout=15.0):
+                # Virtual sysfs GPIO files do not deliver kernel POLLPRI edge interrupts to
+                # stock system_mazda_my14; perform a normal ACC=1 reboot to reach HomeScreen.
+                cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+                rec_post_door = _read_record_fields(cmu)
+                assert rec_post_door[1] == "active" and rec_post_door[9] == "1", (
+                    f"Expected active Open Connect (budget=1) after ACC=1 reboot: {rec_post_door}"
+                )
             phases["three_strike_fallback_and_recovery"] = "ok"
             print(
                 "[phase 3b] Verified 3-strike stock fallback (NVRAM rollback + Disclaimer), "
@@ -899,20 +919,19 @@ def _run_lifecycle_suite(
             _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
             rec_upd, upd_cfg = _read_active_snapshot_file(cmu, "config")
             assert (
-                rec_upd[1] == "active"
-                and rec_upd[3] == new_pkg_sha
-                and rec_upd[12] == "installed"
+                rec_upd[1] == "active" and rec_upd[3] == new_pkg_sha and rec_upd[12] == "installed"
             ), f"Expected active updated record with pkg {new_pkg_sha}, got {rec_upd}"
             assert "base=1" in set(upd_cfg.splitlines()), (
                 f"USB Update did not preserve base=1 preference (#171/#185): {upd_cfg!r}"
             )
             r_upd_chk = cmu.exec(
-                f"grep -Fq 'name=\"open-connect-version\" content=\"{new_ver}\"' "
+                f'grep -Fq \'name="open-connect-version" content="{new_ver}"\' '
                 "/tmp/open-connect/feature/index.html && "
-                "test \"$(cat /sys/devices/virtual/block/ffx01/queue/read_ahead_kb)\" = 4 && "
+                'test "$(cat /sys/devices/virtual/block/ffx01/queue/read_ahead_kb)" = 4 && '
                 f"test -d /tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha} && "
                 f"test -d /tmp/mnt/data_persist/open-connect/composed/{new_pkg_sha} && "
-                f"test -d /tmp/mnt/data_persist/open-connect/packages/{old_pkg_sha}"
+                f"test -d /tmp/mnt/data_persist/open-connect/packages/{old_pkg_sha} && "
+                f"test -d /tmp/mnt/data_persist/open-connect/composed/{old_pkg_sha}"
             )
             assert r_upd_chk.returncode == 0, (
                 f"Post-Update version/base/pin verification failed: {r_upd_chk.output!r}"
@@ -1571,7 +1590,7 @@ def _run_features_suite(
             # Verify wireless-device.awk with real ARMv7 BusyBox awk on VBS-rendered XML lines
             wl_awk = f"/tmp/mnt/data_persist/open-connect/packages/{rec_f3[3]}/wireless-device.awk"
             r_awk = cmu.exec(
-                f"printf '%s\\n' "
+                "printf '%s\\n' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' | "
@@ -1583,7 +1602,9 @@ def _run_features_suite(
                 "<config><name>Other</name><value>KEEP</value></config>",
             ], f"wireless-device.awk positive transform failed: {r_awk.output!r}"
             r_awk_bad = cmu.exec(
-                "printf '<config><name>bWifiSupport</name><value>BAD</value></config>\\n' | "
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>BAD</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' | "
                 f"/bin/busybox awk -f {wl_awk}"
             )
             assert r_awk_bad.returncode != 0, "wireless-device.awk should fail on unexpected XML"

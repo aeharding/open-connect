@@ -210,7 +210,8 @@ typedef struct {
     int has_source_order;
     int has_menu_loop;
     int has_hold_scroll;
-    char *package, *touch, *warning, *nvram, *metadata, *base, *wireless, *aa_touch, *aa_wireless, *aa_svc, *autoshow, *carplay_enhanced, *carplay_hd, *source_order, *menu_loop, *hold_scroll, *pandora;
+    int has_prefer_wireless;
+    char *package, *touch, *warning, *nvram, *metadata, *base, *wireless, *aa_touch, *aa_wireless, *aa_svc, *autoshow, *carplay_enhanced, *carplay_hd, *source_order, *menu_loop, *hold_scroll, *prefer_wireless, *pandora;
     char *svc_ids[16];
     char *svc_vals[16];
     unsigned svc_count;

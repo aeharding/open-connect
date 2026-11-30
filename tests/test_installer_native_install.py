@@ -377,6 +377,8 @@ class NativeInstall(unittest.TestCase):
         (usb_sess / "aa.so").chmod(0o600)
         (usb_sess / "aa-nms.so").write_bytes(b"aa-nms-shim\n")
         (usb_sess / "aa-nms.so").chmod(0o600)
+        (usb_sess / "usbmgr.so").write_bytes(b"usbmgr-shim\n")
+        (usb_sess / "usbmgr.so").chmod(0o600)
         (usb_sess / "native.bin").write_bytes(b"\x01\x02\x03\x04" * 16)
         (usb_sess / "branch.bin").write_bytes(b"\xeb\x00\x00\x00")
         (usb_sess / "sizes.bin").write_bytes(struct.pack("<II", 0x6F79C + 64, 0x6F79C + 64))
@@ -611,6 +613,33 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("patchNetmgmt", idx_waa_on)
             self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_on)
 
+            # Toggling prefer-wireless 0 -> 1 and 1 -> 0 with aa-wireless=1 MUST regenerate
+            # sm-normal.conf / sm-wcp.conf with usbmgr.so and restore stock svcjciusbmgr.so.
+            p_pw_on, r_pw_on = self._call_api(
+                api_bin, set_sess, snap_waa_on, "set", "prefer-wireless", "0", "1", env=env
+            )
+            self.assertEqual(p_pw_on.returncode, 0, (r_pw_on, p_pw_on.stderr))
+            self.assertEqual(r_pw_on["preferWireless"], 1)
+            self.assertEqual(r_pw_on["preferWirelessCurrent"], 0)
+            self.assertTrue(r_pw_on["restart"])
+            snap_pw_on = r_pw_on["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    "/tmp/open-connect/feature/usbmgr.so",
+                    (data / "snapshots" / snap_pw_on / prof).read_text(),
+                )
+            p_pw_off, r_pw_off = self._call_api(
+                api_bin, set_sess, snap_pw_on, "set", "prefer-wireless", "1", "0", env=env
+            )
+            self.assertEqual(p_pw_off.returncode, 0, (r_pw_off, p_pw_off.stderr))
+            self.assertEqual(r_pw_off["preferWireless"], 0)
+            snap_waa_on = r_pw_off["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertNotIn(
+                    "/tmp/open-connect/feature/usbmgr.so",
+                    (data / "snapshots" / snap_waa_on / prof).read_text(),
+                )
+
             p_waa_off, r_waa_off = self._call_api(
                 api_bin, set_sess, snap_waa_on, "set", "aa-wireless", "1", "0", env=env
             )
@@ -621,6 +650,33 @@ class NativeInstall(unittest.TestCase):
             self.assertNotIn("_ocAaWireless", idx_waa_off)
             self.assertNotIn("patchNetmgmt", idx_waa_off)
             self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_off)
+
+            # With wireless=0 and aa-wireless=0, toggling prefer-wireless 0 -> 1 -> 0 updates
+            # ONLY sm-wcp.conf (factory WCP) while leaving sm-normal.conf on stock svcjciusbmgr.so.
+            p_pw0_on, r_pw0_on = self._call_api(
+                api_bin, set_sess, snap_mod, "set", "prefer-wireless", "0", "1", env=env
+            )
+            self.assertEqual(p_pw0_on.returncode, 0, (r_pw0_on, p_pw0_on.stderr))
+            self.assertEqual(r_pw0_on["preferWireless"], 1)
+            snap_pw0_on = r_pw0_on["revision"]
+            self.assertIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap_pw0_on / "sm-wcp.conf").read_text(),
+            )
+            self.assertNotIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap_pw0_on / "sm-normal.conf").read_text(),
+            )
+            p_pw0_off, r_pw0_off = self._call_api(
+                api_bin, set_sess, snap_pw0_on, "set", "prefer-wireless", "1", "0", env=env
+            )
+            self.assertEqual(p_pw0_off.returncode, 0, (r_pw0_off, p_pw0_off.stderr))
+            self.assertEqual(r_pw0_off["preferWireless"], 0)
+            snap_mod = r_pw0_off["revision"]
+            self.assertNotIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap_mod / "sm-wcp.conf").read_text(),
+            )
             if shutil.which("node"):
                 for html in (snap_idx, idx_waa_on, idx_waa_off):
                     script = html.split("<script>", 1)[1].split("</script>", 1)[0]
@@ -2474,6 +2530,7 @@ class NativeInstall(unittest.TestCase):
                 b"carplay-hd=1\r\n"
                 b"hold-scroll=1\r\n"
                 b"menu-loop=1\r\n"
+                b"prefer-wireless=1\r\n"
                 b"source-order=1\r\n"
                 b"touch=2\r\n"
                 b"warning=0\r\n"
@@ -2498,6 +2555,7 @@ class NativeInstall(unittest.TestCase):
                 "hold-scroll=1",
                 "menu-loop=1",
                 "nvram=absent",
+                "prefer-wireless=1",
                 "service.android-auto=0",
                 "service.pandora=0",
                 "service.siriusxm=1",
@@ -2564,6 +2622,7 @@ class NativeInstall(unittest.TestCase):
                 "carplay-hd=1\n"
                 "hold-scroll=1\n"
                 "menu-loop=1\n"
+                "prefer-wireless=1\n"
                 "service.android-auto=0\n"
                 "service.pandora=0\n"
                 "service.siriusxm=1\n"
@@ -2676,6 +2735,49 @@ class NativeInstall(unittest.TestCase):
                 (root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").exists()
             )
             snap4 = r_rt["revision"]
+            self.assertEqual(r_rt["preferWireless"], 1)
+            self.assertIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap4 / "sm-wcp.conf").read_text(),
+            )
+
+            # Settings import|prefs changing ONLY prefer-wireless (1 -> 0 -> 1) must regenerate
+            # SM profiles (need_sm + oc_seal_publish) and pass boot-select audit.
+            (vol / "open-connect.prefs").write_text("OCPREFS1\nprefer-wireless=0\n")
+            p_pw_im0, r_pw_im0 = self._call_api(
+                api_bin, set_sess, snap4, "import", "prefs", env=env_wl
+            )
+            self.assertEqual(p_pw_im0.returncode, 0, (r_pw_im0, p_pw_im0.stderr))
+            self.assertEqual(r_pw_im0["preferWireless"], 0)
+            self.assertNotEqual(r_pw_im0["revision"], snap4)
+            snap4_pw0 = r_pw_im0["revision"]
+            self.assertNotIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap4_pw0 / "sm-wcp.conf").read_text(),
+            )
+            self.assertEqual(
+                subprocess.run(
+                    [str(bs_bin), "audit", str(root), snap4_pw0], env=env_wl, capture_output=True
+                ).returncode,
+                0,
+            )
+            (vol / "open-connect.prefs").write_text("OCPREFS1\nprefer-wireless=1\n")
+            p_pw_im1, r_pw_im1 = self._call_api(
+                api_bin, set_sess, snap4_pw0, "import", "prefs", env=env_wl
+            )
+            self.assertEqual(p_pw_im1.returncode, 0, (r_pw_im1, p_pw_im1.stderr))
+            self.assertEqual(r_pw_im1["preferWireless"], 1)
+            snap4 = r_pw_im1["revision"]
+            self.assertIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap4 / "sm-wcp.conf").read_text(),
+            )
+            self.assertEqual(
+                subprocess.run(
+                    [str(bs_bin), "audit", str(root), snap4], env=env_wl, capture_output=True
+                ).returncode,
+                0,
+            )
 
             # Settings import|prefs: wireless=0->1 must refuse when fw==0 (factory enabled) or fw==2 (unavailable)
             (vol / "open-connect.prefs").write_text("OCPREFS1\nwireless=0\nbase=0\n")
@@ -3166,10 +3268,17 @@ class NativeInstall(unittest.TestCase):
                 (data / "snapshots" / snap_off / "sm-normal.conf").read_text(),
             )
 
-            # Strip aa-touch=0\n from snap_off to form an authentic legacy pre-aa-touch OC2 snapshot.
+            # Strip aa-touch=0\n and prefer-wireless=0\n from snap_off to form an authentic
+            # legacy pre-aa-touch / pre-prefer-wireless OC2 snapshot.
             old_dir = data / "snapshots" / snap_off
-            legacy_cfg = (old_dir / "config").read_text().replace("aa-touch=0\n", "")
+            legacy_cfg = (
+                (old_dir / "config")
+                .read_text()
+                .replace("aa-touch=0\n", "")
+                .replace("prefer-wireless=0\n", "")
+            )
             self.assertNotIn("aa-touch=", legacy_cfg)
+            self.assertNotIn("prefer-wireless=", legacy_cfg)
             (old_dir / "config").write_text(legacy_cfg)
             (old_dir / "boot.plan").unlink()
             (old_dir / "files.sha256").unlink()
@@ -3208,10 +3317,19 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_up["aaTouchCurrent"], 0)
             self.assertEqual(r_up["aaWireless"], 0)
             self.assertEqual(r_up["aaWirelessCurrent"], 0)
+            self.assertEqual(r_up["preferWireless"], 0)
+            self.assertEqual(r_up["preferWirelessCurrent"], 0)
             self.assertTrue(r_up["restart"])
             new_snap = r_up["revision"]
             self.assertIn("aa-touch=1\n", (data / "snapshots" / new_snap / "config").read_text())
             self.assertIn("aa-wireless=0\n", (data / "snapshots" / new_snap / "config").read_text())
+            self.assertIn(
+                "prefer-wireless=0\n", (data / "snapshots" / new_snap / "config").read_text()
+            )
+            self.assertNotIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / new_snap / "sm-wcp.conf").read_text(),
+            )
             self.assertIn(
                 'path="/tmp/open-connect/feature/aa.so"',
                 (data / "snapshots" / new_snap / "sm-normal.conf").read_text(),

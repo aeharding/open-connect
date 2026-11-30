@@ -1393,8 +1393,8 @@ def _run_features_suite(
             rec_t, _ = _wait_snapshot_config(cmu, ("wireless=0",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 1: Show CarPlay on connection (cw x1 from row 0) -> Automatically show (confirm)
-            _step_keys(cmu, "cw", 1, delay=0.25)
+            # Row 2: Show CarPlay on connection (cw x2 from row 0, skipping row 1 Prefer wireless over USB) -> Automatically show (confirm)
+            _step_keys(cmu, "cw", 2, delay=0.25)
             _open_submenu(cmu, poll_frame)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
@@ -1439,7 +1439,15 @@ def _run_features_suite(
             )
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 2: Touchscreen (#299; defaults to 1; cw x1 from row 1 -> round-trip 1 -> 0 -> 1)
+            # Row 2: Prefer wireless over USB (#340; defaults to 0; cw x1 from row 1 -> enable)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("prefer-wireless=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 3: Touchscreen (#299; defaults to 1; cw x1 from row 2 -> round-trip 1 -> 0 -> 1)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=0",), prev_snap=cur_snap, timeout=20.0)
@@ -1526,6 +1534,7 @@ def _run_features_suite(
                 "carplay-hd=1",
                 "aa-touch=1",
                 "aa-wireless=1",
+                "prefer-wireless=1",
                 "source-order=1",
                 "service.pandora=0",
                 "service.siriusxm=0",
@@ -1563,6 +1572,7 @@ def _run_features_suite(
                     "carplay-hd=1",
                     "aa-touch=1",
                     "aa-wireless=1",
+                    "prefer-wireless=1",
                     "source-order=1",
                     "service.pandora=0",
                     "service.siriusxm=0",
@@ -1654,6 +1664,15 @@ def _run_features_suite(
                 ("aa-touch.on staged", "test -f /tmp/open-connect/feature/aa-touch.on"),
                 ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
                 ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
+                ("usbmgr.so staged", "test -x /tmp/open-connect/feature/usbmgr.so"),
+                (
+                    "prefer-wireless-aa.on staged",
+                    "test -f /tmp/open-connect/feature/prefer-wireless-aa.on",
+                ),
+                (
+                    "prefer-wireless-cp.on absent",
+                    "test ! -e /tmp/open-connect/feature/prefer-wireless-cp.on",
+                ),
                 ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
                 (
                     "wireless-device.awk staged",
@@ -1688,7 +1707,9 @@ def _run_features_suite(
                     "grep -Fq 'widthPixel=\"1024\"' /tmp/open-connect/feature/carplay.xml",
                 ),
                 (
-                    "sm.conf jciUSBMGR depends on jciBLMSettings",
+                    "sm.conf jciUSBMGR usbmgr.so + jciBLMSettings",
+                    "grep -F 'name=\"jciUSBMGR\"' /tmp/open-connect/feature/sm.conf | "
+                    "grep -Fq 'path=\"/tmp/open-connect/feature/usbmgr.so\"' && "
                     'awk \'/name="jciUSBMGR"/{f=1;next} f&&/<\\/service>/{exit 1} '
                     'f&&/<dependency type="service" value="jciBLMSettings"\\/>/{ok=1;exit 0} '
                     "END{exit !ok}' /tmp/open-connect/feature/sm.conf",

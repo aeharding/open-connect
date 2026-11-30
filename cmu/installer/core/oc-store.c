@@ -152,11 +152,12 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
     int same_cp=ok&&oc_equal(b->flags[12],new_flags[12])&&oc_equal(b->flags[13],new_flags[13]);
     int same_aaw=ok&&oc_equal(b->flags[16],new_flags[16]);
     int same_aa=ok&&oc_equal(b->flags[14],new_flags[14])&&same_aaw;
+    int same_pw=ok&&oc_equal(b->flags[17],new_flags[17]);
     int same_opt=ok;
     for (unsigned i=8; same_opt&&i<12; ++i) if (!oc_equal(b->flags[i],new_flags[i])) same_opt=0;
     int reuse[5]={
-        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_aa&&same_svc,
-        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_aa&&same_svc,
+        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_aa&&same_pw&&same_svc,
+        same_t2&&same_t3&&same_w&&same_b&&same_wl&&same_cp&&same_aa&&same_pw&&same_svc,
         same_t3&&same_w&&same_b&&same_svc&&same_opt&&same_aaw,
         same_w&&same_b&&same_svc,
         same_b&&same_svc

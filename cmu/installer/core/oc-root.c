@@ -665,16 +665,16 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
     if (!oc_equal(hdr,"OCPREFS1")) return 0;
 
     unsigned seen_scalar=0, seen_svc=0, applied=0, chg=0;
-    static const char *const skeys[12]={
+    static const char *const skeys[13]={
         "aa-touch","aa-wireless","base","carplay-autoshow","carplay-enhanced","carplay-hd","hold-scroll",
-        "menu-loop","source-order","touch","warning","wireless"
+        "menu-loop","prefer-wireless","source-order","touch","warning","wireless"
     };
-    char **slots[12]={
+    char **slots[13]={
         &prefs->aa_touch,&prefs->aa_wireless,&prefs->base,&prefs->autoshow,&prefs->carplay_enhanced,&prefs->carplay_hd,&prefs->hold_scroll,
-        &prefs->menu_loop,&prefs->source_order,&prefs->touch,&prefs->warning,&prefs->wireless
+        &prefs->menu_loop,&prefs->prefer_wireless,&prefs->source_order,&prefs->touch,&prefs->warning,&prefs->wireless
     };
-    int *has_opt[12]={&prefs->has_aa_touch,&prefs->has_aa_wireless,0,&prefs->has_autoshow,&prefs->has_carplay_enhanced,&prefs->has_carplay_hd,
-        &prefs->has_hold_scroll,&prefs->has_menu_loop,&prefs->has_source_order,0,0,0};
+    int *has_opt[13]={&prefs->has_aa_touch,&prefs->has_aa_wireless,0,&prefs->has_autoshow,&prefs->has_carplay_enhanced,&prefs->has_carplay_hd,
+        &prefs->has_hold_scroll,&prefs->has_menu_loop,&prefs->has_prefer_wireless,&prefs->has_source_order,0,0,0};
 
     while (*p) {
         char *ln=p;
@@ -690,10 +690,10 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
         *eq=0;
         const char *k=ln, *v=eq+1;
         int matched=0;
-        for (unsigned i=0; i<12; ++i) {
+        for (unsigned i=0; i<13; ++i) {
             if (!oc_equal(k,skeys[i])) continue;
             if (seen_scalar&(1u<<i)) return 0;
-            char *sv=oc_static_val(v,i==9);
+            char *sv=oc_static_val(v,i==10);
             if (!sv) return 0;
             seen_scalar|=1u<<i;
             if (!oc_equal(*slots[i],sv)) chg|=1u<<i;
@@ -710,7 +710,7 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
             if (!oc_equal(sid,cat->rows[i].id)) continue;
             if (seen_svc&(1u<<i)) return 0;
             seen_svc|=1u<<i;
-            if (!oc_equal(prefs->svc_vals[i],sv)) chg|=4096u;
+            if (!oc_equal(prefs->svc_vals[i],sv)) chg|=8192u;
             prefs->svc_vals[i]=sv;
             if (oc_equal(sid,"pandora")) prefs->pandora=sv;
             if (oc_equal(sid,"android-auto")) prefs->aa_svc=sv;
@@ -733,7 +733,8 @@ int oc_prefs_preset_write(const OcCatalog *cat, const OcPrefs *p, char *out, uns
         !oc_append(out,cap,&at,"\ncarplay-enhanced=") || !oc_append(out,cap,&at,p->carplay_enhanced) ||
         !oc_append(out,cap,&at,"\ncarplay-hd=") || !oc_append(out,cap,&at,p->carplay_hd) ||
         !oc_append(out,cap,&at,"\nhold-scroll=") || !oc_append(out,cap,&at,p->hold_scroll) ||
-        !oc_append(out,cap,&at,"\nmenu-loop=") || !oc_append(out,cap,&at,p->menu_loop)) return 0;
+        !oc_append(out,cap,&at,"\nmenu-loop=") || !oc_append(out,cap,&at,p->menu_loop) ||
+        !oc_append(out,cap,&at,"\nprefer-wireless=") || !oc_append(out,cap,&at,p->prefer_wireless)) return 0;
     for (unsigned i=0; i<cat->count; ++i) {
         if (!oc_append(out,cap,&at,"\nservice.") || !oc_append(out,cap,&at,cat->rows[i].id) ||
             !oc_append(out,cap,&at,"=") || !oc_append(out,cap,&at,p->svc_vals[i])) return 0;

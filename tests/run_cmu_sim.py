@@ -330,7 +330,7 @@ def _wait_completion_dialog(
     _ = poll_frame
     listener_info = _wait_listener(cmu, timeout=timeout)
     ocusb_tail = _wait_ocusb_trailer(cmu, pattern=ocusb_pattern, timeout=timeout)
-    wait_ms = int(min(timeout, 20.0) * 1000)
+    wait_ms = int(min(timeout - 6.0, 18.0) * 1000)
     dlg_probe = _eval_opera_probe(
         cmu,
         f"var t0=Date.now(),tm=null,fin=0,lim={wait_ms};"
@@ -910,6 +910,7 @@ def _run_lifecycle_suite(
             while time.monotonic() < deadline:
                 r_door_boot = cmu.exec(
                     "test -f /tmp/open-connect/selected && "
+                    "test -f /tmp/open-connect/ignition.lock && "
                     "! /bin/busybox flock -n /tmp/open-connect/ignition.lock true"
                 )
                 if r_door_boot.returncode == 0:
@@ -1834,6 +1835,7 @@ def _run_features_suite(
                 "var origSend=fw.sendEventToMmui;"
                 "var gotAuto=0,gotCpNote=0,gotCpWcp=0,gotAaNote=0,cpRearm=0,cpCancel=0;"
                 "var stage=0,t0=Date.now(),timer=null;"
+                "var st0=String(fw._frameworkState||'none');"
                 "var dIdle=0,dCp=0,dAa=0,dEd=0,dMd=0,dRd=0,dHld=0;"
                 "function cleanup(){"
                 "if(timer){clearInterval(timer);timer=null;}"
@@ -1843,10 +1845,17 @@ def _run_features_suite(
                 "dIdle=fw._frameworkState===fw._FWK_STATE_IDLE?1:0;"
                 "dCp=fw.getAppInstance('carplay')?1:0;"
                 "dAa=fw.getAppInstance('androidauto')?1:0;"
+                "var st1=String(fw._frameworkState||'none');"
+                "var ql=fw._msgQueue?fw._msgQueue.length:0;"
+                "var cpFn=typeof window.carplayApp==='function'?1:0;"
+                "var aaFn=typeof window.androidautoApp==='function'?1:0;"
+                "var unf=0,fl=fw._filesToLoad;"
+                "if(fl){for(var fk in fl){if(fl[fk]===false)unf++;}}"
                 "cleanup();"
                 "done('cp_auto='+gotAuto+';cp_rearm='+cpRearm+';cp_cancel='+cpCancel+"
                 "';cp_note='+gotCpNote+';cp_wcp='+gotCpWcp+';aa_note='+gotAaNote+"
-                "';idle='+dIdle+';has_cp='+dCp+';has_aa='+dAa+"
+                "';st0='+st0+';st1='+st1+';ql='+ql+';cp_fn='+cpFn+';aa_fn='+aaFn+"
+                "';unf='+unf+';idle='+dIdle+';has_cp='+dCp+';has_aa='+dAa+"
                 "';ed='+dEd+';md='+dMd+';rd='+dRd+';hld='+dHld);"
                 "}"
                 "try{"
@@ -1872,7 +1881,7 @@ def _run_features_suite(
                 "dEd=e0&&e0.delivered?1:0;"
                 "dMd=e0&&e0.menu&&e0.menu._cp&&e0.menu._cp.delivered?1:0;"
                 "dRd=e0&&e0.ready&&e0.ready._cp&&e0.ready._cp.delivered?1:0;"
-                "dHld=cp.held?cp.held():(cp.holding?1:0);"
+                "dHld=(cp.held?cp.held():cp.holding)?1:0;"
                 "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
                 "params:{payload:{state:false}}});"
                 "var mk='oc107:'+boot+':A';"

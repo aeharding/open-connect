@@ -99,9 +99,13 @@ while the listener becomes available.
 These implementation checks do not establish startup parity; see the
 [matched stock comparison and limits](../docs/stock-startup-comparison.md).
 
-Wireless selection changes service arguments in the selected RAM profile. After
-VBS renders its normal Device Manager XML, one bounded process changes only its
-two Wi-Fi capability values before releasing Device Manager initialization.
+After VBS renders its normal Device Manager XML, one bounded pre-Device-Manager
+process (`open_connect_wireless`, running `wireless.sh` + `wireless-device.awk`)
+runs on every selected boot before releasing Device Manager initialization: it
+sets `uiIAPRestartChargingThreshold` to `101` in all modes (disabling the legacy
+iAP2 100%→90% stop/restart charging cycle, #339) and, only when Wireless CarPlay
+(`wireless=1`) is enabled, changes `bWifiSupport` and `bOOBSupport` to `TRUE`
+along with wireless service arguments in the selected RAM profile.
 The physical master XML, board detection, GPS and native modules stay original.
 Failure preserves the generated XML and releases ordinary initialization; an
 ephemeral applied value contributes to the existing status response. Preferences

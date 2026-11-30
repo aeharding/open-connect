@@ -1176,6 +1176,12 @@ def part_b_full_lifecycle(
         assert (ram / "feature/aa-touch.on").is_file()
         assert not (ram / "feature/aa-wireless.on").exists()
         assert not (ram / "feature/aa-nms.so").exists()
+        assert not (ram / "feature/wireless.on").exists()
+        assert (ram / "feature/wireless.sh").is_file()
+        assert (ram / "feature/wireless-device.awk").is_file()
+        assert (ram / "feature/boot-id").is_file()
+        assert (ram / "feature/wireless-applied").read_text() == "0\n"
+        assert 'name="open_connect_wireless"' in (ram / "feature/sm.conf").read_text()
         assert "/tmp/open-connect/feature/aa.so" in (ram / "feature/sm.conf").read_text()
         assert (ram / "feature/carplayd").is_file()
         assert ((ram / "feature/carplayd").stat().st_mode & 0o777) == 0o700
@@ -1649,12 +1655,27 @@ def part_b_full_lifecycle(
         dm_in.write_text(
             "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
             "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+            "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
         )
         r_wa = chroot_run(
             chroot,
             [
                 "/bin/busybox",
                 "awk",
+                "-v",
+                "wireless=1",
+                "-f",
+                f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
+                "/tmp/dm-test.xml",
+            ],
+        )
+        r_wa0 = chroot_run(
+            chroot,
+            [
+                "/bin/busybox",
+                "awk",
+                "-v",
+                "wireless=0",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/tmp/dm-test.xml",
@@ -1665,12 +1686,80 @@ def part_b_full_lifecycle(
             r_wa.returncode == 0
             and "<config><name>bWifiSupport</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>bOOBSupport</name><value>TRUE</value></config>" in r_wa.stdout
+            and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
+            in r_wa.stdout
         ), (r_wa.returncode, r_wa.stdout, r_wa.stderr)
+        assert (
+            r_wa0.returncode == 0
+            and "<config><name>bWifiSupport</name><value>FALSE</value></config>" in r_wa0.stdout
+            and "<config><name>bOOBSupport</name><value>FALSE</value></config>" in r_wa0.stdout
+            and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
+            in r_wa0.stdout
+        ), (r_wa0.returncode, r_wa0.stdout, r_wa0.stderr)
+        dm_wcp = chroot / "tmp/dm-wcp.xml"
+        dm_wcp.write_text(
+            "<config><name>bWifiSupport</name><value>TRUE</value></config>\n"
+            "<config><name>bOOBSupport</name><value>TRUE</value></config>\n"
+            "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
+        )
+        r_wcp0 = chroot_run(
+            chroot,
+            [
+                "/bin/busybox",
+                "awk",
+                "-v",
+                "wireless=0",
+                "-f",
+                f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
+                "/tmp/dm-wcp.xml",
+            ],
+        )
+        dm_wcp.unlink()
+        assert (
+            r_wcp0.returncode == 0
+            and "<config><name>bWifiSupport</name><value>TRUE</value></config>" in r_wcp0.stdout
+            and "<config><name>bOOBSupport</name><value>TRUE</value></config>" in r_wcp0.stdout
+            and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
+            in r_wcp0.stdout
+        ), (r_wcp0.returncode, r_wcp0.stdout, r_wcp0.stderr)
+        # Exercise BusyBox awk exit-to-END bad=1 guard on malformed 3rd line (wifi==1 && oob==1 && charge==1)
+        # and missing/invalid -v wireless mode.
+        dm_bad3 = chroot / "tmp/dm-bad3.xml"
+        dm_bad3.write_text(
+            "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
+            "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+            "<config><name>uiIAPRestartChargingThreshold</name><value>BAD</value></config>\n"
+        )
+        for bad_args in (
+            ["-v", "wireless=1", "/tmp/dm-bad3.xml"],
+            ["-v", "wireless=0", "/tmp/dm-bad3.xml"],
+            ["/tmp/dm-bad3.xml"],
+            ["-v", "wireless=2", "/tmp/dm-bad3.xml"],
+        ):
+            r_b3 = chroot_run(
+                chroot,
+                [
+                    "/bin/busybox",
+                    "awk",
+                    *bad_args[:-1],
+                    "-f",
+                    f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
+                    bad_args[-1],
+                ],
+            )
+            assert r_b3.returncode == 1 and r_b3.stderr == "", (
+                bad_args,
+                r_b3.returncode,
+                r_b3.stderr,
+            )
+        dm_bad3.unlink()
         r_wa_bad = chroot_run(
             chroot,
             [
                 "/bin/busybox",
                 "awk",
+                "-v",
+                "wireless=1",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/etc/devmgr_config_master.xml",

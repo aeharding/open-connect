@@ -18,7 +18,8 @@ XML = (
     b"<root>\n<config><name>serial</name><value>example-vehicle</value></config>\r\n"
     b"<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
     b"<config><name>location</name><value>actual-gps-provider</value></config>\n"
-    b"<config><name>bOOBSupport</name><value>FALSE</value></config>\n</root>\n"
+    b"<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+    b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n</root>\n"
 )
 
 
@@ -42,6 +43,7 @@ class InstallerWireless(unittest.TestCase):
         self.boot.symlink_to("00000000-0000-0000-0000-000000000001")
         (self.feature / "boot-id").write_text(self.boot.readlink().as_posix() + "\n")
         (self.feature / "wireless-applied").write_text("0\n")
+        (self.feature / "wireless.on").write_text("1\n")
         self.launcher = self.root / "session.py"
         self.launcher.write_text(
             "import os,sys\nfrom pathlib import Path\n"
@@ -217,7 +219,7 @@ class InstallerWireless(unittest.TestCase):
                     self.assertFalse((self.feature / "wireless-ready").exists())
                     self.assertEqual(self.target.read_bytes(), XML)
 
-    def test_changes_only_two_flags_and_preserves_metadata_and_physical_inputs(self):
+    def test_changes_only_claimed_flags_and_preserves_metadata_and_physical_inputs(self):
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
@@ -225,6 +227,10 @@ class InstallerWireless(unittest.TestCase):
         for name in (b"bWifiSupport", b"bOOBSupport"):
             old = b"<name>" + name + b"</name><value>FALSE</value>"
             expected = expected.replace(old, old.replace(b"FALSE", b"TRUE"))
+        expected = expected.replace(
+            b"<name>uiIAPRestartChargingThreshold</name><value>90</value>",
+            b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
+        )
         self.assertEqual(self.target.read_bytes(), expected)
         self.assertEqual(self.target.stat().st_mode & 0o777, 0o640)
         self.assertEqual(self.target.stat().st_uid, os.getuid())
@@ -472,7 +478,13 @@ class InstallerWireless(unittest.TestCase):
         )
         wrapper.chmod(0o700)
         content = self.interrupt_at(marker, 1)
-        self.assertEqual(content, XML.replace(b">FALSE<", b">TRUE<"))
+        self.assertEqual(
+            content,
+            XML.replace(b">FALSE<", b">TRUE<").replace(
+                b"<name>uiIAPRestartChargingThreshold</name><value>90</value>",
+                b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
+            ),
+        )
 
     def test_early_failure_before_worker_launch_releases_device_manager_without_unbound_var(self):
         # Pre-existing wireless-ack triggers EXIT trap before background worker launches ($! unset).
@@ -654,13 +666,19 @@ class InstallerWireless(unittest.TestCase):
                 staged_fw.symlink_to(comp_fw)
 
         # 1) Independent Wireless AA (aa-wireless.on only, no wireless.on):
-        #    leaves devmgr_config_edit.xml untouched, sets wireless-applied=0,
-        #    and bind-mounts composed BdsConfiguration.xml + jci-fw.sh with orig aliases.
+        #    rewrites only uiIAPRestartChargingThreshold=101 (preserving bWifiSupport/bOOBSupport),
+        #    sets wireless-applied=0, and bind-mounts composed BdsConfiguration.xml + jci-fw.sh.
         reset_aa(cp_on=False)
         res = self.run_helper()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assert_released(0)
-        self.assertEqual(self.target.read_bytes(), XML)
+        self.assertEqual(
+            self.target.read_bytes(),
+            XML.replace(
+                b"<name>uiIAPRestartChargingThreshold</name><value>90</value>",
+                b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
+            ),
+        )
         self.assertTrue(orig_bds.is_file() and orig_bds.stat().st_size == 0)
         self.assertTrue(orig_fw.is_file() and orig_fw.stat().st_size == 0)
         mounts = self.mount_log.read_text().splitlines()
@@ -880,3 +898,176 @@ class InstallerWireless(unittest.TestCase):
         self.assertFalse(orig_alias.exists())
         self.assertFalse(self.orig_dir.exists())
         self.assertIn(f"-n {orig_alias}", self.umount_log.read_text())
+
+    def test_wired_only_mode_updates_charging_threshold_without_wireless_changes(self):
+        # wireless=0, aa-wireless=0: no wireless.on, no aa-wireless.on.
+        (self.feature / "wireless.on").unlink()
+        for board_xml in (XML, XML.replace(b">FALSE<", b">TRUE<")):
+            with self.subTest(wcp=b">TRUE<" in board_xml):
+                for name in (
+                    "wireless-ready",
+                    "wireless-ack",
+                    "wireless-go",
+                    "wireless-original.xml",
+                    "wireless-new.xml",
+                    "wireless-applied",
+                    "wireless-applied.next",
+                ):
+                    (self.feature / name).unlink(missing_ok=True)
+                (self.feature / "wireless-applied").write_text("0\n")
+                self.target.write_bytes(board_xml)
+                self.tcp_ll.unlink(missing_ok=True)
+                self.tcp_rm.unlink(missing_ok=True)
+                self.mount_log.unlink(missing_ok=True)
+                res = self.run_helper()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assert_released(0)
+                self.assertEqual(
+                    self.target.read_bytes(),
+                    board_xml.replace(
+                        b"<name>uiIAPRestartChargingThreshold</name><value>90</value>",
+                        b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
+                    ),
+                )
+                self.assertFalse(self.tcp_ll.exists())
+                self.assertFalse(self.tcp_rm.exists())
+                self.assertFalse(self.mount_log.exists())
+        # CRLF preservation on uiIAPRestartChargingThreshold.
+        crlf_xml = XML.replace(
+            b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n",
+            b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\r\n",
+        )
+        for name in (
+            "wireless-ready",
+            "wireless-ack",
+            "wireless-go",
+            "wireless-original.xml",
+            "wireless-new.xml",
+            "wireless-applied",
+            "wireless-applied.next",
+        ):
+            (self.feature / name).unlink(missing_ok=True)
+        (self.feature / "wireless-applied").write_text("0\n")
+        self.target.write_bytes(crlf_xml)
+        r_crlf = self.run_helper()
+        self.assertEqual(r_crlf.returncode, 0, r_crlf.stderr)
+        self.assert_released(0)
+        self.assertIn(
+            b"<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>\r\n",
+            self.target.read_bytes(),
+        )
+        # Non-fatal prepare_devmgr failure in wired-only mode leaves target untouched and releases SM.
+        bad_xml = XML.replace(b"<value>90</value>", b"<value>bad</value>")
+        for name in (
+            "wireless-ready",
+            "wireless-ack",
+            "wireless-go",
+            "wireless-original.xml",
+            "wireless-new.xml",
+            "wireless-applied",
+            "wireless-applied.next",
+        ):
+            (self.feature / name).unlink(missing_ok=True)
+        (self.feature / "wireless-applied").write_text("0\n")
+        self.target.write_bytes(bad_xml)
+        r_w0_bad = self.run_helper()
+        self.assertEqual(r_w0_bad.returncode, 0, r_w0_bad.stderr)
+        self.assert_released(0)
+        self.assertEqual(self.target.read_bytes(), bad_xml)
+
+    def test_aa_only_nonfatal_devmgr_failure_and_applied_policy_threshold_checks(self):
+        # 1) wireless=0, aa-wireless=1: failing prepare_devmgr must NOT abort prepare_aa_wireless/tune_wireless.
+        pkg_dir = self.composed_root / ("d" * 64)
+        pkg_dir.mkdir(mode=0o700, exist_ok=True)
+        comp_bds = pkg_dir / "BdsConfiguration.xml"
+        comp_bds.write_text("<bds/>\n")
+        comp_bds.chmod(0o600)
+        self.bds_path.write_text("<bds>stock</bds>\n")
+        staged_bds = self.feature / "BdsConfiguration.xml"
+        if staged_bds.exists() or staged_bds.is_symlink():
+            staged_bds.unlink()
+        staged_bds.symlink_to(comp_bds)
+        self.mount_log.unlink(missing_ok=True)
+        (self.feature / "wireless.on").unlink(missing_ok=True)
+        (self.feature / "aa-wireless.on").write_text("1\n")
+        bad_xml = XML.replace(b"<value>90</value>", b"<value>bad</value>")
+        self.target.write_bytes(bad_xml)
+        self.tcp_ll.unlink(missing_ok=True)
+        self.tcp_rm.unlink(missing_ok=True)
+        res = self.run_helper()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assert_released(0)
+        self.assertEqual(self.target.read_bytes(), bad_xml)
+        self.assertIn(
+            f"-n -o bind {comp_bds} {self.bds_path}",
+            self.mount_log.read_text().splitlines(),
+        )
+        self.assertEqual(self.tcp_ll.read_text(), "1\n")
+        self.assertEqual(self.tcp_rm.read_text(), "4096 262144 1048576\n")
+        staged_bds.unlink()
+
+        # 2) wireless=1: applied_policy() must reject unrewritten/missing/duplicate threshold
+        #    even when bWifiSupport=TRUE and bOOBSupport=TRUE (e.g. factory WCP XML).
+        wcp_xml = XML.replace(b">FALSE<", b">TRUE<")
+        (self.feature / "aa-wireless.on").unlink(missing_ok=True)
+        (self.feature / "wireless.on").write_text("1\n")
+        orig_master, orig_master_bytes = self.originals[0]
+        try:
+            orig_master.write_text("tampered master\n")
+            for bad_wcp in (
+                wcp_xml,
+                wcp_xml.replace(
+                    b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n",
+                    b"",
+                ),
+                wcp_xml.replace(b"<value>90</value>", b"<value>101</value>")
+                + b"<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>\n",
+            ):
+                for name in (
+                    "wireless-ready",
+                    "wireless-ack",
+                    "wireless-go",
+                    "wireless-original.xml",
+                    "wireless-new.xml",
+                    "wireless-applied",
+                    "wireless-applied.next",
+                ):
+                    (self.feature / name).unlink(missing_ok=True)
+                (self.feature / "wireless-applied").write_text("0\n")
+                self.target.write_bytes(bad_wcp)
+                r = self.run_helper()
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assert_released(0)
+                self.assertEqual(self.target.read_bytes(), bad_wcp)
+        finally:
+            orig_master.write_bytes(orig_master_bytes)
+
+    def test_charging_threshold_malformed_missing_duplicate_or_bad_mode_refuses(self):
+        awk_path = str(self.feature / "wireless-device.awk")
+        busybox = shutil.which("busybox")
+        awk_cmd = [busybox, "awk"] if busybox else ["awk"]
+        for bad_xml in (
+            XML.replace(
+                b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n",
+                b"",
+            ),
+            XML.replace(b"<value>90</value>", b"<value>bad</value>"),
+            XML + b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n",
+        ):
+            for mode in ("0", "1"):
+                r = subprocess.run(
+                    [*awk_cmd, "-v", f"wireless={mode}", "-f", awk_path],
+                    input=bad_xml,
+                    capture_output=True,
+                    timeout=5,
+                )
+                self.assertNotEqual(r.returncode, 0)
+        # Missing or invalid wireless mode variable must refuse.
+        for extra in ([], ["-v", "wireless=2"]):
+            r = subprocess.run(
+                [*awk_cmd, *extra, "-f", awk_path],
+                input=XML,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(r.returncode, 0)

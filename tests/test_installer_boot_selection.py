@@ -3404,10 +3404,112 @@ class NativeBootSelection(unittest.TestCase):
                     self.assertEqual(nms_so.read_bytes(), (self.package / "aa-nms.so").read_bytes())
                 else:
                     self.assertFalse(nms_so.exists())
-                self.assertEqual(
-                    (self.ram / "feature/wireless.sh").is_file(), bool(wireless or aa_w)
-                )
+                self.assertTrue((self.ram / "feature/wireless.sh").is_file())
                 self.assertEqual((self.ram / "feature/wireless.on").is_file(), bool(wireless))
-                self.assertEqual(
-                    (self.ram / "feature/wireless-device.awk").is_file(), bool(wireless)
+                self.assertTrue((self.ram / "feature/wireless-device.awk").is_file())
+                self.assertTrue((self.ram / "feature/boot-id").is_file())
+                self.assertEqual((self.ram / "feature/wireless-applied").read_text(), "0\n")
+
+    def test_audit_refuses_package_missing_unconditional_wireless_helpers(self):
+        def audit_package_omitting(omit_name):
+            cand_pkg = self.data / "packages" / f"cand-{omit_name.replace('.', '-')}"
+            shutil.copytree(self.package, cand_pkg)
+            (cand_pkg / omit_name).unlink()
+            new_pkg_id = self.manifest(cand_pkg)
+            new_pkg = self.data / "packages" / new_pkg_id
+            if new_pkg.exists():
+                shutil.rmtree(new_pkg)
+            cand_pkg.rename(new_pkg)
+
+            new_comp = self.data / "composed" / new_pkg_id
+            if new_comp.exists():
+                shutil.rmtree(new_comp)
+            shutil.copytree(self.composed, new_comp)
+
+            cand_snap = self.data / "snapshots" / f"cand-{omit_name.replace('.', '-')}"
+            cand_snap.mkdir(mode=0o700)
+            for p in self.snapshot.iterdir():
+                if p.name in ("files.sha256", "boot.plan"):
+                    continue
+                dst = cand_snap / p.name
+                dst.write_bytes(p.read_bytes())
+                dst.chmod(p.stat().st_mode & 0o777)
+
+            cfg = (cand_snap / "config").read_text().replace(self.package_id, new_pkg_id)
+            (cand_snap / "config").write_text(cfg)
+            sel = (cand_snap / "selector").read_text().replace(self.package_id, new_pkg_id)
+            (cand_snap / "selector").write_text(sel)
+
+            deps = []
+            inputs = []
+            for name, path in self.root_map.items():
+                digest = sha((self.root / path.lstrip("/")).read_bytes())
+                deps.append(f"{digest}  root/{name}\n")
+                inputs.append((f"root/{name}", path, digest))
+            for kind, directory in (("package", new_pkg), ("composed", new_comp)):
+                for path in sorted(directory.iterdir()):
+                    key = f"{kind}-{new_pkg_id}/{path.name}"
+                    digest = sha(path.read_bytes())
+                    deps.append(f"{digest}  {key}\n")
+                    inputs.append((key, "/" + str(path.relative_to(self.root)), digest))
+            (cand_snap / "dependencies").write_text("".join(deps))
+            for p in sorted(cand_snap.iterdir()):
+                inputs.append(("current/" + p.name, "@/" + p.name, sha(p.read_bytes())))
+            for path in sorted(self.baseline.iterdir()):
+                inputs.append(
+                    (
+                        "baseline/" + path.name,
+                        "/" + str(path.relative_to(self.root)),
+                        sha(path.read_bytes()),
+                    )
                 )
+            for key, path in (
+                ("target/autostart", "/usr/bin/autostart"),
+                ("target/boot-select", "/usr/bin/open-connect-boot-select"),
+                ("target/runlogin", "/usr/bin/runlogin"),
+                ("target/sshd.conf", "/etc/ssh/sshd_config"),
+                ("guard/version.ini", "/jci/version.ini"),
+            ):
+                inputs.append((key, path, sha((self.root / path.lstrip("/")).read_bytes())))
+            inputs.append(
+                ("hold/runlogin", f"/usr/bin/.open-connect-runlogin-{self.login_inode}", "-")
+            )
+
+            plan_text = f"OCBP1|{self.baseline.name}|{new_pkg_id}\n" + "".join(
+                "|".join(row) + "\n" for row in inputs
+            )
+            with (cand_snap / "boot.plan").open("wb") as output:
+                seal_res = subprocess.run(
+                    [self.program, "seal", self.root, str(cand_snap.relative_to(self.root))],
+                    input=plan_text.encode(),
+                    stdout=output,
+                    stderr=subprocess.PIPE,
+                    env=self._host_env(),
+                    timeout=5,
+                )
+            self.assertEqual(seal_res.returncode, 0, seal_res.stderr)
+            sealed_snap = self.publish(cand_snap)
+
+            saved_record = list(self.record)
+            try:
+                self.record[3] = new_pkg_id
+                self.record[5] = sealed_snap.name
+                self.save_record()
+                return self._run_helper("audit", str(self.root), sealed_snap.name)
+            finally:
+                self.record = saved_record
+                self.save_record()
+
+        # Positive control: omitting an optional member (defer-gap2.sh with base=0)
+        # still passes audit, proving refusal below comes from oc_load() mandatory[].
+        pos = audit_package_omitting("defer-gap2.sh")
+        self.assertEqual(pos.returncode, 0, pos.stderr)
+
+        for missing in ("wireless.sh", "wireless-device.awk"):
+            with self.subTest(missing=missing):
+                res = audit_package_omitting(missing)
+                self.assertNotEqual(res.returncode, 0)
+
+        # Fixture's original package and snapshot remain untouched and auditable.
+        orig = self._run_helper("audit", str(self.root), self.snapshot.name)
+        self.assertEqual(orig.returncode, 0, orig.stderr)

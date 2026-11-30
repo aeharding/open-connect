@@ -21,7 +21,7 @@ Suites (``--suite lifecycle|features|all``):
              ``base_read_ahead_unavailable``, ``vui-hold.so`` / ``v.xml`` /
              inlined ``logDefaults.__global__ = "warn";`` / ``COMMON_LOG_LEVEL=Warn``,
              ``defer-gap2.sh`` / ``defer-nav.sh`` / ``open_connect_gap2`` / ``open_connect_nav``,
-             real ``wireless.sh`` ``prepare_carplay()`` execution against OEM pins &
+             real ``wireless.sh`` ``prepare_devmgr()`` execution against OEM pins &
              ``/tmp/devmgr_config_edit.xml`` (``wireless-applied == "1"``), real ARMv7
              ``ignition`` QuickStart resume clearing, full 3-strike boot-budget fallback to
              stock (``budget 2 -> 1 -> 0 -> stock`` + NVRAM rollback), and real-car door-open
@@ -803,7 +803,7 @@ def _run_lifecycle_suite(
                 f"Expected early_wireless staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
             )
 
-            # Execute real wireless.sh prepare_carplay() against real stock OEM SHA-256 pins
+            # Execute real wireless.sh prepare_devmgr() against real stock OEM SHA-256 pins
             # (/etc/devmgr_config_master.xml, libjcimod_eem.so, libdevicemanager.so) and a
             # VBS-rendered /tmp/devmgr_config_edit.xml -> asserts wireless-applied == "1"!
             r_wcp_sh = cmu.exec(
@@ -822,6 +822,7 @@ def _run_lifecycle_suite(
                 "printf '%s\\n' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' "
                 "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
                 "/bin/busybox sh /tmp/open-connect/feature/wireless.sh && "
@@ -839,8 +840,9 @@ def _run_lifecycle_suite(
                 "1",
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
-            ], f"wireless.sh prepare_carplay() failed: {r_wcp_sh.output!r}"
+            ], f"wireless.sh prepare_devmgr() failed: {r_wcp_sh.output!r}"
 
             # Hold ACC=0 >= 3s -> verify real ARMv7 ignition records rec[10] == boot_id
             boot_id_2 = rec2[11]
@@ -1653,6 +1655,16 @@ def _run_features_suite(
                 ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
                 ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
                 ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
+                (
+                    "wireless-device.awk staged",
+                    "test -f /tmp/open-connect/feature/wireless-device.awk",
+                ),
+                (
+                    "sm.conf devicemanager depends on open_connect_wireless",
+                    'awk \'/name="devicemanager"/{f=1;next} f&&/<\\/service>/{exit 1} '
+                    'f&&/<dependency type="service" value="open_connect_wireless"\\/>/{ok=1;exit 0} '
+                    "END{exit !ok}' /tmp/open-connect/feature/sm.conf",
+                ),
                 ("ap_profiles.xml symlink", "test -L /tmp/open-connect/feature/ap_profiles.xml"),
                 ("start_wifi.sh symlink", "test -L /tmp/open-connect/feature/start_wifi.sh"),
                 (
@@ -1775,20 +1787,36 @@ def _run_features_suite(
                 f"nng-speed.sh execution failed: {r_nng.output!r}"
             )
 
-            # Exercise wireless.sh directly in aa-wireless=1, wireless=0 mode (verifies pre-trap
-            # security guards including boot-id UUID match, clean exit, wireless-ready, and the
-            # wireless-applied=0 contract; setsid/stat internals are unit-tested separately).
+            # Exercise wireless.sh directly in aa-wireless=1, wireless=0 mode with a real VBS-like
+            # /tmp/devmgr_config_edit.xml fixture (verifies charging threshold=101 while keeping
+            # bWifiSupport/bOOBSupport=FALSE, wireless-ready, and wireless-applied=0).
             r_wl = cmu.exec(
-                "rm -f /tmp/open-connect/feature/wireless-ready "
+                "trap 'rm -f /tmp/devmgr_config_edit.xml' EXIT\n"
+                "trap 'exit 1' HUP INT TERM\n"
+                "rm -f /tmp/devmgr_config_edit.xml /tmp/open-connect/feature/wireless-ready "
                 "/tmp/open-connect/feature/wireless-ack "
-                "/tmp/open-connect/feature/wireless-go && "
+                "/tmp/open-connect/feature/wireless-go "
+                "/tmp/open-connect/feature/wireless-original.xml "
+                "/tmp/open-connect/feature/wireless-new.xml "
+                "/tmp/open-connect/feature/wireless-applied.next && "
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
+                "'<config><name>Other</name><value>KEEP</value></config>' "
+                "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
                 "/bin/busybox sh /tmp/open-connect/feature/wireless.sh && "
                 "test -f /tmp/open-connect/feature/wireless-ready && "
-                "cat /tmp/open-connect/feature/wireless-applied"
+                "cat /tmp/open-connect/feature/wireless-applied && "
+                "cat /tmp/devmgr_config_edit.xml"
             )
-            assert r_wl.returncode == 0 and r_wl.output.strip() == "0", (
-                f"wireless.sh execution failed: {r_wl.output!r}"
-            )
+            assert r_wl.returncode == 0 and r_wl.output.splitlines() == [
+                "0",
+                "<config><name>bWifiSupport</name><value>FALSE</value></config>",
+                "<config><name>bOOBSupport</name><value>FALSE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
+                "<config><name>Other</name><value>KEEP</value></config>",
+            ], f"wireless.sh aa-wireless-only execution failed: {r_wl.output!r}"
 
             # Verify wireless-device.awk with real ARMv7 BusyBox awk on VBS-rendered XML lines
             wl_awk = f"/tmp/mnt/data_persist/open-connect/packages/{rec_f3[3]}/wireless-device.awk"
@@ -1796,21 +1824,50 @@ def _run_features_suite(
                 "printf '%s\\n' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' | "
-                f"/bin/busybox awk -f {wl_awk}"
+                f"/bin/busybox awk -v wireless=1 -f {wl_awk}"
             )
             assert r_awk.returncode == 0 and r_awk.output.splitlines() == [
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
-            ], f"wireless-device.awk positive transform failed: {r_awk.output!r}"
+            ], f"wireless-device.awk wireless=1 transform failed: {r_awk.output!r}"
+            r_awk0 = cmu.exec(
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
+                "'<config><name>Other</name><value>KEEP</value></config>' | "
+                f"/bin/busybox awk -v wireless=0 -f {wl_awk}"
+            )
+            assert r_awk0.returncode == 0 and r_awk0.output.splitlines() == [
+                "<config><name>bWifiSupport</name><value>FALSE</value></config>",
+                "<config><name>bOOBSupport</name><value>FALSE</value></config>",
+                "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
+                "<config><name>Other</name><value>KEEP</value></config>",
+            ], f"wireless-device.awk wireless=0 transform failed: {r_awk0.output!r}"
             r_awk_bad = cmu.exec(
                 "printf '%s\\n' "
-                "'<config><name>bWifiSupport</name><value>BAD</value></config>' "
-                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' | "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>BAD</value></config>' | "
+                f"/bin/busybox awk -v wireless=1 -f {wl_awk}"
+            )
+            assert r_awk_bad.returncode != 0, (
+                "wireless-device.awk should fail on malformed 3rd line (bad=1 END guard)"
+            )
+            r_awk_nomode = cmu.exec(
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' | "
                 f"/bin/busybox awk -f {wl_awk}"
             )
-            assert r_awk_bad.returncode != 0, "wireless-device.awk should fail on unexpected XML"
+            assert r_awk_nomode.returncode != 0, (
+                "wireless-device.awk should fail without -v wireless"
+            )
 
             # Live Opera 12 DOM/JS runtime verification (read-only ES5 probe against real OEM HMI):
             # proves ocCarPlay armed (loaded=7 + live boot UUID), unlockSpeed() blocks AtSpeed,

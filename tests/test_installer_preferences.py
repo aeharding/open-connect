@@ -760,22 +760,44 @@ class InstallerPreferences(unittest.TestCase):
                     1,
                 )
                 self.assertNotEqual(self.compose(disabled_blm, default).returncode, 0)
-                # Self-closing jciUSBMGR must refuse under both wireless=0 and wireless=1.
+                # Self-closing or single-line jciUSBMGR must refuse under wireless=0 and wireless=1.
                 suffix = ' args="wcp"' if wcp else ""
-                self_closing = self.profile(wcp).replace(
-                    f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}>',
+                for bad_open in (
                     f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}/>',
-                    1,
-                )
-                for cfg in (default, wireless):
-                    self.assertNotEqual(self.compose(self_closing, cfg).returncode, 0)
-                # Pre-existing jciBLMSettings dependency on jciUSBMGR must refuse.
+                    f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}></service>',
+                ):
+                    bad_src = self.profile(wcp).replace(
+                        f'<service type="process" name="jciUSBMGR" autorun="yes" reset_board="yes"{suffix}>',
+                        bad_open,
+                        1,
+                    )
+                    for cfg in (default, wireless):
+                        self.assertNotEqual(self.compose(bad_src, cfg).returncode, 0)
+                # Pre-existing jciBLMSettings or non-service dependency on jciUSBMGR must refuse.
+                for dep_attrs in (
+                    {"type": "service", "value": "jciBLMSettings"},
+                    {"type": "process", "value": "usb_drivers"},
+                ):
+                    root = ET.fromstring(self.profile(wcp))
+                    usbmgr = next(n for n in root if n.get("name") == "jciUSBMGR")
+                    ET.SubElement(usbmgr, "dependency", dep_attrs)
+                    ET.indent(root)
+                    bad_xml = ET.tostring(root, encoding="unicode")
+                    for cfg in (default, wireless):
+                        self.assertNotEqual(self.compose(bad_xml, cfg).returncode, 0)
+                # jciBLMSettings dependency on another service (e.g. jciCARPLAY) must be preserved.
                 root = ET.fromstring(self.profile(wcp))
-                usbmgr = next(n for n in root if n.get("name") == "jciUSBMGR")
-                ET.SubElement(usbmgr, "dependency", {"type": "service", "value": "jciBLMSettings"})
+                carplay = next(n for n in root if n.get("name") == "jciCARPLAY")
+                ET.SubElement(carplay, "dependency", {"type": "service", "value": "jciBLMSettings"})
                 ET.indent(root)
-                self.assertNotEqual(
-                    self.compose(ET.tostring(root, encoding="unicode"), default).returncode, 0
+                ok_res = self.compose(ET.tostring(root, encoding="unicode"), wireless)
+                self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+                ok_jobs = {n.get("name"): n for n in ET.fromstring(ok_res.stdout)}
+                self.assertEqual(
+                    [d.get("value") for d in ok_jobs["jciCARPLAY"]], ["keep", "jciBLMSettings"]
+                )
+                self.assertEqual(
+                    [d.get("value") for d in ok_jobs["jciUSBMGR"]], ["jciBLMSettings", "keep"]
                 )
 
     def test_carplay_enhanced_and_hd_rewrite_paths_and_priority(self):
@@ -890,6 +912,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs["bds"].get("args"), "-interface dbus")
         self.assertNotIn("wcp", jobs["jciMMUI"].get("args") or "")
         self.assertIsNone(jobs["jciCARPLAY"].get("args"))
+        self.assertIsNone(jobs["jciUSBMGR"].get("args"))
+        self.assertIn("jciBLMSettings", [d.get("value") for d in jobs["jciUSBMGR"]])
         self.assertIn("open_connect_wireless", jobs)
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["bds"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs["start_network"]])
@@ -907,6 +931,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs_c["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_c["blm_nms_svc"].get("args"), "wcp")
         self.assertEqual(jobs_c["bds"].get("args"), "-interface dbus -wcp")
+        self.assertEqual(jobs_c["jciUSBMGR"].get("args"), "wcp")
+        self.assertIn("jciBLMSettings", [d.get("value") for d in jobs_c["jciUSBMGR"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["devicemanager"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["bds"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_c["start_network"]])
@@ -921,6 +947,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs_fw["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("args"), "wcp")
+        self.assertEqual(jobs_fw["jciUSBMGR"].get("args"), "wcp")
+        self.assertIn("jciBLMSettings", [d.get("value") for d in jobs_fw["jciUSBMGR"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["bds"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["start_network"]])
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_fw["start_wifi"]])
@@ -938,6 +966,8 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs_e["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_e["bds"]])
         self.assertIn("jciUSBMGR", [d.get("value") for d in jobs_e["bds"]])
+        self.assertEqual(jobs_e["jciUSBMGR"].get("args"), "wcp")
+        self.assertIn("jciBLMSettings", [d.get("value") for d in jobs_e["jciUSBMGR"]])
         self.assertIn("open_connect_gap2", jobs_e)
         self.assertIn("open_connect_nav", jobs_e)
 

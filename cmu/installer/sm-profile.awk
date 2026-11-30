@@ -15,7 +15,7 @@ function put_attribute(name, value, previous, at, size, space) {
     $0=substr($0,1,at-1) space name "=\"" value "\"" substr($0,at+size)
 }
 function append_attribute(name, value) {
-    if(attribute_count(name) || $0~/\/>[ \t]*$/ || sub(/>$/," " name "=\"" value "\">")!=1) refuse()
+    if(attribute_count(name) || $0~/(\/>|<\/service>)[ \t]*$/ || sub(/>$/," " name "=\"" value "\">")!=1) refuse()
 }
 BEGIN {
     if(operation!="compose" || invalid) refuse()
@@ -189,14 +189,14 @@ prefs["wireless"]=="1" && /^[ \t]*<service[ \t]/ {
     }
 }
 /^[ \t]*<service[ \t]/ && sm_name=="jciUSBMGR" {
-    if($0~/\/>[ \t]*$/) refuse()
+    if($0~/(\/>|<\/service>)[ \t]*$/) refuse()
     usbmgr_dep++
     print
     print "            <dependency type=\"service\" value=\"jciBLMSettings\"/>"
     next
 }
 /^[ \t]*<dependency[ \t]/ && sm_name=="jciUSBMGR" {
-    if(attribute("type")=="service" && attribute("value")=="jciBLMSettings") refuse()
+    if(attribute("type")!="service" || attribute("value")=="jciBLMSettings") refuse()
 }
 aa_wireless && prefs["wireless"]!="1" && /^[ \t]*<service[ \t]/ && sm_name=="blm_nms_svc" {
     blm_nms_aa++

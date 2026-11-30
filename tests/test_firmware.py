@@ -292,6 +292,8 @@ class PrivateFirmware(unittest.TestCase):
 
                 for name in jobs:
                     visit(name)
+                self.assertEqual(jobs["jciBLMSettings"].get("autorun"), "yes")
+                self.assertIn("jciBLMSettings", parents["jciUSBMGR"])
                 if base and wireless:
                     self.assertEqual(parents["open_connect_nav"], ["stage_3"])
                     self.assertIn("open_connect_nav", parents["jcinavi"])

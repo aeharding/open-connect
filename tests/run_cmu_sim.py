@@ -783,6 +783,9 @@ def _run_lifecycle_suite(
                 "grep -Fq 'name=\"open_connect_gap2\"' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq 'name=\"open_connect_nav\"' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq 'name=\"open_connect_wireless\"' /tmp/open-connect/feature/sm.conf && "
+                'awk \'/name="jciUSBMGR"/{f=1;next} f&&/<\\/service>/{exit 1} '
+                'f&&/<dependency type="service" value="jciBLMSettings"\\/>/{ok=1;exit 0} '
+                "END{exit !ok}' /tmp/open-connect/feature/sm.conf && "
                 "grep -Fq 'logDefaults.__global__ = \"warn\";' /tmp/open-connect/feature/index.html && "
                 "cat /tmp/common/log/settings.txt"
             )
@@ -1665,8 +1668,8 @@ def _run_features_suite(
                 (
                     "sm.conf jciUSBMGR depends on jciBLMSettings",
                     'awk \'/name="jciUSBMGR"/{f=1;next} f&&/<\\/service>/{exit 1} '
-                    'f&&/value="jciBLMSettings"/{exit 0} END{exit 1}\' '
-                    "/tmp/open-connect/feature/sm.conf",
+                    'f&&/<dependency type="service" value="jciBLMSettings"\\/>/{ok=1;exit 0} '
+                    "END{exit !ok}' /tmp/open-connect/feature/sm.conf",
                 ),
                 (
                     "sm.conf open_connect_nng",

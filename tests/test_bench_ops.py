@@ -417,6 +417,124 @@ class BenchOpsTests(unittest.TestCase):
             b1 = bundle / f"boot-001-{BOOT1[:8]}"
             self.assertEqual(len((b1 / "running_log.log").read_text().splitlines()), 3)
 
+    def test_boot_id_collision_across_reboots_starts_new_boot_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "collision-run"
+            # Sequence covering all Linux 3.0.35 cold-boot boot_id collision shapes:
+            # 1) BOOT1 (uptime 34.10, +10 s streamed -> est_end 44.10)
+            # 2) BOOT2 (uptime 33.50) - normal new boot
+            # 3) BOOT1 (uptime 33.22, +10 s streamed -> est_end 43.22) - non-adjacent collision
+            # 4) BOOT1 (uptime 38.00, +100 s wall clock) - consecutive collision below est_end (43.22)
+            # 5) BOOT1 (uptime 55.00, +100 s wall clock) - consecutive collision above est_end via start jump
+            # 6) BOOT2 (uptime=None initial probe) -> reattach with uptime 40.00 (backfills _boot_start_mono)
+            #    -> consecutive collision with uptime 50.00 (+100 s wall clock) must start boot 7!
+            probes = [
+                (f"{BOOT1}\n34.10 5.00\n", 1000.0),
+                (f"{BOOT2}\n33.50 5.00\n", 1100.0),
+                (f"{BOOT1}\n33.22 5.00\n", 1200.0),
+                (f"{BOOT1}\n38.00 5.00\n", 1300.0),
+                (f"{BOOT1}\n55.00 5.00\n", 1400.0),
+                (f"{BOOT2}\n", 1500.0),
+                (f"{BOOT2}\n40.00 5.00\n", 1510.0),
+                (f"{BOOT2}\n50.00 5.00\n", 1610.0),
+            ]
+            probe_i = {"i": 0}
+            now_mono = {"t": 1000.0}
+            tail_cmds: list[str] = []
+            sync_calls = {"n": 0}
+
+            def fake_run_ssh(host: str, cfg: Path | None, cmd: str, **_kw: object):
+                if "boot_id /proc/uptime" in cmd:
+                    if probe_i["i"] >= len(probes):
+                        watcher.stop_event.set()
+                        return 255, "", "done"
+                    out, t_val = probes[probe_i["i"]]
+                    now_mono["t"] = t_val
+                    probe_i["i"] += 1
+                    return 0, out, ""
+                if "===SAVED_OK===" in cmd:
+                    return (
+                        0,
+                        "===SAVED_OK===\n===ERR_OK===\n10 /data_persist/log/error_logs/log\n",
+                        "",
+                    )
+                if "date -u -s" in cmd:
+                    sync_calls["n"] += 1
+                    return 0, "BEFORE=1970-01-01T00:00:34Z\nAFTER=2026-11-30T10:00:00Z\n", ""
+                return 0, f"=== BOOT_ID ===\n{BOOT1}\n=== UPTIME ===\n35.00 5.00\n", ""
+
+            def fake_popen(cmd: list[str], **_kw: object) -> MagicMock:
+                tail_cmds.append(cmd[-1])
+
+                def _stream_lines():
+                    yield b"boot-line-1\n"
+                    now_mono["t"] += 10.0
+                    yield b"boot-line-2\n"
+
+                p = MagicMock()
+                p.stdout = _stream_lines()
+                p.poll.return_value = 0
+                p.returncode = 0
+                p.wait.return_value = 0
+                return p
+
+            watcher = ops.BenchWatcher(
+                host="cmu-bench",
+                ssh_config=None,
+                bundle=bundle,
+                services=["L_jciAAPA"],
+                do_sync_time=True,
+            )
+            with (
+                patch.object(ops, "run_ssh", side_effect=fake_run_ssh),
+                patch.object(ops.subprocess, "Popen", side_effect=fake_popen),
+                patch.object(ops.time, "monotonic", side_effect=lambda: now_mono["t"]),
+                patch.object(watcher.stop_event, "wait", return_value=False),
+            ):
+                summary = watcher.run()
+
+            # Probes 1..5 are 5 distinct boots; probe 6 + probe 7 share boot 6 (reattach backfilling
+            # _boot_start_mono after uptime_s=None); probe 8 jumps +100 s wall clock -> boot 7.
+            self.assertEqual(summary["boots_observed"], 7)
+            self.assertEqual(sync_calls["n"], 7)
+            self.assertEqual(len(tail_cmds), 8)
+            for idx in (0, 1, 2, 3, 4, 5, 7):
+                self.assertIn("tail -n +1 -f", tail_cmds[idx])
+            self.assertIn("tail -n +3 -f", tail_cmds[6])
+            boots = summary["boots"]
+            self.assertEqual([b["boot_index"] for b in boots], [1, 2, 3, 4, 5, 6, 7])
+            self.assertNotIn("boot_id_collision", boots[0])
+            self.assertNotIn("boot_id_collision", boots[1])
+            for idx in (2, 3, 4, 5, 6):
+                self.assertTrue(boots[idx].get("boot_id_collision"))
+            self.assertEqual(boots[5]["reattach_count"], 1)
+            self.assertEqual(boots[6]["reattach_count"], 0)
+            for idx, bid in (
+                (2, BOOT1),
+                (3, BOOT1),
+                (4, BOOT1),
+                (6, BOOT2),
+            ):
+                bdir = bundle / f"boot-{idx + 1:03d}-{bid[:8]}"
+                self.assertEqual(len((bdir / "running_log.log").read_text().splitlines()), 2)
+                bjson = json.loads((bdir / "boot_summary.json").read_text())
+                self.assertFalse(any(k.startswith("_") for k in bjson))
+            # Verify on-disk summary.json also strips all private _-prefixed keys.
+            disk_summary = json.loads((bundle / "summary.json").read_text())
+            for b in disk_summary["boots"]:
+                self.assertFalse(any(k.startswith("_") for k in b))
+            events = [
+                json.loads(line)
+                for line in (bundle / "events.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            reattaches = [e for e in events if e["kind"] == "boot_reattach"]
+            self.assertEqual([e["boot_index"] for e in reattaches], [6])
+            collided_events = [
+                e for e in events if e["kind"] == "boot_connected" and e.get("boot_id_collision")
+            ]
+            self.assertEqual([e["boot_index"] for e in collided_events], [3, 4, 5, 6, 7])
+
     def test_harvest_preserves_state_on_unavail_and_failed_delta_and_downloads_new_tarball(
         self,
     ) -> None:

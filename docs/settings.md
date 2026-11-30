@@ -43,24 +43,25 @@ Open Connect sits just above **About** in Mazda’s System menu:
 1. [**Touchscreen**](touchscreen.md): <span class="oc-default oc-default--on">Always enabled</span> by default; choose **Factory behavior**, **Always disabled**, or **Always enabled (menus & nav)** (**Unrestricted**).
 2. [**Startup disclaimer**](disclaimer.md): <span class="oc-default oc-default--on">Skip</span> by default (also auto-accepts CarPlay and Android Auto connection disclaimers); **Show** restores Mazda’s warnings.
 3. [**Startup optimizations**](startup-optimizations.md): <span class="oc-default oc-default--off">Off</span> by default (includes turning off Mazda’s unused North American [DVD](dvd.md) service).
-4. **CarPlay & Android Auto**:
+4. **Apple CarPlay**:
     - [Wireless CarPlay](wireless-carplay.md): <span class="oc-default oc-default--off">Off</span>, unless factory enabled.
     - [Show CarPlay on connection](carplay-on-connection.md): <span class="oc-default oc-default--off">Factory behavior</span> by default (**Factory** in the list); choose **Automatically show** (**Auto**).
     - **Enhanced CarPlay**: <span class="oc-default oc-default--on">On</span> by default. Enables direct touch drag, 2-finger pinch-to-zoom, lower CarPlay CPU use, and higher CarPlay service scheduling priority on both wired and wireless CarPlay.
     - **High-resolution CarPlay**: <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` (hardware-scaled to the `800×480` display) for sharper text and maps on both wired and wireless CarPlay. Newer iOS (Smart Display Zoom) keeps UI sizing comfortable; older iOS versions may render smaller UI elements. *(Note: enabling High-resolution CarPlay with Enhanced CarPlay off still loads the patched `blmjcicarplay.so` service binary to redirect `carplay.xml`.)*
+5. **Android Auto**:
     - [Android Auto](android-auto.md): <span class="oc-default oc-default--on">On</span> by default.
-    - [Android Auto touchscreen](android-auto.md#android-auto-touchscreen): <span class="oc-default oc-default--on">On</span> by default. Enables capacitive single- and multi-touch input inside Android Auto, respecting your Touchscreen speed-lock setting.
-    - [Wireless Android Auto](android-auto.md#wireless-android-auto): <span class="oc-default oc-default--off">Off</span> by default. Enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi (works independently or alongside Wireless CarPlay; wired USB takes precedence).
-5. **Audio sources**:
+    - [Wireless Android Auto](android-auto.md#wireless-android-auto): <span class="oc-default oc-default--off">Off</span> by default (disabled when **Android Auto** is off). Enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi (works independently or alongside Wireless CarPlay; wired USB takes precedence).
+    - [Touchscreen](android-auto.md#android-auto-touchscreen): <span class="oc-default oc-default--on">On</span> by default (disabled when **Android Auto** is off). Enables capacitive single- and multi-touch input inside Android Auto, respecting your Touchscreen speed-lock setting.
+6. **Audio sources**:
     - [Source order](source-order.md): <span class="oc-default oc-default--off">Factory order</span> by default (**Factory** in the list); choose **Phone &amp; media first** (**Phone first**).
     - [Pandora](pandora.md): <span class="oc-default oc-default--on">On</span> by default.
     - [SiriusXM](siriusxm.md): <span class="oc-default oc-default--on">On</span> by default.
-6. [**Commander Dial**](commander-dial.md): <span class="oc-default oc-default--off">Both Off</span> (**Wrap-around menus &amp; lists** and **Faster hold-scroll**).
-7. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive (also documents automatic USB diagnostic logging via `open-connect-log`).
-8. [**Developer options**](developer-options.md): <span class="oc-default oc-default--off">UART Off; SSH Off</span>; no public key imported.
-9. [**Apply changes**](apply-changes.md): restart to activate saved choices; disabled when nothing is pending.
-10. [**Uninstall**](uninstall.md)
-11. [**About**](about.md)
+7. [**Commander Dial**](commander-dial.md): <span class="oc-default oc-default--off">Both Off</span> (**Wrap-around menus &amp; lists** and **Faster hold-scroll**).
+8. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive (also documents automatic USB diagnostic logging via `open-connect-log`).
+9. [**Developer options**](developer-options.md): <span class="oc-default oc-default--off">UART Off; SSH Off</span>; no public key imported.
+10. [**Apply changes**](apply-changes.md): restart to activate saved choices; disabled when nothing is pending.
+11. [**Uninstall**](uninstall.md)
+12. [**About**](about.md)
 
 ## Impact at a glance
 

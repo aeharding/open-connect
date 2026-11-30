@@ -5,7 +5,7 @@ Open CarPlay when your iPhone connects, including after startup and reconnection
 <dl class="oc-spec">
   <div>
     <dt>Menu</dt>
-    <dd><span class="oc-nav-path" data-walkthrough="carplay-on-connection">Open Connect → CarPlay &amp; Android Auto</span></dd>
+    <dd><span class="oc-nav-path" data-walkthrough="carplay-on-connection">Open Connect → Apple CarPlay</span></dd>
   </div>
   <div>
     <dt>Default</dt>

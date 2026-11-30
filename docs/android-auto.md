@@ -5,7 +5,7 @@ Control Mazda’s built-in Android Auto support.
 <dl class="oc-spec">
   <div>
     <dt>Menu</dt>
-    <dd><span class="oc-nav-path" data-walkthrough="android-auto">Open Connect → CarPlay &amp; Android Auto</span></dd>
+    <dd><span class="oc-nav-path" data-walkthrough="android-auto">Open Connect → Android Auto</span></dd>
   </div>
   <div>
     <dt>Default</dt>
@@ -36,24 +36,24 @@ Control Mazda’s built-in Android Auto support.
 
 ## Android Auto touchscreen
 
-By default, Mazda blocks touchscreen input inside Android Auto and limits control to the Commander Dial. **Open Connect → CarPlay & Android Auto → Android Auto touchscreen** (default **On**) enables capacitive single- and multi-touch input (tap, drag, and pinch-to-zoom) inside Android Auto whenever Android Auto is visible on screen.
+By default, Mazda blocks touchscreen input inside Android Auto and limits control to the Commander Dial. **Open Connect → Android Auto → Touchscreen** (default **On**) enables capacitive single- and multi-touch input (tap, drag, and pinch-to-zoom) inside Android Auto whenever Android Auto is visible on screen.
 
 Android Auto touchscreen reads Mazda’s filtered touch input, so it automatically follows your [Touchscreen](touchscreen.md) setting (for example, **Factory behavior** locks touch at speed, **Always enabled** allows touch while moving, and **Always disabled** keeps the touchscreen off).
 
-Turning **Android Auto touchscreen** off restores Mazda’s Commander-only Android Auto behavior after the next full startup. This option has no effect while **Android Auto** itself is turned off.
+Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behavior after the next full startup. This option is disabled while **Android Auto** itself is turned off.
 
 ## Wireless Android Auto
 
-**Open Connect → CarPlay & Android Auto → Wireless Android Auto** (default **Off**) enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi radios without an external dongle.
+**Open Connect → Android Auto → Wireless Android Auto** (default **Off**) enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi radios without an external dongle.
 
 - Works both **independently** (with [Wireless CarPlay](wireless-carplay.md) off) and **alongside Wireless CarPlay** (both on).
 - A **wired USB** Android Auto connection always takes precedence over a wireless session.
 - Suppresses conflicting Bluetooth Audio (A2DP) reconnects for the active phone while Wireless Android Auto is connected (hands-free HFP calls remain active, and Bluetooth Audio resumes normally when Wireless Android Auto disconnects) and raises Android Auto service scheduling priority (`nice -15`) to match Wireless CarPlay.
-- Turning **Android Auto** off disables Wireless Android Auto as well.
+- Turning **Android Auto** off disables **Wireless Android Auto** and **Touchscreen** as well.
 
 ### First-time phone setup
 
-1. Enable **Wireless Android Auto** in **Open Connect → CarPlay & Android Auto**, then restart via [Apply changes](apply-changes.md).
+1. Enable **Wireless Android Auto** in **Open Connect → Android Auto**, then restart via [Apply changes](apply-changes.md).
 2. **Forget and re-pair Bluetooth once** between your Android phone and Mazda Connect so Android discovers the newly advertised Wireless Android Auto Bluetooth UUID (`4de17a00-52cb-11e6-bdf4-0800200c9a66`).
 3. On the first wireless connection, if Android shows a one-time **Connect to device** Wi-Fi approval prompt for Mazda’s `Mazda-xxxxxx` network, tap **Connect**. Subsequent connections start automatically hands-free.
 

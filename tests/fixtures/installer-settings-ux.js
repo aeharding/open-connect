@@ -57,14 +57,14 @@ let f=fixture();f.open();f.unchanged();
 assert.ok(f.page().divElt.classes.has(incoming));assert.ok(f.host.divElt.classes.has("Transitions_slideOutLeftTmpltWithStatusLeftBtn_0_400"));
 f.page().divElt.emit("animationend",{target:{}});assert.equal(f.host.divElt.style.display,"");
 f.end();assert.equal(f.host.divElt.style.display,"none");assert.equal(f.timers.size,0);
-for(const path of [["phone",2],["sources"],["developer"],[0],[1]]) {
+for(const path of [["carplay",2],["androidAuto"],["sources"],["developer"],[0],[1]]) {
     for(const key of path){const old=f.page();f.pick(key);assert.ok(f.page().divElt.classes.has(incoming));
         assert.equal(old.cleaned,0);f.end();assert.equal(old.cleaned,1);f.unchanged();}
     for(const key of path){const old=f.page();f.back();assert.ok(f.page().divElt.classes.has(backwards));
         assert.equal(old.cleaned,0);f.end();assert.equal(old.cleaned,1);f.unchanged();}
 }
 // Rapid Back, late/child events and missing events have independent finite cleanup.
-const root=f.page();f.pick("phone");const child=f.page(),stale=[...child.divElt.listeners.get("animationend")][0];
+const root=f.page();f.pick("carplay");const child=f.page(),stale=[...child.divElt.listeners.get("animationend")][0];
 f.back();assert.equal(root.cleaned,1);assert.equal(child.cleaned,0);assert.ok(f.page().divElt.classes.has(backwards));
 stale({target:child.divElt});assert.equal(child.cleaned,0);f.end();f.advance(2000);assert.equal(child.cleaned,1);
 f.back();assert.ok(f.host.divElt.classes.has(backwards));f.back();assert.equal(f.fw.sendEventToMmui,f.send);
@@ -107,7 +107,7 @@ for(const ctxtId of ["HomeScreen","Navigation","BackupCameraDisplay"]){
     f.host.divElt.emit("animationend");f.advance(1000);assert.equal(root.cleaned,1);
 }
 for(const event of ["Global.IntentHome","Global.IntentNavigation"]) {
-    f=fixture();f.open();f.pick("phone");const p=f.page();f.fw.sendEventToMmui("common",event);
+    f=fixture();f.open();f.pick("carplay");const p=f.page();f.fw.sendEventToMmui("common",event);
     assert.equal(p.cleaned,1);assert.equal(f.host.divElt.style.display,"");assert.equal(f.timers.size,0);
     assert.deepEqual(f.calls.at(-1),["common",event]);f.unchanged();
 }
@@ -124,7 +124,7 @@ for(const flag of ["_vuiHelpDialog","_vuiExamplesDialog"]) {
     assert.equal(f.host.divElt.style.display,"");assert.equal(f.timers.size,0);
 }
 f=fixture();f.open();f.advance(899);assert.equal(f.host.divElt.style.display,"");f.advance(1);assert.equal(f.host.divElt.style.display,"none");
-f.pick("phone");const old=f.page();f.pick(2);f.advance(900);assert.equal(old.cleaned,1);
+f.pick("carplay");const old=f.page();f.pick(2);f.advance(900);assert.equal(old.cleaned,1);
 // Warm attachment performs zero refreshes; cold callbacks cannot reopen a detached host.
 f=fixture();const ctrl={properties:{selectCallback(){}},dataList:{items:[{appData:"SelectAbout"}],itemCount:1},setDataList(d){this.dataList=d;},updateItems(){}};
 f.host.list2Ctrl=ctrl;const app={_currentContextTemplate:f.host,_contextTable:{SystemTab:{readyFunction(){}}}};
@@ -233,7 +233,7 @@ assert.equal(f.dialog.destroyed,true);
 assert.notEqual(f.page(),devPage,"toggle confirmation Back re-renders the page to revert List2Ctrl");
 assert.equal(f.row("uart").value,2);
 assert.equal(f.writes.length,0);
-f.back();f.end();f.pick("phone");f.end();f.pick(2);f.end();
+f.back();f.end();f.pick("carplay");f.end();f.pick(2);f.end();
 const cpPage=f.page();f.pick(1);
 assert.match(f.dialog.props.title,/Automatically show CarPlay/);
 f.back();

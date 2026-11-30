@@ -5,7 +5,7 @@ Connect your iPhone to CarPlay without plugging in a USB cable. Open Connect ena
 <dl class="oc-spec">
   <div>
     <dt>Menu</dt>
-    <dd><span class="oc-nav-path" data-walkthrough="wireless-carplay">Open Connect → CarPlay &amp; Android Auto</span></dd>
+    <dd><span class="oc-nav-path" data-walkthrough="wireless-carplay">Open Connect → Apple CarPlay</span></dd>
   </div>
   <div>
     <dt>Default</dt>

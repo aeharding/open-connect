@@ -595,7 +595,7 @@ for(const cp of ['wireless','autoshow']){
  f=warm({...developer,wireless:0,wirelessCurrent:0,wirelessFactory:false,carplayAutoshow:0,carplayAutoshowCurrent:0});
  select(f,'developer');select(f,'import');f.pick('import');
  f.fw.sendEventToMmui('common','Global.IntentHome');f.homeScreen();
- f.nativeSettings();f.tap();f.endAnimations();select(f,'phone');
+ f.nativeSettings();f.tap();f.endAnimations();select(f,'carplay');
  if(cp==='wireless'){select(f,'wireless',{additionalData:1});assert.equal(f.dialog.props.title,'Enable Wireless CarPlay?');}
  else{select(f,2);select(f,1);assert.equal(f.dialog.props.title,'Automatically show CarPlay?');}
  const beforeCp=f.pages.length;

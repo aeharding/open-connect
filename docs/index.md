@@ -20,7 +20,8 @@ Plug-and-play USB install.
 - **[Touchscreen](touchscreen.md)**: keep touch enabled while moving, unlock speed-restricted menus and navigation, use Mazda’s default lockout, or choose **Always disabled** (see [Touchscreen](touchscreen.md) for current bench coverage and limits).
 - **[Startup disclaimer](disclaimer.md)**: skip Mazda’s startup warning and go straight to your usual screen.
 - **[Startup optimizations](startup-optimizations.md)**: reduce background logging and stop unused services, including DVD on North American units.
-- **CarPlay & Android Auto**: [Wireless CarPlay](wireless-carplay.md), [Show CarPlay on connection](carplay-on-connection.md), **Enhanced CarPlay**, **High-resolution CarPlay**, and [Android Auto](android-auto.md).
+- **Apple CarPlay**: [Wireless CarPlay](wireless-carplay.md), [Show CarPlay on connection](carplay-on-connection.md), **Enhanced CarPlay**, and **High-resolution CarPlay**.
+- **Android Auto**: [Android Auto](android-auto.md), [Wireless Android Auto](android-auto.md#wireless-android-auto), and [Touchscreen](android-auto.md#android-auto-touchscreen).
 - **Audio sources**: [Source order](source-order.md) and built-in [Pandora](pandora.md) and [SiriusXM](siriusxm.md) toggles.
 - **[Commander Dial](commander-dial.md)**: wrap-around menus & lists and faster hold-scroll.
 - **[Backup & restore](backup-restore.md)**: export, import, or preset your Open Connect preferences via USB.

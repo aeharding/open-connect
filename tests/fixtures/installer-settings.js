@@ -338,27 +338,32 @@ values = {...values, wireless: 0, wirelessCurrent: 0, wirelessFactory: false,
 settings.open(fw, store);
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, row => row.text1), [
     "Touchscreen", "Startup disclaimer", "Startup optimizations",
-    "CarPlay & Android Auto", "Audio sources", "Developer options", "Apply changes", "Uninstall", "About"
+    "Apple CarPlay", "Android Auto", "Audio sources", "Developer options", "Apply changes", "Uninstall", "About"
 ]);
-assert.deepEqual(keys(), [0, 1, "base", "phone", "sources", "developer", "restart", "uninstall", "about"]);
+assert.deepEqual(keys(), [0, 1, "base", "carplay", "androidAuto", "sources", "developer", "restart", "uninstall", "about"]);
 assert.equal(pages.at(-1).ctrl.toggleMinChangeInterval, 0);
-choose("phone");
-assert.equal(pages.at(-1).ctrl.title.text1, "CarPlay & Android Auto");
-assert.deepEqual(keys(), ["wireless", 2, "android-auto"]);
+choose("carplay");
+assert.equal(pages.at(-1).ctrl.title.text1, "Apple CarPlay");
+assert.deepEqual(keys(), ["wireless", 2]);
 assert.equal(pages.at(-1).ctrl.dataList.items[1].label1, "Factory");
-assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items.filter(r => r.itemStyle === "styleOnOff"), r => r.value), [2, 1]);
+assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items.filter(r => r.itemStyle === "styleOnOff"), r => r.value), [2]);
 back(); assert.equal(pages.at(-1).ctrl.focussedItem, 3);
+choose("androidAuto");
+assert.equal(pages.at(-1).ctrl.title.text1, "Android Auto");
+assert.deepEqual(keys(), ["android-auto"]);
+assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.value), [1]);
+back(); assert.equal(pages.at(-1).ctrl.focussedItem, 4);
 choose("sources"); assert.deepEqual(keys(), ["pandora", "siriusxm"]);
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.value), [1, 1]);
-back(); assert.equal(pages.at(-1).ctrl.focussedItem, 4);
+back(); assert.equal(pages.at(-1).ctrl.focussedItem, 5);
 choose("developer");
 assert.equal(pages.at(-1).ctrl.dataList.items[2].hasCaret, true);
-back(); assert.equal(pages.at(-1).ctrl.focussedItem, 5);
+back(); assert.equal(pages.at(-1).ctrl.focussedItem, 6);
 
 // Each toggle has a cancel-first native dialog, saves the same backend key and
 // returns focus to the selected row. Catalog current/restart state stays visible.
 for (const id of ["android-auto", "pandora", "siriusxm"]) {
-    const group = id === "android-auto" ? "phone" : "sources";
+    const group = id === "android-auto" ? "androidAuto" : "sources";
     choose(group);
     const initial = values.services.find(row => row.id === id).saved;
     const index = keys().indexOf(id), before = writes.length;
@@ -398,9 +403,9 @@ confirm("cancel"); back(); back();
 values = currentCatalogValues;
 settings.open(fw, store);
 
-// Wireless moved inside Phone. Cancel, factory-enabled refusal and vanished
+// Wireless lives inside Apple CarPlay. Cancel, factory-enabled refusal and vanished
 // status still preserve preference/session ownership and the native Back path.
-choose("phone");
+choose("carplay");
 const beforeWireless = writes.length;
 toggle("wireless", true);
 assert.match(modal.props.text1, /restarting Mazda Connect/);
@@ -416,7 +421,7 @@ assert.match(modal.props.text1, /original CarPlay behavior/);
 confirm("apply"); idle(); values = {...values, wireless: 0}; reply(values);
 back(); back();
 values = {...values, wirelessFactory: true};
-settings.open(fw, store); choose("phone");
+settings.open(fw, store); choose("carplay");
 assert.match(pages.at(-1).ctrl.dataList.items[0].text1, /factory enabled/);
 assert.equal(pages.at(-1).ctrl.dataList.items[0].value, 1);
 assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
@@ -426,7 +431,7 @@ assert.equal(writes.length, beforeFactory); assert.equal(modal, null);
 back(); back(); values = {...values, wirelessFactory: false};
 
 for (const action of ["select", "back"]) {
-    settings.open(fw, store); choose("phone");
+    settings.open(fw, store); choose("androidAuto");
     const available = values, before = writes.length;
     values = null;
     assert.doesNotThrow(() => action === "select" ? toggle("android-auto", false) : back());
@@ -488,7 +493,7 @@ values={...values,touch:1-values.touch}; reply(values);
 assert.equal(pendingStates.at(-1),false);
 
 // Autoshow retains radio confirmation, wire ID and two-level Back focus.
-settings.open(fw,store); choose("phone"); choose(2);
+settings.open(fw,store); choose("carplay"); choose(2);
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items,r=>r.text1),["Factory behavior","Automatically show"]);
 const beforeAutoshow=writes.length;
 pick(1); assert.match(modal.props.text1,/restart/i); assert.equal(writes.length,beforeAutoshow);
@@ -497,78 +502,99 @@ assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items,r=>r.checked),[true
 pick(1); confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["carplay-autoshow",0,1]);
 values={...values,carplayAutoshow:1}; reply(values); back();
-assert.equal(pages.at(-1).ctrl.title.text1, "CarPlay & Android Auto");
+assert.equal(pages.at(-1).ctrl.title.text1, "Apple CarPlay");
 assert.equal(pages.at(-1).ctrl.focussedItem, 1);
 assert.equal(pages.at(-1).ctrl.dataList.items[1].label1, "Auto");
 back(); assert.equal(pages.at(-1).ctrl.focussedItem, 3); back();
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:true,pending:false,version:store.version,wirelessCurrent:0}),true);
 assert.equal(settings.open(fw,{read:()=>({...values,carplayAutoshowCurrent:2})}),false);
 
-// CarPlay Enhanced, High-resolution, Android Auto touchscreen & Wireless Android Auto toggles
-// live under CarPlay & Android Auto, write wire keys, drive restart state, and validate bit pairs.
+// CarPlay Enhanced & High-resolution live under Apple CarPlay; Android Auto Wireless &
+// Touchscreen live under Android Auto (disabled when Android Auto service is off).
 values={...values,aaTouch:0,aaTouchCurrent:0,aaWireless:0,aaWirelessCurrent:0,carplayEnhanced:0,carplayEnhancedCurrent:0,carplayHd:0,carplayHdCurrent:0,restart:false};
-settings.open(fw,store); choose("phone");
-let phoneCtrl=pages.at(-1).ctrl;
-assert.deepEqual(Array.from(phoneCtrl.dataList.items,r=>r.appData),["wireless",2,"carplayEnhanced","carplayHd","android-auto","aaTouch","aaWireless"]);
-phoneCtrl.selectCallback(phoneCtrl,"aaWireless",{additionalData:1});
+settings.open(fw,store); choose("androidAuto");
+let aaCtrl=pages.at(-1).ctrl;
+assert.deepEqual(Array.from(aaCtrl.dataList.items,r=>r.appData),["android-auto","aaWireless","aaTouch"]);
+assert.equal(aaCtrl.dataList.items[1].disabled, undefined);
+assert.equal(aaCtrl.dataList.items[2].disabled, undefined);
+aaCtrl.selectCallback(aaCtrl,"aaWireless",{additionalData:1});
 assert.equal(modal.props.title,"Enable Wireless Android Auto?");
 assert.ok(modal.props.text1.length<=125);
-confirm("cancel"); assert.equal(pages.at(-1).ctrl.dataList.items[6].value,2);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"aaWireless",{additionalData:1});
+confirm("cancel"); assert.equal(pages.at(-1).ctrl.dataList.items[1].value,2);
+aaCtrl=pages.at(-1).ctrl;
+aaCtrl.selectCallback(aaCtrl,"aaWireless",{additionalData:1});
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["aa-wireless",0,1]);
 values={...values,aaWireless:1,restart:true}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"aaWireless",{additionalData:2});
+aaCtrl=pages.at(-1).ctrl;
+aaCtrl.selectCallback(aaCtrl,"aaWireless",{additionalData:2});
 assert.equal(modal.props.title,"Disable Wireless Android Auto?");
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["aa-wireless",1,0]);
 values={...values,aaWireless:0,restart:false}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
+aaCtrl=pages.at(-1).ctrl;
 assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true,retained:false,conflict:false,restart:false,pending:false,version:store.version,aaWirelessCurrent:2}),false);
-phoneCtrl.selectCallback(phoneCtrl,"aaTouch",{additionalData:1});
+aaCtrl.selectCallback(aaCtrl,"aaTouch",{additionalData:1});
 assert.equal(modal.props.title,"Enable Android Auto touchscreen?");
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["aa-touch",0,1]);
 values={...values,aaTouch:1,restart:true}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"aaTouch",{additionalData:2});
+aaCtrl=pages.at(-1).ctrl;
+aaCtrl.selectCallback(aaCtrl,"aaTouch",{additionalData:2});
 assert.equal(modal.props.title,"Disable Android Auto touchscreen?");
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["aa-touch",1,0]);
 values={...values,aaTouch:0,restart:false}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"carplayEnhanced",{additionalData:1});
+
+// Dependent AA toggles grey out and refuse clicks when Android Auto service is saved Off (#327).
+const prevServices = values.services;
+values={...values,services:prevServices.map(row=>row.id==="android-auto"?{...row,saved:0}:row)};
+back(); choose("androidAuto");
+aaCtrl=pages.at(-1).ctrl;
+assert.equal(aaCtrl.dataList.items[1].disabled,true);
+assert.equal(aaCtrl.dataList.items[2].disabled,true);
+const beforeDisabledAa=writes.length;
+aaCtrl.selectCallback(aaCtrl,"aaWireless",{additionalData:1});
+aaCtrl.selectCallback(aaCtrl,"aaTouch",{additionalData:1});
+idle();
+assert.equal(writes.length,beforeDisabledAa);
+assert.equal(modal,null);
+values={...values,services:prevServices};
+back();
+
+choose("carplay");
+let cpCtrl=pages.at(-1).ctrl;
+assert.deepEqual(Array.from(cpCtrl.dataList.items,r=>r.appData),["wireless",2,"carplayEnhanced","carplayHd"]);
+cpCtrl.selectCallback(cpCtrl,"carplayEnhanced",{additionalData:1});
 assert.equal(modal.props.title,"Enable Enhanced CarPlay?");
 confirm("cancel"); assert.equal(pages.at(-1).ctrl.dataList.items[2].value,2);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"carplayEnhanced",{additionalData:1});
+cpCtrl=pages.at(-1).ctrl;
+cpCtrl.selectCallback(cpCtrl,"carplayEnhanced",{additionalData:1});
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["carplay-enhanced",0,1]);
 values={...values,carplayEnhanced:1,restart:true}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"carplayHd",{additionalData:1});
+cpCtrl=pages.at(-1).ctrl;
+cpCtrl.selectCallback(cpCtrl,"carplayHd",{additionalData:1});
 assert.equal(modal.props.title,"Enable High-resolution CarPlay?");
 assert.match(modal.props.text1,/1024x608/);
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["carplay-hd",0,1]);
 values={...values,carplayHd:1,restart:true}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"carplayEnhanced",{additionalData:2});
+cpCtrl=pages.at(-1).ctrl;
+cpCtrl.selectCallback(cpCtrl,"carplayEnhanced",{additionalData:2});
 assert.equal(modal.props.title,"Disable Enhanced CarPlay?");
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["carplay-enhanced",1,0]);
 values={...values,carplayEnhanced:0,restart:true}; reply(values);
-phoneCtrl=pages.at(-1).ctrl;
-phoneCtrl.selectCallback(phoneCtrl,"carplayHd",{additionalData:2});
+cpCtrl=pages.at(-1).ctrl;
+cpCtrl.selectCallback(cpCtrl,"carplayHd",{additionalData:2});
 assert.equal(modal.props.title,"Disable High-resolution CarPlay?");
 assert.ok(modal.props.text1.length<=125);
 confirm("apply"); idle();
@@ -596,7 +622,7 @@ values={...values,sourceOrder:1,restart:true}; reply(values); back();
 assert.equal(pages.at(-1).ctrl.title.text1, "Audio sources");
 assert.equal(pages.at(-1).ctrl.focussedItem, 0);
 assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Phone first");
-back(); assert.equal(pages.at(-1).ctrl.focussedItem, 4); back();
+back(); assert.equal(pages.at(-1).ctrl.focussedItem, 5); back();
 assert.equal(settings.open(fw,{read:()=>({...values,sourceOrderCurrent:2})}),false);
 
 // Issue #213: Commander Dial submenu exposes independent menuLoop & holdScroll toggles,
@@ -621,7 +647,7 @@ assert.equal(modal.props.title,"Enable Faster hold-scroll?");
 confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["hold-scroll",0,1]);
 values={...values,holdScroll:1,restart:true}; reply(values);
-back(); assert.equal(pages.at(-1).ctrl.focussedItem, 5); back();
+back(); assert.equal(pages.at(-1).ctrl.focussedItem, 6); back();
 assert.equal(settings.open(fw,{read:()=>({...values,menuLoopCurrent:2})}),false);
 assert.equal(settings.open(fw,{read:()=>({...values,holdScrollCurrent:2})}),false);
 
@@ -633,7 +659,7 @@ allowRead = false;
 pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "uart", {additionalData: 1});
 assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Return to Mazda Settings");
 allowRead = true; back();
-settings.open(fw, flakyStore); choose("phone"); choose(2);
+settings.open(fw, flakyStore); choose("carplay"); choose(2);
 allowRead = false;
 pick(1);
 assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Return to Mazda Settings");

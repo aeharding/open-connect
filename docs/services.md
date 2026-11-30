@@ -10,16 +10,16 @@ The former Services controls now have individual pages. Start with [Settings](se
 
 <span id="phone-and-entertainment"></span>
 
-## CarPlay & Android Auto
+## Apple CarPlay & Android Auto
 
-Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Settings → System → Open Connect → CarPlay &amp; Android Auto</span>**.
+Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Settings → System → Open Connect → Apple CarPlay</span>** for CarPlay options and **Open Connect → Android Auto** for Android Auto options:
 
 - [Wireless CarPlay](wireless-carplay.md)
 - [Show CarPlay on connection](carplay-on-connection.md)
 
 ### Android Auto
 
-[Android Auto](android-auto.md) controls built-in Android Auto support. It defaults to **On**.
+[Android Auto](android-auto.md) controls built-in Android Auto support (alongside Wireless Android Auto and Touchscreen). It defaults to **On**.
 
 ## Audio sources
 

@@ -34,14 +34,6 @@ Control Mazda’s built-in Android Auto support.
 
 <p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Live Android-phone and real-car testing remain unqualified on <strong>0.3.0-dev.27</strong> (<strong>74.00.324A NA</strong>).</p>
 
-## Android Auto touchscreen
-
-By default, Mazda blocks touchscreen input inside Android Auto and limits control to the Commander Dial. **Open Connect → Android Auto → Touchscreen** (default **On**) enables capacitive single- and multi-touch input (tap, drag, and pinch-to-zoom) inside Android Auto whenever Android Auto is visible on screen.
-
-Android Auto touchscreen reads Mazda’s filtered touch input, so it automatically follows your [Touchscreen](touchscreen.md) setting (for example, **Factory behavior** locks touch at speed, **Always enabled** allows touch while moving, and **Always disabled** keeps the touchscreen off).
-
-Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behavior after the next full startup. This option is disabled while **Android Auto** itself is turned off.
-
 ## Wireless Android Auto
 
 **Open Connect → Android Auto → Wireless Android Auto** (default **Off**) enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi radios without an external dongle.
@@ -58,6 +50,14 @@ Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behav
 3. On the first wireless connection, if Android shows a one-time **Connect to device** Wi-Fi approval prompt for Mazda’s `Mazda-xxxxxx` network, tap **Connect**. Subsequent connections start automatically hands-free.
 
 Live bench verification on `74.00.324A NA` (Pixel 7a, both `wireless=0` and `wireless=1`) confirmed hands-free RFCOMM setup, automatic Wi-Fi join, `800×480` 60 fps Android Auto projection with capacitive multi-touch, clean disconnect teardown, and hands-free reconnect. Real-car driving qualification remains pending.
+
+## Android Auto touchscreen
+
+By default, Mazda blocks touchscreen input inside Android Auto and limits control to the Commander Dial. **Open Connect → Android Auto → Touchscreen** (default **On**) enables capacitive single- and multi-touch input (tap, drag, and pinch-to-zoom) inside Android Auto whenever Android Auto is visible on screen.
+
+Android Auto touchscreen reads Mazda’s filtered touch input, so it automatically follows your [Touchscreen](touchscreen.md) setting (for example, **Factory behavior** locks touch at speed, **Always enabled** allows touch while moving, and **Always disabled** keeps the touchscreen off).
+
+Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behavior after the next full startup. This option is disabled while **Android Auto** itself is turned off.
 
 ## Change the setting
 

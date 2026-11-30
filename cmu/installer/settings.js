@@ -593,11 +593,11 @@ var OpenConnectSettings = (function () {
 
       function addToggle(label, key, disabled) {
         if (has(values, key)) {
-          row = toggleItem(label, values[key], key);
+          var itemRow = toggleItem(label, values[key], key);
           if (disabled) {
-            row.disabled = true;
+            itemRow.disabled = true;
           }
-          rows.push(row);
+          rows.push(itemRow);
         }
       }
 
@@ -1159,6 +1159,9 @@ var OpenConnectSettings = (function () {
         return;
       }
       if (choice === null) {
+        if (item !== 0 && item !== 1) {
+          return;
+        }
         values = prefs.values();
         if (values && has(values, entries[item].key)) {
           render(item, values[entries[item].key]);

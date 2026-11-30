@@ -40,7 +40,12 @@ f=fixture(folder);let ticks=0;
 const interval=f.ctx.setInterval(()=>{ticks++;f.ctx.clearInterval(interval);},200);
 f.advance(1000);assert.equal(ticks,1);assert.equal(f.timers.has(interval),false);
 
-function select(f,key,params){const p=f.pages.at(-1);p.list2Ctrl.selectCallback(p.list2Ctrl,key,params);f.endAnimations();}
+function select(f,key,params){
+ const p=f.pages.at(-1);
+ assert.ok(p.list2Ctrl.dataList.items.some(r=>r.appData===key),`row ${String(key)} not present on active page`);
+ p.list2Ctrl.selectCallback(p.list2Ctrl,key,params);
+ f.endAnimations();
+}
 function warm(extra={}){
  const x=fixture(folder);x.install();x.nativeSettings();x.tap();x.reply(x.requests[0],x.state(extra));x.endAnimations();return x;
 }
@@ -130,7 +135,7 @@ assert.match(f.pages.at(-1).list2Ctrl.title.text1,/Restart Mazda Connect/);asser
 f.fw.sendEventToMmui('common','Global.IntentHome');f.homeScreen();identities(f,failedSend);assert.equal(f.ctx.OpenConnect.protected(),true);
 
 // Preserve the carplay-autoshow wire alias and its real uncertain-save readback.
-f=warm();select(f,'phone');select(f,2);select(f,1);f.pick('apply');f.advance(250);
+f=warm();select(f,'carplay');select(f,2);select(f,1);f.pick('apply');f.advance(250);
 assert.deepEqual(f.operation('set')[0].body.split('|').slice(2),['set','carplay-autoshow','0','1']);
 f.reply(f.operation('set')[0],null);f.reply(f.requests.at(-1),f.state({carplayAutoshow:1,revision:'d'.repeat(64)}));
 assert.equal(f.operation('set').length,1);f.homeScreen();assert.equal(f.ctx.OpenConnect.protected(),false);

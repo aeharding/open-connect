@@ -550,10 +550,14 @@ confirm("apply"); idle();
 assert.deepEqual(writes.at(-1),["aa-touch",1,0]);
 values={...values,aaTouch:0,restart:false}; reply(values);
 
-// Dependent AA toggles grey out and refuse clicks when Android Auto service is saved Off (#327).
-const prevServices = values.services;
-values={...values,services:prevServices.map(row=>row.id==="android-auto"?{...row,saved:0}:row)};
-back(); choose("androidAuto");
+// Dependent AA toggles grey out immediately on in-page Android Auto disable,
+// refuse clicks while disabled, and re-enable immediately on in-page enable (#327).
+assert.equal(pages.at(-1).ctrl.dataList.items[2].text1,"Touchscreen");
+aaCtrl=pages.at(-1).ctrl;
+aaCtrl.selectCallback(aaCtrl,"android-auto",{additionalData:2});
+assert.equal(modal.props.title,"Disable Android Auto?");
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["android-auto",1,0]);
 aaCtrl=pages.at(-1).ctrl;
 assert.equal(aaCtrl.dataList.items[1].disabled,true);
 assert.equal(aaCtrl.dataList.items[2].disabled,true);
@@ -563,7 +567,21 @@ aaCtrl.selectCallback(aaCtrl,"aaTouch",{additionalData:1});
 idle();
 assert.equal(writes.length,beforeDisabledAa);
 assert.equal(modal,null);
-values={...values,services:prevServices};
+const prevServices = values.services;
+values={...values,services:prevServices.map(row=>row.id==="android-auto"?{...row,saved:0}:row),restart:true};
+reply(values);
+aaCtrl=pages.at(-1).ctrl;
+assert.equal(aaCtrl.dataList.items[1].disabled,true);
+assert.equal(aaCtrl.dataList.items[2].disabled,true);
+aaCtrl.selectCallback(aaCtrl,"android-auto",{additionalData:1});
+assert.equal(modal.props.title,"Enable Android Auto?");
+confirm("apply"); idle();
+assert.deepEqual(writes.at(-1),["android-auto",0,1]);
+aaCtrl=pages.at(-1).ctrl;
+assert.equal(aaCtrl.dataList.items[1].disabled,undefined);
+assert.equal(aaCtrl.dataList.items[2].disabled,undefined);
+values={...values,services:prevServices,restart:false};
+reply(values);
 back();
 
 choose("carplay");

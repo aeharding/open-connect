@@ -22,11 +22,11 @@ nav = [
     { "Touchscreen" = "touchscreen.md" },
     { "Startup disclaimer" = "disclaimer.md" },
     { "Startup optimizations" = "startup-optimizations.md" },
-    { "CarPlay & Android Auto" = [
+    { "Apple CarPlay" = [
       { "Wireless CarPlay" = "wireless-carplay.md" },
-      { "Show CarPlay on connection" = "carplay-on-connection.md" },
-      { "Android Auto" = "android-auto.md" }
+      { "Show CarPlay on connection" = "carplay-on-connection.md" }
     ] },
+    { "Android Auto" = "android-auto.md" },
     { "Audio sources" = [
       { "Source order" = "source-order.md" },
       { "Pandora" = "pandora.md" },

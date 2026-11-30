@@ -1459,7 +1459,7 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
-            # Row 5: Commander Dial (cw x1 from row 4)
+            # Row 6: Commander Dial (cw x1 from row 5)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
             # Row 0: Wrap-around menus & lists (menuLoop=1)
@@ -1479,7 +1479,7 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
-            # Row 6: Backup & restore (cw x1 from row 5)
+            # Row 7: Backup & restore (cw x1 from row 6)
             cmu.insert_usb(None, slot="sda1", preset="empty")
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
@@ -1554,7 +1554,7 @@ def _run_features_suite(
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
 
-            # Row 7: Developer options (cw x1 from row 6) -> Import public key + SSH + UART (#274)
+            # Row 8: Developer options (cw x1 from row 7) -> Import public key + SSH + UART (#274)
             key_usb_dir = Path(poll_td) / "usb-key"
             key_usb_dir.mkdir()
             _generate_ephemeral_ecdsa_pub(key_usb_dir / "open-connect.pub")
@@ -1589,7 +1589,7 @@ def _run_features_suite(
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
 
-            # Row 10: About dialog (cw x3 from row 7 -> row 10) -> open & dismiss OK -> back to 8
+            # Row 11: About dialog (cw x3 from row 8 -> row 11) -> open & dismiss OK -> back to 9
             _step_keys(cmu, "cw", 3, delay=0.25)
             h_about = _body_hash(cmu, poll_frame)
             cmu.key("select")
@@ -1600,7 +1600,7 @@ def _run_features_suite(
             _wait_for_body_change(cmu, h_about_open, poll_frame, timeout=10.0)
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
-            # Row 8: Apply changes (ccw x2 from row 10) -> Restart
+            # Row 9: Apply changes (ccw x2 from row 11) -> Restart
             _step_keys(cmu, "ccw", 2, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=30.0), (
@@ -2105,7 +2105,7 @@ def _run_features_suite(
             _step_keys(cmu, "ccw", 2, delay=0.3)
             _open_submenu(cmu, poll_frame)
 
-            # Inside Open Connect Settings (row 0): ccw wraps -> row 10 About, ccw -> Uninstall!
+            # Inside Open Connect Settings (row 0): ccw wraps -> row 11 About, ccw -> row 10 Uninstall!
             _step_keys(cmu, "ccw", 2, delay=0.3)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             assert cmu.wait_for_reboot_request(timeout=90.0), (

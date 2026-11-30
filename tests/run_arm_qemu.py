@@ -815,6 +815,7 @@ def part_b_full_lifecycle(
             chroot / "jci/vui/plugins",
             chroot / "jci/devices",
             chroot / "jci/carplay",
+            chroot / "lib/firmware/ti-connectivity",
             chroot / "config/common/log",
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -895,6 +896,21 @@ def part_b_full_lifecycle(
             b'<carplay><hid lowFidelity="TRUE" multiTouch="FALSE"/>'
             b'<screen heightPixel="480" widthPixel="800"/></carplay>\n'
         )
+        wl_fw_bytes = b"\xaa" * 262144
+        wl_fw_exp = bytearray(wl_fw_bytes)
+        for off, rep in (
+            (0x3F372, b"\x03"),
+            (0x3F37C, b"\x64\x24"),
+            (0x3F380, b"\x03"),
+            (0x3F382, b"\x03"),
+            (0x3F386, b"\x03"),
+            (0x3F388, b"\x03"),
+            (0x3F38E, b"\x84"),
+            (0x3F395, b"\x30"),
+            (0x3F39A, b"\x84"),
+            (0x3F3A1, b"\x30"),
+        ):
+            wl_fw_exp[off : off + len(rep)] = rep
 
         stock_files = {
             "originals/autostart": ("usr/bin/autostart", autostart_bytes, 0o755),
@@ -944,6 +960,11 @@ def part_b_full_lifecycle(
             "carplay/blmjcicarplay.so": ("jci/carplay/blmjcicarplay.so", cp_so_bytes, 0o755),
             "carplay/carplayd": ("usr/bin/carplayd", cp_d_bytes, 0o755),
             "carplay/carplay.xml": ("jci/carplay/carplay_config_create.xml", cp_xml_bytes, 0o644),
+            "wireless/wl128x-fw-4-sr.bin": (
+                "lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
+                wl_fw_bytes,
+                0o644,
+            ),
         }
         pin_lines = []
         for pin_key, (rel, content, mode) in stock_files.items():
@@ -964,6 +985,7 @@ def part_b_full_lifecycle(
         pin_lines.append(f"originals/mmui.xml={sha(mmui_xml)}\n")
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
+        pin_lines.append(f"composed/wl128x-fw-4-sr.bin={sha(bytes(wl_fw_exp))}\n")
         (chroot / "etc/oc-test-pins").write_text("".join(pin_lines))
         (chroot / "etc/oc-test-pins").chmod(0o644)
         orig_runlogin_ino = (chroot / "usr/bin/runlogin").stat().st_ino

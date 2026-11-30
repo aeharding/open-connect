@@ -551,11 +551,64 @@ static int oc_compose_carplay(int cdir, int work_fd, const char *so_pin) {
             "widthPixel=\"800\"","widthPixel=\"1024\"");
 }
 
+static int oc_open_verified_wl128x(int root, int *fwdir_out) {
+    long fdir=oc_beneath(root,"lib/firmware/ti-connectivity",OC_DIRECTORY,0);
+    const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,oc_wl128x_pin.digest);
+    if (fdir>=0 && oc_verify_file_sha((int)fdir,"wl128x-fw-4-sr.bin",fw_pin,1048576)) {
+        *fwdir_out=(int)fdir;
+        return 1;
+    }
+    if (fdir>=0) (void)oc_close((int)fdir);
+    /* Active Wireless AA boots bind-mount composed wl128x over /lib/firmware and preserve
+     * a 0-byte bind-mount alias of the unmodified rootfs inode inside private 0700 root:root
+     * /tmp/open-connect-orig/wl128x-fw-4-sr.bin (outside /tmp/open-connect so oc_mounts_mode
+     * keeps rejecting every mount under OC_RAM). */
+    OcMeta rm={0}, om={0}; char dig[65];
+    long tdir=oc_stock_meta(root,&rm) ? oc_beneath(root,"tmp",OC_DIRECTORY,0) : -1;
+    int odir=tdir>=0 ? oc_open_private((int)tdir,"open-connect-orig") : -1;
+    if (tdir>=0) (void)oc_close((int)tdir);
+    if (odir>=0 && oc_hash_file_at(odir,"wl128x-fw-4-sr.bin",dig,&om) &&
+        om.size<=1048576 && om.device==rm.device && oc_equal(dig,fw_pin)) {
+        *fwdir_out=odir;
+        return 1;
+    }
+    if (odir>=0) (void)oc_close(odir);
+    oc_diag_set("compose",oc_wl128x_pin.path,"wl128x_inputs_changed",0,0);
+    return 0;
+}
+
+static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
+    /* Cap WL1285Q AP-mode Soft Gemini Table 6 (SG_REQ_MGR_AP_BASED_MODE_TABLE) BT ACL
+     * serving time to 3 TU (3.07 ms) and extend WLAN EDR serving time to 100 TU (102.4 ms),
+     * preserving BT HFP eSCO voice priority (20/25) natively. */
+    static const oc_u8 b_03[1]={0x03};
+    static const oc_u8 b_wl[2]={0x64,0x24};
+    static const oc_u8 b_84[1]={0x84};
+    static const oc_u8 b_30[1]={0x30};
+    static const struct { unsigned off, len; const void *data; } fw_p[10]={
+        {0x3f372u,1u,b_03},{0x3f37cu,2u,b_wl},{0x3f380u,1u,b_03},{0x3f382u,1u,b_03},
+        {0x3f386u,1u,b_03},{0x3f388u,1u,b_03},{0x3f38eu,1u,b_84},{0x3f395u,1u,b_30},
+        {0x3f39au,1u,b_84},{0x3f3a1u,1u,b_30}
+    };
+    long sfd=oc_openat(fdir,"wl128x-fw-4-sr.bin",OC_READ,0);
+    OcMeta sm={0};
+    long ofd=sfd>=0 ? oc_openat(work_fd,"wl128x-fw-4-sr.bin",OC_RW|OC_CREATE|OC_EXCLUSIVE,0600) : -1;
+    int ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
+        sm.size<=1048576 && oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size);
+    if (sfd>=0 && oc_close((int)sfd)<0) ok=0;
+    for (unsigned i=0; ok && i<10; ++i)
+        ok=oc_patch_mem_at((int)ofd,(unsigned)sm.size,fw_p[i].off,fw_p[i].data,fw_p[i].len);
+    if (ok) ok=oc_mode((int)ofd,0600)>=0 && oc_sync((int)ofd)>=0;
+    if (ofd>=0 && oc_close((int)ofd)<0) ok=0;
+    if (ok) ok=oc_verify_file_sha(work_fd,"wl128x-fw-4-sr.bin",fw_pin,1048576);
+    return ok;
+}
+
 static int oc_try_reuse_composed(int data_fd, const char *root_path,
                                  const char *wleaf, int wfd, const OcManifest *pmf,
                                  const char *pkg_id, const char *old_pkg,
                                  const char *old_snap, const char *vout_pin,
-                                 const char *cp_so_pin,
+                                 const char *cp_so_pin, const char *wl_fw_pin,
                                  OcManifest *reused_mf) {
     if (!old_pkg || !old_snap || !oc_hex(old_pkg,64) || !oc_hex(old_snap,64) || oc_equal(old_pkg,pkg_id))
         return 0;
@@ -586,7 +639,9 @@ static int oc_try_reuse_composed(int data_fd, const char *root_path,
     if (ok) {
         const char *vd=oc_digest(reused_mf,"vui.so");
         const char *cd=oc_digest(reused_mf,"blmjcicarplay.so");
-        if (!vd || !oc_equal(vd,vout_pin) || !cd || !oc_equal(cd,cp_so_pin)) ok=0;
+        const char *wd=oc_digest(reused_mf,"wl128x-fw-4-sr.bin");
+        if (!vd || !oc_equal(vd,vout_pin) || !cd || !oc_equal(cd,cp_so_pin) ||
+            !wd || !oc_equal(wd,wl_fw_pin)) ok=0;
     }
     unsigned linked=0;
     for (unsigned i=0; ok && i<comp_n; ++i) {
@@ -649,11 +704,11 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     }
     int wfd=oc_open_private(comp_root,wleaf);
     int orig=oc_open_private(data_fd,"originals");
-    long vdir=-1; int cp_cdir=-1;
+    long vdir=-1; int cp_cdir=-1; int wl_fdir=-1;
     const char *ferr=0;
     if (wfd<0 || orig<0) { ferr="compose_create_failed"; goto out; }
 
-    /* Always verify live OEM /jci/vui and CarPlay inputs before composing or reusing composed outputs. */
+    /* Always verify live OEM /jci/vui, CarPlay, and WL128x inputs before composing or reusing composed outputs. */
     vdir=oc_open_verified_vui(root);
     const char *vout_pin=oc_pin_digest("composed/vui.so",
         "6cc31cd92167624093f95924a15a27536aec2e40cecc170b47cce72d703ba18f");
@@ -661,15 +716,21 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (!oc_open_verified_carplay(root,&cp_cdir)) { ferr="carplay_inputs_changed"; goto out; }
     const char *cp_so_pin=oc_pin_digest("composed/blmjcicarplay.so",
         "fba1cd3d179160f9920b5a1fb398d43aa0d05bb14d913eabb5d3674809aad8c3");
+    if (!oc_open_verified_wl128x(root,&wl_fdir)) { ferr="wl128x_inputs_changed"; goto out; }
+    const char *wl_fw_pin=oc_pin_digest("composed/wl128x-fw-4-sr.bin",
+        "b8a6db7dd19bc62b9bf52ea6e6fa076556355492f66ee52dbae2a4eecad3a2eb");
 
     OcManifest reused_mf;
     int reused=oc_try_reuse_composed(data_fd,root_path,wleaf,wfd,&pmf,
-                                     pkg_id,old_pkg,old_snap,vout_pin,cp_so_pin,&reused_mf);
+                                     pkg_id,old_pkg,old_snap,vout_pin,cp_so_pin,wl_fw_pin,&reused_mf);
     if (!reused) {
         if (!oc_compose_uia(pdir,orig,wfd)) { oc_diag_set("compose","uia.so","patch_failed",0,0); ferr="compose_patch_failed"; goto out; }
         if (!oc_compose_mmui(pdir,orig,wfd)) { oc_diag_set("compose","mmui.so","patch_failed",0,0); ferr="compose_patch_failed"; goto out; }
         if (!oc_compose_carplay(cp_cdir,wfd,cp_so_pin)) {
             oc_diag_set("compose","carplay","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
+        }
+        if (!oc_compose_wl128x(wl_fdir,wfd,wl_fw_pin)) {
+            oc_diag_set("compose","wl128x-fw-4-sr.bin","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
         }
 
         long vsfd=oc_openat((int)vdir,"svcjcivui.so",OC_READ,0);
@@ -736,6 +797,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (oc_rename(comp_root,wleaf,pkg_id)<0 || oc_sync(comp_root)<0) ferr="compose_publish_failed";
 
 out:
+    if (wl_fdir>=0) (void)oc_close(wl_fdir);
     if (cp_cdir>=0) (void)oc_close(cp_cdir);
     if (vdir>=0) (void)oc_close((int)vdir);
     if (orig>=0) (void)oc_close(orig);
@@ -1040,7 +1102,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (data_fd>=0) (void)oc_close(data_fd);
         return cerr(err_out,"unsupported_original");
     }
-    /* Verify live OEM /jci/vui and CarPlay inputs BEFORE mutating packages/ or hardlinking old_pkg. */
+    /* Verify live OEM /jci/vui, CarPlay, and WL128x inputs BEFORE mutating packages/ or hardlinking old_pkg. */
     {
         int vdir=oc_open_verified_vui(root);
         if (vdir<0) {
@@ -1054,6 +1116,12 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
             return cerr(err_out,"carplay_inputs_changed");
         }
         (void)oc_close(cdir);
+        int fdir=-1;
+        if (!oc_open_verified_wl128x(root,&fdir)) {
+            if (data_fd>=0) (void)oc_close(data_fd);
+            return cerr(err_out,"wl128x_inputs_changed");
+        }
+        (void)oc_close(fdir);
     }
 
     /* Pre-validate optional fresh-install USB open-connect.prefs BEFORE touching flash. */

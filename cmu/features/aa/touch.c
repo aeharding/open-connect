@@ -592,6 +592,13 @@ static uint32_t scale_coord(int32_t raw, uint32_t dim) {
     return q >= dim ? dim - 1u : q;
 }
 
+#ifdef OC_AA_TOUCH_HOST_TEST
+extern int mock_ioctl(int fd, unsigned long req, void *arg);
+#define OC_TOUCH_IOCTL(fd, req, arg) mock_ioctl((fd), (req), (arg))
+#else
+#define OC_TOUCH_IOCTL(fd, req, arg) ioctl((fd), (req), (arg))
+#endif
+
 /*
  * Sync evdev state on open or after SYN_DROPPED.
  * Linux 3.0.35 (Mazda v74) predates EVIOCGMTSLOTS (Linux 3.7):
@@ -609,8 +616,10 @@ static void mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot,
 
     oc_absinfo_t abs_slot;
     zero_mem(&abs_slot, sizeof(abs_slot));
-    int have_slot = (ioctl(fd, OC_EVIOCGABS_MT_SLOT, &abs_slot) >= 0 &&
-                     abs_slot.minimum == 0 && abs_slot.maximum >= 0);
+    /* Linux 3.0.35 returns 0 with all-zero absinfo for unpopulated EV_ABS codes;
+     * require maximum > 0 so single-touch devices are not misclassified as MT. */
+    int have_slot = (OC_TOUCH_IOCTL(fd, OC_EVIOCGABS_MT_SLOT, &abs_slot) >= 0 &&
+                     abs_slot.minimum == 0 && abs_slot.maximum > 0);
     if (have_slot) {
         *seen_mt = 1;
         *active_slot = (abs_slot.value >= 0 && abs_slot.value < OC_MAX_FINGERS)
@@ -626,7 +635,7 @@ static void mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot,
             int32_t vals[OC_MAX_FINGERS + 1];
             zero_mem(vals, sizeof(vals));
             vals[0] = codes[c];
-            if (ioctl(fd, OC_EVIOCGMTSLOTS_10, vals) < 0) {
+            if (OC_TOUCH_IOCTL(fd, OC_EVIOCGMTSLOTS_10, vals) < 0) {
                 have_slots = 0;
                 break;
             }
@@ -646,7 +655,7 @@ static void mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot,
 
     uint8_t keybits[64];
     zero_mem(keybits, sizeof(keybits));
-    if (ioctl(fd, OC_EVIOCGKEY_64, keybits) >= 0) {
+    if (OC_TOUCH_IOCTL(fd, OC_EVIOCGKEY_64, keybits) >= 0) {
         if ((keybits[OC_BTN_TOUCH >> 3] & (uint8_t)(1u << (OC_BTN_TOUCH & 7))) != 0) {
             *wait_btn_up = 1;
         }
@@ -787,11 +796,33 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
 
     oc_snap_entry_t live[OC_MAX_FINGERS];
     int n_live = 0;
+    int has_transition = 0;
     for (int i = 0; i < OC_MAX_FINGERS; ++i) {
+        if (prev.slots[i].id != cur->slots[i].id &&
+            (prev.slots[i].id >= 0 || cur->slots[i].id >= 0)) {
+            has_transition = 1;
+        }
         if (prev.slots[i].id >= 0) {
             live[n_live].slot = i;
             copy_mem(&live[n_live].fg, &prev.slots[i], sizeof(oc_finger_t));
+            /* Normal lifts (id < 0) carry fresh coordinates from this SYN_REPORT;
+             * same-slot tracking-ID replacements keep prev coords (cur holds new finger). */
+            if (cur->slots[i].id < 0) {
+                live[n_live].fg.x = cur->slots[i].x;
+                live[n_live].fg.y = cur->slots[i].y;
+            }
             ++n_live;
+        }
+    }
+    /* During PTR_UP/PTR_DOWN transitions, surviving fingers also carry fresh coords
+     * so we avoid emitting a redundant 0 ms follow-up MOVE. */
+    if (has_transition) {
+        for (int j = 0; j < n_live; ++j) {
+            int slot = live[j].slot;
+            if (cur->slots[slot].id == prev.slots[slot].id) {
+                live[j].fg.x = cur->slots[slot].x;
+                live[j].fg.y = cur->slots[slot].y;
+            }
         }
     }
 
@@ -888,6 +919,14 @@ static int wait_stop_ms(int stop_fd, int ms) {
     }
 }
 
+static int is_pure_move_frame(const oc_mt_state_t *prev, const oc_mt_state_t *cur) {
+    if (prev->n_active <= 0 || cur->n_active != prev->n_active) return 0;
+    for (int i = 0; i < OC_MAX_FINGERS; ++i) {
+        if (prev->slots[i].id != cur->slots[i].id) return 0;
+    }
+    return 1;
+}
+
 static void *touch_reader_main(void *arg) {
     int stop_fd = (int)(intptr_t)arg;
 #ifndef OC_AA_TOUCH_HOST_TEST
@@ -910,18 +949,17 @@ static void *touch_reader_main(void *arg) {
             continue;
         }
 
-        oc_mt_state_t cur;
+        oc_mt_state_t cur, last_dispatched, pending_move;
         int active_slot = 0;
         int seen_mt = 0;
         int wait_release = 0;
         int wait_btn_up = 0;
-        int saw_mt_lift = 0;
         int in_drop = 0;
         int st_x = 0, st_y = 0, st_down = 0;
-        int prev_kernel_active = 0;
+        int has_pending_move = 0;
 
         mt_sync_kernel(ev_fd, &cur, &active_slot, &seen_mt, &wait_release, &wait_btn_up);
-        prev_kernel_active = cur.n_active;
+        copy_mem(&last_dispatched, &cur, sizeof(last_dispatched));
 
         int dev_err = 0;
         while (!dev_err && !stop_requested(stop_fd)) {
@@ -971,9 +1009,9 @@ static void *touch_reader_main(void *arg) {
                     if (t == OC_EV_SYN && c == OC_SYN_DROPPED) {
                         in_drop = 1;
                         st_down = 0;
-                        saw_mt_lift = 0;
+                        has_pending_move = 0;
                         mt_init(&cur);
-                        prev_kernel_active = 0;
+                        mt_init(&last_dispatched);
                         (void)release_sent_pointers(NULL, 0, 0);
                         continue;
                     }
@@ -981,10 +1019,9 @@ static void *touch_reader_main(void *arg) {
                         if (t == OC_EV_SYN && c == OC_SYN_REPORT) {
                             in_drop = 0;
                             st_down = 0;
-                            saw_mt_lift = 0;
                             mt_sync_kernel(ev_fd, &cur, &active_slot, &seen_mt,
                                            &wait_release, &wait_btn_up);
-                            prev_kernel_active = cur.n_active;
+                            copy_mem(&last_dispatched, &cur, sizeof(last_dispatched));
                         }
                         continue;
                     }
@@ -995,7 +1032,6 @@ static void *touch_reader_main(void *arg) {
                             active_slot = (v >= 0 && v < OC_MAX_FINGERS) ? v : -1;
                         } else if (c == OC_ABS_MT_TRACKING_ID) {
                             seen_mt = 1;
-                            if (v < 0) saw_mt_lift = 1;
                             if (active_slot >= 0 && active_slot < OC_MAX_FINGERS) {
                                 cur.slots[active_slot].id = v;
                             }
@@ -1015,6 +1051,9 @@ static void *touch_reader_main(void *arg) {
                             st_y = v;
                         }
                     } else if (t == OC_EV_KEY && c == OC_BTN_TOUCH) {
+                        /* BTN_TOUCH=0 is the sole wait_btn_up clear path: on Linux 3.0.35
+                         * without EVIOCGMTSLOTS, a 1-of-2 finger lift cannot prove all contacts
+                         * are up. */
                         if (v == 0) wait_btn_up = 0;
                         if (!seen_mt) st_down = (v != 0);
                     } else if (t == OC_EV_SYN && c == OC_SYN_REPORT) {
@@ -1024,15 +1063,33 @@ static void *touch_reader_main(void *arg) {
                             cur.slots[0].y = st_y;
                         }
                         mt_recount(&cur);
-                        if (wait_btn_up && saw_mt_lift && cur.n_active == 0) {
-                            wait_btn_up = 0;
+                        if (!wait_release && !wait_btn_up &&
+                            is_pure_move_frame(&last_dispatched, &cur)) {
+                            /* Collapse consecutive pure-MOVE frames already queued in ev_fd
+                             * after any local IPC/scheduler stall; normal un-stalled frames
+                             * flush immediately at EAGAIN with 0 ms added latency. */
+                            copy_mem(&pending_move, &cur, sizeof(pending_move));
+                            has_pending_move = 1;
+                        } else {
+                            if (has_pending_move) {
+                                dispatch_mt_frame(&pending_move, last_dispatched.n_active,
+                                                  &wait_release, &wait_btn_up, &seen_gen);
+                                copy_mem(&last_dispatched, &pending_move,
+                                         sizeof(last_dispatched));
+                                has_pending_move = 0;
+                            }
+                            dispatch_mt_frame(&cur, last_dispatched.n_active,
+                                              &wait_release, &wait_btn_up, &seen_gen);
+                            copy_mem(&last_dispatched, &cur, sizeof(last_dispatched));
                         }
-                        saw_mt_lift = 0;
-                        dispatch_mt_frame(&cur, prev_kernel_active,
-                                          &wait_release, &wait_btn_up, &seen_gen);
-                        prev_kernel_active = cur.n_active;
                     }
                 }
+            }
+            if (!dev_err && has_pending_move) {
+                dispatch_mt_frame(&pending_move, last_dispatched.n_active,
+                                  &wait_release, &wait_btn_up, &seen_gen);
+                copy_mem(&last_dispatched, &pending_move, sizeof(last_dispatched));
+                has_pending_move = 0;
             }
         }
 

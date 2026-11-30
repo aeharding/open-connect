@@ -198,6 +198,7 @@ static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 
 /* Touch mocks (touch disabled via disallowed XML path + closed dev fd). */
 int mock_open_touch_dev(void) { return -1; }
+int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (void)arg; return -1; }
 const char *mock_xml_out_path(void) { return "/nonexistent/aa.xml"; }
 const char *mock_xml_tmp_path(void) { return "/nonexistent/aa.xml.tmp"; }
 int mock_xml_in_allowed(const char *path) { (void)path; return 0; }

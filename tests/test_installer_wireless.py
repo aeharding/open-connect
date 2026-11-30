@@ -50,13 +50,16 @@ class InstallerWireless(unittest.TestCase):
             "os.execv(sys.argv[1],sys.argv[1:])\n"
         )
         shutil.copyfile(ASSETS / "wireless-device.awk", self.feature / "wireless-device.awk")
+        self.orig_dir = self.root / "open-connect-orig"
         source = (ASSETS / "wireless.sh").read_text()
+        source = source.replace("/tmp/open-connect-orig", str(self.orig_dir))
         source = source.replace("/tmp/open-connect/feature", str(self.feature))
         source = source.replace("/tmp/devmgr_config_edit.xml", str(self.target))
         source = source.replace("/tmp/open-connect/boot-id", str(self.boot))
         source = source.replace("/tmp/open-connect", str(self.root))
         source = source.replace('test "$(id -u)" = 0', f'test "$(id -u)" = {os.getuid()}')
         source = source.replace("700:0:0", f"700:{os.getuid()}:{os.getgid()}")
+        source = source.replace("600:0:0", f"600:{os.getuid()}:{os.getgid()}")
         source = source.replace(" = 36:0:0", f" = 36:{os.getuid()}:{os.getgid()}")
         source = source.replace(
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
@@ -142,6 +145,7 @@ class InstallerWireless(unittest.TestCase):
         self.tcp_rm = self.root / "tcp_rmem"
         self.ap_path = self.root / "ap_profiles.xml"
         self.sw_path = self.root / "start_wifi.sh"
+        self.wf_path = self.root / "wl128x-fw-4-sr.bin"
         self.bds_path = self.root / "BdsConfiguration.xml"
         self.fw_path = self.root / "jci-fw.sh"
         self.mount_log = self.root / "mounts.log"
@@ -154,9 +158,24 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/proc/sys/net/ipv4/tcp_rmem", str(self.tcp_rm))
         source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
         source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
+        self.composed_root = self.root / "data_persist/open-connect/composed"
+        self.composed_root.mkdir(parents=True, mode=0o700)
+        source = source.replace(
+            "/tmp/mnt/data_persist/open-connect/composed/", str(self.composed_root) + "/"
+        )
+        source = source.replace(
+            "/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin", str(self.wf_path)
+        )
         source = source.replace("/jci/bds/BdsConfiguration.xml", str(self.bds_path))
         source = source.replace("/jci/scripts/jci-fw.sh", str(self.fw_path))
         source = source.replace("/bin/busybox mount ", shlex.quote(str(self.mount_stub)) + " ")
+        self.umount_log = self.root / "umounts.log"
+        self.umount_stub = self.tools / "umount"
+        self.umount_stub.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(self.umount_log))}\n'
+        )
+        self.umount_stub.chmod(0o700)
+        source = source.replace("/bin/busybox umount ", shlex.quote(str(self.umount_stub)) + " ")
         self.script = self.root / "wireless.sh"
         self.script.write_text(source)
 
@@ -653,6 +672,7 @@ class InstallerWireless(unittest.TestCase):
     def test_prepare_aa_wireless_independent_and_coexisting_modes(self):
         bds_xml = (
             "<bds>\n"
+            '  <btRadio enableRoleSwitch="false" MasterRole="false"/>\n'
             "  <serviceConfiguration>\n"
             '    <serialPort id="14" name="Existing"/>\n'
             "  </serviceConfiguration>\n"
@@ -660,6 +680,7 @@ class InstallerWireless(unittest.TestCase):
         )
         expected_bds = (
             "<bds>\n"
+            '  <btRadio enableRoleSwitch="true" MasterRole="false"/>\n'
             "  <serviceConfiguration>\n"
             '    <serialPort id="14" name="Existing"/>\n'
             '       <serialPort id="15" name="Android Auto Wireless" noOfInstances="1"'
@@ -699,7 +720,7 @@ class InstallerWireless(unittest.TestCase):
                 hashlib.sha256(bds_xml.encode()).hexdigest(),
             )
             .replace(
-                "c6683ceadeab050c18dbaa4336b7a3477d3322cdaf13448fa6f7ba00302a9a6d",
+                "17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04",
                 hashlib.sha256(expected_bds.encode()).hexdigest(),
             )
             .replace(
@@ -845,3 +866,162 @@ class InstallerWireless(unittest.TestCase):
         self.assert_released(0)
         self.assertFalse(staged_bds.exists())
         self.assertFalse(staged_fw.exists())
+
+    def test_prepare_aa_wireless_bind_mounts_composed_wl128x(self):
+        pkg_id = "a" * 64
+        pkg_dir = self.composed_root / pkg_id
+        pkg_dir.mkdir(mode=0o700)
+        composed_fw = pkg_dir / "wl128x-fw-4-sr.bin"
+        composed_fw.write_bytes(b"\xaa" * 64)
+        composed_fw.chmod(0o600)
+        self.wf_path.write_bytes(b"\x55" * 64)
+        self.wf_path.chmod(0o644)
+
+        staged_link = self.feature / "wl128x-fw-4-sr.bin"
+        orig_alias = self.orig_dir / "wl128x-fw-4-sr.bin"
+
+        def reset_run(aa_on=True, cp_on=False):
+            self.target.write_bytes(XML)
+            for name in (
+                "wireless-ready",
+                "wireless-original.xml",
+                "wireless-ack",
+                "wireless-go",
+                "wireless.on",
+                "aa-wireless.on",
+                "wl128x-fw-4-sr.bin",
+            ):
+                p = self.feature / name
+                if p.exists() or p.is_symlink():
+                    p.unlink()
+            if self.orig_dir.is_symlink():
+                self.orig_dir.unlink()
+            elif self.orig_dir.exists():
+                shutil.rmtree(self.orig_dir)
+            self.mount_log.unlink(missing_ok=True)
+            self.umount_log.unlink(missing_ok=True)
+            (self.feature / "wireless-applied").write_text("0\n")
+            if aa_on:
+                (self.feature / "aa-wireless.on").write_text("1\n")
+            if cp_on:
+                (self.feature / "wireless.on").write_text("1\n")
+
+        # 1) Wireless AA enabled + canonical 64-hex composed 0600 firmware -> preserves
+        #    0-byte orig alias in private 0700 /tmp/open-connect-orig then bind-mounts
+        #    composed firmware with 0 tmpfs copy.
+        reset_run(aa_on=True, cp_on=False)
+        staged_link.symlink_to(composed_fw)
+        r = self.run_helper()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assert_released(0)
+        self.assertTrue(staged_link.is_symlink())
+        self.assertEqual(self.orig_dir.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(orig_alias.is_file())
+        self.assertEqual(orig_alias.stat().st_size, 0)
+        mounts = self.mount_log.read_text().splitlines()
+        self.assertIn(f"-n -o bind {self.wf_path} {orig_alias}", mounts)
+        self.assertIn(f"-n -o bind {composed_fw} {self.wf_path}", mounts)
+        self.assertLess(
+            mounts.index(f"-n -o bind {self.wf_path} {orig_alias}"),
+            mounts.index(f"-n -o bind {composed_fw} {self.wf_path}"),
+        )
+
+        # 2) Wireless CarPlay-only (wireless.on without aa-wireless.on) -> leaves wl128x untouched.
+        reset_run(aa_on=False, cp_on=True)
+        staged_link.symlink_to(composed_fw)
+        r_cp = self.run_helper()
+        self.assertEqual(r_cp.returncode, 0, r_cp.stderr)
+        self.assert_released(1)
+        self.assertFalse(self.mount_log.exists())
+
+        # 3) Missing or non-symlink feature/wl128x-fw-4-sr.bin fails closed.
+        reset_run(aa_on=True)
+        r_miss = self.run_helper()
+        self.assertEqual(r_miss.returncode, 0, r_miss.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        reset_run(aa_on=True)
+        staged_link.write_bytes(b"regular-not-symlink")
+        staged_link.chmod(0o600)
+        r_reg = self.run_helper()
+        self.assertEqual(r_reg.returncode, 0, r_reg.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        # 4) Non-64-hex package directory and path outside composed/ fail closed.
+        bad_pkg = self.composed_root / "not-64-hex"
+        bad_pkg.mkdir(mode=0o700)
+        bad_fw = bad_pkg / "wl128x-fw-4-sr.bin"
+        bad_fw.write_bytes(b"\xaa" * 64)
+        bad_fw.chmod(0o600)
+        reset_run(aa_on=True)
+        staged_link.symlink_to(bad_fw)
+        r_badpkg = self.run_helper()
+        self.assertEqual(r_badpkg.returncode, 0, r_badpkg.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        outside = self.root / "outside-fw.bin"
+        outside.write_bytes(b"\xaa" * 64)
+        outside.chmod(0o600)
+        reset_run(aa_on=True)
+        staged_link.symlink_to(outside)
+        r_out = self.run_helper()
+        self.assertEqual(r_out.returncode, 0, r_out.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        # 5) Wrong mode (0644 instead of 0600) fails closed.
+        reset_run(aa_on=True)
+        composed_fw.chmod(0o644)
+        staged_link.symlink_to(composed_fw)
+        r_mode = self.run_helper()
+        self.assertEqual(r_mode.returncode, 0, r_mode.stderr)
+        self.assertFalse(self.mount_log.exists())
+        composed_fw.chmod(0o600)
+
+        # 6) Symlink target at /lib/firmware/.../wl128x-fw-4-sr.bin fails closed.
+        reset_run(aa_on=True)
+        real_wf = self.root / "real_wl128x.bin"
+        real_wf.write_bytes(b"\x55" * 64)
+        self.wf_path.unlink()
+        self.wf_path.symlink_to(real_wf)
+        staged_link.symlink_to(composed_fw)
+        r_sym = self.run_helper()
+        self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        # 7) Pre-existing non-0700 or symlinked /tmp/open-connect-orig fails closed.
+        reset_run(aa_on=True)
+        self.wf_path.unlink()
+        self.wf_path.write_bytes(b"\x55" * 64)
+        staged_link.symlink_to(composed_fw)
+        self.orig_dir.mkdir(mode=0o755)
+        self.orig_dir.chmod(0o755)
+        r_badmode = self.run_helper()
+        self.assertEqual(r_badmode.returncode, 0, r_badmode.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        reset_run(aa_on=True)
+        real_od = self.root / "real_od"
+        real_od.mkdir(mode=0o700)
+        self.orig_dir.symlink_to(real_od)
+        staged_link.symlink_to(composed_fw)
+        r_symod = self.run_helper()
+        self.assertEqual(r_symod.returncode, 0, r_symod.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        # 8) Second bind-mount failure rolls back alias via umount + rm + rmdir cleanly.
+        reset_run(aa_on=True)
+        staged_link.symlink_to(composed_fw)
+        self.mount_stub.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in *{shlex.quote(str(orig_alias))}) printf "%s\\n" "$*" >> {shlex.quote(str(self.mount_log))}; exit 0;; esac\n'
+            "exit 1\n"
+        )
+        self.mount_stub.chmod(0o700)
+        r_mfail = self.run_helper()
+        self.assertEqual(r_mfail.returncode, 0, r_mfail.stderr)
+        self.assert_released(0)
+        self.assertTrue(staged_link.is_symlink())
+        self.assertFalse(orig_alias.exists())
+        self.assertFalse(self.orig_dir.exists())
+        self.assertIn(f"-n {orig_alias}", self.umount_log.read_text())

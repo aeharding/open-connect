@@ -210,6 +210,35 @@ static pthread_cond_t g_ev_cv = PTHREAD_COND_INITIALIZER;
 static test_aap_touch_t g_events[64];
 static int g_ev_count = 0;
 
+static int g_mock_ioctl_mode = 0; /* 0: ENOTTY, 1: all-zero ABS_MT_SLOT (3.0.35 ST), 2: MT + BTN_TOUCH=1 (no MTSLOTS) */
+
+int mock_ioctl(int fd, unsigned long req, void *arg) {
+    (void)fd;
+    if (g_mock_ioctl_mode == 1) {
+        if (req == 0x8018456fu) { /* EVIOCGABS(ABS_MT_SLOT) */
+            memset(arg, 0, 24);
+            return 0;
+        }
+        return -1;
+    }
+    if (g_mock_ioctl_mode == 2) {
+        if (req == 0x8018456fu) { /* EVIOCGABS(ABS_MT_SLOT) */
+            int32_t *ai = (int32_t *)arg;
+            memset(ai, 0, 24);
+            ai[2] = 9; /* maximum = 9 */
+            return 0;
+        }
+        if (req == 0x80404518u) { /* EVIOCGKEY(64) with BTN_TOUCH (0x14a) set */
+            uint8_t *kb = (uint8_t *)arg;
+            memset(kb, 0, 64);
+            kb[0x14a >> 3] = (uint8_t)(1u << (0x14a & 7));
+            return 0;
+        }
+        return -1; /* EVIOCGMTSLOTS unsupported (Linux 3.0.35) */
+    }
+    return -1;
+}
+
 int mock_open_touch_dev(void) {
     pthread_mutex_lock(&g_dev_mu);
     int fd = g_next_read_fd;
@@ -421,7 +450,8 @@ int main(int argc, char **argv) {
     wait_events(3);
     assert(g_events[2].action == 3 && g_events[2].finger_count == 1);
 
-    /* Second finger (slot 1, tracking_id 41) lands at (0, 4099) + simultaneous move on slot 0! */
+    /* Second finger (slot 1, tracking_id 41) lands at (0, 4099) + simultaneous move on slot 0:
+     * atomic PTR_DOWN carries fresh coordinates for BOTH fingers with no redundant 0 ms MOVE! */
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x35, 2049);
     emit(fifo_fd, 3, 0x2f, 1);
@@ -429,22 +459,22 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 0);
     emit(fifo_fd, 3, 0x36, 4099);
     emit(fifo_fd, 0, 0, 0);
-    wait_events(5); /* PTR_DOWN + MOVE */
+    wait_events(4); /* atomic PTR_DOWN with fresh slot 0 + slot 1 coords */
     assert(g_events[3].action == 4 && g_events[3].finger_count == 2 && g_events[3].action_index == 1);
+    assert(g_events[3].x[0] == 399 && g_events[3].y[0] == 0 && g_events[3].pointer_id[0] == 0);
     assert(g_events[3].x[1] == 0 && g_events[3].y[1] == 479 && g_events[3].pointer_id[1] == 1);
-    assert(g_events[4].action == 3 && g_events[4].finger_count == 2 && g_events[4].x[0] == 399);
 
     /* Stale/mismatched handle cannot drop focus or release active pointers. */
     assert(aap_send_stream_focus_state(&bogus_handle, 0x0a00u, 0x0908u, 0) == 0);
     assert(aap_stop_session(&bogus_handle) == 0);
     assert(aap_destroy_session(&bogus_handle) == 0);
-    assert(g_ev_count == 5);
+    assert(g_ev_count == 4);
 
     /* 5. Focus loss mid-gesture (2 fingers down) immediately synthesizes PTR_UP + UP before returning! */
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0908u, 0) == 0);
-    wait_events(7);
-    assert(g_events[5].action == 5 && g_events[5].finger_count == 2 && g_events[5].action_index == 1);
-    assert(g_events[6].action == 2 && g_events[6].finger_count == 1 && g_events[6].action_index == 0);
+    wait_events(6);
+    assert(g_events[4].action == 5 && g_events[4].finger_count == 2 && g_events[4].action_index == 1);
+    assert(g_events[5].action == 2 && g_events[5].finger_count == 1 && g_events[5].action_index == 0);
 
     /* Lift both fingers while unfocused, then regain focus (0 -> 1 -> 0 -> 1 idle bounce).
      * Next fresh tap MUST NOT be swallowed! */
@@ -588,12 +618,186 @@ int main(int argc, char **argv) {
     assert(g_events[3].action == 5 && g_events[3].finger_count == 2);
     assert(g_events[3].action_index == 1 && g_events[3].pointer_id[1] == 0);
 
-    /* 9c. Clean stop + destroy teardown releases remaining active pointer (pid 1) and joins reader thread. */
-    assert(aap_stop_session(&handle) == 0);
+    /* 9c. Fresh coords on normal UP lift, prev coords preserved on same-slot ID swap,
+     *     and evdev-buffer pure-MOVE backlog collapse in a single read() batch. */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x35, 3400); /* final X update in same SYN_REPORT as lift */
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
     wait_events(5);
-    assert(g_events[4].action == 2 && g_events[4].finger_count == 1 && g_events[4].pointer_id[0] == 1);
+    assert(g_events[4].action == 2 && g_events[4].finger_count == 1 && g_events[4].x[0] == 663);
+
+    reset_events();
+    /* Press slot 0 at (1025, 1025), then replace tracking_id in same slot at (3075, 3075):
+     * UP must carry old (200, 120), DOWN must carry new (600, 360). */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 80);
+    emit(fifo_fd, 3, 0x35, 1025);
+    emit(fifo_fd, 3, 0x36, 1025);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    emit(fifo_fd, 3, 0x39, 81);
+    emit(fifo_fd, 3, 0x35, 3075);
+    emit(fifo_fd, 3, 0x36, 3075);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(3);
+    assert(g_events[1].action == 2 && g_events[1].x[0] == 200 && g_events[1].y[0] == 120);
+    assert(g_events[2].action == 1 && g_events[2].x[0] == 600 && g_events[2].y[0] == 360);
+
+    /* Write 3 back-to-back pure-MOVE frames in one atomic pipe write: must collapse to 1 MOVE! */
+    {
+        test_ev_t batch[6] = {
+            {0, 0, 3, 0x35, 2049}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x35, 2500}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x35, 3587}, {0, 0, 0, 0, 0},
+        };
+        assert(write(fifo_fd, batch, sizeof(batch)) == (ssize_t)sizeof(batch));
+    }
+    wait_events(4);
+    usleep(30000);
+    assert(g_ev_count == 4);
+    assert(g_events[3].action == 3 && g_events[3].x[0] == 700);
+
+    /* Write 2 pure-MOVE frames + UP in one atomic pipe write: collapses MOVEs to 1 + emits UP! */
+    {
+        test_ev_t batch[6] = {
+            {0, 0, 3, 0x35, 3700}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x35, 4099}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x39, -1},   {0, 0, 0, 0, 0},
+        };
+        assert(write(fifo_fd, batch, sizeof(batch)) == (ssize_t)sizeof(batch));
+    }
+    wait_events(6);
+    assert(g_events[4].action == 3 && g_events[4].x[0] == 799);
+    assert(g_events[5].action == 2 && g_events[5].x[0] == 799);
+
+    /* 9c2. Two-finger pure-MOVE batch collapse + simultaneous PTR_UP with surviving-finger move. */
+    reset_events();
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 90);
+    emit(fifo_fd, 3, 0x35, 1025);
+    emit(fifo_fd, 3, 0x36, 1025);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    emit(fifo_fd, 3, 0x2f, 1);
+    emit(fifo_fd, 3, 0x39, 91);
+    emit(fifo_fd, 3, 0x35, 3075);
+    emit(fifo_fd, 3, 0x36, 3075);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(2);
+    {
+        /* 2 back-to-back 2-finger MOVEs in one atomic batch -> collapse to 1 MOVE! */
+        test_ev_t batch[8] = {
+            {0, 0, 3, 0x2f, 0}, {0, 0, 3, 0x35, 1500}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x2f, 0}, {0, 0, 3, 0x35, 2049}, {0, 0, 3, 0x2f, 1}, {0, 0, 3, 0x35, 3587}, {0, 0, 0, 0, 0},
+        };
+        assert(write(fifo_fd, batch, sizeof(batch)) == (ssize_t)sizeof(batch));
+    }
+    wait_events(3);
+    usleep(30000);
+    assert(g_ev_count == 3);
+    assert(g_events[2].action == 3 && g_events[2].finger_count == 2 &&
+           g_events[2].x[0] == 399 && g_events[2].x[1] == 700);
+    /* Lift slot 1 while slot 0 moves in the same SYN_REPORT: atomic PTR_UP carries fresh slot 0 X=500! */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x35, 2562);
+    emit(fifo_fd, 3, 0x2f, 1);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(4);
+    usleep(30000);
+    assert(g_ev_count == 4);
+    assert(g_events[3].action == 5 && g_events[3].finger_count == 2 &&
+           g_events[3].action_index == 1 && g_events[3].x[0] == 500);
+
+    /* 9c3. Pure-MOVE followed by SYN_DROPPED in the same read() batch: discards stale MOVE, releases active finger. */
+    {
+        test_ev_t batch[6] = {
+            {0, 0, 3, 0x2f, 0}, {0, 0, 3, 0x35, 3075}, {0, 0, 0, 0, 0},
+            {0, 0, 0, 3, 0},    /* SYN_DROPPED */
+            {0, 0, 0, 0, 0},    /* SYN_REPORT exits in_drop */
+            {0, 0, 3, 0x39, -1},
+        };
+        assert(write(fifo_fd, batch, sizeof(batch)) == (ssize_t)sizeof(batch));
+    }
+    wait_events(5);
+    usleep(30000);
+    assert(g_ev_count == 5);
+    /* Event 4 must be UP at pre-drop X=500 (stale MOVE at X=600 was discarded on SYN_DROPPED). */
+    assert(g_events[4].action == 2 && g_events[4].finger_count == 1 && g_events[4].x[0] == 500);
+
+    /* Re-press slot 0 (pid 0) so step 9d verifies clean stop + destroy teardown release. */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 82);
+    emit(fifo_fd, 3, 0x35, 2049);
+    emit(fifo_fd, 3, 0x36, 2049);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(6);
+
+    /* 9d. Clean stop + destroy teardown releases remaining active pointer and joins reader thread. */
+    assert(aap_stop_session(&handle) == 0);
+    wait_events(7);
+    assert(g_events[6].action == 2 && g_events[6].finger_count == 1 && g_events[6].pointer_id[0] == 0);
     assert(aap_destroy_session(&handle) == 0);
     close(fifo_fd);
+
+    /* 9e. Linux 3.0.35 mt_sync_kernel ioctl coverage:
+     *     (a) all-zero EVIOCGABS(ABS_MT_SLOT) (maximum==0) must NOT misclassify ST device as MT;
+     *     (b) EVIOCGKEY(BTN_TOUCH=1) without EVIOCGMTSLOTS holds wait_btn_up across a partial MT lift
+     *         until BTN_TOUCH=0 arrives. */
+    reset_events();
+    g_mock_ioctl_mode = 1;
+    fifo_fd = make_touch_pipe();
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+    emit(fifo_fd, 3, 0x00, 2049); /* ABS_X */
+    emit(fifo_fd, 3, 0x01, 2049); /* ABS_Y */
+    emit(fifo_fd, 1, 0x14a, 1);   /* BTN_TOUCH=1 */
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    assert(g_events[0].action == 1 && g_events[0].x[0] == 399 && g_events[0].y[0] == 239);
+    emit(fifo_fd, 1, 0x14a, 0);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(2);
+    assert(g_events[1].action == 2);
+    assert(aap_stop_session(&handle) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+    close(fifo_fd);
+
+    reset_events();
+    g_mock_ioctl_mode = 2;
+    fifo_fd = make_touch_pipe();
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+    /* Partial MT lift (slot 1 -> -1) while BTN_TOUCH is still 1 must NOT clear wait_btn_up! */
+    emit(fifo_fd, 3, 0x2f, 1);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 95);
+    emit(fifo_fd, 3, 0x35, 1025);
+    emit(fifo_fd, 3, 0x36, 1025);
+    emit(fifo_fd, 0, 0, 0);
+    usleep(30000);
+    assert(g_ev_count == 0);
+    /* BTN_TOUCH=0 clears wait_btn_up; next fresh finger tap is delivered cleanly. */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 1, 0x14a, 0);
+    emit(fifo_fd, 0, 0, 0);
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 96);
+    emit(fifo_fd, 3, 0x35, 3075);
+    emit(fifo_fd, 3, 0x36, 3075);
+    emit(fifo_fd, 1, 0x14a, 1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_events(1);
+    assert(g_events[0].action == 1 && g_events[0].x[0] == 600 && g_events[0].y[0] == 360);
+    assert(aap_stop_session(&handle) == 0);
+    wait_events(2);
+    assert(aap_destroy_session(&handle) == 0);
+    close(fifo_fd);
+    g_mock_ioctl_mode = 0;
 
     /* 10. XML fail-closed paths: disallowed path, already-patched, missing <input_devices>, oversized XML. */
     char other_xml[256];

@@ -613,7 +613,10 @@ static int should_suppress_udev_device(struct udev_device *dev) {
 
     int is_usb_root = (subsys && devtype &&
                        oc_streq(subsys, "usb") && oc_streq(devtype, "usb_device"));
-    int is_fresh_root = is_usb_root && (!action || oc_streq(action, "add"));
+    /* Only hotplug 'add' on a root usb_device represents a new physical attach that
+     * must bypass prior port caches; coldplug (!action), 'change', and child events
+     * reuse active caches cleanly. */
+    int is_fresh_root = is_usb_root && action && oc_streq(action, "add");
 
     /* For child events and root 'change' events, consult active caches on syspath
      * BEFORE calling udev_device_get_parent_with_subsystem_devtype(). */
@@ -649,8 +652,11 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     }
 
     /* Evaluate freshly BEFORE mutating caches so concurrent child/remove events
-     * during an AOA probe or coldplug wait never see a transient cache hole. */
+     * during an AOA probe or coldplug wait never see a transient cache hole.
+     * Never insert hubs/bridges/incomplete devices into g_allowed (cache_allow=0),
+     * because g_allowed matches descendants by syspath prefix. */
     int suppress = 0;
+    int cache_allow = 0;
 
     /* Never touch USB hubs, root hubs, Mazda hub, or Microchip bridge/SD reader. */
     const char *dev_class = udev_device_get_sysattr_value(usb_dev, "bDeviceClass");
@@ -665,12 +671,15 @@ static int should_suppress_udev_device(struct udev_device *dev) {
 
     /* 1) Apple mobile device: match paired Wireless CarPlay USB serial (UDID). */
     if (oc_streq_ci(vid, "05ac")) {
-        if (!cp_active || !is_apple_mobile_pid(pid)) goto commit_verdict;
+        if (!cp_active || !is_apple_mobile_pid(pid)) {
+            cache_allow = 1;
+            goto commit_verdict;
+        }
         const char *serial = udev_device_get_sysattr_value(usb_dev, "serial");
         if (!serial || !serial[0]) goto commit_verdict;
-        /* One-shot bounded coldplug wait (at most once per boot, root usb_device only)
-         * in case an iPhone is already plugged at boot before SerialID_BufGetWCP arrives. */
-        if (cp_on && is_usb_root &&
+        /* One-shot bounded coldplug wait (at most once per boot) in case an iPhone
+         * is already plugged at boot before SerialID_BufGetWCP arrives. */
+        if (cp_on &&
             !__atomic_load_n(&g_wcp_loaded, __ATOMIC_ACQUIRE) &&
             __atomic_exchange_n(&g_wcp_wait_done, 1, __ATOMIC_ACQ_REL) == 0) {
             for (uint32_t i = 0; i < OC_WCP_WAIT_ITERS; ++i) {
@@ -684,11 +693,14 @@ static int should_suppress_udev_device(struct udev_device *dev) {
         }
         if (wcp_serial_is_paired(serial)) {
             suppress = 1;
+        } else {
+            cache_allow = 1;
         }
         goto commit_verdict;
     }
 
     /* 2) Android AOA device: suppress before jciUSBMGR can issue AOA_START. */
+    cache_allow = 1;
     if (aa_on) {
         int is_android = is_aoa_pid(vid, pid);
         if (!is_android && !has_mass_storage_interface(usb_syspath)) {
@@ -707,7 +719,11 @@ commit_verdict:
         cache_add_locked(g_suppressed, &g_suppressed_next, usb_syspath);
     } else {
         cache_erase_exact_locked(g_suppressed, usb_syspath);
-        cache_add_locked(g_allowed, &g_allowed_next, usb_syspath);
+        if (cache_allow) {
+            cache_add_locked(g_allowed, &g_allowed_next, usb_syspath);
+        } else {
+            cache_erase_exact_locked(g_allowed, usb_syspath);
+        }
     }
     pthread_mutex_unlock(&g_lock);
     return suppress;

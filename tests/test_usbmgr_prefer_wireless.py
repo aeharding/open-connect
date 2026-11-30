@@ -268,10 +268,15 @@ HOST_HARNESS = textwrap.dedent(
         struct udev u = {0};
         struct udev_monitor m = {0};
 
+        struct udev_device root_hub = {
+            .syspath = "/sys/devices/platform/fsl-ehci.0/usb1",
+            .subsystem = "usb", .devtype = "usb_device", .action = NULL,
+            .vid = "1d6b", .pid = "0002", .devclass = "09",
+        };
         struct udev_device parent_hub = {
             .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1",
-            .subsystem = "usb", .devtype = "usb_device", .action = "add",
-            .vid = "0508", .pid = "b002", .devclass = "09",
+            .subsystem = "usb", .devtype = "usb_device", .action = NULL,
+            .vid = "0508", .pid = "b002", .devclass = "09", .parent = &root_hub,
         };
 
         /* 1. Paired WCP iPhone suppressed (incl. post-2018 hyphenated UDID);
@@ -307,13 +312,20 @@ HOST_HARNESS = textwrap.dedent(
             .subsystem = "hidraw", .devtype = NULL, .action = "add",
             .parent = &iphone_a_iface,
         };
+        register_dev(&root_hub);
         register_dev(&parent_hub);
         register_dev(&iphone_a);
         register_dev(&iphone_a_iface);
         register_dev(&iphone_a_hid);
 
+        /* Enumerate root_hub (1d6b) and parent_hub (0508:b002, class 09) FIRST, matching real
+         * CUDevEnumerator boot order! Neither hub may poison g_allowed for downstream phones! */
+        assert(udev_device_new_from_syspath(&u, root_hub.syspath) == &root_hub);
+        assert(udev_device_new_from_syspath(&u, parent_hub.syspath) == &parent_hub);
+
         /* Coldplug CHILD-BEFORE-PARENT order: exercises PLT reentrancy guard in
-         * udev_device_get_parent_with_subsystem_devtype() -> udev_device_new_from_syspath()! */
+         * udev_device_get_parent_with_subsystem_devtype() -> udev_device_new_from_syspath()
+         * AND proves enumerated ancestor hubs do NOT short-circuit child suppression! */
         iphone_a_hid.action = NULL;
         iphone_a_hid.unref_count = 0;
         assert(udev_device_new_from_syspath(&u, iphone_a_hid.syspath) == NULL);
@@ -399,17 +411,23 @@ HOST_HARNESS = textwrap.dedent(
         assert(udev_monitor_receive_device(&m) == &iphone_a);
         assert(iphone_a.unref_count == 0);
 
-        /* 2. Coldplug race: iPhone A already plugged before first SerialID_BufGetWCP arrives. */
+        /* 2. Coldplug race: iPhone A child arrives BEFORE first SerialID_BufGetWCP -> still waits once! */
         reset_all(1, 0);
+        register_dev(&root_hub);
+        register_dev(&parent_hub);
+        register_dev(&iphone_a);
+        register_dev(&iphone_a_iface);
+        register_dev(&iphone_a_hid);
+        assert(udev_device_new_from_syspath(&u, root_hub.syspath) == &root_hub);
+        assert(udev_device_new_from_syspath(&u, parent_hub.syspath) == &parent_hub);
         g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
         g_slots[0].connected_wcp = 1;
         g_on_usleep = async_deliver_on_3rd_wait;
-        iphone_a.action = NULL;
-        iphone_a.unref_count = 0;
-        g_next_dev = &iphone_a;
-        assert(udev_device_new_from_syspath(&u, iphone_a.syspath) == NULL);
+        iphone_a_hid.action = NULL;
+        iphone_a_hid.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, iphone_a_hid.syspath) == NULL);
         assert(g_usleep_calls == 3);
-        assert(iphone_a.unref_count == 1);
+        assert(iphone_a_hid.unref_count == 1);
 
         /* 2b. One-shot coldplug wait exhaustion: when 0 WCP entries arrive, wait runs ONCE
          *     (75 iters) on root usb_device, then NEVER again on child events or later plug-ins! */
@@ -526,21 +544,27 @@ HOST_HARNESS = textwrap.dedent(
             .subsystem = "tty", .devtype = NULL, .action = "add",
             .parent = &non_aoa,
         };
+        register_dev(&root_hub);
         register_dev(&parent_hub);
         register_dev(&non_aoa);
         register_dev(&non_aoa_tty);
+        assert(udev_device_new_from_syspath(&u, root_hub.syspath) == &root_hub);
+        assert(udev_device_new_from_syspath(&u, parent_hub.syspath) == &parent_hub);
         g_aoa_calls = 0;
         g_aoa_proto = 0;
         g_next_dev = &non_aoa;
         assert(udev_monitor_receive_device(&m) == &non_aoa);
         assert(g_aoa_calls == 1);
-        /* Child tty and root change hit g_allowed -> ZERO extra AOA probes! */
+        /* Child tty, root change, and repeated coldplug syspath lookup hit g_allowed -> 0 extra probes! */
         g_next_dev = &non_aoa_tty;
         assert(udev_monitor_receive_device(&m) == &non_aoa_tty);
         assert(g_aoa_calls == 1);
         non_aoa.action = "change";
         g_next_dev = &non_aoa;
         assert(udev_monitor_receive_device(&m) == &non_aoa);
+        assert(g_aoa_calls == 1);
+        non_aoa.action = NULL;
+        assert(udev_device_new_from_syspath(&u, non_aoa.syspath) == &non_aoa);
         assert(g_aoa_calls == 1);
         /* Remove clears g_allowed; new device on same port re-probes freshly! */
         non_aoa.action = "remove";

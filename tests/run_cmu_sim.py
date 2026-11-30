@@ -19,12 +19,15 @@ Suites (``--suite lifecycle|features|all``):
              inlined ``logDefaults.__global__ = "warn";`` / ``COMMON_LOG_LEVEL=Warn``),
              real ARMv7 ``ignition`` QuickStart resume clearing, full 3-strike boot-budget
              fallback to stock (``budget 2 -> 1 -> 0 -> stock`` + NVRAM rollback), and
-             ACC-off recovery back to active Open Connect.
+             real-car door-open boot recovery (``ACC_Sense=0`` from boot: #289 budget
+             renewal + #288 ``ignition`` ``seen_on`` guard).
     Phase 4: Trigger-gated USB diagnostic log capture (``open-connect-log`` ->
              sanitized ``open-connect-diagnostics.txt``), installed USB re-plug via
              ``OC_USB_OFFER_V1`` (without legacy ``Opera.Navigate``), ``Cancel`` dismissal,
-             ambiguous dual-USB ``.up`` trigger refusal (``sda1`` + ``sdb1``, #214), and
-             clean USB ``Uninstall`` restoring exact stock SHA-256s and directory listings.
+             ambiguous dual-USB ``.up`` trigger refusal (``sda1`` + ``sdb1``, #214),
+             version-to-version USB ``Update`` (``vN -> vN.1`` preserving ``base=1`` +
+             old-package GC, #171/#185), and clean USB ``Uninstall`` restoring exact stock
+             SHA-256s and directory listings.
 
   ``features``:
     Phase F1: Cold USB install with USB kept across reboot (verifying ``OCUSB1`` same-boot
@@ -42,16 +45,19 @@ Suites (``--suite lifecycle|features|all``):
               ``Apply changes`` -> ``Restart``.
     Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
               ``nng-ready``, ``aa.so``, ``aa-touch.on``, ``aa-wireless.on``, ``aa-nms.so``,
-              ``open_connect_wireless`` / ``wireless.sh`` execution, ``carplay.js`` +
-              ``data-boot`` UUID, ``blmjcicarplay.so``, ``carplay-touch.so``, ``carplayd``
-              wrapper, ``blm_ira_pandora`` disabled, SiriusXM omitted, UI concealment list +
-              ``reorderSources``, glibc 2.13 dynamic-link checks including ``touch-disable.so``,
-              ``unlockSpeed()``, ``installNav()``, ``sshd_config``, ``runlogin``), plus
+              ``open_connect_wireless`` / ``wireless.sh`` execution + ``wireless-device.awk``,
+              ``carplay.js`` + ``data-boot`` UUID, ``blmjcicarplay.so``, ``carplay-touch.so``,
+              ``carplayd`` wrapper, ``blm_ira_pandora`` disabled, SiriusXM omitted, UI
+              concealment list + ``reorderSources``, glibc 2.13 dynamic-link checks including
+              ``touch-disable.so``, ``unlockSpeed()``, ``installNav()``, ``sshd_config``,
+              ``runlogin``), live Opera 12 DOM/JS runtime probes (``ocCarPlay.loaded == 7``,
+              ``unlockSpeed()``, ``reorderSources()``, UI concealment, ``_ocMenuLoop``), plus
               simulated power-loss interrupted transaction recovery (``startup-hook.sh`` ->
               ``install --boot-recover``).
     Phase F4: Manual Home -> Settings -> ``SystemTab`` -> ``Open Connect`` navigation using
-              live ``menuLoop=1`` wrap-around and in-UI Settings ``Uninstall`` (no USB)
-              restoring exact stock SHA-256s and pristine ``/usr/bin`` & ``/etc/ssh`` listings.
+              live ``menuLoop=1`` wrap-around + live ``List2Ctrl`` ``holdScroll``/``_ocListLoop``
+              Opera probe, and in-UI Settings ``Uninstall`` (no USB) restoring exact stock
+              SHA-256s and pristine ``/usr/bin`` & ``/etc/ssh`` listings.
 """
 
 from __future__ import annotations
@@ -76,6 +82,7 @@ sys.dont_write_bytecode = True
 
 ROOT = Path(__file__).resolve().parents[1]
 OFFER_RE = re.compile(r"^(session-[a-zA-Z0-9]{6})\|([a-f0-9]{32})$")
+PROBE_REQ_RE = re.compile(r"^GET /p\?([a-z0-9_=,:;.-]+) HTTP/1\.[01]\r?$")
 STOCK_FILES = (
     "/usr/bin/autostart",
     "/usr/bin/runlogin",
@@ -445,6 +452,95 @@ def _generate_ephemeral_ecdsa_pub(out_path: Path) -> None:
         out_path.write_text(key_base.with_suffix(".pub").read_text())
 
 
+def _make_bumped_usb_bundle(src_bundle: Path, dst_bundle: Path) -> str:
+    """Copy a release USB bundle with a bumped VERSION and recomputed files.sha256."""
+    shutil.copytree(src_bundle, dst_bundle)
+    pkg_dir = dst_bundle / "open-connect"
+    orig_manifest = (pkg_dir / "files.sha256").read_bytes()
+    ver_path = pkg_dir / "VERSION"
+    orig_ver = ver_path.read_text(encoding="utf-8").strip()
+    new_ver = f"{orig_ver}.1"
+    assert len(new_ver) <= 62, f"Bumped VERSION exceeds 62-char cap: {new_ver!r}"
+    ver_path.write_text(f"{new_ver}\n", encoding="utf-8")
+    rows: list[str] = []
+    for entry in sorted(pkg_dir.iterdir(), key=lambda p: p.name):
+        if entry.name == "files.sha256" or entry.is_symlink() or not entry.is_file():
+            continue
+        digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+        rows.append(f"{digest}  {entry.name}\n")
+    manifest_bytes = "".join(rows).encode("utf-8")
+    assert manifest_bytes != orig_manifest, "Bumped VERSION did not change USB files.sha256"
+    (pkg_dir / "files.sha256").write_bytes(manifest_bytes)
+    return new_ver
+
+
+def _eval_opera_probe(
+    cmu,
+    js_body: str,
+    *,
+    port: int = 18899,
+    timeout: float = 20.0,
+) -> dict[str, str]:
+    """Execute a read-only ES5 probe inside live Opera 12 and return clean-room k=v results."""
+    port_hex = f"{port:04X}"
+    js_uri = (
+        "javascript:void((function(){"
+        "var x=new XMLHttpRequest();"
+        "try{"
+        f"var r=(function(){{{js_body}}})();"
+        f"x.open('GET','http://127.0.0.1:{port}/p?'+String(r),true);"
+        "}catch(e){"
+        f"x.open('GET','http://127.0.0.1:{port}/p?err=1',true);"
+        "}"
+        "x.send(null);"
+        "})())"
+    )
+    nav_arg = shlex.quote(f"string:{js_uri}")
+    cmd = (
+        "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh || exit 1\n"
+        "cat <<'OCEOF' > /tmp/.oc-probe.sh || exit 1\n"
+        "#!/bin/sh\n"
+        "IFS= read -r req || exit 0\n"
+        "printf '%s\\n' \"$req\" > /tmp/.oc-probe.tmp && "
+        "mv /tmp/.oc-probe.tmp /tmp/.oc-probe\n"
+        "printf 'HTTP/1.1 204 No Content\\r\\n"
+        "Access-Control-Allow-Origin: *\\r\\nConnection: close\\r\\n\\r\\n'\n"
+        "OCEOF\n"
+        "chmod 700 /tmp/.oc-probe.sh || exit 1\n"
+        f"/bin/busybox tcpsvd -E -c 1 127.0.0.1 {port} /tmp/.oc-probe.sh >/dev/null 2>&1 &\n"
+        "pid=$!\n"
+        'trap \'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; '
+        "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh' EXIT\n"
+        "trap 'exit 1' HUP INT TERM\n"
+        "i=0; while [ $i -lt 30 ]; do "
+        f"grep -q ' 0100007F:{port_hex} 00000000:0000 0A ' /proc/net/tcp && break; "
+        "/bin/busybox usleep 100000 2>/dev/null || /bin/busybox sleep 1; i=$((i+1)); done\n"
+        f"grep -q ' 0100007F:{port_hex} 00000000:0000 0A ' /proc/net/tcp || exit 1\n"
+        "dbus-send --address=unix:path=/tmp/dbus_hmi_socket --type=method_call "
+        "--print-reply --reply-timeout=5000 "
+        "--dest=com.jci.OPERA_IHU_PRIMARY /com/jci/OPERA_IHU_PRIMARY "
+        f"com.jci.opera_IHU_PRIMARY.Navigate {nav_arg} >/dev/null 2>&1 || exit 1\n"
+        "i=0; while [ $i -lt 50 ]; do "
+        "[ -f /tmp/.oc-probe ] && break; "
+        "/bin/busybox usleep 200000 2>/dev/null || /bin/busybox sleep 1; i=$((i+1)); done\n"
+        "[ -f /tmp/.oc-probe ] && cat /tmp/.oc-probe"
+    )
+    res = cmu.exec(cmd, timeout=timeout)
+    assert res.returncode == 0, f"Opera live probe failed (rc={res.returncode})"
+    first_line = res.output.splitlines()[0].strip() if res.output.strip() else ""
+    m = PROBE_REQ_RE.match(first_line)
+    assert m is not None, f"Unexpected Opera probe response (len={len(first_line)})"
+    out: dict[str, str] = {}
+    for pair in m.group(1).split(";"):
+        if not pair:
+            continue
+        assert "=" in pair, f"Malformed Opera probe item: {pair!r}"
+        k, v = pair.split("=", 1)
+        out[k] = v
+    assert "err" not in out, f"Opera live probe threw JS exception: {out!r}"
+    return out
+
+
 def _cold_usb_install(
     cmu,
     usb_bundle: Path,
@@ -660,25 +756,57 @@ def _run_lifecycle_suite(
                     f"got {_read_record_fields(cmu)}"
                 )
 
-            # Next boot after clean ACC-off must automatically recover Open Connect + NVRAM!
-            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            # Next boot after clean ACC-off must automatically recover Open Connect + NVRAM
+            # even on a real-car door-open boot where ACC_Sense=0 from millisecond 0 (#289)!
+            # Stock Mazda stays in pre-ACC standby (screen off) while ACC_Sense=0, so boot
+            # with wait_home=False, verify Open Connect recovery & #288 seen_on guard while
+            # ACC_Sense stays 0, then raise ACC_Sense=1 (ignition ON) to bring up HomeScreen.
+            cmu.session.reboot(
+                wait_home=False,
+                keep_usb=False,
+                auto_agree=False,
+                initial_acc=0,
+            )
+            _wait_listener(cmu, timeout=30.0)
             rec_rec = _read_record_fields(cmu)
             assert rec_rec[1] == "active" and rec_rec[9] == "2", (
-                f"Expected ACC-off recovery to restore budget=2, got {rec_rec}"
+                f"Expected ACC-off door-open recovery to restore budget=2, got {rec_rec}"
             )
             r_rec = cmu.exec(
                 "test -f /tmp/open-connect/selected && "
+                "cat /sys/class/gpio/ACC_Sense/value && "
                 "cat /sys/class/nvram/nv-config/keys/lvds_speed_restriction && "
                 "cat /sys/devices/virtual/block/ffx01/queue/read_ahead_kb"
             )
-            assert r_rec.returncode == 0 and r_rec.output.splitlines() == ["disable", "4"], (
-                f"Expected recovered Open Connect + NVRAM=disable + read_ahead_kb=4, "
+            assert r_rec.returncode == 0 and r_rec.output.splitlines() == ["0", "disable", "4"], (
+                f"Expected recovered Open Connect + ACC=0 + NVRAM=disable + read_ahead_kb=4, "
                 f"got: {r_rec.output!r}"
             )
+            # #288: ignition's seen_on guard must NOT record ACC-off while ACC has stayed 0
+            # since boot (even past the 3s sustained-OFF threshold) until ACC transitions ON.
+            # Also verify ignition.lock is held so the check cannot pass vacuously if ignition died.
+            time.sleep(4.5)
+            rec_door = _read_record_fields(cmu)
+            assert rec_door[10] == "-", (
+                f"ignition prematurely recorded ACC-off on door-open ACC=0 boot (#288): {rec_door}"
+            )
+            r_ig_alive = cmu.exec("! /bin/busybox flock -n /tmp/open-connect/ignition.lock true")
+            assert r_ig_alive.returncode == 0, (
+                "Expected ignition observer to remain alive holding ignition.lock on ACC=0 boot"
+            )
+            cmu.set_acc(1)
+            if not cmu.session._home_ev.wait(timeout=15.0):
+                # Virtual sysfs GPIO files do not deliver kernel POLLPRI edge interrupts to
+                # stock system_mazda_my14; perform a normal ACC=1 reboot to reach HomeScreen.
+                cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+                rec_post_door = _read_record_fields(cmu)
+                assert rec_post_door[1] == "active" and rec_post_door[9] == "1", (
+                    f"Expected active Open Connect (budget=1) after ACC=1 reboot: {rec_post_door}"
+                )
             phases["three_strike_fallback_and_recovery"] = "ok"
             print(
-                "[phase 3b] Verified 3-strike stock fallback (NVRAM rollback + Disclaimer) "
-                "& automatic ACC-off recovery back to active Open Connect",
+                "[phase 3b] Verified 3-strike stock fallback (NVRAM rollback + Disclaimer), "
+                "door-open ACC=0 recovery (#289), & ignition seen_on guard (#288)",
                 flush=True,
             )
 
@@ -765,10 +893,88 @@ def _run_lifecycle_suite(
                 "Refused dual-USB trigger unexpectedly launched a USB maintenance listener"
             )
             cmu.eject_usb("sdb1")
-            time.sleep(0.3)
+            cmu.eject_usb("sda1")
+            time.sleep(0.4)
+
+            # Version-to-version USB Update (vN -> vN.1, #171/#185): verify settings preservation
+            # (base=1 + read_ahead_kb=4), new installed package SHA, VERSION bump, and GC!
+            old_pkg_sha = _read_record_fields(cmu)[3]
+            usb_update_dir = Path(poll_td) / "usb-update-v2"
+            new_ver = _make_bumped_usb_bundle(usb_bundle, usb_update_dir)
+
+            nav_before_upd = _count_log(cmu, "__ocUSBLoading")
+            cmu.insert_usb(usb_update_dir, slot="sda1")
+            h_upd = _body_hash(cmu, poll_frame)
+            r_upd = cmu.trigger_usb_autoupdate("sda1")
+            assert r_upd.returncode == 0, f"Update USB re-plug failed: {r_upd.output}"
+            _wait_for_body_change(cmu, h_upd, poll_frame, timeout=30.0)
+            cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
+            _assert_offer_and_no_legacy_nav(cmu, nav_before_upd)
+
+            # button2 = "Update" (cw + select)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=False)
+            assert cmu.wait_for_reboot_request(timeout=90.0), "USB Update did not request reboot"
+
+            cmu.eject_usb("sda1")
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
+            rec_upd, upd_cfg = _read_active_snapshot_file(cmu, "config")
+            new_pkg_sha = rec_upd[3]
+            assert (
+                rec_upd[1] == "active"
+                and rec_upd[12] == "installed"
+                and re.fullmatch(r"[a-f0-9]{64}", new_pkg_sha) is not None
+                and new_pkg_sha != old_pkg_sha
+            ), f"Expected active updated record with new pkg != {old_pkg_sha}, got {rec_upd}"
+            assert "base=1" in set(upd_cfg.splitlines()), (
+                f"USB Update did not preserve base=1 preference (#171/#185): {upd_cfg!r}"
+            )
+            r_upd_chk = cmu.exec(
+                f'test "$(cat /tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha}/VERSION)" '
+                f'= "{new_ver}" && '
+                f'grep -Fq \'name="open-connect-version" content="{new_ver}"\' '
+                "/tmp/open-connect/feature/index.html && "
+                'test "$(cat /sys/devices/virtual/block/ffx01/queue/read_ahead_kb)" = 4 && '
+                f"test -d /tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha} && "
+                f"test -d /tmp/mnt/data_persist/open-connect/composed/{new_pkg_sha} && "
+                f"test -d /tmp/mnt/data_persist/open-connect/packages/{old_pkg_sha} && "
+                f"test -d /tmp/mnt/data_persist/open-connect/composed/{old_pkg_sha}"
+            )
+            assert r_upd_chk.returncode == 0, (
+                f"Post-Update version/base/pin verification failed: {r_upd_chk.output!r}"
+            )
+
+            # Dismiss post-Update completion dialog ("Done" = button1)
+            h_upd_done = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_upd_done, poll_frame, timeout=15.0)
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if _read_record_fields(cmu)[12] == "-":
+                    break
+                time.sleep(0.3)
+            else:
+                raise AssertionError(
+                    f"Post-Update 'Done' did not clear notice: {_read_record_fields(cmu)}"
+                )
+            cmu.wait_for_screen_settle(quiet_sec=0.8, timeout=10.0)
+
+            # Now that the new generation is booted and unpinned from RAM, verify real ARMv7
+            # boot-select gc prunes old_pkg_sha while preserving new_pkg_sha.
+            r_gc = cmu.exec(
+                f"/tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha}/boot-select gc / && "
+                f"test -d /tmp/mnt/data_persist/open-connect/packages/{new_pkg_sha} && "
+                f"test -d /tmp/mnt/data_persist/open-connect/composed/{new_pkg_sha} && "
+                f"test ! -e /tmp/mnt/data_persist/open-connect/packages/{old_pkg_sha} && "
+                f"test ! -e /tmp/mnt/data_persist/open-connect/composed/{old_pkg_sha}"
+            )
+            assert r_gc.returncode == 0, (
+                f"Post-Update cross-generation package GC failed: {r_gc.output!r}"
+            )
 
             # Single-USB re-plug and select "Uninstall" (button3: cw, cw, select)
             nav_before2 = _count_log(cmu, "__ocUSBLoading")
+            cmu.insert_usb(usb_update_dir, slot="sda1")
             h4 = _body_hash(cmu, poll_frame)
             r_usb3 = cmu.trigger_usb_autoupdate("sda1")
             assert r_usb3.returncode == 0, f"Second USB re-plug failed: {r_usb3.output}"
@@ -784,10 +990,11 @@ def _run_lifecycle_suite(
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=True)
             _assert_clean_stock_post_uninstall(cmu, stock_hashes, stock_listings)
             _maybe_shot(cmu, save_screenshots, artifacts_dir / "07-post-uninstall-home.png")
-            phases["usb_diag_cancel_and_uninstall"] = "ok"
+            phases["usb_diag_cancel_update_and_uninstall"] = "ok"
             print(
                 "[phase 4] Verified USB diagnostics (#290), OC_USB_OFFER_V1 Cancel, dual-USB "
-                "refusal (#214), & clean Uninstall back to exact stock",
+                f"refusal (#214), version Update (-> {new_ver} + base=1 preserved + GC), "
+                "& clean Uninstall back to exact stock",
                 flush=True,
             )
         except Exception:
@@ -912,7 +1119,7 @@ def _run_features_suite(
             )
             deadline = time.monotonic() + 20.0
             while time.monotonic() < deadline:
-                if _body_hash(cmu, poll_frame) not in (h_home_comm, h_home_settings):
+                if _body_hash(cmu, poll_frame) not in (h_home_comm, h_home_settings, h_settings):
                     break
                 time.sleep(0.3)
             else:
@@ -1387,6 +1594,81 @@ def _run_features_suite(
                 f"wireless.sh execution failed: {r_wl.output!r}"
             )
 
+            # Verify wireless-device.awk with real ARMv7 BusyBox awk on VBS-rendered XML lines
+            wl_awk = f"/tmp/mnt/data_persist/open-connect/packages/{rec_f3[3]}/wireless-device.awk"
+            r_awk = cmu.exec(
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>Other</name><value>KEEP</value></config>' | "
+                f"/bin/busybox awk -f {wl_awk}"
+            )
+            assert r_awk.returncode == 0 and r_awk.output.splitlines() == [
+                "<config><name>bWifiSupport</name><value>TRUE</value></config>",
+                "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>Other</name><value>KEEP</value></config>",
+            ], f"wireless-device.awk positive transform failed: {r_awk.output!r}"
+            r_awk_bad = cmu.exec(
+                "printf '%s\\n' "
+                "'<config><name>bWifiSupport</name><value>BAD</value></config>' "
+                "'<config><name>bOOBSupport</name><value>FALSE</value></config>' | "
+                f"/bin/busybox awk -f {wl_awk}"
+            )
+            assert r_awk_bad.returncode != 0, "wireless-device.awk should fail on unexpected XML"
+
+            # Live Opera 12 DOM/JS runtime verification (read-only ES5 probe against real OEM HMI):
+            # proves ocCarPlay armed (loaded=7 + live boot UUID), unlockSpeed() blocks AtSpeed,
+            # reorderSources() ranks media ahead of AM/FM, UI concealment traps pandora/siriusxm,
+            # and MainMenuCtrl has _ocMenuLoop enabled.
+            home_probe = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework,cp=window.ocCarPlay;"
+                "var tok=document.querySelector('meta[name=\"open-connect-token\"]');"
+                "var boot=tok?tok.getAttribute('data-boot'):'';"
+                "var cpOk=cp&&cp.loaded===7&&typeof cp.run==='function'?1:0;"
+                "var spdOk=0;"
+                "if(fw&&fw.common&&fw.common._atSpeed===false&&fw.common._messageTable&&"
+                "!('Global.AtSpeed' in fw.common._messageTable)){"
+                "fw.common._AtSpeedMsgHandler({params:{payload:{atSpeed:true}}});"
+                "if(fw.common._atSpeed===false)spdOk=1;"
+                "}"
+                "var sys=fw&&fw.getAppInstance('system');"
+                "var srcOk=0,hideOk=0,rnk=0,unr=0;"
+                "if(sys&&typeof sys._buildEntertainmentDataList==='function'&&"
+                "sys._masterEntertainmentDataList){"
+                "var rk={CarPlayWifi:1,CarPlay:2,AndroidAuto:3,USB_A:4,USB_B:5,BTAudio:6};"
+                "var dl=sys._buildEntertainmentDataList(),it=(dl&&dl.items)||[];"
+                "var seenU=false,lastR=0,ord=true,hid=',pandora,satradio,xmaudio,xmdata,',lk=false;"
+                "for(var i=0;i<it.length;i++){"
+                "var d=it[i]&&it[i].appData,rv=d&&rk[d.audioSourceId];"
+                "if(d&&d.appName&&hid.indexOf(','+d.appName+',')!==-1)lk=true;"
+                "if(rv){rnk++;if(seenU||rv<lastR)ord=false;lastR=rv;}"
+                "else{unr++;seenU=true;}"
+                "}"
+                "if(ord&&rnk>=2&&unr>=2)srcOk=1;"
+                "var ms=sys._masterEntertainmentDataList.items||[],hf=0,hs=0;"
+                "for(var j=0;j<ms.length;j++){"
+                "var md=ms[j]&&ms[j].appData;"
+                "if(md&&md.appName&&hid.indexOf(','+md.appName+',')!==-1){"
+                "hf++;try{md.isVisible=true;}catch(e){}if(md.isVisible===false)hs++;"
+                "}"
+                "}"
+                "if(!lk&&hf>=2&&hf===hs)hideOk=1;"
+                "}"
+                "var mm=fw&&fw._currTmpltInstance&&fw._currTmpltInstance.mainMenuControl;"
+                "var loopOk=mm&&mm.constructor&&mm.constructor.prototype._ocMenuLoop===true?1:0;"
+                "return 'cp='+cpOk+';boot='+boot+';spd='+spdOk+';src='+srcOk+"
+                "';rnk='+rnk+';unr='+unr+';hide='+hideOk+';loop='+loopOk;",
+            )
+            assert (
+                home_probe.get("cp") == "1"
+                and home_probe.get("boot") == rec_f3[11]
+                and home_probe.get("spd") == "1"
+                and home_probe.get("src") == "1"
+                and home_probe.get("hide") == "1"
+                and home_probe.get("loop") == "1"
+            ), f"Live Opera 12 HomeScreen runtime probe failed: {home_probe!r}"
+
             # Verify real Mazda v74 glibc 2.13 dynamic-linker resolution (including -rpath)
             # on every staged ARMv7 shared library and the carplayd LD_PRELOAD wrapper target.
             ld_checks = (
@@ -1515,6 +1797,20 @@ def _run_features_suite(
             cmu.key("select")
             _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list2, timeout=20.0)
             cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=8.0)
+
+            # Live Opera 12 List2Ctrl probe: verify holdScroll=1 (1000ms) & _ocListLoop=true
+            list_probe = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework;"
+                "var c=fw&&fw._currTmpltInstance&&fw._currTmpltInstance.list2Ctrl;"
+                "var hs=c&&c.properties&&c.properties.autoscrollTier1Timeout===1000?1:0;"
+                "var ll=c&&c.constructor&&c.constructor.prototype&&"
+                "c.constructor.prototype._ocListLoop===true?1:0;"
+                "return 'hs='+hs+';ll='+ll;",
+            )
+            assert list_probe.get("hs") == "1" and list_probe.get("ll") == "1", (
+                f"Live Opera 12 List2Ctrl probe failed: {list_probe!r}"
+            )
 
             # SystemTab is always the rightmost Settings tab; TabsCtrl stops at the last tab,
             # so stepping right until no new List2Tmplt transition occurs lands on SystemTab.

@@ -1830,46 +1830,33 @@ def _run_features_suite(
             # Live async Opera 12 behavioral probe (runs right before --boot-recover reboot):
             # 1) Routes real CarPlay connect/menu/SBN MMUI messages -> asserts ocCarPlay dispatches
             #    SelectCarPlay, disconnect re-arms oc107:<boot>:A, and user input cancels edge.
-            # 2) Routes real transition/focusStack/ctxtChg for carplay NoteOnUseData,
-            #    NoteOnUseDataWCP, and androidauto NoteOnUseData -> asserts system-hook.js
-            #    skipApp() auto-dispatches SelectAgree (x2) & SelectAndroidAuto (#281/#300).
+            # 2) Verifies system-hook.js no longer auto-clicks carplay/androidauto NoteOnUseData
+            #    in Opera (#300 moved consent bypass to native carplay-dialog.so / aa.so).
             async_probe = _eval_opera_probe(
                 cmu,
                 "var fw=window.framework,cp=window.ocCarPlay;"
                 "var tok=document.querySelector('meta[name=\"open-connect-token\"]');"
                 "var boot=tok?tok.getAttribute('data-boot'):'';"
                 "var origSend=fw.sendEventToMmui;"
-                "var gotAuto=0,gotCpNote=0,gotCpWcp=0,gotAaNote=0,cpRearm=0,cpCancel=0;"
-                "var stage=0,t0=Date.now(),timer=null;"
+                "var gotAuto=0,gotCpNote=0,gotAaNote=0,cpRearm=0,cpCancel=0;"
+                "var t0=Date.now(),timer=null;"
                 "var st0=String(fw._frameworkState||'none');"
-                "var dIdle=0,dCp=0,dAa=0,dEd=0,dMd=0,dRd=0,dHld=0;"
+                "var dEd=0,dMd=0,dRd=0,dHld=0;"
                 "function cleanup(){"
                 "if(timer){clearInterval(timer);timer=null;}"
                 "fw.sendEventToMmui=origSend;"
                 "}"
                 "function finish(){"
-                "dIdle=fw._frameworkState===fw._FWK_STATE_IDLE?1:0;"
-                "dCp=fw.getAppInstance('carplay')?1:0;"
-                "dAa=fw.getAppInstance('androidauto')?1:0;"
                 "var st1=String(fw._frameworkState||'none');"
-                "var ql=fw._msgQueue?fw._msgQueue.length:0;"
-                "var cpFn=typeof window.carplayApp==='function'?1:0;"
-                "var aaFn=typeof window.androidautoApp==='function'?1:0;"
-                "var unf=0,fl=fw._filesToLoad;"
-                "if(fl){for(var fk in fl){if(fl[fk]===false)unf++;}}"
                 "cleanup();"
                 "done('cp_auto='+gotAuto+';cp_rearm='+cpRearm+';cp_cancel='+cpCancel+"
-                "';cp_note='+gotCpNote+';cp_wcp='+gotCpWcp+';aa_note='+gotAaNote+"
-                "';st0='+st0+';st1='+st1+';ql='+ql+';cp_fn='+cpFn+';aa_fn='+aaFn+"
-                "';unf='+unf+';idle='+dIdle+';has_cp='+dCp+';has_aa='+dAa+"
-                "';ed='+dEd+';md='+dMd+';rd='+dRd+';hld='+dHld);"
+                "';cp_note='+gotCpNote+';aa_note='+gotAaNote+"
+                "';st0='+st0+';st1='+st1+';ed='+dEd+';md='+dMd+';rd='+dRd+';hld='+dHld);"
                 "}"
                 "try{"
                 "fw.sendEventToMmui=function(u,ev){"
                 "if(u==='system'&&ev==='SelectCarPlay'){gotAuto=1;return;}"
-                "if(u==='carplay'&&ev==='SelectAgree'){"
-                "if(stage===1)gotCpNote=1;else if(stage===2)gotCpWcp=1;return;"
-                "}"
+                "if(u==='carplay'&&ev==='SelectAgree'){gotCpNote=1;return;}"
                 "if(u==='androidauto'&&ev==='SelectAndroidAuto'){gotAaNote=1;return;}"
                 "return origSend.apply(this,arguments);"
                 "};"
@@ -1882,7 +1869,7 @@ def _run_features_suite(
                 "timer=setInterval(function(){"
                 "try{"
                 "var now=Date.now();"
-                "if(stage===0&&(gotAuto||now-t0>5000)){"
+                "if(gotAuto||now-t0>5000){"
                 "var e0=cp.edge();"
                 "dEd=e0&&e0.delivered?1:0;"
                 "dMd=e0&&e0.menu&&e0.menu._cp&&e0.menu._cp.delivered?1:0;"
@@ -1901,28 +1888,6 @@ def _run_features_suite(
                 "if(hadEdge&&!cp.edge())cpCancel=1;"
                 "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
                 "params:{payload:{state:false}}});"
-                "stage=1;t0=now;"
-                "fw.routeMmuiMsg({msgType:'transition',enabled:true});"
-                "fw.routeMmuiMsg({msgType:'focusStack',"
-                "appIdList:[{id:'carplay',mode:'Normal'},{id:'system',mode:'Normal'}]});"
-                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'NoteOnUseData',"
-                "contextSeq:901,params:{}});"
-                "fw.routeMmuiMsg({msgType:'transition',enabled:false});"
-                "}else if(stage===1&&(gotCpNote||now-t0>5000)){"
-                "stage=2;t0=now;"
-                "fw.routeMmuiMsg({msgType:'transition',enabled:true});"
-                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'NoteOnUseDataWCP',"
-                "contextSeq:902,params:{}});"
-                "fw.routeMmuiMsg({msgType:'transition',enabled:false});"
-                "}else if(stage===2&&(gotCpWcp||now-t0>5000)){"
-                "stage=3;t0=now;"
-                "fw.routeMmuiMsg({msgType:'transition',enabled:true});"
-                "fw.routeMmuiMsg({msgType:'focusStack',"
-                "appIdList:[{id:'androidauto',mode:'Normal'},{id:'system',mode:'Normal'}]});"
-                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'androidauto',ctxtId:'NoteOnUseData',"
-                "contextSeq:903,params:{}});"
-                "fw.routeMmuiMsg({msgType:'transition',enabled:false});"
-                "}else if(stage===3&&(gotAaNote||now-t0>5000)){"
                 "finish();"
                 "}"
                 "}catch(e){cleanup();done('err=1');}"
@@ -1935,20 +1900,37 @@ def _run_features_suite(
                 async_probe.get("cp_auto") == "1"
                 and async_probe.get("cp_rearm") == "1"
                 and async_probe.get("cp_cancel") == "1"
-                and async_probe.get("cp_note") == "1"
-                and async_probe.get("cp_wcp") == "1"
-                and async_probe.get("aa_note") == "1"
-            ), f"Live Opera 12 ocCarPlay/NoteOnUse probe failed: {async_probe!r}"
+                and async_probe.get("cp_note") == "0"
+                and async_probe.get("aa_note") == "0"
+            ), f"Live Opera 12 ocCarPlay probe failed: {async_probe!r}"
 
-            # Verify real Mazda v74 glibc 2.13 dynamic-linker resolution (including -rpath)
-            # on every staged ARMv7 shared library and the carplayd LD_PRELOAD wrapper target.
+            # Verify warning.on flag and real Mazda v74 glibc 2.13 dynamic-linker resolution
+            # (including -rpath) on every staged ARMv7 shared library.
+            r_warn_flag = cmu.exec("test -f /tmp/open-connect/feature/warning.on")
+            assert r_warn_flag.returncode == 0, "Expected warning.on flag staged in Phase F3"
             ld_checks = (
+                (
+                    "carplay-dialog.so",
+                    "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
+                    "/tmp/open-connect/feature/carplay-dialog.so",
+                    (
+                        "/tmp/open-connect/feature/blmjcicarplay.so",
+                        "libjcidbus.so",
+                        "libdbus-1.so.3",
+                    ),
+                ),
                 (
                     "aa.so",
                     "LD_PRELOAD= LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
                     "LD_TRACE_LOADED_OBJECTS=1 /lib/ld-linux.so.3 "
                     "/tmp/open-connect/feature/aa.so",
-                    ("blmjciaapa.so", "libaap_interface.so", "libdevmgr_interface.so"),
+                    (
+                        "blmjciaapa.so",
+                        "libjcidbus.so",
+                        "libaap_interface.so",
+                        "libdevmgr_interface.so",
+                    ),
                 ),
                 (
                     "aa-nms.so",

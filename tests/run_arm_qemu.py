@@ -1083,6 +1083,12 @@ def part_b_full_lifecycle(
         assert (ram / "feature/sm.conf").is_file()
         assert (ram / "feature/carplay-touch.so").is_file()
         assert ((ram / "feature/carplay-touch.so").stat().st_mode & 0o777) == 0o755
+        assert (ram / "feature/warning.on").is_file()
+        assert (ram / "feature/carplay-dialog.so").is_file()
+        assert ((ram / "feature/carplay-dialog.so").stat().st_mode & 0o777) == 0o755
+        assert (
+            "/tmp/open-connect/feature/carplay-dialog.so" in (ram / "feature/sm.conf").read_text()
+        )
         assert (ram / "feature/aa.so").is_file()
         assert ((ram / "feature/aa.so").stat().st_mode & 0o777) == 0o755
         assert (ram / "feature/aa-touch.on").is_file()

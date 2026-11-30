@@ -265,7 +265,7 @@ Animation ownership is local to the elements; framework context, focus and nativ
 transition ownership stay intact. Offline fixtures cover interrupted transitions
 and missing/late animation events; they do not establish native timing or RAM.
 
-Packaging enforces per-file tmpfs anti-bloat guardrails (27 caps in `tooling/package-usb.sh`,
+Packaging enforces per-file tmpfs anti-bloat guardrails (28 caps in `tooling/package-usb.sh`,
 under the 768 KiB / 192-page USB staged bundle cap and 256 KiB / 64-page Settings session cap):
 `dialog.js` 16,384 B, `runtime.js` 32,768 B, `maintenance.js` 32,768 B,
 `settings.js` 65,536 B, `carplay.js` 8,192 B, `loader.js` 8,192 B,
@@ -273,7 +273,7 @@ under the 768 KiB / 192-page USB staged bundle cap and 256 KiB / 64-page Setting
 `usb-service.sh` 8,192 B, `run.sh` 8,192 B, `session.sh` 16,384 B,
 `startup-hook.sh` 16,384 B, `carplayd-wrap.sh` 4,096 B, `nng-speed.sh` 4,096 B, `preferences.awk` 8,192 B,
 `ui-profile.awk` 8,192 B, `sm-profile.awk` 16,384 B, `ui-modules.tsv` 12,288 B,
-`touch-disable.so` 8,192 B, `carplay-touch.so` 16,384 B, `aa.so` 49,152 B, `aa-nms.so` 8,192 B,
+`touch-disable.so` 8,192 B, `carplay-touch.so` 16,384 B, `carplay-dialog.so` 8,192 B, `aa.so` 49,152 B, `aa-nms.so` 8,192 B,
 `flush` 4,096 B, `ignition` 8,192 B, `boot-select` 65,536 B, `api` 131,072 B,
 and `install` 131,072 B. These are per-file anti-bloat bounds,
 not proof of unchanged Opera memory or timings. The

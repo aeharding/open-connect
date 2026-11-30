@@ -141,6 +141,7 @@ class AATouchInterposer(unittest.TestCase):
                 "pthread_attr_destroy",
                 "pthread_attr_init",
                 "pthread_attr_setdetachstate",
+                "pthread_attr_setstacksize",
                 "pthread_create",
                 "pthread_equal",
                 "pthread_join",

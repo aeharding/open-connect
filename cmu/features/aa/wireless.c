@@ -150,6 +150,7 @@ typedef struct {
 #define OC_PTHREAD_CREATE_DETACHED 1
 extern int pthread_attr_init(oc_wattr_t *attr);
 extern int pthread_attr_setdetachstate(oc_wattr_t *attr, int state);
+extern int pthread_attr_setstacksize(oc_wattr_t *attr, size_t stacksize);
 extern int pthread_attr_destroy(oc_wattr_t *attr);
 extern int pthread_create(oc_wthread_t *t, const void *attr, void *(*fn)(void *), void *arg);
 extern int pthread_join(oc_wthread_t t, void **retval);
@@ -3063,6 +3064,10 @@ typedef struct {
 } oc_aa_dlg_slot_t;
 
 #define OC_AA_DLG_SLOTS 4
+static int g_aa_dlg_active;
+#ifndef OC_AA_WIRELESS_HOST_TEST
+static int g_aa_agree_inflight;
+#endif
 static oc_aa_dlg_slot_t g_aa_dlg_slots[OC_AA_DLG_SLOTS];
 
 static void aa_dlg_track(void *sig) {
@@ -3086,12 +3091,16 @@ static void aa_dlg_track(void *sig) {
         g_aa_dlg_slots[free_idx].enable = 0;
         g_aa_dlg_slots[free_idx].tid = self;
         g_aa_dlg_slots[free_idx].sig = sig;
+        __atomic_add_fetch(&g_aa_dlg_active, 1, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&g_wlock);
 }
 
+/* Note: AAPA_MDModeDisplayFirstDialog (blmjciaapa.so 0x58ea8) passes
+ * JCIDBUS_signal_type(sig) rather than sig itself to JCIDBUS_add_boolean_param,
+ * so correlation uses the emitting thread ID (cleared on send/free). */
 static void aa_dlg_record_bool(int val) {
-    if (__atomic_load_n(&g_wsync_state, __ATOMIC_ACQUIRE) != 2) return;
+    if (__atomic_load_n(&g_aa_dlg_active, __ATOMIC_ACQUIRE) == 0) return;
     oc_wthread_t self = pthread_self();
     pthread_mutex_lock(&g_wlock);
     for (int i = 0; i < OC_AA_DLG_SLOTS; ++i) {
@@ -3106,7 +3115,7 @@ static void aa_dlg_record_bool(int val) {
 }
 
 static int aa_dlg_take(void *sig, int *enable_out) {
-    if (!sig || __atomic_load_n(&g_wsync_state, __ATOMIC_ACQUIRE) != 2) return 0;
+    if (!sig || __atomic_load_n(&g_aa_dlg_active, __ATOMIC_ACQUIRE) == 0) return 0;
     int found = 0;
     pthread_mutex_lock(&g_wlock);
     for (int i = 0; i < OC_AA_DLG_SLOTS; ++i) {
@@ -3119,6 +3128,7 @@ static int aa_dlg_take(void *sig, int *enable_out) {
             g_aa_dlg_slots[i].sig = NULL;
             g_aa_dlg_slots[i].has_enable = 0;
             g_aa_dlg_slots[i].enable = 0;
+            __atomic_sub_fetch(&g_aa_dlg_active, 1, __ATOMIC_RELEASE);
             break;
         }
     }
@@ -3127,7 +3137,7 @@ static int aa_dlg_take(void *sig, int *enable_out) {
 }
 
 static void aa_dlg_drop(void *sig) {
-    if (!sig || __atomic_load_n(&g_wsync_state, __ATOMIC_ACQUIRE) != 2) return;
+    if (!sig || __atomic_load_n(&g_aa_dlg_active, __ATOMIC_ACQUIRE) == 0) return;
     pthread_mutex_lock(&g_wlock);
     for (int i = 0; i < OC_AA_DLG_SLOTS; ++i) {
         if (g_aa_dlg_slots[i].used && g_aa_dlg_slots[i].sig == sig) {
@@ -3135,6 +3145,7 @@ static void aa_dlg_drop(void *sig) {
             g_aa_dlg_slots[i].sig = NULL;
             g_aa_dlg_slots[i].has_enable = 0;
             g_aa_dlg_slots[i].enable = 0;
+            __atomic_sub_fetch(&g_aa_dlg_active, 1, __ATOMIC_RELEASE);
             break;
         }
     }
@@ -3142,12 +3153,8 @@ static void aa_dlg_drop(void *sig) {
 }
 
 #ifndef OC_AA_WIRELESS_HOST_TEST
-static void *aa_agree_thread(void *arg) {
-    (void)arg;
+static int aa_send_agree_once(void) {
     static const char kHmiBus[] = "unix:path=/tmp/dbus_hmi_socket";
-    static const char kDbusName[] = "org.freedesktop.DBus";
-    static const char kDbusPath[] = "/org/freedesktop/DBus";
-    static const char kHello[] = "Hello";
     static const char kDest[] = "com.jci.aapa";
     static const char kPath[] = "/com/jci/aapa";
     static const char kMethod[] = "MDSettingModeData";
@@ -3161,40 +3168,47 @@ static void *aa_agree_thread(void *arg) {
             dbus_connection_close(conn);
             dbus_connection_unref(conn);
         }
-        return NULL;
+        return 0;
     }
     dbus_error_free(&err);
 
-    DBusMessage *hello = dbus_message_new_method_call(kDbusName, kDbusPath, kDbusName, kHello);
-    if (hello) {
-        dbus_error_init(&err);
-        DBusMessage *hrep = dbus_connection_send_with_reply_and_block(conn, hello, 1000, &err);
-        dbus_message_unref(hello);
-        int ok = (hrep != NULL && !dbus_error_is_set(&err));
-        dbus_error_free(&err);
-        if (hrep) dbus_message_unref(hrep);
-
-        if (ok) {
-            DBusMessage *msg = dbus_message_new_method_call(kDest, kPath, kDest, kMethod);
-            if (msg) {
-                /* AAPA_SelectMode_e = 1 = Agree / Enable Android Auto (2 = Disagree/MTP). */
-                uint32_t agree_mode = 1u;
-                oc_dbus_iter_t it;
-                dbus_message_iter_init_append(msg, &it);
-                if (dbus_message_iter_append_basic(&it, OC_DBUS_TYPE_UINT32, &agree_mode)) {
-                    dbus_error_init(&err);
-                    DBusMessage *rep =
-                        dbus_connection_send_with_reply_and_block(conn, msg, 1500, &err);
-                    dbus_error_free(&err);
-                    if (rep) dbus_message_unref(rep);
+    int ok = 0;
+    char unique[64];
+    if (dbus_call_hello(conn, 1000, unique)) {
+        DBusMessage *msg = dbus_message_new_method_call(kDest, kPath, kDest, kMethod);
+        if (msg) {
+            /* AAPA_SelectMode_e = 1 = Agree / Enable Android Auto (2 = Disagree/MTP). */
+            uint32_t agree_mode = 1u;
+            oc_dbus_iter_t it;
+            dbus_message_iter_init_append(msg, &it);
+            if (dbus_message_iter_append_basic(&it, OC_DBUS_TYPE_UINT32, &agree_mode)) {
+                DBusMessage *rep = dbus_send_reply_bounded(conn, msg, 1500);
+                if (rep) {
+                    dbus_message_unref(rep);
+                    ok = 1;
                 }
-                dbus_message_unref(msg);
             }
+            dbus_message_unref(msg);
         }
     }
 
     dbus_connection_close(conn);
     dbus_connection_unref(conn);
+    return ok;
+}
+
+static void *aa_agree_thread(void *arg) {
+    (void)arg;
+    /* Let AapConnectionManager::{SelectConnectMode,NotifyDriveLevel}
+     * (blmjciaapa.so 0x74c04, 0x7cfe4) finish writing m_firstDialogState = 2
+     * after AAPA_MDModeDisplayFirstDialog returns before MDSettingModeData(1)
+     * arrives on /tmp/dbus_hmi_socket. */
+    (void)poll(NULL, 0, 20);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (aa_send_agree_once()) break;
+        if (attempt < 2) (void)poll(NULL, 0, 50);
+    }
+    __atomic_store_n(&g_aa_agree_inflight, 0, __ATOMIC_RELEASE);
     return NULL;
 }
 #endif
@@ -3204,13 +3218,26 @@ static int aa_spawn_agree(void) {
     extern int mock_aa_send_agree(void);
     return mock_aa_send_agree() ? 1 : 0;
 #else
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_aa_agree_inflight, &expected, 1, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return 1; /* Agree already in flight; suppress duplicate burst cleanly. */
+    }
     oc_wattr_t attr;
-    if (pthread_attr_init(&attr) != 0) return 0;
+    if (pthread_attr_init(&attr) != 0) {
+        __atomic_store_n(&g_aa_agree_inflight, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
     (void)pthread_attr_setdetachstate(&attr, OC_PTHREAD_CREATE_DETACHED);
+    (void)pthread_attr_setstacksize(&attr, 65536u);
     oc_wthread_t tid = 0;
     int rc = pthread_create(&tid, &attr, aa_agree_thread, NULL);
     (void)pthread_attr_destroy(&attr);
-    return rc == 0 ? 1 : 0;
+    if (rc != 0) {
+        __atomic_store_n(&g_aa_agree_inflight, 0, __ATOMIC_RELEASE);
+        return 0;
+    }
+    return 1;
 #endif
 }
 
@@ -3262,16 +3289,18 @@ void *JCIDBUS_signal_create(const char *path, const char *iface, const char *nam
 
 __attribute__((visibility("default")))
 int JCIDBUS_add_boolean_param(void *container, int val) {
-    aa_dlg_record_bool(val);
+    int rc;
 #ifdef OC_AA_WIRELESS_HOST_TEST
     extern int mock_jcidbus_add_boolean_param(void *container, int val);
-    return mock_jcidbus_add_boolean_param(container, val);
+    rc = mock_jcidbus_add_boolean_param(container, val);
 #else
     oc_jcidbus_add_bool_fn fn =
         (oc_jcidbus_add_bool_fn)resolve_wnext(&real_jcidbus_add_bool, "JCIDBUS_add_boolean_param");
     if (!fn) return -1;
-    return fn(container, val);
+    rc = fn(container, val);
 #endif
+    if (rc == 0) aa_dlg_record_bool(val);
+    return rc;
 }
 
 __attribute__((visibility("default")))

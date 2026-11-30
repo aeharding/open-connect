@@ -1538,4 +1538,20 @@ Live bench profiling on `74.00.324A NA` (`Pixel 7a` Qualcomm WCN6740 + `iPhone S
    - `mt_sync_kernel()` now requires `abs_slot.maximum > 0` because Linux 3.0.35 returns `0` with all-zero `input_absinfo` for unpopulated `EV_ABS` codes; `BTN_TOUCH == 0` is kept as the sole `wait_btn_up` clear path so a 1-of-2 finger lift cannot prematurely clear `wait_btn_up` without `EVIOCGMTSLOTS`.
    - `touch_reader_main()` collapses back-to-back pure-`MOVE` frames already queued inside the same non-blocking `ev_fd` `read()` drain (zero added latency on normal un-stalled frames, flushing ahead of any down/up/count transition or at `EAGAIN`).
 
+## Native CarPlay / Android Auto consent disclaimer bypass on v74 (`#300`)
+
+Disassembly of stock v74 `blmjcicarplay.so`, `blmjciaapa.so`, `libjciuiacarplay.so`, and `libjcidbus.so` establishes the exact HMI D-Bus ABI and state-transition ordering used by `cmu/features/carplay/dialog.c` (`carplay-dialog.so`) and `cmu/features/aa/wireless.c` (`aa.so`):
+
+- **CarPlay (`blmjcicarplay.so`, `carplay-dialog.so`):**
+  - `CARPLAY_DisplayDialogSignal` (`0x84854`) creates `/com/jci/carplay` `com.jci.carplay.DisplayDialogSignal` via `JCIDBUS_signal_create`, packs a 1-field D-Bus struct `(u)` (`dialogType`: `1` = `NoteOnUseData` / `NoteOnUseDataWCP`, `0` = `CancelDialog`) through `carplayDisplayDialogSignalInfo_t_pack` (`0x9c400` → `JCIDBUS_add_ui32_param`) + `JCIDBUS_add_struct_param`, sends via `JCIDBUS_signal_send` (`0 == OK`), and releases via `JCIDBUS_signal_free`.
+  - Its caller `CarPlaySMList::DisplayDialogRequest` (`0x14c198` → `Mmui::SendDisplayDialogRequestSignal` `0xa41fc`) writes pending dialog metadata (`this + 0x5c`, `this + 0x60`) **after** `CARPLAY_DisplayDialogSignal` returns `0`.
+  - `com.jci.carplay.DisplayDialogResponse` on `/tmp/dbus_hmi_socket` unpacks a 1-field struct `(u)` where `0` = `Always Enable` (confirmed in `libjciuiacarplay.so` `0x12ffc` `rsbs r4, r4, #1`).
+  - `carplay-dialog.so` (`<= 8,192 B`, `DT_RPATH: /tmp/open-connect/feature:/jci/carplay:/jci/lib:/usr/lib`) interposes the four `JCIDBUS_*` PLT symbols, suppresses only `dialogType == 1` when `/tmp/open-connect/feature/warning.on` is present, waits `20 ms` so `DisplayDialogRequest` completes its post-send metadata writes, and sends `DisplayDialogResponse((uint32 0))` with bounded `poll(POLLOUT)` flushing and up to 3 retries (`64 KiB` detached thread stack, single-flight guarded, fail-open on spawn error).
+- **Android Auto (`blmjciaapa.so`, `aa.so`):**
+  - `AAPA_MDModeDisplayFirstDialog` (`0x58e2c`) creates `/com/jci/aapa` `com.jci.aapa.MDModeDisplayFirstDialog`, calls `JCIDBUS_add_boolean_param(JCIDBUS_signal_type(sig), enable)` (`0x58ea8`–`0x58eb8`), sends via `JCIDBUS_signal_send`, and frees via `JCIDBUS_signal_free`.
+  - Both callers — `AapConnectionManager::SelectConnectMode` (`0x74bf8`–`0x74c04`) and `AapConnectionManager::NotifyDriveLevel` (`0x7cfd8`–`0x7cfe4`) — unconditionally write `m_firstDialogState = 2` (`str r2, [r3, #60]`) **after** `AAPA_MDModeDisplayFirstDialog` returns.
+  - `com.jci.aapa.MDSettingModeData` (`0x7d540`) takes a flat `uint32` `AAPA_SelectMode_e` where `1` = Agree / Enable Android Auto (`2` = Disagree / MTP).
+  - `aa.so` suppresses only `enable == true` when `warning.on` is present (independent of `aa-wireless.on`, covering both wired and wireless AA), waits `20 ms` for the post-send `m_firstDialogState = 2` store, and sends `MDSettingModeData(uint32 1)` on `/tmp/dbus_hmi_socket` via `dbus_call_hello` + `dbus_send_reply_bounded` with up to 3 retries.
+
+
 

@@ -755,9 +755,16 @@ class InstallerPreferences(unittest.TestCase):
         # Wrong stock path or pre-existing sched_priority must fail closed.
         cfg_ce = self.fresh(**{"carplay-enhanced": "1"})
         cfg_ch = self.fresh(**{"carplay-hd": "1"})
+        cfg_cp_dlg = self.fresh(**{"warning": "1", "carplay-enhanced": "0", "carplay-hd": "0"})
         self.assertNotEqual(
             self.compose(
                 self.profile().replace("/jci/carplay/blmjcicarplay.so", "/wrong.so"), cfg_ch
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            self.compose(
+                self.profile().replace("/jci/carplay/blmjcicarplay.so", "/wrong.so"), cfg_cp_dlg
             ).returncode,
             0,
         )
@@ -796,14 +803,17 @@ class InstallerPreferences(unittest.TestCase):
                 )
                 self.assertIsNone(jobs["jciAAPA"].get("sched_priority"))
                 self.assertIsNone(jobs["aap_service"].get("sched_priority"))
-        # Wrong stock jciAAPA path must fail closed when aa-touch is active.
-        cfg_on = self.fresh(**{"aa-touch": "1", "service.android-auto": "1"})
-        self.assertNotEqual(
-            self.compose(
-                self.profile().replace("/jci/aapa/blmjciaapa.so", "/wrong.so"), cfg_on
-            ).returncode,
-            0,
-        )
+        # Wrong stock jciAAPA path must fail closed when aa-touch or warning (aa_dialog) is active.
+        for cfg_aa_bad in (
+            self.fresh(**{"aa-touch": "1", "service.android-auto": "1"}),
+            self.fresh(**{"warning": "1", "aa-touch": "0", "service.android-auto": "1"}),
+        ):
+            self.assertNotEqual(
+                self.compose(
+                    self.profile().replace("/jci/aapa/blmjciaapa.so", "/wrong.so"), cfg_aa_bad
+                ).returncode,
+                0,
+            )
 
     def test_aa_wireless_rewrites_sm_profile_independent_and_coexisting(self):
         # Independent mode: wireless=0, aa-wireless=1, service.android-auto=1

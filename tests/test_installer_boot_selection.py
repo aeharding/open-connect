@@ -260,6 +260,7 @@ class NativeBootSelection(unittest.TestCase):
             "carplay-e.xml",
             "carplay-h.xml",
             "carplay-eh.xml",
+            "wl128x-fw-4-sr.bin",
         ]
         for name in names:
             (composed / name).write_text("composed " + name + "\n")
@@ -2696,6 +2697,7 @@ class NativeBootSelection(unittest.TestCase):
             "carplay-e.xml",
             "carplay-h.xml",
             "carplay-eh.xml",
+            "wl128x-fw-4-sr.bin",
         )
         rows = []
         for nm in comp_names:
@@ -3034,6 +3036,19 @@ class NativeBootSelection(unittest.TestCase):
             self.assertEqual(gc_res2.returncode, 0, gc_res2.stderr)
             self.assertFalse(old_cdir.exists())
 
+            # GC must also pin a live feature/wl128x-fw-4-sr.bin symlink to an older composed package.
+            old_wl_pid, _, old_wl_cdir = self._make_dummy_pkg_and_comp("wl-pin")
+            (fdir / "wl128x-fw-4-sr.bin").symlink_to(
+                f"../../mnt/data_persist/open-connect/composed/{old_wl_pid}/wl128x-fw-4-sr.bin"
+            )
+            gc_wl1 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_wl1.returncode, 0, gc_wl1.stderr)
+            self.assertTrue(old_wl_cdir.is_dir())
+            (fdir / "wl128x-fw-4-sr.bin").unlink()
+            gc_wl2 = self._run_gc(lock_fd=lf.fileno())
+            self.assertEqual(gc_wl2.returncode, 0, gc_wl2.stderr)
+            self.assertFalse(old_wl_cdir.exists())
+
             # Legacy v0.3.0-dev.31 17-file composed/<pkg> containing "carplayd" must also be pruned cleanly.
             leg_pid, _, leg_cdir = self._make_dummy_pkg_and_comp("cp-legacy-17")
             leg_cpd = b"composed-cp-legacy-17-carplayd\n"
@@ -3232,6 +3247,7 @@ class NativeBootSelection(unittest.TestCase):
             (0, 1, 1, 1),
             (0, 1, 0, 1),
             (1, 1, 1, 1),
+            (1, 0, 0, 1),
             (0, 1, 1, 0),
             (0, 0, 0, 1),
         ):
@@ -3255,6 +3271,15 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertEqual((self.ram / "feature/aa.so").is_file(), aa_t or aa_w)
                 self.assertEqual((self.ram / "feature/aa-touch.on").is_file(), aa_t)
                 self.assertEqual((self.ram / "feature/aa-wireless.on").is_file(), aa_w)
+                wl_fw = self.ram / "feature/wl128x-fw-4-sr.bin"
+                if aa_w:
+                    self.assertTrue(wl_fw.is_symlink())
+                    self.assertEqual(
+                        wl_fw.readlink().as_posix(),
+                        f"../../mnt/data_persist/open-connect/composed/{self.package_id}/wl128x-fw-4-sr.bin",
+                    )
+                else:
+                    self.assertFalse(wl_fw.exists() or wl_fw.is_symlink())
                 nms_so = self.ram / "feature/aa-nms.so"
                 if aa_w and not wireless:
                     self.assertTrue(nms_so.is_file())

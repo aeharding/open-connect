@@ -681,6 +681,7 @@ int oc_gc_snapshots(const char *root_path, int lock_fd) {
         pkg_safe=fdir>=0 &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"uia.so","/composed/","/uia.so") &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"blmjcicarplay.so","/composed/","/blmjcicarplay.so") &&
+            oc_gc_pin_feature_link(fdir,b->owner,b->group,"wl128x-fw-4-sr.bin","/composed/","/wl128x-fw-4-sr.bin") &&
             oc_gc_pin_feature_link(fdir,b->owner,b->group,"maintenance.js","/packages/","/maintenance.js");
         if (fdir>=0 && oc_close(fdir)<0) pkg_safe=0;
     }

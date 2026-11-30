@@ -198,7 +198,8 @@ static int oc_stage(OcBoot *b) {
     if (aa_t||aa_w) {
         if (!oc_package_copy(b,"aa.so",b->stage,"aa.so",0755)) return 0;
         if (aa_t && !oc_new_text(b->stage,"aa-touch.on","1\n",0600)) return 0;
-        if (aa_w && !oc_new_text(b->stage,"aa-wireless.on","1\n",0600)) return 0;
+        if (aa_w && (!oc_new_text(b->stage,"aa-wireless.on","1\n",0600)||
+                     !oc_composed_link(b,"wl128x-fw-4-sr.bin"))) return 0;
     }
     if (!oc_ui_stage(b)) return 0;
     int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");

@@ -64,6 +64,7 @@ class NativeInstall(unittest.TestCase):
             root / "jci/vui/plugins",
             root / "jci/devices",
             root / "jci/carplay",
+            root / "lib/firmware/ti-connectivity",
             root / "config/common/log",
         ):
             d.mkdir(parents=True, exist_ok=True)
@@ -157,6 +158,22 @@ class NativeInstall(unittest.TestCase):
             b'<carplay><hid lowFidelity="TRUE" multiTouch="FALSE"/>'
             b'<screen heightPixel="480" widthPixel="800"/></carplay>\n'
         )
+        wl_fw = bytearray(b"\xaa" * 262144)
+        wl_fw_bytes = bytes(wl_fw)
+        wl_fw_exp = bytearray(wl_fw_bytes)
+        for off, rep in (
+            (0x3F372, b"\x03"),
+            (0x3F37C, b"\x64\x24"),
+            (0x3F380, b"\x03"),
+            (0x3F382, b"\x03"),
+            (0x3F386, b"\x03"),
+            (0x3F388, b"\x03"),
+            (0x3F38E, b"\x84"),
+            (0x3F395, b"\x30"),
+            (0x3F39A, b"\x84"),
+            (0x3F3A1, b"\x30"),
+        ):
+            wl_fw_exp[off : off + len(rep)] = rep
 
         stock_files = {
             "originals/autostart": ("usr/bin/autostart", autostart_bytes, 0o755),
@@ -206,6 +223,11 @@ class NativeInstall(unittest.TestCase):
             "carplay/blmjcicarplay.so": ("jci/carplay/blmjcicarplay.so", cp_so_bytes, 0o755),
             "carplay/carplayd": ("usr/bin/carplayd", cp_d_bytes, 0o755),
             "carplay/carplay.xml": ("jci/carplay/carplay_config_create.xml", cp_xml_bytes, 0o644),
+            "wireless/wl128x-fw-4-sr.bin": (
+                "lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
+                wl_fw_bytes,
+                0o644,
+            ),
         }
         pin_lines = []
         for pin_key, (rel, content, mode) in stock_files.items():
@@ -224,6 +246,7 @@ class NativeInstall(unittest.TestCase):
         pin_lines.append(f"originals/mmui.xml={sha(mmui_xml)}\n")
         pin_lines.append(f"composed/vui.so={sha(bytes(vui_expected))}\n")
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
+        pin_lines.append(f"composed/wl128x-fw-4-sr.bin={sha(bytes(wl_fw_exp))}\n")
         pins_file = root / "pins.txt"
         pins_file.write_text("".join(pin_lines))
 
@@ -1625,6 +1648,14 @@ class NativeInstall(unittest.TestCase):
                 self.assertNotEqual(p5b.returncode, 0)
                 self.assertEqual(r5b["error"], "carplay_inputs_changed")
                 p_cp.write_bytes(orig_cp)
+            # 6c) Tampered live WL128x firmware MUST refuse with wl128x_inputs_changed BEFORE mutating packages/!
+            p_wl = root / "lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin"
+            orig_wl = p_wl.read_bytes()
+            p_wl.write_bytes(b"tampered wl128x firmware\n")
+            p5c, r5c = self._call_api(usb_hook / "api", usb_hook, snap4, "install", env=env)
+            self.assertNotEqual(p5c.returncode, 0)
+            self.assertEqual(r5c["error"], "wl128x_inputs_changed")
+            p_wl.write_bytes(orig_wl)
             self.assertEqual(
                 sorted(p.name for p in (data / "packages").iterdir()), pkgs_before_fail
             )
@@ -1637,7 +1668,9 @@ class NativeInstall(unittest.TestCase):
             )
 
             # 7) H1 regression (Probe 4): Changing the composer binary ('install') digest MUST
-            #    invalidate composed reuse and re-compose fresh inodes!
+            #    invalidate composed reuse and re-compose fresh inodes! Also prove active-AA
+            #    upgrade recomposes cleanly from feature/wl128x-orig.bin while /lib/firmware/...
+            #    is shadowed by a bind-mount.
             pkg4_uia_ino = (data / "composed" / pkg4 / "uia.so").stat().st_ino
             usb_comp = ram / "sessions/session-usb167c"
             shutil.copytree(
@@ -1659,7 +1692,14 @@ class NativeInstall(unittest.TestCase):
             (usb_comp / "token").chmod(0o600)
             (ram / "usb-runtime").unlink()
             (ram / "usb-runtime").symlink_to(usb_comp)
+            feat_dir = root / "tmp/open-connect/feature"
+            feat_dir.mkdir(parents=True, exist_ok=True)
+            orig_alias = feat_dir / "wl128x-orig.bin"
+            orig_alias.write_bytes(orig_wl)
+            p_wl.write_bytes(b"shadowed by active aa bind-mount\n")
             p6, r6 = self._call_api(usb_comp / "api", usb_comp, snap4, "install", env=env)
+            orig_alias.unlink()
+            p_wl.write_bytes(orig_wl)
             self.assertEqual(p6.returncode, 0, (r6, p6.stderr))
             rec6 = (data / "record").read_text().strip().split("|")
             pkg6, snap6 = rec6[3], rec6[5]

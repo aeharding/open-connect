@@ -57,6 +57,7 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/tmp/open-connect", str(self.root))
         source = source.replace('test "$(id -u)" = 0', f'test "$(id -u)" = {os.getuid()}')
         source = source.replace("700:0:0", f"700:{os.getuid()}:{os.getgid()}")
+        source = source.replace("600:0:0", f"600:{os.getuid()}:{os.getgid()}")
         source = source.replace(" = 36:0:0", f" = 36:{os.getuid()}:{os.getgid()}")
         source = source.replace(
             "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
@@ -155,12 +156,24 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/proc/sys/net/ipv4/tcp_rmem", str(self.tcp_rm))
         source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
         source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
+        self.composed_root = self.root / "data_persist/open-connect/composed"
+        self.composed_root.mkdir(parents=True, mode=0o700)
+        source = source.replace(
+            "/tmp/mnt/data_persist/open-connect/composed/", str(self.composed_root) + "/"
+        )
         source = source.replace(
             "/lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin", str(self.wf_path)
         )
         source = source.replace("/jci/bds/BdsConfiguration.xml", str(self.bds_path))
         source = source.replace("/jci/scripts/jci-fw.sh", str(self.fw_path))
         source = source.replace("/bin/busybox mount ", shlex.quote(str(self.mount_stub)) + " ")
+        self.umount_log = self.root / "umounts.log"
+        self.umount_stub = self.tools / "umount"
+        self.umount_stub.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(self.umount_log))}\n'
+        )
+        self.umount_stub.chmod(0o700)
+        source = source.replace("/bin/busybox umount ", shlex.quote(str(self.umount_stub)) + " ")
         self.script = self.root / "wireless.sh"
         self.script.write_text(source)
 
@@ -852,100 +865,136 @@ class InstallerWireless(unittest.TestCase):
         self.assertFalse(staged_bds.exists())
         self.assertFalse(staged_fw.exists())
 
-    def test_tune_wireless_patches_wl128x_firmware_table6(self):
-        # Synthetic 260 KiB firmware image with exact stock bytes at the 10 Table 6 offsets (11 bytes).
-        stock = bytearray(262144)
-        for off, b in (
-            (258930, b"\x28"),
-            (258940, b"\x44\x46"),
-            (258944, b"\x06"),
-            (258946, b"\x06"),
-            (258950, b"\x06"),
-            (258952, b"\x06"),
-            (258958, b"\x81"),
-            (258965, b"\xc0"),
-            (258970, b"\x81"),
-            (258977, b"\xc0"),
-        ):
-            stock[off : off + len(b)] = b
-        expected = bytearray(stock)
-        for off, b in (
-            (258930, b"\x03"),
-            (258940, b"\x64\x24"),
-            (258944, b"\x03"),
-            (258946, b"\x03"),
-            (258950, b"\x03"),
-            (258952, b"\x03"),
-            (258958, b"\x84"),
-            (258965, b"\x30"),
-            (258970, b"\x84"),
-            (258977, b"\x30"),
-        ):
-            expected[off : off + len(b)] = b
+    def test_prepare_aa_wireless_bind_mounts_composed_wl128x(self):
+        pkg_id = "a" * 64
+        pkg_dir = self.composed_root / pkg_id
+        pkg_dir.mkdir(mode=0o700)
+        composed_fw = pkg_dir / "wl128x-fw-4-sr.bin"
+        composed_fw.write_bytes(b"\xaa" * 64)
+        composed_fw.chmod(0o600)
+        self.wf_path.write_bytes(b"\x55" * 64)
+        self.wf_path.chmod(0o644)
 
-        self.wf_path.write_bytes(stock)
-        src = self.script.read_text()
-        for old_h, blob in (
-            ("b1981c5f9448a71ff9854b1057efb86eae56749cb69195a3506c6e74f7c00fa6", stock),
-            ("b8a6db7dd19bc62b9bf52ea6e6fa076556355492f66ee52dbae2a4eecad3a2eb", expected),
-        ):
-            self.assertIn(old_h, src)
-            src = src.replace(old_h, hashlib.sha256(blob).hexdigest())
-        self.script.write_text(src)
+        staged_link = self.feature / "wl128x-fw-4-sr.bin"
 
-        staged = self.feature / "wl128x-fw-4-sr.bin"
-
-        def reset_run():
+        def reset_run(aa_on=True, cp_on=False):
             self.target.write_bytes(XML)
             for name in (
                 "wireless-ready",
                 "wireless-original.xml",
                 "wireless-ack",
                 "wireless-go",
+                "wireless.on",
+                "aa-wireless.on",
                 "wl128x-fw-4-sr.bin",
-                "wl128x-fw-4-sr.bin.tmp",
+                "wl128x-orig.bin",
             ):
-                (self.feature / name).unlink(missing_ok=True)
+                p = self.feature / name
+                if p.exists() or p.is_symlink():
+                    p.unlink()
             self.mount_log.unlink(missing_ok=True)
+            self.umount_log.unlink(missing_ok=True)
+            (self.feature / "wireless-applied").write_text("0\n")
+            if aa_on:
+                (self.feature / "aa-wireless.on").write_text("1\n")
+            if cp_on:
+                (self.feature / "wireless.on").write_text("1\n")
 
-        # 1) Exact stock hash -> patches exact 11 bytes, chmod 644, bind-mounts.
+        # 1) Wireless AA enabled + canonical 64-hex composed 0600 firmware -> preserves
+        #    0-byte orig alias then bind-mounts composed firmware with 0 tmpfs copy.
+        reset_run(aa_on=True, cp_on=False)
+        staged_link.symlink_to(composed_fw)
         r = self.run_helper()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "")
-        self.assert_released(1)
-        self.assertEqual(staged.read_bytes(), bytes(expected))
-        self.assertEqual(staged.stat().st_mode & 0o777, 0o644)
-        self.assertIn(f"-n -o bind {staged} {self.wf_path}", self.mount_log.read_text())
+        self.assert_released(0)
+        self.assertTrue(staged_link.is_symlink())
+        self.assertTrue((self.feature / "wl128x-orig.bin").is_file())
+        self.assertEqual((self.feature / "wl128x-orig.bin").stat().st_size, 0)
+        mounts = self.mount_log.read_text().splitlines()
+        self.assertIn(f"-n -o bind {self.wf_path} {self.feature / 'wl128x-orig.bin'}", mounts)
+        self.assertIn(f"-n -o bind {composed_fw} {self.wf_path}", mounts)
+        self.assertLess(
+            mounts.index(f"-n -o bind {self.wf_path} {self.feature / 'wl128x-orig.bin'}"),
+            mounts.index(f"-n -o bind {composed_fw} {self.wf_path}"),
+        )
 
-        # 2) Mismatched stock hash -> fails closed with no staged file or bind-mount.
-        reset_run()
-        self.wf_path.write_bytes(bytes(stock) + b"\x00")
-        r_bad = self.run_helper()
-        self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+        # 2) Wireless CarPlay-only (wireless.on without aa-wireless.on) -> leaves wl128x untouched.
+        reset_run(aa_on=False, cp_on=True)
+        staged_link.symlink_to(composed_fw)
+        r_cp = self.run_helper()
+        self.assertEqual(r_cp.returncode, 0, r_cp.stderr)
         self.assert_released(1)
-        self.assertFalse(staged.exists())
-        self.assertFalse((self.feature / "wl128x-fw-4-sr.bin.tmp").exists())
         self.assertFalse(self.mount_log.exists())
 
-        # 3) Symlink input is refused.
-        reset_run()
+        # 3) Missing or non-symlink feature/wl128x-fw-4-sr.bin fails closed.
+        reset_run(aa_on=True)
+        r_miss = self.run_helper()
+        self.assertEqual(r_miss.returncode, 0, r_miss.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        reset_run(aa_on=True)
+        staged_link.write_bytes(b"regular-not-symlink")
+        staged_link.chmod(0o600)
+        r_reg = self.run_helper()
+        self.assertEqual(r_reg.returncode, 0, r_reg.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        # 4) Non-64-hex package directory and path outside composed/ fail closed.
+        bad_pkg = self.composed_root / "not-64-hex"
+        bad_pkg.mkdir(mode=0o700)
+        bad_fw = bad_pkg / "wl128x-fw-4-sr.bin"
+        bad_fw.write_bytes(b"\xaa" * 64)
+        bad_fw.chmod(0o600)
+        reset_run(aa_on=True)
+        staged_link.symlink_to(bad_fw)
+        r_badpkg = self.run_helper()
+        self.assertEqual(r_badpkg.returncode, 0, r_badpkg.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        outside = self.root / "outside-fw.bin"
+        outside.write_bytes(b"\xaa" * 64)
+        outside.chmod(0o600)
+        reset_run(aa_on=True)
+        staged_link.symlink_to(outside)
+        r_out = self.run_helper()
+        self.assertEqual(r_out.returncode, 0, r_out.stderr)
+        self.assertFalse(self.mount_log.exists())
+
+        # 5) Wrong mode (0644 instead of 0600) fails closed.
+        reset_run(aa_on=True)
+        composed_fw.chmod(0o644)
+        staged_link.symlink_to(composed_fw)
+        r_mode = self.run_helper()
+        self.assertEqual(r_mode.returncode, 0, r_mode.stderr)
+        self.assertFalse(self.mount_log.exists())
+        composed_fw.chmod(0o600)
+
+        # 6) Symlink target at /lib/firmware/.../wl128x-fw-4-sr.bin fails closed.
+        reset_run(aa_on=True)
         real_wf = self.root / "real_wl128x.bin"
-        real_wf.write_bytes(stock)
+        real_wf.write_bytes(b"\x55" * 64)
         self.wf_path.unlink()
         self.wf_path.symlink_to(real_wf)
+        staged_link.symlink_to(composed_fw)
         r_sym = self.run_helper()
         self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
-        self.assert_released(1)
-        self.assertFalse(staged.exists())
         self.assertFalse(self.mount_log.exists())
 
-        # 4) Mount failure cleans up staged file cleanly.
-        reset_run()
+        # 7) Second bind-mount failure rolls back wl128x-orig.bin via umount + unlink cleanly.
+        reset_run(aa_on=True)
         self.wf_path.unlink()
-        self.wf_path.write_bytes(stock)
-        self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
+        self.wf_path.write_bytes(b"\x55" * 64)
+        staged_link.symlink_to(composed_fw)
+        self.mount_stub.write_text(
+            "#!/bin/sh\n"
+            f'case "$*" in *wl128x-orig.bin) printf "%s\\n" "$*" >> {shlex.quote(str(self.mount_log))}; exit 0;; esac\n'
+            "exit 1\n"
+        )
         self.mount_stub.chmod(0o700)
         r_mfail = self.run_helper()
         self.assertEqual(r_mfail.returncode, 0, r_mfail.stderr)
-        self.assert_released(1)
-        self.assertFalse(staged.exists())
+        self.assert_released(0)
+        self.assertTrue(staged_link.is_symlink())
+        self.assertFalse((self.feature / "wl128x-orig.bin").exists())
+        self.assertIn(f"-n {self.feature / 'wl128x-orig.bin'}", self.umount_log.read_text())

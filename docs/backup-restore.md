@@ -87,6 +87,7 @@ carplay-enhanced=1
 carplay-hd=0
 hold-scroll=0
 menu-loop=0
+prefer-wireless=0
 service.android-auto=1
 service.pandora=1
 service.siriusxm=1
@@ -106,6 +107,7 @@ wireless=0
 | `carplay-hd` | `0`, `1` | High-resolution CarPlay (`0` Off / `800×480`, `1` On / `1024×608` hardware-scaled) |
 | `hold-scroll` | `0`, `1` | [Commander Dial — Faster hold-scroll](commander-dial.md#faster-hold-scroll) |
 | `menu-loop` | `0`, `1` | [Commander Dial — Wrap-around menus & lists](commander-dial.md#wrap-around-menus-lists) |
+| `prefer-wireless` | `0`, `1` | [Prefer wireless over USB](settings.md#change-a-preference) (`0` Off, `1` On; keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones while wireless is enabled) |
 | `service.android-auto` | `0`, `1` | [Android Auto](android-auto.md) (`0` Off, `1` On) |
 | `service.pandora` | `0`, `1` | [Pandora](pandora.md) (`0` Off, `1` On) |
 | `service.siriusxm` | `0`, `1` | [SiriusXM](siriusxm.md) (`0` Off, `1` On) |

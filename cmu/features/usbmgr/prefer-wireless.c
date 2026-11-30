@@ -8,7 +8,7 @@
  * GetServiceInterfaces transparently, identical to aa.so and aa-nms.so).
  *
  * Policy (controlled independently by boot-staged flag files):
- *  - /tmp/open-connect/feature/prefer-wireless-cp.on:
+ *  - /tmp/open-connect/feature/prefer-wireless-cp.on (or '-a wcp' cmdline):
  *      Tracks Mazda's live WirelessCarPlay01..14 settings by interposing
  *      SerialID_BufGetWCP(). When a USB Apple mobile device (05ac:1290..12af)
  *      whose USB serial matches a paired Wireless CarPlay entry attaches,
@@ -17,11 +17,12 @@
  *      <Fail>). Unpaired guest iPhones pass through for wired CarPlay.
  *  - /tmp/open-connect/feature/prefer-wireless-aa.on:
  *      Probes non-Apple, non-hub, non-Mass-Storage USB devices with a
- *      read-only AOA_GET_PROTOCOL (0xC0, 51) control transfer. AOA-capable
- *      Android phones (and already-AOA 18d1:2d00..2d05 devices) are dropped
- *      from libudev before jciUSBMGR can issue AOA_START or trigger
- *      checkNotSupportDevice() port recovery. USB flash drives, SD readers,
- *      hubs, FlexConnect bridge, and USB Ethernet adapters pass through.
+ *      read-only AOA_GET_PROTOCOL (0xC0, 51) control transfer (accepting
+ *      only AOA v1/v2). AOA-capable Android phones (and already-AOA
+ *      18d1:2d00..2d05 devices) are dropped from libudev before jciUSBMGR
+ *      can issue AOA_START or trigger checkNotSupportDevice() port recovery.
+ *      USB flash drives, SD readers, hubs, FlexConnect bridge, and USB
+ *      Ethernet adapters pass through.
  *
  * ELF constraint for Mazda v74 glibc 2.13:
  *  - No __attribute__((constructor)) / .init_array, no static initialized
@@ -38,6 +39,8 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 typedef pthread_mutex_t oc_umutex_t;
+typedef pthread_t oc_tid_t;
+#define OC_TID_EQ(a, b) pthread_equal((a), (b))
 struct udev;
 struct udev_monitor;
 struct udev_device;
@@ -83,6 +86,8 @@ extern struct udev_device *udev_device_get_parent_with_subsystem_devtype(
 typedef struct {
     long long opaque[16];
 } oc_umutex_t;
+typedef unsigned long oc_tid_t;
+#define OC_TID_EQ(a, b) ((a) == (b))
 
 struct udev;
 struct udev_monitor;
@@ -98,6 +103,7 @@ extern long syscall(long number, ...);
 extern int usleep(unsigned usec);
 extern int pthread_mutex_lock(oc_umutex_t *m);
 extern int pthread_mutex_unlock(oc_umutex_t *m);
+extern oc_tid_t pthread_self(void);
 
 extern struct udev_device *udev_device_unref(struct udev_device *dev);
 extern const char *udev_device_get_syspath(struct udev_device *dev);
@@ -131,8 +137,9 @@ _Static_assert(sizeof(oc_usb_ctrl_t) == 16u, "ARMv7 usbdevfs_ctrltransfer must b
 
 #define OC_WCP_SLOTS 14u
 #define OC_SERIAL_MAX 104u
-#define OC_SUPPRESSED_MAX 8u
+#define OC_CACHE_MAX 8u
 #define OC_SYSPATH_MAX 256u
+#define OC_REENTER_MAX 8u
 #define OC_WCP_WAIT_ITERS 75u
 #define OC_WCP_WAIT_USEC 20000u
 
@@ -142,8 +149,13 @@ typedef char *(*oc_wcp_bufget_fn)(
 typedef struct udev_device *(*oc_udev_recv_fn)(struct udev_monitor *);
 typedef struct udev_device *(*oc_udev_syspath_fn)(struct udev *, const char *);
 
+#ifdef OC_USBMGR_HOST_TEST
+/* macOS PTHREAD_MUTEX_INITIALIZER sets a non-zero signature; ARMv7 glibc is all-zeros. */
+static oc_umutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#else
 /* Zero-initialized BSS state (PTHREAD_MUTEX_INITIALIZER is all-zeros on glibc ARMv7). */
 static oc_umutex_t g_lock;
+#endif
 
 static int g_flags_init;
 static int g_cp_enabled;
@@ -152,14 +164,21 @@ static int g_aa_enabled;
 static char g_wcp_serials[OC_WCP_SLOTS][OC_SERIAL_MAX];
 static uint32_t g_wcp_count;
 static int g_wcp_loaded;
+static int g_wcp_wait_done;
 
 static char g_wcp_stage[OC_WCP_SLOTS][OC_SERIAL_MAX];
 static uint32_t g_wcp_stage_count;
 static uint32_t g_wcp_stage_slot;
 static char *g_wcp_expected_next;
 
-static char g_suppressed[OC_SUPPRESSED_MAX][OC_SYSPATH_MAX];
+static char g_suppressed[OC_CACHE_MAX][OC_SYSPATH_MAX];
 static uint32_t g_suppressed_next;
+
+static char g_allowed[OC_CACHE_MAX][OC_SYSPATH_MAX];
+static uint32_t g_allowed_next;
+
+static oc_tid_t g_reenter_tids[OC_REENTER_MAX];
+static uint8_t g_reenter_depth[OC_REENTER_MAX];
 
 #ifndef OC_USBMGR_HOST_TEST
 static oc_wcp_bufget_fn g_real_wcp_bufget;
@@ -196,6 +215,24 @@ static int oc_streq_ci(const char *a, const char *b) {
         ++i;
     }
     return a[i] == b[i];
+}
+
+/* Case-insensitive serial match ignoring '-' so post-2018 hyphenated iPhone UDIDs
+ * (XXXXXXXX-XXXXXXXXXXXXXXXX) match USB iSerialNumber (XXXXXXXXXXXXXXXXXXXXXXXX). */
+static int oc_streq_serial_ci(const char *a, const char *b) {
+    size_t i = 0, j = 0;
+    size_t matched = 0;
+    if (!a || !b) return 0;
+    for (;;) {
+        while (a[i] == '-') ++i;
+        while (b[j] == '-') ++j;
+        if (!a[i] || !b[j]) break;
+        if (oc_tolower(a[i]) != oc_tolower(b[j])) return 0;
+        ++i;
+        ++j;
+        ++matched;
+    }
+    return matched > 0 && a[i] == '\0' && b[j] == '\0';
 }
 
 static void oc_copy_str(char *dst, size_t dst_cap, const char *src, size_t max_len) {
@@ -306,33 +343,97 @@ static void init_flags(void) {
     __atomic_store_n(&g_flags_init, 1, __ATOMIC_RELEASE);
 }
 
-static void suppressed_add_locked(const char *syspath) {
-    if (!syspath || !syspath[0]) return;
-    for (uint32_t i = 0; i < OC_SUPPRESSED_MAX; ++i) {
-        if (oc_streq(g_suppressed[i], syspath)) return;
-    }
-    for (uint32_t i = 0; i < OC_SUPPRESSED_MAX; ++i) {
-        if (!g_suppressed[i][0]) {
-            oc_copy_str(g_suppressed[i], OC_SYSPATH_MAX, syspath, OC_SYSPATH_MAX - 1);
+/* Per-thread reentrancy guard (no TLS relocations) so libudev's internal
+ * udev_device_new_from_syspath() inside udev_device_get_parent_with_subsystem_devtype()
+ * passes straight through to libudev without suppressing/corrupting parent pointers. */
+static void reenter_enter(void) {
+    oc_tid_t self = pthread_self();
+    pthread_mutex_lock(&g_lock);
+    for (uint32_t i = 0; i < OC_REENTER_MAX; ++i) {
+        if (g_reenter_depth[i] > 0 && OC_TID_EQ(g_reenter_tids[i], self)) {
+            if (g_reenter_depth[i] < 255u) g_reenter_depth[i]++;
+            pthread_mutex_unlock(&g_lock);
             return;
         }
     }
-    oc_copy_str(g_suppressed[g_suppressed_next], OC_SYSPATH_MAX, syspath, OC_SYSPATH_MAX - 1);
-    g_suppressed_next = (g_suppressed_next + 1u) % OC_SUPPRESSED_MAX;
+    for (uint32_t i = 0; i < OC_REENTER_MAX; ++i) {
+        if (g_reenter_depth[i] == 0) {
+            g_reenter_tids[i] = self;
+            g_reenter_depth[i] = 1u;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
 }
 
-static int suppressed_contains_locked(const char *syspath, int erase_exact) {
+static void reenter_leave(void) {
+    oc_tid_t self = pthread_self();
+    pthread_mutex_lock(&g_lock);
+    for (uint32_t i = 0; i < OC_REENTER_MAX; ++i) {
+        if (g_reenter_depth[i] > 0 && OC_TID_EQ(g_reenter_tids[i], self)) {
+            g_reenter_depth[i]--;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+}
+
+static int reenter_active(void) {
+    oc_tid_t self = pthread_self();
+    int active = 0;
+    pthread_mutex_lock(&g_lock);
+    for (uint32_t i = 0; i < OC_REENTER_MAX; ++i) {
+        if (g_reenter_depth[i] > 0 && OC_TID_EQ(g_reenter_tids[i], self)) {
+            active = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_lock);
+    return active;
+}
+
+static void cache_add_locked(char table[OC_CACHE_MAX][OC_SYSPATH_MAX],
+                             uint32_t *next_idx, const char *syspath) {
+    if (!syspath || !syspath[0]) return;
+    /* Reject overly long syspaths rather than truncating into a broken prefix. */
+    size_t len = oc_strlen(syspath);
+    if (len >= OC_SYSPATH_MAX) return;
+    for (uint32_t i = 0; i < OC_CACHE_MAX; ++i) {
+        if (oc_streq(table[i], syspath)) return;
+    }
+    for (uint32_t i = 0; i < OC_CACHE_MAX; ++i) {
+        if (!table[i][0]) {
+            oc_copy_str(table[i], OC_SYSPATH_MAX, syspath, len);
+            return;
+        }
+    }
+    oc_copy_str(table[*next_idx], OC_SYSPATH_MAX, syspath, len);
+    *next_idx = (*next_idx + 1u) % OC_CACHE_MAX;
+}
+
+static int cache_contains_locked(char table[OC_CACHE_MAX][OC_SYSPATH_MAX],
+                                 const char *syspath, int erase_exact) {
     if (!syspath || !syspath[0]) return 0;
-    for (uint32_t i = 0; i < OC_SUPPRESSED_MAX; ++i) {
-        if (!g_suppressed[i][0]) continue;
-        if (is_syspath_match_or_child(g_suppressed[i], syspath)) {
-            if (erase_exact && oc_streq(g_suppressed[i], syspath)) {
-                g_suppressed[i][0] = '\0';
+    for (uint32_t i = 0; i < OC_CACHE_MAX; ++i) {
+        if (!table[i][0]) continue;
+        if (is_syspath_match_or_child(table[i], syspath)) {
+            if (erase_exact && oc_streq(table[i], syspath)) {
+                table[i][0] = '\0';
             }
             return 1;
         }
     }
     return 0;
+}
+
+static void cache_erase_exact_locked(char table[OC_CACHE_MAX][OC_SYSPATH_MAX],
+                                     const char *syspath) {
+    if (!syspath || !syspath[0]) return;
+    for (uint32_t i = 0; i < OC_CACHE_MAX; ++i) {
+        if (table[i][0] && oc_streq(table[i], syspath)) {
+            table[i][0] = '\0';
+        }
+    }
 }
 
 static void wcp_commit_stage_locked(void) {
@@ -348,7 +449,7 @@ static int wcp_serial_is_paired(const char *serial) {
     if (!serial || !serial[0]) return 0;
     pthread_mutex_lock(&g_lock);
     for (uint32_t i = 0; i < g_wcp_count && i < OC_WCP_SLOTS; ++i) {
-        if (oc_streq_ci(g_wcp_serials[i], serial)) {
+        if (oc_streq_serial_ci(g_wcp_serials[i], serial)) {
             found = 1;
             break;
         }
@@ -357,9 +458,56 @@ static int wcp_serial_is_paired(const char *serial) {
     return found;
 }
 
+static int read_interface_class_is_msc(const char *usb_syspath, size_t ulen,
+                                       const char *name, size_t nlen) {
+    const char *suf = "/bInterfaceClass";
+    const size_t slen = 16;
+    char path[384];
+    if (ulen + 1u + nlen + slen + 1u >= sizeof(path)) return 0;
+    size_t p = 0;
+    for (size_t i = 0; i < ulen; ++i) path[p++] = usb_syspath[i];
+    path[p++] = '/';
+    for (size_t i = 0; i < nlen; ++i) path[p++] = name[i];
+    for (size_t i = 0; i < slen; ++i) path[p++] = suf[i];
+    path[p] = '\0';
+
+#ifdef OC_USBMGR_HOST_TEST
+    int fd = open(path, O_RDONLY | O_CLOEXEC, 0);
+#else
+    int fd = open(path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+#endif
+    if (fd < 0) return 0;
+    char buf[8];
+    long n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    return (n >= 2 && buf[0] == '0' && buf[1] == '8') ? 1 : 0;
+}
+
 static int has_mass_storage_interface(const char *usb_syspath) {
 #ifdef OC_USBMGR_HOST_TEST
-    return oc_test_has_mass_storage(usb_syspath);
+    int mocked = oc_test_has_mass_storage(usb_syspath);
+    if (mocked >= 0) return mocked;
+    if (!usb_syspath || !usb_syspath[0]) return 1;
+    DIR *dir = opendir(usb_syspath);
+    if (!dir) return 1; /* Fail-open if sysfs directory unreadable. */
+    size_t ulen = oc_strlen(usb_syspath);
+    int found = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *name = de->d_name;
+        size_t nlen = 0;
+        int has_colon = 0;
+        while (name[nlen]) {
+            if (name[nlen] == ':') has_colon = 1;
+            ++nlen;
+        }
+        if (has_colon && read_interface_class_is_msc(usb_syspath, ulen, name, nlen)) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
 #else
     if (!usb_syspath || !usb_syspath[0]) return 1;
     int dfd = open(usb_syspath, OC_O_RDONLY | OC_O_DIRECTORY | OC_O_CLOEXEC, 0);
@@ -367,11 +515,14 @@ static int has_mass_storage_interface(const char *usb_syspath) {
     uint8_t dbuf[1024] __attribute__((aligned(8)));
     int found = 0;
     size_t ulen = oc_strlen(usb_syspath);
-    const char *suf = "/bInterfaceClass";
-    const size_t slen = 16;
     for (;;) {
         long dn = syscall(OC_SYS_GETDENTS64, dfd, dbuf, sizeof(dbuf));
-        if (dn <= 0 || (size_t)dn > sizeof(dbuf)) break;
+        if (dn < 0) {
+            /* Fail-open on directory read error rather than risking false suppression. */
+            found = 1;
+            break;
+        }
+        if (dn == 0 || (size_t)dn > sizeof(dbuf)) break;
         size_t pos = 0;
         while (pos + 20u <= (size_t)dn) {
             uint16_t reclen = (uint16_t)dbuf[pos + 16u] |
@@ -387,21 +538,7 @@ static int has_mass_storage_interface(const char *usb_syspath) {
             }
             pos += reclen;
             if (nlen >= max_name || !has_colon) continue;
-            char path[384];
-            if (ulen + 1u + nlen + slen + 1u >= sizeof(path)) continue;
-            size_t p = 0;
-            for (size_t i = 0; i < ulen; ++i) path[p++] = usb_syspath[i];
-            path[p++] = '/';
-            for (size_t i = 0; i < nlen; ++i) path[p++] = name[i];
-            for (size_t i = 0; i < slen; ++i) path[p++] = suf[i];
-            path[p] = '\0';
-
-            int fd = open(path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
-            if (fd < 0) continue;
-            char buf[8];
-            long n = read(fd, buf, sizeof(buf) - 1);
-            close(fd);
-            if (n >= 2 && buf[0] == '0' && buf[1] == '8') {
+            if (read_interface_class_is_msc(usb_syspath, ulen, name, nlen)) {
                 found = 1;
                 break;
             }
@@ -413,9 +550,16 @@ static int has_mass_storage_interface(const char *usb_syspath) {
 #endif
 }
 
+static int is_valid_aoa_proto(uint16_t proto) {
+    /* Android Open Accessory defines only protocol versions 1 and 2. */
+    return (proto == 1u || proto == 2u) ? 1 : 0;
+}
+
 static int probe_aoa_protocol(const char *devnode) {
 #ifdef OC_USBMGR_HOST_TEST
-    return oc_test_probe_aoa(devnode);
+    int proto = oc_test_probe_aoa(devnode);
+    if (proto < 0 || proto > 65535) return 0;
+    return is_valid_aoa_proto((uint16_t)proto);
 #else
     if (!devnode || !devnode[0]) return 0;
     int fd = open(devnode, OC_O_RDWR | OC_O_CLOEXEC);
@@ -435,7 +579,7 @@ static int probe_aoa_protocol(const char *devnode) {
     close(fd);
     if (rc < 2) return 0;
     uint16_t proto = (uint16_t)((uint16_t)ver[0] | ((uint16_t)ver[1] << 8));
-    return proto >= 1u ? 1 : 0;
+    return is_valid_aoa_proto(proto);
 #endif
 }
 
@@ -457,7 +601,8 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     if (action && oc_streq(action, "remove")) {
         int matched;
         pthread_mutex_lock(&g_lock);
-        matched = suppressed_contains_locked(syspath, 1);
+        matched = cache_contains_locked(g_suppressed, syspath, 1);
+        cache_erase_exact_locked(g_allowed, syspath);
         pthread_mutex_unlock(&g_lock);
         return matched;
     }
@@ -466,51 +611,68 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     const char *devtype = udev_device_get_devtype(dev);
     if (subsys && oc_streq(subsys, "block")) return 0;
 
+    int is_usb_root = (subsys && devtype &&
+                       oc_streq(subsys, "usb") && oc_streq(devtype, "usb_device"));
+    int is_fresh_root = is_usb_root && (!action || oc_streq(action, "add"));
+
+    /* For child events and root 'change' events, consult active caches on syspath
+     * BEFORE calling udev_device_get_parent_with_subsystem_devtype(). */
+    if (!is_fresh_root) {
+        pthread_mutex_lock(&g_lock);
+        int sup = cache_contains_locked(g_suppressed, syspath, 0);
+        int alw = sup ? 0 : cache_contains_locked(g_allowed, syspath, 0);
+        pthread_mutex_unlock(&g_lock);
+        if (sup) return 1;
+        if (alw) return 0;
+    }
+
     struct udev_device *usb_dev = NULL;
-    if (subsys && devtype && oc_streq(subsys, "usb") && oc_streq(devtype, "usb_device")) {
+    if (is_usb_root) {
         usb_dev = dev;
     } else {
+        reenter_enter();
         usb_dev = udev_device_get_parent_with_subsystem_devtype(dev, "usb", "usb_device");
+        reenter_leave();
     }
     if (!usb_dev) return 0;
 
     const char *usb_syspath = udev_device_get_syspath(usb_dev);
     if (!usb_syspath || !usb_syspath[0]) return 0;
 
-    /* On fresh root usb_device attach/coldplug, clear any stale suppression entry
-     * for the same physical USB port path and evaluate the new device freshly.
-     * On child devices or root 'change' events, consult the active cache first. */
-    int is_fresh_root = (usb_dev == dev) && (!action || oc_streq(action, "add"));
-    pthread_mutex_lock(&g_lock);
-    if (is_fresh_root) {
-        (void)suppressed_contains_locked(usb_syspath, 1);
+    if (!is_fresh_root) {
+        pthread_mutex_lock(&g_lock);
+        int sup = cache_contains_locked(g_suppressed, usb_syspath, 0);
+        int alw = sup ? 0 : cache_contains_locked(g_allowed, usb_syspath, 0);
         pthread_mutex_unlock(&g_lock);
-    } else {
-        int already = suppressed_contains_locked(usb_syspath, 0);
-        pthread_mutex_unlock(&g_lock);
-        if (already) return 1;
+        if (sup) return 1;
+        if (alw) return 0;
     }
 
-    /* Never touch USB hubs, root hubs, Mazda hub, Microchip bridge/SD reader, or Mass Storage. */
+    /* Evaluate freshly BEFORE mutating caches so concurrent child/remove events
+     * during an AOA probe or coldplug wait never see a transient cache hole. */
+    int suppress = 0;
+
+    /* Never touch USB hubs, root hubs, Mazda hub, or Microchip bridge/SD reader. */
     const char *dev_class = udev_device_get_sysattr_value(usb_dev, "bDeviceClass");
-    if (dev_class && oc_streq(dev_class, "09")) return 0;
+    if (dev_class && oc_streq(dev_class, "09")) goto commit_verdict;
 
     const char *vid = udev_device_get_sysattr_value(usb_dev, "idVendor");
     const char *pid = udev_device_get_sysattr_value(usb_dev, "idProduct");
-    if (!vid || !pid) return 0;
+    if (!vid || !pid) goto commit_verdict;
     if (oc_streq_ci(vid, "1d6b") || oc_streq_ci(vid, "0508") || oc_streq_ci(vid, "0424")) {
-        return 0;
+        goto commit_verdict;
     }
-    if (has_mass_storage_interface(usb_syspath)) return 0;
 
     /* 1) Apple mobile device: match paired Wireless CarPlay USB serial (UDID). */
     if (oc_streq_ci(vid, "05ac")) {
-        if (!cp_active || !is_apple_mobile_pid(pid)) return 0;
+        if (!cp_active || !is_apple_mobile_pid(pid)) goto commit_verdict;
         const char *serial = udev_device_get_sysattr_value(usb_dev, "serial");
-        if (!serial || !serial[0]) return 0;
-        /* Bounded coldplug wait if an iPhone is already plugged at boot before
-         * jciBLMSettings delivers SerialID_WCP to WAWCPUpdateSetting. */
-        if (cp_on) {
+        if (!serial || !serial[0]) goto commit_verdict;
+        /* One-shot bounded coldplug wait (at most once per boot, root usb_device only)
+         * in case an iPhone is already plugged at boot before SerialID_BufGetWCP arrives. */
+        if (cp_on && is_usb_root &&
+            !__atomic_load_n(&g_wcp_loaded, __ATOMIC_ACQUIRE) &&
+            __atomic_exchange_n(&g_wcp_wait_done, 1, __ATOMIC_ACQ_REL) == 0) {
             for (uint32_t i = 0; i < OC_WCP_WAIT_ITERS; ++i) {
                 if (__atomic_load_n(&g_wcp_loaded, __ATOMIC_ACQUIRE)) break;
 #ifdef OC_USBMGR_HOST_TEST
@@ -521,30 +683,34 @@ static int should_suppress_udev_device(struct udev_device *dev) {
             }
         }
         if (wcp_serial_is_paired(serial)) {
-            pthread_mutex_lock(&g_lock);
-            suppressed_add_locked(usb_syspath);
-            pthread_mutex_unlock(&g_lock);
-            return 1;
+            suppress = 1;
         }
-        return 0;
+        goto commit_verdict;
     }
 
     /* 2) Android AOA device: suppress before jciUSBMGR can issue AOA_START. */
     if (aa_on) {
         int is_android = is_aoa_pid(vid, pid);
-        if (!is_android) {
+        if (!is_android && !has_mass_storage_interface(usb_syspath)) {
             const char *devnode = udev_device_get_devnode(usb_dev);
             is_android = probe_aoa_protocol(devnode);
         }
         if (is_android) {
-            pthread_mutex_lock(&g_lock);
-            suppressed_add_locked(usb_syspath);
-            pthread_mutex_unlock(&g_lock);
-            return 1;
+            suppress = 1;
         }
     }
 
-    return 0;
+commit_verdict:
+    pthread_mutex_lock(&g_lock);
+    if (suppress) {
+        cache_erase_exact_locked(g_allowed, usb_syspath);
+        cache_add_locked(g_suppressed, &g_suppressed_next, usb_syspath);
+    } else {
+        cache_erase_exact_locked(g_suppressed, usb_syspath);
+        cache_add_locked(g_allowed, &g_allowed_next, usb_syspath);
+    }
+    pthread_mutex_unlock(&g_lock);
+    return suppress;
 }
 
 __attribute__((visibility("default")))
@@ -575,16 +741,24 @@ char *SerialID_BufGetWCP(
 #endif
 
     pthread_mutex_lock(&g_lock);
+    if (!buf || !next) {
+        /* Failed/truncated decode: discard partial stage without clobbering prior table. */
+        g_wcp_stage_count = 0;
+        g_wcp_stage_slot = 0;
+        g_wcp_expected_next = NULL;
+        pthread_mutex_unlock(&g_lock);
+        return next;
+    }
     if (buf != g_wcp_expected_next || g_wcp_stage_slot >= OC_WCP_SLOTS) {
-        if (g_wcp_stage_slot > 0) {
-            wcp_commit_stage_locked();
-        }
+        /* Discard any interrupted prior scan rather than committing partial data. */
         g_wcp_stage_count = 0;
         g_wcp_stage_slot = 0;
     }
     if (serial_id && serial_len && *serial_len > 0 && serial_id[0]) {
         uint32_t slen = *serial_len;
-        int has_wcp_macs = (bt_mac_len && *bt_mac_len > 0) && (wf_mac_len && *wf_mac_len > 0);
+        int has_wcp_macs =
+            (bt_mac && bt_mac_len && *bt_mac_len > 0 && bt_mac[0]) &&
+            (wf_mac && wf_mac_len && *wf_mac_len > 0 && wf_mac[0]);
         int has_last_wcp = (connected_wcp && *connected_wcp != 0);
         if ((has_wcp_macs || has_last_wcp) && g_wcp_stage_count < OC_WCP_SLOTS) {
             if (slen >= OC_SERIAL_MAX) slen = OC_SERIAL_MAX - 1;
@@ -594,7 +768,7 @@ char *SerialID_BufGetWCP(
     }
     g_wcp_stage_slot++;
     g_wcp_expected_next = next;
-    if (g_wcp_stage_slot >= OC_WCP_SLOTS || !next) {
+    if (g_wcp_stage_slot == OC_WCP_SLOTS) {
         wcp_commit_stage_locked();
         g_wcp_stage_count = 0;
         g_wcp_stage_slot = 0;
@@ -638,7 +812,7 @@ struct udev_device *udev_device_new_from_syspath(struct udev *udev, const char *
     }
     struct udev_device *dev = fn(udev, syspath);
 #endif
-    if (dev && should_suppress_udev_device(dev)) {
+    if (dev && !reenter_active() && should_suppress_udev_device(dev)) {
         udev_device_unref(dev);
         return NULL;
     }
@@ -653,16 +827,22 @@ void oc_usbmgr_test_reset(void) {
     g_aa_enabled = 0;
     g_wcp_count = 0;
     g_wcp_loaded = 0;
+    g_wcp_wait_done = 0;
     g_wcp_stage_count = 0;
     g_wcp_stage_slot = 0;
     g_wcp_expected_next = NULL;
     g_suppressed_next = 0;
+    g_allowed_next = 0;
     for (uint32_t i = 0; i < OC_WCP_SLOTS; ++i) {
         g_wcp_serials[i][0] = '\0';
         g_wcp_stage[i][0] = '\0';
     }
-    for (uint32_t i = 0; i < OC_SUPPRESSED_MAX; ++i) {
+    for (uint32_t i = 0; i < OC_CACHE_MAX; ++i) {
         g_suppressed[i][0] = '\0';
+        g_allowed[i][0] = '\0';
+    }
+    for (uint32_t i = 0; i < OC_REENTER_MAX; ++i) {
+        g_reenter_depth[i] = 0;
     }
     pthread_mutex_unlock(&g_lock);
 }

@@ -654,14 +654,16 @@ var OpenConnectSettings = (function () {
           has(values, "wireless") ||
           has(values, "carplayAutoshow") ||
           has(values, "carplayEnhanced") ||
-          has(values, "carplayHd")
+          has(values, "carplayHd") ||
+          has(values, "preferWireless")
         ) {
           addAction("Apple CarPlay", "carplay", true);
         }
         if (
           findService(values, "android-auto") ||
           has(values, "aaWireless") ||
-          has(values, "aaTouch")
+          has(values, "aaTouch") ||
+          has(values, "preferWireless")
         ) {
           addAction("Android Auto", "androidAuto", true);
         }

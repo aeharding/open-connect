@@ -41,6 +41,7 @@ extern uint32_t oc_test_hud_map_turn(uint32_t turn_event, uint32_t turn_side,
 extern void oc_test_hud_map_distance(int32_t dist_meters, int32_t dist_e3, uint32_t aa_unit,
                                      uint16_t *tenths_out, uint8_t *unit_out);
 extern void oc_test_hud_copy_road(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len);
+extern uint32_t oc_test_hud_worker_iters(void);
 
 /* Public symbols exported by touch.c */
 extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
@@ -465,7 +466,7 @@ static void test_utf8_and_control_sanitization(void) {
     assert(strcmp(dst, "Ok-\xC3\xA9") == 0);
 
     /* Control characters: leading/trailing/repeated \r\n\t collapsed; other controls stripped */
-    const char *ctrl = "\n\r\tMain\r\n\tSt\x07\x1b\x7f!\r\n";
+    const char *ctrl = "\n\r\tMain\r\n\t St\x07\x1b\x7f!\r\n";
     oc_test_hud_copy_road(dst, ctrl, (uint32_t)strlen(ctrl));
     assert_valid_dbus_utf8(dst);
     assert(strcmp(dst, "Main St!") == 0);
@@ -701,6 +702,11 @@ static void test_nav_cb_lifecycle_coalescing_and_asan_road(void) {
 }
 
 static void orig_status_cb(void *ctx, uint32_t st) { (void)ctx; (void)st; }
+static int g_other_nav_calls = 0;
+static void other_nav_cb(void *ctx, const void *data) {
+    (void)ctx; (void)data;
+    ++g_other_nav_calls;
+}
 
 static void test_combined_wireless_hud_wrap_and_rollback(void) {
     void *cbs[OC_AAP_CBS_WORDS];
@@ -720,20 +726,30 @@ static void test_combined_wireless_hud_wrap_and_rollback(void) {
     void *h = NULL;
     assert(aap_create_session(g_xml_in, NULL, cbs, &h) == 0);
     assert(g_captured_cbs[0] == (void *)mock_wireless_status_cb);
-    assert(g_captured_cbs[10] != NULL && g_captured_cbs[10] != (void *)orig_nav_cb);
+    nav_cb_fn wrapped_nav = (nav_cb_fn)g_captured_cbs[10];
+    assert(wrapped_nav != NULL && wrapped_nav != orig_nav_cb);
     assert(g_captured_cbs[18] == (void *)(uintptr_t)0x55667788u);
-    assert(aap_destroy_session(&h) == 0);
 
-    /* Failed aap_create_session rolls back BOTH wireless and HUD saved callbacks */
+    /* Failed aap_create_session with distinct cbs[10] rolls back BOTH wireless and HUD callbacks */
+    void *cbs_fail[OC_AAP_CBS_WORDS];
+    memcpy(cbs_fail, cbs, sizeof(cbs_fail));
+    cbs_fail[10] = (void *)other_nav_cb;
     void *prev_w = g_wireless_saved_cb;
     g_wireless_restore_calls = 0;
     g_create_rc = -1;
-    h = NULL;
-    assert(aap_create_session(g_xml_in, NULL, cbs, &h) == -1);
+    void *h_fail = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs_fail, &h_fail) == -1);
     assert(g_wireless_restore_calls == 1);
     assert(g_wireless_restored_val == prev_w);
     g_create_rc = 0;
     g_wireless_wrap_on = 0;
+
+    int prev_orig_calls = g_orig_nav_calls;
+    g_other_nav_calls = 0;
+    wrapped_nav(NULL, NULL);
+    assert(g_orig_nav_calls == prev_orig_calls + 1);
+    assert(g_other_nav_calls == 0);
+    assert(aap_destroy_session(&h) == 0);
 }
 
 static void test_retry_backoff_partial_emit_and_edge_cases(void) {
@@ -843,6 +859,31 @@ static void test_retry_backoff_partial_emit_and_edge_cases(void) {
     sleep_ms(30);
     assert(aap_destroy_session(&h4) == 0);
     assert(g_rec_count == 5); /* already zero on HUD -> no redundant teardown clear */
+
+    /* 9. Regression (R2 Finding #1): emit(A) ok -> emit(B) fail_msg1 -> revert to A
+     *    must clear retry_pending on dedup hit and go idle (no 1000 Hz busy-spin). */
+    reset_recs();
+    void *h5 = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h5) == 0);
+    wrapped = (nav_cb_fn)g_captured_cbs[10];
+    t_nav_dist_t d_a = { 0x0502u, 152, 10, 500000, 6u }; /* 500 ft */
+    t_nav_dist_t d_b = { 0x0502u, 122, 8, 400000, 6u };  /* 400 ft */
+    wrapped(NULL, &t1);
+    wrapped(NULL, &d_a);
+    assert(wait_recs(2, 1000) == 2);
+    pthread_mutex_lock(&g_rec_mu);
+    g_fail_msg1 = 1;
+    pthread_mutex_unlock(&g_rec_mu);
+    wrapped(NULL, &d_b);
+    sleep_ms(20); /* d_b failed msg1 -> retry_pending=1, last_valid=1 (last_sent=A) */
+    wrapped(NULL, &d_a); /* revert to A -> hits dedup, MUST clear retry_pending */
+    sleep_ms(120); /* past OC_HUD_RECONNECT_MS (80 ms) */
+    uint32_t iters_before = oc_test_hud_worker_iters();
+    sleep_ms(120);
+    uint32_t iters_after = oc_test_hud_worker_iters();
+    assert(iters_after - iters_before <= 2u); /* idle in poll(-1), NOT spinning at 1000 Hz */
+    assert(g_rec_count == 2); /* zero extra sends */
+    assert(aap_destroy_session(&h5) == 0);
 }
 
 int main(int argc, char **argv) {

@@ -522,7 +522,9 @@ static void copy_road_bounded(char dst[OC_HUD_STREET_CAP], const char *src, uint
                     continue;
                 }
                 if (b0 < 0x20u || b0 == 0x7fu) continue;
-                size_t need_sp = (pending_sp && out > 0u && dst[out - 1u] != ' ') ? 1u : 0u;
+                size_t need_sp =
+                    (pending_sp && b0 != (uint8_t)' ' && out > 0u && dst[out - 1u] != ' ') ? 1u
+                                                                                           : 0u;
                 if (out + need_sp + 1u > max_out) break;
                 if (need_sp) dst[out++] = ' ';
                 pending_sp = 0;
@@ -847,11 +849,11 @@ static void hud_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retr
     if (*last_valid_io && last_sent->maneuver == maneuver &&
         last_sent->dist_tenths == dist_tenths && last_sent->dist_unit == dist_unit &&
         last_sent->sync_bit == sync_bit && !street_changed) {
+        *retry_pending_io = 0;
         if (is_clear) {
             *sync_counter = 0u;
             *has_sent_io = 0;
             *last_valid_io = 0;
-            *retry_pending_io = 0;
             pthread_mutex_lock(&g_hud_lock);
             g_hud_ever_sent = 0;
             pthread_mutex_unlock(&g_hud_lock);
@@ -950,6 +952,13 @@ static void hud_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retr
 #endif
 }
 
+#ifdef OC_AA_HUD_HOST_TEST
+static uint32_t g_test_hud_worker_iters;
+uint32_t oc_test_hud_worker_iters(void) {
+    return __atomic_load_n(&g_test_hud_worker_iters, __ATOMIC_ACQUIRE);
+}
+#endif
+
 static void *hud_worker_main(void *arg) {
     const oc_hud_worker_arg_t *wa = (const oc_hud_worker_arg_t *)arg;
     int stop_fd = wa->stop_fd;
@@ -966,6 +975,9 @@ static void *hud_worker_main(void *arg) {
     uint32_t seen_seq = 0u;
 
     while (!hud_stop_requested(stop_fd)) {
+#ifdef OC_AA_HUD_HOST_TEST
+        __atomic_add_fetch(&g_test_hud_worker_iters, 1u, __ATOMIC_RELEASE);
+#endif
         uint32_t now = hud_now_ms();
         int active = 0, have_turn = 0, waiting_dist = 0;
         uint32_t wait_until = 0u, maneuver = 0u, seq = 0u;

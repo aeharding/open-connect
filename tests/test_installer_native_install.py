@@ -3090,27 +3090,86 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("selected=0\n", fb_text)
             self.assertIn("budget:0", fb_text)
             self.assertIn("nvram=absent\n", fb_text)
-            # Previous capture rotated to .1.txt!
-            self.assertIn("reason=boot\n", (vol / "open-connect-diagnostics.1.txt").read_text())
+            # Previous boot capture preserved in open-connect-logs/diag-000.txt AND pinned boot.txt!
+            log_dir = vol / "open-connect-logs"
+            self.assertTrue(log_dir.is_dir() and not log_dir.is_symlink())
+            self.assertIn("reason=boot\n", (log_dir / "diag-000.txt").read_text())
+            self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
+            self.assertIn("reason=acc_off\n", (log_dir / "diag-001.txt").read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "2\n")
 
-            # 5) 10-slot rolling rotation caps at open-connect-diagnostics.txt + .1..9.txt.
-            for idx in range(10):
-                r_rot = run_diag("periodic", f"seq={idx}\n")
+            # 5) 720-slot (12 h) indexed ring wraps cleanly 718 -> 719 -> 000 without mass renames,
+            #    while preserving pinned boot.txt.
+            (log_dir / "index.txt").write_text("718\n")
+            for seq_idx, expect_slot in (
+                (0, "diag-718.txt"),
+                (1, "diag-719.txt"),
+                (2, "diag-000.txt"),
+            ):
+                r_rot = run_diag("periodic", f"seq={seq_idx}\n")
                 self.assertEqual(r_rot.returncode, 0, r_rot.stderr)
-            self.assertIn("seq=9\n", diag_p.read_text())
-            self.assertIn("seq=0\n", (vol / "open-connect-diagnostics.9.txt").read_text())
-            self.assertFalse((vol / "open-connect-diagnostics.10.txt").exists())
+                self.assertIn(f"seq={seq_idx}\n", (log_dir / expect_slot).read_text())
+            self.assertIn("seq=2\n", diag_p.read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "1\n")
+            self.assertFalse((log_dir / "diag-720.txt").exists())
+            self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
 
-            # 6) Symlink on any target / .tmp / rotation slot refused BEFORE RW remount.
-            slot3 = vol / "open-connect-diagnostics.3.txt"
-            slot3.unlink()
-            slot3.symlink_to(outside)
+            # 6) Symlink on target ring slot, index.txt, boot.txt, or open-connect-logs refused
+            #    BEFORE RW remount.
+            next_slot = log_dir / "diag-001.txt"
+            next_slot.unlink()
+            next_slot.symlink_to(outside)
             os.utime(mounts_p, (1, 1))
             r_sym_slot = run_diag("periodic", "nope\n")
             self.assertNotEqual(r_sym_slot.returncode, 0)
             self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
             self.assertEqual(outside.read_text(), "keep\n")
-            slot3.unlink()
+            next_slot.unlink()
+
+            boot_p = log_dir / "boot.txt"
+            boot_p.unlink()
+            boot_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_boot = run_diag("boot", "nope-boot\n")
+            self.assertNotEqual(r_sym_boot.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            boot_p.unlink()
+
+            idx_p = log_dir / "index.txt"
+            idx_p.unlink()
+            idx_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_idx = run_diag("periodic", "nope-idx\n")
+            self.assertNotEqual(r_sym_idx.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            idx_p.unlink()
+
+            # Corrupt / out-of-range index.txt falls back safely to slot 000.
+            idx_p.write_text("999\n")
+            r_oor = run_diag("periodic", "oor=1\n")
+            self.assertEqual(r_oor.returncode, 0, r_oor.stderr)
+            self.assertIn("oor=1\n", (log_dir / "diag-000.txt").read_text())
+            self.assertEqual(idx_p.read_text(), "1\n")
+
+            idx_p.write_text("not-a-number\n")
+            r_bad_idx = run_diag("periodic", "badidx=1\n")
+            self.assertEqual(r_bad_idx.returncode, 0, r_bad_idx.stderr)
+            self.assertIn("badidx=1\n", (log_dir / "diag-000.txt").read_text())
+            self.assertEqual(idx_p.read_text(), "1\n")
+
+            # Symlinked open-connect-logs directory refused BEFORE RW remount.
+            saved_dir = vol / "open-connect-logs-saved"
+            log_dir.rename(saved_dir)
+            log_dir.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_dir = run_diag("periodic", "nope-dir\n")
+            self.assertNotEqual(r_sym_dir.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            log_dir.unlink()
+            saved_dir.rename(log_dir)
 
             # 7) Multiple volumes carrying open-connect-log -> refused cleanly.
             (vol2 / "open-connect-log").write_text("")
@@ -3131,10 +3190,11 @@ class NativeInstall(unittest.TestCase):
 
             # 8b) Manual export (--write-diag manual) requires a single FAT32 USB drive
             #     without open-connect-log sentinel, refuses 0 or >1 drives with clear codes,
-            #     and includes hud-cp.diag / hud-aa.diag telemetry when present.
+            #     and includes hud-cp.diag / hud-aa.diag / touch-cp.diag telemetry when present.
             (vol / "open-connect-log").unlink()
             (ram / "hud-cp.diag").write_text("en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n")
             (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
+            (ram / "touch-cp.diag").write_text("mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n")
             r_multi = run_diag("manual", "manual-body\n")
             self.assertNotEqual(r_multi.returncode, 0)
             self.assertEqual(r_multi.stdout.strip(), "multiple_usb_volumes")
@@ -3151,7 +3211,13 @@ class NativeInstall(unittest.TestCase):
                 "--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text
             )
             self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
+            self.assertIn(
+                "--- touch_cp_diag ---\nmt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n", man_text
+            )
             self.assertIn("manual-body\n", man_text)
+            # Manual export also archives into open-connect-logs/ and advances index.txt.
+            self.assertIn("reason=manual\n", (log_dir / "diag-001.txt").read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "2\n")
             (vol / "open-connect-log").write_text("")
             mounts_p.write_text(
                 base_mounts
@@ -3199,7 +3265,8 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("reason=usb\n", usb_text)
             self.assertIn("=== SYSTEM ===\n", usb_text)
 
-            # Execute the real session.sh --diag-body syslog filter against a temp sample log file.
+            # Execute the real session.sh --diag-body syslog, iw_info SSID redaction, and top_procs
+            # against temporary fixtures (works on macOS where /proc and /usr/sbin/iw are absent).
             sample_log = root / "running.log"
             sample_log.write_text(
                 "CMU_NATIVE_BYPASS QuickStart ok\n"
@@ -3211,9 +3278,38 @@ class NativeInstall(unittest.TestCase):
                 "CarPlay SerialNumber=ABCDEF123456\n"
                 "wlcore tx_retries=42 ok\n"
                 "TouchScreen event rate=50Hz\n"
+                "TUI reader thread: errno = 2\n"
+                'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1457)"UnderSpeed"\n'
+                'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1410)"ExceedSpeed"\n'
+                "GUI_CARPLAY carplayApp: Unknown context CarPlayUI\n"
+            )
+            fake_iw = shim_dir / "fake-iw"
+            fake_iw.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "if 'info' in sys.argv:\n"
+                "    print('Interface wlan0\\n\\taddr aa:bb:cc:dd:ee:ff\\n\\tssid MySecretHomeSSID\\n"
+                "\\ttype AP\\n\\tchannel 6 (2437 MHz), width: 20 MHz\\n\\ttxpower 20.00 dBm')\n"
+            )
+            fake_iw.chmod(0o700)
+            fake_proc = root / "fake-proc"
+            (fake_proc / "101").mkdir(parents=True)
+            (fake_proc / "202").mkdir(parents=True)
+            (fake_proc / "303").mkdir(parents=True)
+            (fake_proc / "101/stat").write_text(
+                "101 (carplayd) S 1 1 1 0 -1 0 0 0 0 0 300 100 0 0 5 -15 1 0 10\n"
+            )
+            (fake_proc / "202/stat").write_text(
+                "202 (jcinavi (nav)) S 1 1 1 0 -1 0 0 0 0 0 800 400 0 0 20 0 1 0 20\n"
+            )
+            (fake_proc / "303/stat").write_text(
+                "303 (idle) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 30\n"
             )
             sess_log_test = sess_work / "session-log-test.sh"
-            sess_log_test.write_text(sess_src.replace("/var/log/running_log/log", str(sample_log)))
+            sess_log_test.write_text(
+                sess_src.replace("/var/log/running_log/log", str(sample_log))
+                .replace("/usr/sbin/iw", str(fake_iw))
+                .replace("/proc/[0-9]*/stat", f"{fake_proc}/[0-9]*/stat")
+            )
             sess_log_test.chmod(0o700)
             flt = subprocess.run(
                 ["sh", str(sess_log_test), "--diag-body"],
@@ -3223,12 +3319,27 @@ class NativeInstall(unittest.TestCase):
                 timeout=15,
                 check=True,
             )
+            self.assertIn("--- iw_info ---\n", flt.stdout)
+            self.assertIn("channel 6 (2437 MHz)", flt.stdout)
+            self.assertIn("txpower 20.00 dBm", flt.stdout)
+            self.assertNotIn("MySecretHomeSSID", flt.stdout)
+            self.assertIn("--- top_procs ---\n", flt.stdout)
+            top_block = flt.stdout.split("--- top_procs ---\n", 1)[1].split("\n===", 1)[0]
+            top_lines = [ln for ln in top_block.splitlines() if ln.startswith("pid=")]
+            self.assertGreaterEqual(len(top_lines), 2)
+            self.assertIn("pid=202 comm=jcinavi (nav) nice=0 utime=800 stime=400", top_lines[0])
+            self.assertIn("pid=101 comm=carplayd nice=-15 utime=300 stime=100", top_lines[1])
+            self.assertNotIn("pid=303", top_block)
             self.assertIn("=== SYSTEM LOG (filtered) ===\n", flt.stdout)
             sys_log_out = flt.stdout.split("=== SYSTEM LOG (filtered) ===\n", 1)[1]
             self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", sys_log_out)
             self.assertIn("wlcore tx_retries=42 ok", sys_log_out)
             self.assertIn("TouchScreen event rate=50Hz", sys_log_out)
+            self.assertIn("TUI reader thread: errno = 2", sys_log_out)
             for forbidden in (
+                "UnderSpeed",
+                "ExceedSpeed",
+                "Unknown context CarPlayUI",
                 "OCUSB|",
                 "0123456789abcdef",
                 "token=",

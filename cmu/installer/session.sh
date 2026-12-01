@@ -25,9 +25,9 @@ if test "${1:-}" = --diag-body; then
 
     printf '%s\n' '--- procs ---'
     for proc_dir in /proc/[0-9]*; do
-        read -r comm < "$proc_dir/comm" 2>/dev/null || continue
+        read -r comm 2>/dev/null < "$proc_dir/comm" || continue
         case "$comm" in
-            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|opera|ignition|hostapd|aap_service|ipoddev_full_auth|dmserver)
+            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|L_jciBCA|jcinavi|lvds_service|opera|ignition|hostapd|aap_service|ipoddev_full_auth|dmserver)
                 printf 'pid=%s comm=%s ' "${proc_dir##*/}" "$comm"
                 awk '{ sub(/^.*\) /, ""); printf "nice=%s utime=%s stime=%s ", $17, $12, $13 }' \
                     "$proc_dir/stat" 2>/dev/null || :
@@ -36,6 +36,29 @@ if test "${1:-}" = --diag-body; then
                 ;;
         esac
     done
+
+    printf '%s\n' '--- top_procs ---'
+    for proc_stat in /proc/[0-9]*/stat; do
+        read -r line 2>/dev/null < "$proc_stat" && printf '%s\n' "$line"
+    done | awk '
+        {
+            p = index($0, "("); q = 0
+            for (i = length($0); i > p; i--) if (substr($0, i, 1) == ")") { q = i; break }
+            if (!p || !q) next
+            pid = substr($0, 1, p - 2)
+            comm = substr($0, p + 1, q - p - 1)
+            rest = substr($0, q + 2)
+            n = split(rest, f, " ")
+            if (n < 17) next
+            tot = f[12] + f[13]
+            if (tot > 0) printf "%012d pid=%s comm=%s nice=%s utime=%s stime=%s\n", tot, pid, comm, f[17], f[12], f[13]
+        }
+    ' 2>/dev/null | sort -r | head -n 12 | sed 's/^[0-9]* //' || :
+
+    if test -r /proc/bus/input/devices; then
+        printf '%s\n' '--- input_devices ---'
+        awk '/^(N: Name=|H: Handlers=)/' /proc/bus/input/devices 2>/dev/null | head -n 40 || :
+    fi
 
     printf '=== NETWORK ===\n--- net_dev ---\n'
     head -n 20 /proc/net/dev 2>/dev/null || :
@@ -46,7 +69,12 @@ if test "${1:-}" = --diag-body; then
     printf '%s\n' '--- wlan_arp ---'
     awk '$NF == "wlan0" && $1 ~ /^192\.168\.100\./' /proc/net/arp 2>/dev/null || :
 
-    printf '=== WIRELESS ===\n--- iw_station_dump ---\n'
+    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
+
+    printf '=== WIRELESS ===\n--- iw_info ---\n'
+    timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null |
+        awk -v d="$redact" 'tolower($0) !~ d' | head -n 20 || :
+    printf '%s\n' '--- iw_station_dump ---'
     timeout -t 2 /usr/sbin/iw dev wlan0 station dump 2>/dev/null | head -n 60 || :
     printf '%s\n' '--- iptables_dscp ---'
     timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head -n 30 || :
@@ -63,8 +91,6 @@ if test "${1:-}" = --diag-body; then
         printf '%s\n' '--- wlan_rtt ---'
         timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :
     fi
-
-    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
 
     printf '=== HUD / DEVMGR ===\n'
     if test -f /tmp/open-connect/feature/hud-nav.on && test ! -L /tmp/open-connect/feature/hud-nav.on; then
@@ -90,11 +116,12 @@ if test "${1:-}" = --diag-body; then
 
     if test -f /var/log/running_log/log && test ! -L /var/log/running_log/log; then
         printf '=== SYSTEM LOG (filtered) ===\n'
-        tail -n 2500 /var/log/running_log/log 2>/dev/null |
+        tail -n 6000 /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
-                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS/ &&
+                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource/ &&
+                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI/ &&
                 tolower($0) !~ d
-            ' | tail -n 250 || :
+            ' | tail -n 400 || :
     fi
     exit 0
 fi

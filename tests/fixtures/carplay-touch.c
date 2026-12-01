@@ -210,7 +210,7 @@ static void wait_posted_and_comps(int want_posted, int want_comps, int timeout_m
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 4);
     void *so = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(so != NULL);
 
@@ -367,11 +367,69 @@ int main(int argc, char **argv) {
     wait_posted_and_comps(2, 2, 500);
     assert(g_posted[1].len == 5 && g_posted[1].data[1] == 99);
     complete_one(1, 0);
+    /* End Group 10 cleanly with finger UP and drain. */
+    uint8_t st_up[5] = { 0, 99, 0, 88, 0 };
+    assert(g_sym_post(st_dev, st_up, 5) == 0);
+    wait_posted_and_comps(3, 3, 500);
+    complete_one(2, 0);
+
+    /* 11. >16 in-flight transitions + error-completion separation + settled diag write.
+     *     Verifies strict FIFO-prefix timestamp ring (no desync/wraparound on overflow)
+     *     and that status != 0 completions increment derr without polluting done/RTT. */
+    reset_counts();
+    for (int i = 0; i < 9; ++i) {
+        assert(g_sym_post(st_dev, st1, 5) == 0);
+        assert(g_sym_post(st_dev, st_up, 5) == 0);
+    }
+    assert(get_nposted() == 18 && get_ncomps() == 18);
+    /* Complete #0 while 17 remain in flight, then enqueue #18 (DOWN) and #19 (UP) so #18/#19
+     * must NOT push into g_send_ts behind un-timestamped #16/#17. */
+    complete_one(0, 0);
+    assert(g_sym_post(st_dev, st1, 5) == 0);
+    assert(g_sym_post(st_dev, st_up, 5) == 0);
+    assert(get_nposted() == 20 && get_ncomps() == 20);
+    for (int i = 1; i < 18; ++i) complete_one(i, 0);
+    complete_one(18, -6722);
+    complete_one(19, 0);
+    /* Final fresh tap after full drain to verify timestamping resumes cleanly. */
+    reset_counts();
+    assert(g_sym_post(st_dev, st1, 5) == 0);
+    assert(g_sym_post(st_dev, st_up, 5) == 0);
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    complete_one(0, 0);
+    complete_one(1, 0);
+
     pthread_mutex_lock(&g_m);
     int sp_calls = g_set_prop_calls;
     pthread_mutex_unlock(&g_m);
     assert(sp_calls == 4);
 
-    printf("carplay-touch.so host behavioral tests: all 10 groups passed\n");
+    /* Wait for detached flusher_main to finish writing settled touch-cp.diag (if path passed). */
+    if (argc >= 4) {
+        const char *diag_path = argv[2];
+        const char *diag_tmp = argv[3];
+        int settled = 0;
+        for (int tries = 0; tries < 200; ++tries) {
+            if (access(diag_tmp, F_OK) != 0) {
+                FILE *fp = fopen(diag_path, "r");
+                if (fp) {
+                    char buf[512];
+                    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+                    buf[n] = '\0';
+                    fclose(fp);
+                    if (strstr(buf, " in=0 ") && strstr(buf, " max_in=19 ") &&
+                        strstr(buf, " sent=35 ") && strstr(buf, " derr=2 ") &&
+                        strstr(buf, " done=28 ")) {
+                        settled = 1;
+                        break;
+                    }
+                }
+            }
+            usleep(5000);
+        }
+        assert(settled);
+    }
+
+    printf("carplay-touch.so host behavioral tests: all 11 groups passed\n");
     return 0;
 }

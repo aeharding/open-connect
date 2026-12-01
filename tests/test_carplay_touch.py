@@ -100,6 +100,8 @@ class CarPlayTouchInterposer(unittest.TestCase):
     def test_host_behavioral_coalescing_mt_conversion_autoflush_and_reconnect(self):
         shim = self.folder / "carplay-touch.so"
         program = self.folder / "fixture"
+        diag_path = self.folder / "touch-cp.diag"
+        diag_tmp = self.folder / "touch-cp.diag.tmp"
         extra = ["-Wl,-undefined,dynamic_lookup"] if sys.platform == "darwin" else []
         subprocess.run(
             [
@@ -110,6 +112,9 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "-Wextra",
                 "-Werror",
                 "-Ddlsym=cp_lookup",
+                "-DOC_CARPLAY_TOUCH_HOST_TEST",
+                f'-DOC_TOUCH_DIAG_PATH="{diag_path}"',
+                f'-DOC_TOUCH_DIAG_TMP_PATH="{diag_tmp}"',
                 ROOT / "cmu/features/carplay/touch.c",
                 *extra,
                 "-o",
@@ -135,9 +140,33 @@ class CarPlayTouchInterposer(unittest.TestCase):
             ],
             check=True,
         )
-        res = subprocess.run([program, shim], capture_output=True, text=True, timeout=15)
+        res = subprocess.run(
+            [program, shim, diag_path, diag_tmp], capture_output=True, text=True, timeout=15
+        )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertIn("all 10 groups passed", res.stdout)
+        self.assertIn("all 11 groups passed", res.stdout)
+        self.assertTrue(diag_path.is_file(), "touch-cp.diag should be written by flusher_main")
+        self.assertFalse(diag_tmp.exists())
+        diag_kv = dict(tok.split("=", 1) for tok in diag_path.read_text().strip().split())
+        self.assertEqual(int(diag_kv["in"]), 0)
+        self.assertEqual(int(diag_kv["max_in"]), 19)
+        self.assertEqual(int(diag_kv["serr"]), 1)
+        self.assertEqual(int(diag_kv["derr"]), 2)
+        self.assertGreater(int(diag_kv["calls"]), 0)
+        self.assertEqual(int(diag_kv["sent"]), 35)
+        self.assertGreater(int(diag_kv["coal"]), 0)
+        self.assertGreater(int(diag_kv["flush"]), 0)
+        self.assertGreater(int(diag_kv["down"]), 0)
+        self.assertGreater(int(diag_kv["up"]), 0)
+        done = int(diag_kv["done"])
+        self.assertEqual(done, 28)
+        buckets = sum(int(diag_kv[k]) for k in ("b10", "b25", "b50", "b100", "b100p"))
+        self.assertEqual(buckets, done)
+        self.assertLess(int(diag_kv["rtt_max"]), 10000)
+        self.assertLess(int(diag_kv["rtt_last"]), 10000)
+        self.assertLess(int(diag_kv["gap_max"]), 10000)
+        for key in ("rtt_sum", "gap50"):
+            self.assertIn(key, diag_kv)
 
 
 if __name__ == "__main__":

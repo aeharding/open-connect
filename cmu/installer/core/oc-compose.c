@@ -1817,7 +1817,7 @@ void oc_usb_log_failure(int root, const char *session_dir, const char *op, const
 }
 
 /* ---------- Automatic USB diagnostic log capture (#285) ---------- */
-static char oc_diag_out[98304];
+static char oc_diag_out[131072];
 
 static int dg_hex(char c) {
     return (c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F');
@@ -1868,16 +1868,42 @@ static __attribute__((noinline)) void dg_file(OcLogBuf *o, int dir, const char *
     (void)oc_close((int)fd);
     dg_nl(o);
 }
-static __attribute__((noinline)) void dg_slot_name(unsigned idx, char out[40]) {
-    if (!idx) { (void)oc_join(out,40,"","open-connect-diagnostics.txt"); return; }
-    char d[2]={(char)('0'+idx),0};
-    (void)oc_join4(out,40,"open-connect-diagnostics.",d,".txt",0);
+#define OC_DIAG_RING_SLOTS 720u /* 12 hours at 60 s periodic cadence. */
+
+static __attribute__((noinline)) void dg_ring_name(unsigned idx, char out[24]) {
+    unsigned n=idx;
+    if (n>=OC_DIAG_RING_SLOTS) n=0;
+    char raw[24], d[4]={'0','0','0',0};
+    oc_u64_dec(n,raw);
+    unsigned len=oc_length(raw);
+    if (len>3u) len=3u;
+    for (unsigned i=0; i<len; ++i) d[3u-len+i]=raw[i];
+    (void)oc_join4(out,24,"diag-",d,".txt",0);
+}
+
+static int dg_reg_or_absent(int dfd, const char *name) {
+    OcMeta m={0};
+    long rc=oc_metadata(dfd,name,&m);
+    return rc==-2 || (rc>=0 && (m.mode&OC_TYPE)==OC_REGULAR);
+}
+
+static int dg_write_atomic(int dfd, const char *tmp_name, const char *dst_name,
+                           const char *buf, unsigned len) {
+    long fd=oc_openat(dfd,tmp_name,OC_WRITE|OC_CREATE|OC_TRUNC,0600);
+    OcMeta m={0};
+    int ok=fd>=0 && oc_stat((int)fd,&m)>=0 && (m.mode&OC_TYPE)==OC_REGULAR &&
+        oc_write_all((int)fd,buf,len) && oc_sync((int)fd)>=0;
+    if (fd>=0 && oc_close((int)fd)<0) ok=0;
+    if (ok && oc_rename(dfd,tmp_name,dst_name)<0) ok=0;
+    if (!ok && fd>=0) (void)oc_unlink(dfd,tmp_name);
+    return ok;
 }
 
 int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     if (err_out) *err_out="export_failed";
     if (root<0 || !reason || !*reason) return 0;
     int manual=oc_equal(reason,"manual");
+    int is_boot=oc_equal(reason,"boot");
     static const char *const vnames[4]={"sda1","sdb1","sdc1","sdd1"};
     long mnt=oc_beneath(root,"tmp/mnt",OC_DIRECTORY,0);
     if (mnt<0) { if (err_out) *err_out="usb_not_found"; return 0; }
@@ -1901,15 +1927,6 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         return 0;
     }
 
-    for (unsigned i=0; i<=10; ++i) {
-        char nm[40]; OcMeta sm={0};
-        if (i==10) (void)oc_join(nm,sizeof nm,"","open-connect-diagnostics.txt.tmp");
-        else dg_slot_name(i,nm);
-        if (!oc_absent_at(vfd,nm) && (oc_metadata(vfd,nm,&sm)<0 || (sm.mode&OC_TYPE)!=OC_REGULAR)) {
-            (void)oc_close(vfd); return 0;
-        }
-    }
-
     long owner=oc_owner(), group=oc_group();
     int ram=oc_open_ram_dir(root), dlfd=-1;
     if (ram>=0) {
@@ -1917,6 +1934,54 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         if (dlfd<0 || oc_lock(dlfd)<0) {
             if (dlfd>=0) (void)oc_close(dlfd);
             (void)oc_close(ram); (void)oc_close(vfd); return 0;
+        }
+    }
+
+    /* Validate target paths and resolve ring slot under diag.lock BEFORE remounting RW. */
+    if (!dg_reg_or_absent(vfd,"open-connect-diagnostics.txt") ||
+        !dg_reg_or_absent(vfd,"open-connect-diagnostics.txt.tmp")) {
+        if (dlfd>=0) (void)oc_close(dlfd);
+        if (ram>=0) (void)oc_close(ram);
+        (void)oc_close(vfd); return 0;
+    }
+    unsigned slot=0;
+    int lfd=-1;
+    if (!oc_absent_at(vfd,"open-connect-logs")) {
+        OcMeta dm={0};
+        if (oc_metadata(vfd,"open-connect-logs",&dm)<0 || (dm.mode&OC_TYPE)!=OC_DIR) {
+            if (dlfd>=0) (void)oc_close(dlfd);
+            if (ram>=0) (void)oc_close(ram);
+            (void)oc_close(vfd); return 0;
+        }
+        long fd=oc_openat(vfd,"open-connect-logs",OC_DIRECTORY,0);
+        if (fd<0) {
+            if (dlfd>=0) (void)oc_close(dlfd);
+            if (ram>=0) (void)oc_close(ram);
+            (void)oc_close(vfd); return 0;
+        }
+        lfd=(int)fd;
+        if (!dg_reg_or_absent(lfd,"index.txt") ||
+            !dg_reg_or_absent(lfd,"index.txt.tmp") ||
+            !dg_reg_or_absent(lfd,"diag.tmp") ||
+            (is_boot && (!dg_reg_or_absent(lfd,"boot.txt") || !dg_reg_or_absent(lfd,"boot.tmp")))) {
+            (void)oc_close(lfd);
+            if (dlfd>=0) (void)oc_close(dlfd);
+            if (ram>=0) (void)oc_close(ram);
+            (void)oc_close(vfd); return 0;
+        }
+        char ibuf[32]; oc_u64 parsed=0;
+        if (!oc_absent_at(lfd,"index.txt") && oc_text(lfd,"index.txt",ibuf,sizeof ibuf,1)>0) {
+            unsigned n=0;
+            while (ibuf[n] && ibuf[n]!='\n' && ibuf[n]!='\r') ++n;
+            ibuf[n]=0;
+            if (oc_decimal(ibuf,&parsed) && parsed<OC_DIAG_RING_SLOTS) slot=(unsigned)parsed;
+        }
+        char rname[24]; dg_ring_name(slot,rname);
+        if (!dg_reg_or_absent(lfd,rname)) {
+            (void)oc_close(lfd);
+            if (dlfd>=0) (void)oc_close(dlfd);
+            if (ram>=0) (void)oc_close(ram);
+            (void)oc_close(vfd); return 0;
         }
     }
 
@@ -1954,6 +2019,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             {"feature/carplay.xml","carplay_xml",4096,4},
             {"hud-cp.diag","hud_cp_diag",512,4},
             {"hud-aa.diag","hud_aa_diag",512,4},
+            {"touch-cp.diag","touch_cp_diag",512,4},
         };
         for (unsigned i=0; i<sizeof items/sizeof *items; ++i) {
             int fd=(items[i].flags&4)?ram:root;
@@ -1971,26 +2037,41 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     dg_nl(&out);
     dg_redact_macs(out.buf,out.used);
 
-    int remounted=0, ok=0;
+    int remounted=0, ok=0, wrote_root=0;
     if (was_ro) { if (!oc_usb_remount(root,mnt_path,1)) goto done; remounted=1; }
     {
-        long pfd=oc_openat(vfd,"open-connect-diagnostics.txt.tmp",OC_WRITE|OC_CREATE|OC_TRUNC,0600);
-        OcMeta pm={0};
-        ok=pfd>=0 && oc_stat((int)pfd,&pm)>=0 && (pm.mode&OC_TYPE)==OC_REGULAR &&
-            oc_write_all((int)pfd,out.buf,out.used) && oc_sync((int)pfd)>=0;
-        if (pfd>=0 && oc_close((int)pfd)<0) ok=0;
+        wrote_root=dg_write_atomic(vfd,"open-connect-diagnostics.txt.tmp",
+                                   "open-connect-diagnostics.txt",out.buf,out.used);
+        ok=wrote_root;
         if (ok) {
-            for (unsigned i=9; i>=1; --i) {
-                char src[40], dst[40];
-                dg_slot_name(i-1,src); dg_slot_name(i,dst);
-                if (!oc_absent_at(vfd,src)) (void)oc_rename(vfd,src,dst);
+            if (lfd<0) {
+                if (oc_mkdir(vfd,"open-connect-logs",0755)<0) ok=0;
+                else {
+                    long fd=oc_openat(vfd,"open-connect-logs",OC_DIRECTORY,0);
+                    if (fd>=0) lfd=(int)fd; else ok=0;
+                }
             }
-            if (oc_rename(vfd,"open-connect-diagnostics.txt.tmp","open-connect-diagnostics.txt")<0) ok=0;
+            if (ok && lfd>=0) {
+                char rname[24], next_s[24], next_line[28];
+                dg_ring_name(slot,rname);
+                unsigned next_slot=(slot+1u>=OC_DIAG_RING_SLOTS)?0u:(slot+1u);
+                oc_u64_dec(next_slot,next_s);
+                int rok=dg_write_atomic(lfd,"diag.tmp",rname,out.buf,out.used);
+                if (rok && oc_join(next_line,sizeof next_line,next_s,"\n")) {
+                    rok=dg_write_atomic(lfd,"index.txt.tmp","index.txt",
+                                        next_line,oc_length(next_line));
+                } else rok=0;
+                if (rok && is_boot) {
+                    rok=dg_write_atomic(lfd,"boot.tmp","boot.txt",out.buf,out.used);
+                }
+                if (rok && oc_sync(lfd)<0) rok=0;
+                if (!rok) ok=0;
+            }
         }
-        if (!ok && pfd>=0) (void)oc_unlink(vfd,"open-connect-diagnostics.txt.tmp");
-        if (ok && oc_sync(vfd)<0) ok=0;
+        if (wrote_root && oc_sync(vfd)<0) ok=0;
     }
 done:
+    if (lfd>=0 && oc_close(lfd)<0) ok=0;
     (void)oc_close(vfd);
     if (remounted && !oc_usb_remount(root,mnt_path,0)) ok=0;
     if (dlfd>=0) (void)oc_close(dlfd);

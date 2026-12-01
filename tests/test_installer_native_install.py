@@ -3090,27 +3090,51 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("selected=0\n", fb_text)
             self.assertIn("budget:0", fb_text)
             self.assertIn("nvram=absent\n", fb_text)
-            # Previous capture rotated to .1.txt!
-            self.assertIn("reason=boot\n", (vol / "open-connect-diagnostics.1.txt").read_text())
+            # Previous boot capture preserved in open-connect-logs/diag-000.txt AND pinned boot.txt!
+            log_dir = vol / "open-connect-logs"
+            self.assertTrue(log_dir.is_dir() and not log_dir.is_symlink())
+            self.assertIn("reason=boot\n", (log_dir / "diag-000.txt").read_text())
+            self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
+            self.assertIn("reason=acc_off\n", (log_dir / "diag-001.txt").read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "2\n")
 
-            # 5) 10-slot rolling rotation caps at open-connect-diagnostics.txt + .1..9.txt.
-            for idx in range(10):
-                r_rot = run_diag("periodic", f"seq={idx}\n")
+            # 5) 720-slot (12 h) indexed ring wraps cleanly 718 -> 719 -> 000 without mass renames,
+            #    while preserving pinned boot.txt.
+            (log_dir / "index.txt").write_text("718\n")
+            for seq_idx, expect_slot in (
+                (0, "diag-718.txt"),
+                (1, "diag-719.txt"),
+                (2, "diag-000.txt"),
+            ):
+                r_rot = run_diag("periodic", f"seq={seq_idx}\n")
                 self.assertEqual(r_rot.returncode, 0, r_rot.stderr)
-            self.assertIn("seq=9\n", diag_p.read_text())
-            self.assertIn("seq=0\n", (vol / "open-connect-diagnostics.9.txt").read_text())
-            self.assertFalse((vol / "open-connect-diagnostics.10.txt").exists())
+                self.assertIn(f"seq={seq_idx}\n", (log_dir / expect_slot).read_text())
+            self.assertIn("seq=2\n", diag_p.read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "1\n")
+            self.assertFalse((log_dir / "diag-720.txt").exists())
+            self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
 
-            # 6) Symlink on any target / .tmp / rotation slot refused BEFORE RW remount.
-            slot3 = vol / "open-connect-diagnostics.3.txt"
-            slot3.unlink()
-            slot3.symlink_to(outside)
+            # 6) Symlink on target ring slot, index.txt, boot.txt, or open-connect-logs refused
+            #    BEFORE RW remount.
+            next_slot = log_dir / "diag-001.txt"
+            next_slot.unlink()
+            next_slot.symlink_to(outside)
             os.utime(mounts_p, (1, 1))
             r_sym_slot = run_diag("periodic", "nope\n")
             self.assertNotEqual(r_sym_slot.returncode, 0)
             self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
             self.assertEqual(outside.read_text(), "keep\n")
-            slot3.unlink()
+            next_slot.unlink()
+
+            boot_p = log_dir / "boot.txt"
+            boot_p.unlink()
+            boot_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_boot = run_diag("boot", "nope-boot\n")
+            self.assertNotEqual(r_sym_boot.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            boot_p.unlink()
 
             # 7) Multiple volumes carrying open-connect-log -> refused cleanly.
             (vol2 / "open-connect-log").write_text("")
@@ -3131,10 +3155,11 @@ class NativeInstall(unittest.TestCase):
 
             # 8b) Manual export (--write-diag manual) requires a single FAT32 USB drive
             #     without open-connect-log sentinel, refuses 0 or >1 drives with clear codes,
-            #     and includes hud-cp.diag / hud-aa.diag telemetry when present.
+            #     and includes hud-cp.diag / hud-aa.diag / touch-cp.diag telemetry when present.
             (vol / "open-connect-log").unlink()
             (ram / "hud-cp.diag").write_text("en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n")
             (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
+            (ram / "touch-cp.diag").write_text("mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n")
             r_multi = run_diag("manual", "manual-body\n")
             self.assertNotEqual(r_multi.returncode, 0)
             self.assertEqual(r_multi.stdout.strip(), "multiple_usb_volumes")
@@ -3151,6 +3176,9 @@ class NativeInstall(unittest.TestCase):
                 "--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text
             )
             self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
+            self.assertIn(
+                "--- touch_cp_diag ---\nmt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n", man_text
+            )
             self.assertIn("manual-body\n", man_text)
             (vol / "open-connect-log").write_text("")
             mounts_p.write_text(
@@ -3211,6 +3239,10 @@ class NativeInstall(unittest.TestCase):
                 "CarPlay SerialNumber=ABCDEF123456\n"
                 "wlcore tx_retries=42 ok\n"
                 "TouchScreen event rate=50Hz\n"
+                "TUI reader thread: errno = 2\n"
+                'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1457)"UnderSpeed"\n'
+                'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1410)"ExceedSpeed"\n'
+                "GUI_CARPLAY carplayApp: Unknown context CarPlayUI\n"
             )
             sess_log_test = sess_work / "session-log-test.sh"
             sess_log_test.write_text(sess_src.replace("/var/log/running_log/log", str(sample_log)))
@@ -3228,7 +3260,11 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", sys_log_out)
             self.assertIn("wlcore tx_retries=42 ok", sys_log_out)
             self.assertIn("TouchScreen event rate=50Hz", sys_log_out)
+            self.assertIn("TUI reader thread: errno = 2", sys_log_out)
             for forbidden in (
+                "UnderSpeed",
+                "ExceedSpeed",
+                "Unknown context CarPlayUI",
                 "OCUSB|",
                 "0123456789abcdef",
                 "token=",

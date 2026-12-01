@@ -25,7 +25,7 @@ Export your Open Connect preferences to a plain-text file on a USB drive, restor
 
 <p>Preferences are stored in a plain-text file named <code>open-connect.prefs</code> at the root of a single FAT32 USB drive. Insert only one USB drive while exporting or importing.</p>
 
-<p>For safety, <code>open-connect.prefs</code> only includes normal Open Connect feature toggles — it never exports or imports Developer options (UART, SSH, or SSH public keys). Choices imported in Settings apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away). Settings export and import were verified on live v74 bench hardware for <strong>0.3.0-dev.27</strong> (<strong>74.00.324A NA</strong>); fresh-install preset loading relies on offline host and ARMv7 QEMU tests, and real-car qualification remains pending.</p>
+<p>For safety, <code>open-connect.prefs</code> only includes normal Open Connect feature toggles — it never exports or imports Developer options (UART, SSH, or SSH public keys). Choices imported in Settings apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away). Settings export and import were verified on live v74 bench hardware (<strong>74.00.324A NA</strong>); EU (<strong>74.00.324A EU</strong>), ADR (<strong>74.00.333A ADR</strong>), and fresh-install preset loading are verified via offline host and ARMv7 QEMU tests, while real-car qualification remains pending.</p>
 
 ## Export preferences
 
@@ -37,31 +37,7 @@ Open Connect writes `open-connect.prefs` at the root of the USB drive (replacing
 
 ## Diagnostic logs
 
-### Export on demand
-
-1. Insert a single **FAT32** USB drive.
-2. Open **Settings → System → Open Connect → Developer options**.
-3. Select **Export diagnostic log** and confirm **Export**.
-
-Open Connect writes the latest snapshot to `open-connect-diagnostics.txt` at the root of the USB drive and archives it into `open-connect-logs/` without needing an `open-connect-log` sentinel file.
-
-### Automatic USB diagnostic logs
-
-To capture real-car diagnostic snapshots without enabling SSH or navigating Settings before turning off the car:
-
-1. Create an empty plain file named **`open-connect-log`** at the root of any **FAT32** USB drive.
-2. Plug that USB drive into the car (you can leave it connected across drives).
-
-While a single FAT32 USB drive carrying `open-connect-log` is mounted, Open Connect automatically captures bounded, sanitized snapshots (`OCDIAG1`, up to 128 KiB each). The latest snapshot is always written to `open-connect-diagnostics.txt` at the root, and rolling history is stored in `open-connect-logs/` as a 720-slot ring (`diag-000.txt` through `diag-719.txt` tracked by `index.txt`, holding ~12 hours at 60 s intervals) plus a pinned `open-connect-logs/boot.txt` for the latest boot:
-
-- **On boot or USB plug-in** (`reason=boot`) — runs on both normal boots and stock fallback boots (`budget=0`), so fallback causes are still captured even when Open Connect Settings is not loaded, and updates `open-connect-logs/boot.txt`.
-- **Every ~60 seconds while driving** (`reason=periodic`, `ACC_Sense=1`) — captures live CarPlay, Wi-Fi, TCP, CPU, and log state during a drive.
-- **On ignition off** (`reason=acc_off`, `ACC_Sense: 1 → 0`) — captures one final snapshot before power-down.
-- **From an installer USB drive** (`reason=usb`) — captures once when inserting an installer drive that also contains `open-connect-log`.
-
-Each snapshot remounts a read-only USB drive `rw` only for the brief atomic write and `fsync`, then immediately restores `ro`. Without `open-connect-log`, no diagnostic probes or USB writes run.
-
-Snapshots include Open Connect version/config/sanitized boot-budget status (`phase`, `budget`, `acc_off`, `last_boot`, `notice`), `ACC_Sense`, NVRAM state, startup timings, staged `carplay.xml`, runtime HUD & CarPlay touch-latency telemetry (`hud-cp.diag`, `hud-aa.diag`, `touch-cp.diag`), load/thermal/memory/mount/process & top-CPU counters, input devices, network & `wlan0` info/station/DSCP/RTT stats, and filtered tails of `dmesg` and `/var/log/running_log/log`. Session tokens, transaction nonces, and SSH keys are never read; colon- and hyphen-separated MAC addresses are redacted; and syslog/`dmesg` lines matching common serial/credential/PII patterns are dropped. Because kernel and Mazda logs can still contain unexpected device strings, inspect `open-connect-diagnostics.txt` and `open-connect-logs/` before sharing them publicly.
+On-demand **Export diagnostic log** lives under [**Developer options**](developer-options.md#diagnostic-logs), alongside full instructions for automatic 12-hour USB diagnostic logging via `open-connect-log`.
 
 ## Import preferences
 
@@ -114,12 +90,12 @@ wireless=0
 | `aa-wireless` | `0`, `1` | [Wireless Android Auto](android-auto.md#wireless-android-auto) (`0` Off, `1` On; Wireless Android Auto over built-in Bluetooth/Wi-Fi) |
 | `base` | `0`, `1` | [Startup optimizations](startup-optimizations.md) (`0` Off, `1` On) |
 | `carplay-autoshow` | `0`, `1` | [Show CarPlay on connection](carplay-on-connection.md) (`0` Factory, `1` Auto) |
-| `carplay-enhanced` | `0`, `1` | Enhanced CarPlay (`0` Off, `1` On; direct touch drag, pinch-to-zoom, and CarPlay CPU/priority fix) |
-| `carplay-hd` | `0`, `1` | High-resolution CarPlay (`0` Off / `800×480`, `1` On / `1024×608` hardware-scaled) |
+| `carplay-enhanced` | `0`, `1` | [Enhanced CarPlay](enhanced-carplay.md) (`0` Off, `1` On; direct touch drag, pinch-to-zoom, and CarPlay CPU/priority fix) |
+| `carplay-hd` | `0`, `1` | [High-resolution CarPlay](high-resolution-carplay.md) (`0` Off / `800×480`, `1` On / `1024×608` hardware-scaled) |
 | `hold-scroll` | `0`, `1` | [Commander Dial — Faster hold-scroll](commander-dial.md#faster-hold-scroll) |
-| `hud-nav` | `0`, `1` | [HUD navigation](android-auto.md#hud-navigation) (`0` Off, `1` On; forwards CarPlay and Android Auto turn-by-turn directions to Mazda’s Active Driving Display) |
+| `hud-nav` | `0`, `1` | [HUD navigation](hud-navigation.md) (`0` Off, `1` On; forwards CarPlay and Android Auto turn-by-turn directions to Mazda’s Active Driving Display) |
 | `menu-loop` | `0`, `1` | [Commander Dial — Wrap-around menus & lists](commander-dial.md#wrap-around-menus-lists) |
-| `prefer-wireless` | `0`, `1` | [Prefer wireless over USB](settings.md#change-a-preference) (`0` Off, `1` On; keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones while wireless is enabled) |
+| `prefer-wireless` | `0`, `1` | [Prefer wireless over USB](prefer-wireless.md) (`0` Off, `1` On; keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones while wireless is enabled) |
 | `service.android-auto` | `0`, `1` | [Android Auto](android-auto.md) (`0` Off, `1` On) |
 | `service.pandora` | `0`, `1` | [Pandora](pandora.md) (`0` Off, `1` On) |
 | `service.siriusxm` | `0`, `1` | [SiriusXM](siriusxm.md) (`0` Off, `1` On) |

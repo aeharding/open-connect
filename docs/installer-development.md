@@ -74,35 +74,47 @@ originals using the maintained native installer, and validates the result on the
   --output runs/my-v74-check
 ~~~
 
-The input is a private filesystem-shaped tree containing `/usr/bin/autostart`
-(hash-pinned by `oc_orig_autostart_digest`), the paths pinned by
-`oc_root_paths` and `oc_base_pins` in `cmu/installer/core/oc-guard.c`, the
-`vui` plugin rows in `cmu/installer/ui-modules.tsv`, and
-`/jci/gui/framework/js/Websockets.js`. No credentials are needed. Unknown hashes and public output
-paths are refused before building; OEM-containing outputs stay under ignored runs/.
-Use a fresh output directory for each run so failures and source snapshots remain.
+The input is a private filesystem-shaped tree for one of the exact supported
+regional firmwares (**74.00.324A NA**, **74.00.324A EU**, or **74.00.333A ADR**)
+containing `/jci/version.ini`, `/usr/bin/autostart` (hash-pinned by
+`oc_orig_autostart_digest`), the paths pinned by `oc_root_paths`,
+`oc_base_pins`, `oc_carplay_pins`, `oc_wl128x_pin` (plus ADR's
+`oc_wl128x_adr_digest`), and `oc_wireless_cfg_pins` in
+`cmu/installer/core/oc-guard.c`, the regional `vui` plugin rows in
+`cmu/installer/ui-modules.tsv` (EU/ADR omit the 4 absent NA XM plugins), and
+`/jci/gui/framework/js/Websockets.js`. No credentials are needed. Unknown
+hashes, unsupported `(JCI_SW_VER, JCI_SW_VER_PATCH, JCI_SW_FLAVOR)` tuples, and
+public output paths are refused before building; OEM-containing outputs stay
+under ignored `runs/`. Use a fresh output directory for each run so failures
+and source snapshots remain.
 
 Clang, LLD, llvm-objcopy, llvm-objdump, Node.js, OpenSSL, zip and GNU-compatible
-stat/readlink are needed. Explicit tool paths can be supplied with --host-cc,
---objdump and --node; Make handles the target toolchain.
+stat/readlink are needed. Explicit tool paths can be supplied with `--host-cc`,
+`--objdump` and `--node`; Make handles the target toolchain.
 
 Checks preserve every original section and symbol address, validate segment
 alignment and PIC relocations, and require the interception point to lie in the
 ordinary event callback. They cover both MMUI XML consumers, both stock board
-configurations, the real v74 BaseApp/frame-completion lifecycle and the native C wrapper with all
-13 actual continuation rules. Source/input hashes and outputs are retained.
-The host composition stubs durability flushes and the C contract uses fakes:
-these checks do not execute ARM code, access a CMU or prove recovery.
+configurations across all three regions (`NA`, `EU`, `ADR`), the real v74
+BaseApp/frame-completion lifecycle and the native C wrapper with all 13 actual
+continuation rules. Source/input hashes and outputs are retained. The host
+composition stubs durability flushes and the C contract uses fakes: these checks
+do not execute ARM code, access a CMU or prove recovery.
 
 Without explicit private inputs, the public offline suite reports a skip for
-these firmware checks.
+these firmware checks, while `tests/test_installer_regions.py` and the ARMv7
+QEMU suite (`tests/run_arm_qemu.py`) exercise the full NA/EU/ADR lifecycle
+matrix using synthetic fixtures.
 
 ## Existing modifications
 
 Fresh installations require the exact supported OEM startup, board-detection,
-service and native files on **74.00.324A NA**. Remove the existing wireless
-CarPlay mod before installing Open Connect; the installer does not recognize or
-adopt its modified files. Remaining conflicting edits cause refusal.
+service, wireless firmware, and native files on **74.00.324A NA**,
+**74.00.324A EU**, or **74.00.333A ADR** (matching the exact
+`(JCI_SW_VER, JCI_SW_VER_PATCH, JCI_SW_FLAVOR)` tuple for that region). Remove
+the existing wireless CarPlay mod before installing Open Connect; the installer
+does not recognize or adopt its modified files. Remaining conflicting edits
+cause refusal.
 
 Reinstall checks the current targets and dependencies before accepting inputs.
 Later edits are preserved and refused. The development candidate's Open Connect
@@ -265,37 +277,33 @@ Animation ownership is local to the elements; framework context, focus and nativ
 transition ownership stay intact. Offline fixtures cover interrupted transitions
 and missing/late animation events; they do not establish native timing or RAM.
 
-Packaging enforces per-file tmpfs anti-bloat guardrails (29 caps in `tooling/package-usb.sh`,
-under the 768 KiB / 192-page USB staged bundle cap and 256 KiB / 64-page Settings session cap):
-`dialog.js` 16,384 B, `runtime.js` 32,768 B, `maintenance.js` 32,768 B,
-`settings.js` 73,728 B, `carplay.js` 8,192 B, `loader.js` 8,192 B,
-`system-hook.js` 15,872 B, `service.sh` 24,576 B, `wireless.sh` 16,384 B,
-`usb-service.sh` 8,192 B, `run.sh` 8,192 B, `session.sh` 16,384 B,
-`startup-hook.sh` 16,384 B, `carplayd-wrap.sh` 4,096 B, `nng-speed.sh` 4,096 B, `preferences.awk` 8,192 B,
-`ui-profile.awk` 8,192 B, `sm-profile.awk` 16,384 B, `ui-modules.tsv` 12,288 B,
-`touch-disable.so` 8,192 B, `carplay-touch.so` 16,384 B, `carplay-dialog.so` 24,576 B, `aa.so` 57,344 B, `aa-nms.so` 8,192 B,
-`flush` 4,096 B, `ignition` 8,192 B, `boot-select` 65,536 B, `api` 131,072 B,
-and `install` 131,072 B. These are per-file anti-bloat bounds,
-not proof of unchanged Opera memory or timings. The
+Packaging verifies manifest completeness and exact file hashes in
+`tooling/package-usb.sh` (earlier per-file tmpfs byte caps were removed in favor
+of direct code-size discipline and functional testing, since artificial byte caps
+do not prove unchanged Opera memory or timings). The
 [dev.17 maintenance UI record](maintenance-loading.md) separates native 800×480
 captures, spinner/input checks, lifecycle observations and nearby timing/RAM
 measurements. Guide images retain their individual build provenance.
 
-### dev.16 candidate: sparse native UI and voice loading
+### Sparse native UI, voice loading, and composed payloads
 
-With Base enabled, one authenticated renderer selects MMUI Config blocks and
-VUI plugins from the applied Services choices. Retained native IDs and attributes
-stay unchanged. The stock System UIA path remains in use when disclaimer bypass
-is off. The composed set has 16 payload members; snapshots additionally pin
-the rendered MMUI XML and retained plugin list before transaction preparation.
-Selected stock plugin hashes are checked before preparation and again at sealing.
-VUI inputs must reside on the verified OEM root filesystem even when another
-device presents identical bytes. Rendering checks the saved MMUI source against
-its stock pin before preparation; an unrelated damaged backup does not prevent
-Uninstall. Root alias ownership is captured from staged private inodes before
-linking, so a failed lookup or publication can remove only owned names.
-The bounded OCBP1 format is unchanged; its row limit is 192, with a planned maximum
-of 165 inputs including the Nav helper and CarPlay composed assets (85 dependency rows).
+With Startup optimizations (`base=1`) enabled, one authenticated renderer
+selects MMUI Config blocks and VUI plugins from the applied Services choices and
+regional firmware identity (`NA`, `EU`, or `ADR`). Retained native IDs and
+attributes stay unchanged. The stock System UIA path remains in use when
+disclaimer bypass is off. The composed set has 21 payload members (`oc_composed_names`
+in `cmu/installer/core/oc-guard.c`, including the VUI redirect, CarPlay library
+and XML variants, WL128x Soft Gemini coexistence firmware, and wireless tuning
+configs); snapshots additionally pin the rendered MMUI XML and retained plugin
+list before transaction preparation. Selected stock plugin hashes are checked
+before preparation and again at sealing. VUI inputs must reside on the verified
+OEM root filesystem even when another device presents identical bytes. Rendering
+checks the saved MMUI source against its stock pin before preparation; an
+unrelated damaged backup does not prevent Uninstall. Root alias ownership is
+captured from staged private inodes before linking, so a failed lookup or
+publication can remove only owned names. The bounded `OCBP1` format keeps its
+192-row limit (`OC_PLAN_ROWS`), with a planned maximum of ≤ 175 inputs including
+the Nav helper, CarPlay, and wireless composed assets.
 
 The VUI service hardcodes its configuration path. A size- and SHA-guarded
 24-byte data replacement redirects that string to `/tmp/open-connect/v.xml`.
@@ -352,10 +360,12 @@ The native selector validates choices against this list in the already
 authenticated config, avoiding a separate catalog read before Service Manager.
 The existing OCBP1 package row still guards the catalog metadata.
 
-On the supported NA baseline, Audio sources contains **Source order**, **Pandora**
-and **SiriusXM**. Startup optimizations controls `jcidvd` alongside the
-Aha/Stitcher/DAB/TV leaves: Off retains stock DVD autorun and native loading;
-On disables autorun, hides DVD and omits its MMUI/voice modules. The
+Audio sources contains **Source order**, **Pandora** and **SiriusXM**. Startup
+optimizations controls `jcidvd` alongside the Aha/Stitcher/TV leaves — and
+`jciDAB` on North American (`NA`) units only (on `EU` and `ADR` units, DAB
+digital radio stays enabled and the 4 absent NA XM VUI plugins are omitted from
+`vui-plugins.list`): Off retains stock autorun and native loading; On disables
+autorun, hides the affected sources and omits their MMUI/voice modules. The
 regional/hardware findings are recorded in
 [DVD gating](reverse-engineering.md#dvd-hardware-and-regional-gating-offline-v74-na-analysis).
 
@@ -446,8 +456,9 @@ completion/Open settings, then passed normal Settings Uninstall and independent
 original-startup checks. The original physical service files were never changed.
 Physical-input/audio and matching-car checks remain separate.
 
-Current source targets exactly **74.00.324A NA / cmu150_NA**. The reviewed
-OEM-only bundle from [CI 44798623680](https://github.com/aeharding/open-connect/actions/runs/44798623680),
+Current source targets exact regional baselines: **74.00.324A NA (`cmu150_NA`)**,
+**74.00.324A EU (`cmu150_EU`)**, and **74.00.333A ADR (`cmu150_ADR`)**. On the NA
+bench, the reviewed OEM-only bundle from [CI 44798623680](https://github.com/aeharding/open-connect/actions/runs/44798623680),
 source `14919e1`, passed SD-staged install, automatic restart, completion,
 Open settings and normal Settings Uninstall. Both feature preferences were
 selected; all 32 public entries matched the installed package and runtime.

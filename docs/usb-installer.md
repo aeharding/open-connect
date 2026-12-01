@@ -2,7 +2,7 @@
 
 Open Connect installs from a USB drive. After installation, change preferences or uninstall directly from Mazda Settings.
 
-**0.3.0-dev.27** is a development prerelease for North American version **74.00.324 NA N**. Real-car and physical-control qualification remain pending.
+Development prereleases support exact Mazda Connect firmware versions **74.00.324 NA N**, **74.00.324 EU N**, and **74.00.333 4A N**. Live bench checks cover NA; EU and ADR are verified via offline firmware checks and ARMv7 QEMU end-to-end tests. Real-car and physical-control qualification remain pending.
 
 ## 1. Check your firmware version
 
@@ -10,10 +10,18 @@ Open **<span class="oc-nav-path" data-walkthrough="version-info">Mazda Settings 
 
 <figure class="oc-screen">
   <div class="oc-screen-frame"><img src="assets/guide/version-info.png" alt="Mazda Version Information: OS Version 74.00.324 NA N, Music Database Version 00.12.003 and Fail-Safe Version 74.00.324." width="800" height="480"></div>
-  <figcaption>Check OS Version: 74.00.324 NA N.</figcaption>
+  <figcaption>Example Version Information screen on a North American unit (OS Version: 74.00.324 NA N).</figcaption>
 </figure>
 
-Find **OS Version**. It must read **74.00.324 NA N** (also called **74.00.324A** in development records). Other versions and regions are unsupported. Check the screen rather than guessing by model year. This guide does not cover firmware upgrades.
+Find **OS Version**. It must match one of the exact supported versions per region:
+
+| Region | Required OS Version | Firmware ID |
+| --- | --- | --- |
+| North America (`NA`) | **74.00.324 NA N** | `74.00.324A` (`cmu150_NA`) |
+| Europe (`EU`) | **74.00.324 EU N** | `74.00.324A` (`cmu150_EU`) |
+| ADR (Australia, NZ, Asia-Pacific / `4A`) | **74.00.333 4A N** | `74.00.333A` (`cmu150_ADR`) |
+
+Other versions, mismatched region/version combinations, and unlisted regions are unsupported and refused safely before changing storage. Check the screen rather than guessing by model year. This guide does not cover Mazda firmware upgrades.
 
 <span id="1-prepare-the-usb-drive"></span>
 
@@ -73,7 +81,7 @@ Keep the drive connected and the car on until completion appears after restart. 
 
 ## Other modifications
 
-Remove conflicting modifications first, including older wireless CarPlay tweaks. If system files don’t match what Open Connect expects, it stops instead of overwriting them. If previous modifications cannot be cleanly removed back to stock, reinstall Mazda firmware **74.00.324 NA N** before installing Open Connect.
+Remove conflicting modifications first, including older wireless CarPlay tweaks. If system files don’t match what Open Connect expects for your region, it stops instead of overwriting them. If previous modifications cannot be cleanly removed back to stock, reinstall your region’s exact supported Mazda firmware (**74.00.324 NA N**, **74.00.324 EU N**, or **74.00.333 4A N**) before installing Open Connect.
 
 <span id="no-prompt"></span>
 
@@ -81,4 +89,4 @@ Remove conflicting modifications first, including older wireless CarPlay tweaks.
 
 Check the firmware version, FAT32 format and that the three items (`*.up`, `jci-autoupdate`, and `open-connect`) sit directly at the root of the drive rather than inside `open-connect-<version>-usb`. Make sure Mazda Connect is showing its main screen, then reinsert the drive.
 
-If installation, update or removal stops with an error, Open Connect saves a diagnostic report named `open-connect-error.log` at the root of your USB drive (with no keys or personal data). Attach that file when you [report an issue](https://github.com/aeharding/open-connect/issues), along with your OS Version, bundle version and the message shown.
+If installation, update or removal stops with an error, Open Connect saves a diagnostic report named `open-connect-error.log` at the root of your USB drive (with no keys or personal data). For runtime issues after installation, see [Diagnostic logs](developer-options.md#diagnostic-logs). Attach that file when you [report an issue](https://github.com/aeharding/open-connect/issues), along with your OS Version, bundle version and the message shown.

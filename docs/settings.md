@@ -32,7 +32,7 @@ Change your preferences in Mazda’s own menus. Choices save automatically; use 
 
 <p>Choices save automatically. Use <a href="apply-changes.md">Apply changes</a> to restart Mazda Connect and activate them, or let them take effect on the next full startup.</p>
 
-<p><strong>0.3.0-dev.27</strong> is a development prerelease for North American version <strong>74.00.324A</strong>. Bench checks cover installation, Settings, Apply changes and Uninstall; real-car qualification remains pending.</p>
+<p>Open Connect development prereleases support Mazda Connect <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong>, and <strong>74.00.333A ADR</strong>. Live bench checks cover NA installation, Settings, Apply changes and Uninstall; EU and ADR are verified via offline firmware checks and ARMv7 QEMU end-to-end tests. Real-car qualification remains pending.</p>
 
 <span id="change-a-preference"></span>
 
@@ -42,34 +42,34 @@ Open Connect sits just above **About** in Mazda’s System menu:
 
 1. [**Touchscreen**](touchscreen.md): <span class="oc-default oc-default--on">Always enabled</span> by default; choose **Factory behavior**, **Always disabled**, or **Always enabled (menus & nav)** (**Unrestricted**).
 2. [**Startup disclaimer**](disclaimer.md): <span class="oc-default oc-default--on">Skip</span> by default (also auto-accepts CarPlay and Android Auto connection disclaimers); **Show** restores Mazda’s warnings.
-3. [**Startup optimizations**](startup-optimizations.md): <span class="oc-default oc-default--off">Off</span> by default (includes turning off Mazda’s unused North American [DVD](dvd.md) service).
+3. [**Startup optimizations**](startup-optimizations.md): <span class="oc-default oc-default--off">Off</span> by default (stops Aha, Stitcher, TV, and [DVD](dvd.md); preserves DAB digital radio on EU and ADR units while disabling it on NA).
 4. **Apple CarPlay**:
     - [Wireless CarPlay](wireless-carplay.md): <span class="oc-default oc-default--off">Off</span>, unless factory enabled.
-    - **Prefer wireless over USB**: <span class="oc-default oc-default--off">Off</span> by default (same setting also appears under **Android Auto**). When on with Wireless CarPlay or Wireless Android Auto active, keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones so plugging in to charge never interrupts wireless sessions; unpaired guest iPhones still work over wired CarPlay, and USB flash drives pass through normally.
+    - [Prefer wireless over USB](prefer-wireless.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Android Auto**). Keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones while wireless is active; guest iPhones still work over wired CarPlay, and USB flash drives pass through normally.
     - [Show CarPlay on connection](carplay-on-connection.md): <span class="oc-default oc-default--off">Factory behavior</span> by default (**Factory** in the list); choose **Automatically show** (**Auto**).
-    - **Enhanced CarPlay**: <span class="oc-default oc-default--on">On</span> by default. Enables direct touch drag, 2-finger pinch-to-zoom, lower CarPlay CPU use, and higher CarPlay service scheduling priority on both wired and wireless CarPlay.
-    - **High-resolution CarPlay**: <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` (hardware-scaled to the `800×480` display) for sharper text and maps on both wired and wireless CarPlay. Newer iOS (Smart Display Zoom) keeps UI sizing comfortable; older iOS versions may render smaller UI elements. *(Note: enabling High-resolution CarPlay with Enhanced CarPlay off still loads the patched `blmjcicarplay.so` service binary to redirect `carplay.xml`.)*
-    - [HUD navigation](android-auto.md#hud-navigation): <span class="oc-default oc-default--off">Off</span> by default (same setting also appears under **Android Auto**). Forwards Apple CarPlay and Android Auto turn-by-turn directions (maneuver icon, distance, and street name) to Mazda’s Active Driving Display (HUD) over both wired and wireless sessions.
+    - [Enhanced CarPlay](enhanced-carplay.md): <span class="oc-default oc-default--on">On</span> by default. Direct touch drag, 2-finger pinch-to-zoom, lower CarPlay CPU use, and higher scheduling priority on both wired and wireless CarPlay.
+    - [High-resolution CarPlay](high-resolution-carplay.md): <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` hardware-scaled to `800×480` on both wired and wireless CarPlay.
+    - [HUD navigation](hud-navigation.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Android Auto**). Forwards CarPlay and Android Auto turn-by-turn directions to Mazda’s Active Driving Display (HUD).
 5. **Android Auto**:
     - [Android Auto](android-auto.md): <span class="oc-default oc-default--on">On</span> by default.
-    - [Wireless Android Auto](android-auto.md#wireless-android-auto): <span class="oc-default oc-default--off">Off</span> by default (disabled when **Android Auto** is off). Enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi (works independently or alongside Wireless CarPlay; wired USB takes precedence unless **Prefer wireless over USB** is enabled).
-    - **Prefer wireless over USB**: <span class="oc-default oc-default--off">Off</span> by default (shared with **Apple CarPlay** above). Keeps USB charge-only for Android phones and paired Wireless CarPlay iPhones while wireless is enabled.
-    - [Touchscreen](android-auto.md#android-auto-touchscreen): <span class="oc-default oc-default--on">On</span> by default (disabled when **Android Auto** is off). Enables capacitive single- and multi-touch input inside Android Auto, respecting your Touchscreen speed-lock setting.
-    - [HUD navigation](android-auto.md#hud-navigation): <span class="oc-default oc-default--off">Off</span> by default (shared with **Apple CarPlay** above; disabled on the Android Auto page when **Android Auto** is off). Forwards CarPlay and Android Auto turn-by-turn directions to Mazda’s Active Driving Display (HUD).
+    - [Wireless Android Auto](android-auto.md#wireless-android-auto): <span class="oc-default oc-default--off">Off</span> by default (disabled when **Android Auto** is off). Enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi, with CarPlay-style device pickers in **Applications → Android Auto** and **Settings → Devices → Android Auto**.
+    - [Prefer wireless over USB](prefer-wireless.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Apple CarPlay**; disabled here when **Android Auto** is off).
+    - [Touchscreen](android-auto.md#android-auto-touchscreen): <span class="oc-default oc-default--on">On</span> by default (disabled when **Android Auto** is off). Enables capacitive single- and multi-touch input inside Android Auto, following your Touchscreen speed-lock setting.
+    - [HUD navigation](hud-navigation.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Apple CarPlay**; disabled here when **Android Auto** is off).
 6. **Audio sources**:
     - [Source order](source-order.md): <span class="oc-default oc-default--off">Factory order</span> by default (**Factory** in the list); choose **Phone &amp; media first** (**Phone first**).
     - [Pandora](pandora.md): <span class="oc-default oc-default--on">On</span> by default.
     - [SiriusXM](siriusxm.md): <span class="oc-default oc-default--on">On</span> by default.
 7. [**Commander Dial**](commander-dial.md): <span class="oc-default oc-default--off">Both Off</span> (**Wrap-around menus &amp; lists** and **Faster hold-scroll**).
-8. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive (also documents automatic USB diagnostic logging via `open-connect-log`).
-9. [**Developer options**](developer-options.md): <span class="oc-default oc-default--off">UART Off; SSH Off</span>; no public key imported.
+8. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive.
+9. [**Developer options**](developer-options.md): <span class="oc-default oc-default--off">UART Off; SSH Off</span>; import SSH public key; [Export diagnostic log](developer-options.md#diagnostic-logs) (and automatic 12-hour USB logging via `open-connect-log`).
 10. [**Apply changes**](apply-changes.md): restart to activate saved choices; disabled when nothing is pending.
 11. [**Uninstall**](uninstall.md)
 12. [**About**](about.md)
 
 ## Impact at a glance
 
-Cold-boot bench measurements below compare **v0.3.0-dev.20** against Stock (**Stock Show** vs installed **Skip**; primary **Startup optimizations** cohorts are `n=3`, isolated individual toggles are a separate `n=1` sweep), except the **Touchscreen** note, which cites a separate PR #205 pre-dev.24 CI bundle comparison (`touch=2` vs installed `touch=1`). Do not add differences across rows; combined presets need their own measurements.
+Cold-boot bench measurements below compare **v0.3.0-dev.20** against Stock on **74.00.324A NA** (**Stock Show** vs installed **Skip**; primary **Startup optimizations** cohorts are `n=3`, isolated individual toggles are a separate `n=1` sweep), except the **Touchscreen** note, which cites a separate PR #205 pre-dev.24 CI bundle comparison (`touch=2` vs installed `touch=1`). Newer toggles added after dev.20 (**Always enabled (menus & nav)**, **Enhanced CarPlay**, **High-resolution CarPlay**, **Prefer wireless over USB**, **Wireless Android Auto**, **Android Auto Touchscreen**, **HUD navigation**, **Source order**, and **Commander Dial**) do not have separate cold-boot rows in this table yet. Do not add differences across rows; combined presets need their own measurements.
 
 | Setting / configuration | Main screen vs Stock | Available RAM proxy vs Stock | Boot CPU vs Stock | Trade-off / notes |
 | --- | --- | --- | --- | --- |

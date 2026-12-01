@@ -136,7 +136,8 @@ Keep Menu short: **Open Connect** for top-level settings, **Open Connect →
 Apple CarPlay** for CarPlay settings, **Open Connect → Android Auto** for
 Android Auto settings, **Open Connect → Audio sources**
 for audio settings, **Open Connect → Commander Dial** for Commander settings,
-and **Open Connect → Backup & restore** for preference export/import. The
+**Open Connect → Backup & restore** for preference export/import, and
+**Open Connect → Developer options** for diagnostic logging, UART, and SSH. The
 overview uses **Settings → System → Open Connect**.
 Make the location clickable with `.oc-nav-path` and the existing
 `data-walkthrough`; the modal still shows the complete navigation sequence.

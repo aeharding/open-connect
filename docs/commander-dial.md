@@ -25,7 +25,7 @@ Adjust how Mazda Connect’s Commander knob scrolls through menus and lists.
 
 <p>Both options default to <span class="oc-default oc-default--off">Off</span> so fresh installations keep Mazda’s factory Commander Dial behavior. Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away).</p>
 
-<p>When both options are off, no extra navigation hook code is loaded into Mazda’s UI. Not measured separately in startup or memory benchmarks (see <a href="performance.md">Performance evidence</a>). Bench tests verified setting persistence, UI hook injection and restart on <strong>0.3.0-dev.27</strong> (<strong>74.00.324A NA</strong>); physical Commander knob feel and real-car driving remain unqualified.</p>
+<p>When both options are off, no extra navigation hook code is loaded into Mazda’s UI. Not measured separately in startup or memory benchmarks (see <a href="performance.md">Performance evidence</a>). Bench tests verified setting persistence, UI hook injection and restart on <strong>74.00.324A NA</strong> (offline and ARMv7 QEMU checks also cover <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong>); physical Commander knob feel and real-car driving remain unqualified.</p>
 
 ## Options
 

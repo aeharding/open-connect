@@ -1224,6 +1224,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         if (!out_prefs->has_menu_loop) { out_prefs->menu_loop="0"; out_prefs->has_menu_loop=1; }
         if (!out_prefs->has_hold_scroll) { out_prefs->hold_scroll="0"; out_prefs->has_hold_scroll=1; }
         if (!out_prefs->has_prefer_wireless) { out_prefs->prefer_wireless="0"; out_prefs->has_prefer_wireless=1; }
+        if (!out_prefs->has_hud_nav) { out_prefs->hud_nav="0"; out_prefs->has_hud_nav=1; }
         out_prefs->svc_count=cat.count;
         out_prefs->aa_svc="1";
         for (unsigned i=0; i<cat.count; ++i) {
@@ -1249,6 +1250,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         out_prefs->menu_loop="0"; out_prefs->has_menu_loop=1;
         out_prefs->hold_scroll="0"; out_prefs->has_hold_scroll=1;
         out_prefs->prefer_wireless="0"; out_prefs->has_prefer_wireless=1;
+        out_prefs->hud_nav="0"; out_prefs->has_hud_nav=1;
         out_prefs->pandora="1"; out_prefs->aa_svc="1"; out_prefs->svc_count=cat.count;
         for (unsigned i=0; i<cat.count; ++i) {
             out_prefs->svc_ids[i]=cat.rows[i].id;
@@ -1381,7 +1383,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
                 char pcopy[1024]; OcPrefs chk={0};
                 chk.touch="1"; chk.warning="1"; chk.base="0"; chk.wireless="0";
                 chk.aa_touch="1"; chk.aa_wireless="0"; chk.aa_svc="1"; chk.pandora="1"; chk.autoshow="0"; chk.carplay_enhanced="1"; chk.carplay_hd="0";
-                chk.source_order="0"; chk.menu_loop="0"; chk.hold_scroll="0"; chk.prefer_wireless="0";
+                chk.source_order="0"; chk.menu_loop="0"; chk.hold_scroll="0"; chk.prefer_wireless="0"; chk.hud_nav="0";
                 chk.svc_count=pre_cat.count;
                 for (unsigned i=0; i<pre_cat.count; ++i) {
                     chk.svc_ids[i]=pre_cat.rows[i].id; chk.svc_vals[i]=pre_cat.rows[i].def;

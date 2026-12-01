@@ -40,7 +40,7 @@ class TouchDisable(unittest.TestCase):
             "touch-disable.so": 8192,
             "carplay-touch.so": 16384,
             "carplay-dialog.so": 8192,
-            "aa.so": 49152,
+            "aa.so": 57344,
             "aa-nms.so": 8192,
             "usbmgr.so": 16384,
             "flush": 4096,

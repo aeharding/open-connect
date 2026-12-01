@@ -1457,6 +1457,12 @@ def _run_features_suite(
             rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            # Row 4: HUD navigation (defaults to 0; cw x1 from row 3 -> enable)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            rec_t, _ = _wait_snapshot_config(cmu, ("hud-nav=1",), prev_snap=cur_snap, timeout=20.0)
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             _leave_submenu(cmu, poll_frame)
 
             # Row 5: Audio sources (cw x1 from row 4)
@@ -1534,6 +1540,7 @@ def _run_features_suite(
                 "carplay-hd=1",
                 "aa-touch=1",
                 "aa-wireless=1",
+                "hud-nav=1",
                 "prefer-wireless=1",
                 "source-order=1",
                 "service.pandora=0",
@@ -1572,6 +1579,7 @@ def _run_features_suite(
                     "carplay-hd=1",
                     "aa-touch=1",
                     "aa-wireless=1",
+                    "hud-nav=1",
                     "prefer-wireless=1",
                     "source-order=1",
                     "service.pandora=0",
@@ -1663,6 +1671,7 @@ def _run_features_suite(
                 ("aa.so staged", "test -f /tmp/open-connect/feature/aa.so"),
                 ("aa-touch.on staged", "test -f /tmp/open-connect/feature/aa-touch.on"),
                 ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
+                ("hud-nav.on staged", "test -f /tmp/open-connect/feature/hud-nav.on"),
                 ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
                 ("usbmgr.so staged", "test -x /tmp/open-connect/feature/usbmgr.so"),
                 (

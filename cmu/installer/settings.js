@@ -14,7 +14,7 @@ var OpenConnectSettings = (function () {
   ];
 
   var own = Object.prototype.hasOwnProperty;
-  var optKeys = ["aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll", "preferWireless"];
+  var optKeys = ["aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll", "hudNav", "preferWireless"];
   var verRE = /^[0-9]+(?:\.[0-9]+){1,3}(?:[-.][a-zA-Z0-9.-]+)?$/;
 
   function isBit(value) {
@@ -46,7 +46,7 @@ var OpenConnectSettings = (function () {
         !row ||
         !/^[a-z][a-z0-9-]{0,31}$/.test(row.id) ||
         row.id <= prev ||
-        /^(aa-(?:touch|wireless)|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
+        /^(aa-(?:touch|wireless)|hud-nav|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
         !isBit(row.saved) ||
         (row.current !== null && !isBit(row.current))
       ) {
@@ -663,6 +663,7 @@ var OpenConnectSettings = (function () {
           findService(values, "android-auto") ||
           has(values, "aaWireless") ||
           has(values, "aaTouch") ||
+          has(values, "hudNav") ||
           has(values, "preferWireless")
         ) {
           addAction("Android Auto", "androidAuto", true);
@@ -706,6 +707,7 @@ var OpenConnectSettings = (function () {
         addToggle("Wireless Android Auto", "aaWireless", aaOff);
         addToggle("Prefer wireless over USB", "preferWireless", aaOff);
         addToggle("Touchscreen", "aaTouch", aaOff);
+        addToggle("HUD navigation", "hudNav", aaOff);
       } else if (index === "unknown") {
         title = prefs.failure === "restart" ? "Restart Mazda Connect" : "Change could not be confirmed";
         addAction("Return to Mazda Settings", 0);
@@ -1040,6 +1042,18 @@ var OpenConnectSettings = (function () {
           text = enabling
             ? "Keeps USB charge-only for paired wireless iPhones and Android phones (guest iPhones still use wired). Restart to apply."
             : "Restores stock USB-first behavior for wired CarPlay and Android Auto after restarting Mazda Connect.";
+        } else if (item === "hudNav") {
+          if (!has(values, item) || values[item] === desired) {
+            return;
+          }
+          row = findService(values, "android-auto");
+          if (row && !row.saved) {
+            return;
+          }
+          label = "HUD navigation";
+          text = enabling
+            ? "Shows Android Auto turn-by-turn directions on the Active Driving Display (HUD) after restarting Mazda Connect."
+            : "Stops sending Android Auto turn-by-turn directions to the Active Driving Display (HUD) after restarting Mazda Connect.";
         } else if (item === "carplayEnhanced" || item === "carplayHd") {
           if (!has(values, item) || values[item] === desired) {
             return;

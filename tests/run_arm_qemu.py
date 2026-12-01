@@ -2661,26 +2661,32 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
             for plug in (ram / "feature/vui-plugins").iterdir():
                 assert (chroot / os.readlink(plug).lstrip("/")).is_file(), (region, plug.name)
 
-            # 3) ARMv7 Settings API toggle (`set siriusxm 1 0`) exercises seal-publish + DAB retention
+            # 3) ARMv7 Settings API toggle (`set siriusxm 1 0`) via HTTP POST exercises seal-publish + DAB retention
             (ram / "sessions").mkdir(mode=0o700, exist_ok=True)
             set_sess = ram / "sessions/session-setreg"
             set_sess.mkdir(mode=0o700)
             for nm in ("files.sha256", "api", "VERSION"):
                 shutil.copyfile(data / "packages" / pkg_id / nm, set_sess / nm)
                 (set_sess / nm).chmod(0o700 if nm == "api" else 0o600)
+            tok = "a" * 32
+            (set_sess / "token").write_text(tok + "\n")
+            (set_sess / "token").chmod(0o600)
             (ram / "runtime").symlink_to("/tmp/open-connect/sessions/session-setreg")
+            api_body = f"{tok}|{snap_id}|set|siriusxm|1|0"
+            api_req = (
+                f"POST /control HTTP/1.1\r\n"
+                f"Content-Type: text/plain\r\n"
+                f"Content-Length: {len(api_body)}\r\n"
+                f"\r\n"
+                f"{api_body}"
+            )
             r_api = chroot_run(
                 chroot,
                 [
                     "/tmp/open-connect/sessions/session-setreg/api",
-                    "--handle",
-                    "/tmp/open-connect/sessions/session-setreg",
-                    snap_id,
-                    "set",
-                    "siriusxm",
-                    "1",
-                    "0",
+                    "/tmp/open-connect/sessions/session-setreg/token",
                 ],
+                input_text=api_req,
             )
             assert r_api.returncode == 0 and '"ok":true' in r_api.stdout, (
                 f"{region} api set siriusxm failed: {r_api.returncode} {r_api.stdout!r} {r_api.stderr!r}"

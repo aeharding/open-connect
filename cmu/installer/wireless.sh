@@ -157,7 +157,7 @@ applied_policy() {
         case "$l" in
             *bWifiSupport*) test "$l" = '<config><name>bWifiSupport</name><value>TRUE</value></config>' || return 1; w=$((w+1));;
             *bOOBSupport*) test "$l" = '<config><name>bOOBSupport</name><value>TRUE</value></config>' || return 1; o=$((o+1));;
-            *NaviSupported*) test "$l" = "<config><name>NaviSupported</name><value>$expect_navi</value></config>" || return 1; nv=$((nv+1));;
+            *'>NaviSupported'*) test "$l" = "<config><name>NaviSupported</name><value>$expect_navi</value></config>" || return 1; nv=$((nv+1));;
             *uiIAPRestartChargingThreshold*) test "$l" = '<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>' || return 1; c=$((c+1));;
         esac
     done < "$T"

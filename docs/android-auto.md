@@ -67,7 +67,7 @@ Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behav
 - **Full-color J78 HUD:** additionally displays the next street/guidance name synced with each maneuver.
 - Clears the HUD automatically when navigation ends, CarPlay or Android Auto stops, or the phone disconnects. On the **Android Auto** page, this option is disabled while **Android Auto** itself is turned off (it remains accessible under **Apple CarPlay**).
 
-Live bench verification on `74.00.324A NA` confirmed Android Auto `<navigation>` `ENUM` negotiation and end-to-end `libaap_interface.so` → `aa.so` → `com.jci.vbs.navi` (`9/9` `VBS_OK` replies), as well as CarPlay `NaviSupported=TRUE` and end-to-end `libdevmgr_interface.so` → `carplay-dialog.so` → `com.jci.vbs.navi` (`9/9` `VBS_OK` replies). Live on-road GPS route generation and visual inspection on a physical Active Driving Display remain pending real-car qualification.
+Live bench verification on `74.00.324A NA` confirmed Android Auto `<navigation>` `ENUM` negotiation and end-to-end `libaap_interface.so` → `aa.so` → `com.jci.vbs.navi` (`9/9` `VBS_OK` replies), as well as CarPlay `NaviSupported=TRUE` and `libdevmgr_interface.so` → `carplay-dialog.so` → `com.jci.vbs.navi` (`9/9` `VBS_OK` replies; subsequent `eDevMgrOpenDevice`/`eDevMgrRegisterProcess` gating refinements are covered in ASan/UBSan host tests). Live on-road GPS route generation and visual inspection on a physical Active Driving Display remain pending real-car qualification.
 
 ## Change the setting
 

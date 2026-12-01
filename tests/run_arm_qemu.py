@@ -1661,6 +1661,7 @@ def part_b_full_lifecycle(
             "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
             "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+            "<config><name>NativeNaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
         )
         r_wa = chroot_run(
@@ -1713,6 +1714,7 @@ def part_b_full_lifecycle(
             "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>bWifiSupport</name><value>TRUE</value></config>\n"
             "<config><name>bOOBSupport</name><value>TRUE</value></config>\n"
+            "<config><name>NativeNaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
         )
         r_wcp0 = chroot_run(

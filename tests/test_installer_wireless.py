@@ -20,6 +20,7 @@ XML = (
     b"<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
     b"<config><name>location</name><value>actual-gps-provider</value></config>\n"
     b"<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+    b"<config><name>NativeNaviSupported</name><value>FALSE</value></config>\n"
     b"<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n</root>\n"
 )
 
@@ -1099,6 +1100,9 @@ class InstallerWireless(unittest.TestCase):
                 out = self.target.read_bytes()
                 self.assertIn(
                     b"<config><name>NaviSupported</name><value>TRUE</value></config>", out
+                )
+                self.assertIn(
+                    b"<config><name>NativeNaviSupported</name><value>FALSE</value></config>", out
                 )
                 if wl_on:
                     self.assertIn(

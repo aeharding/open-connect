@@ -159,6 +159,7 @@ extern uint32_t dbus_message_iter_append_basic(oc_hdbus_iter_t *iter, int type, 
 extern uint32_t dbus_message_iter_open_container(
     oc_hdbus_iter_t *iter, int type, const char *sig, oc_hdbus_iter_t *sub);
 extern uint32_t dbus_message_iter_close_container(oc_hdbus_iter_t *iter, oc_hdbus_iter_t *sub);
+extern void dbus_message_iter_abandon_container(oc_hdbus_iter_t *iter, oc_hdbus_iter_t *sub);
 #endif
 
 #define OC_HPOLL_STOP (OC_HPOLLIN | OC_HPOLLHUP | OC_HPOLLERR | OC_HPOLLNVAL)
@@ -669,8 +670,12 @@ static int hdbus_send_msg1(DBusConnection *conn, uint32_t maneuver, uint16_t dis
              dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &dist_unit) &&
              dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_UINT16, &spd) &&
              dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &spd_unit) &&
-             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit) &&
-             dbus_message_iter_close_container(&it, &st);
+             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit);
+        if (ok) {
+            ok = dbus_message_iter_close_container(&it, &st) ? 1 : 0;
+        } else {
+            dbus_message_iter_abandon_container(&it, &st);
+        }
     }
     if (ok) {
         ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;
@@ -694,8 +699,12 @@ static int hdbus_send_msg2(DBusConnection *conn, const char *street, uint8_t syn
     int ok = 0;
     if (dbus_message_iter_open_container(&it, OC_HDBUS_TYPE_STRUCT, NULL, &st)) {
         ok = dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_STRING, &s) &&
-             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit) &&
-             dbus_message_iter_close_container(&it, &st);
+             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit);
+        if (ok) {
+            ok = dbus_message_iter_close_container(&it, &st) ? 1 : 0;
+        } else {
+            dbus_message_iter_abandon_container(&it, &st);
+        }
     }
     if (ok) {
         ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;

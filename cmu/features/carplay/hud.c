@@ -167,6 +167,7 @@ extern uint32_t dbus_message_iter_append_basic(oc_chdbus_iter_t *iter, int type,
 extern uint32_t dbus_message_iter_open_container(
     oc_chdbus_iter_t *iter, int type, const char *sig, oc_chdbus_iter_t *sub);
 extern uint32_t dbus_message_iter_close_container(oc_chdbus_iter_t *iter, oc_chdbus_iter_t *sub);
+extern void dbus_message_iter_abandon_container(oc_chdbus_iter_t *iter, oc_chdbus_iter_t *sub);
 #endif
 
 #define OC_CHPOLL_STOP (OC_CHPOLLIN | OC_CHPOLLHUP | OC_CHPOLLERR | OC_CHPOLLNVAL)
@@ -644,6 +645,13 @@ static int cp_is_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+static int cp_has_digit_in(const char *str, size_t start, size_t end) {
+    for (size_t i = start; i < end; ++i) {
+        if (cp_is_digit(str[i])) return 1;
+    }
+    return 0;
+}
+
 /*
  * Strictly parse a leading numeric distance token ("0.4", "0.4 mi.", "0.250",
  * "500", "1,200", "0,8", "1.234,5", "1/2", "1/4", "1 1/2") into fixed-point
@@ -682,7 +690,8 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
         if (den == 0u ||
             (fpos < actual &&
              (cp_is_digit(str[fpos]) || str[fpos] == '/' || str[fpos] == '.' ||
-              str[fpos] == ','))) {
+              str[fpos] == ',')) ||
+            cp_has_digit_in(str, fpos, actual)) {
             return 0;
         }
         if (lead_ovf || lead_val > 6553u) return 0;
@@ -716,7 +725,8 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
             if (den == 0u ||
                 (fpos < actual &&
                  (cp_is_digit(str[fpos]) || str[fpos] == '/' || str[fpos] == '.' ||
-                  str[fpos] == ','))) {
+                  str[fpos] == ',')) ||
+                cp_has_digit_in(str, fpos, actual)) {
                 return 0;
             }
             if (lead_ovf) {
@@ -753,8 +763,11 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
             break;
         }
     }
-    /* Reject malformed embedded '/' right after a decimal/grouped token (e.g. "1.5/2"). */
-    if (tok_end < actual && str[tok_end] == '/') return 0;
+    /* Reject trailing '/' or any remaining ASCII digits (e.g. "1 500 m", "1\xc2\xa0500 m",
+     * "1'500 m", "1..5", "1,.5") so caller falls back cleanly to exact dist_meters. */
+    if ((tok_end < actual && str[tok_end] == '/') || cp_has_digit_in(str, tok_end, actual)) {
+        return 0;
+    }
 
     size_t dec_pos = tok_end;
     if (sep_count > 0) {
@@ -775,17 +788,23 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
                 dec_pos = last_sep;
             }
         }
-        /* Validate every thousands-group before dec_pos has exactly 3 digits (rejects "1.2.3"). */
+        /* Validate every thousands-group before dec_pos uses a consistent separator
+         * and has exactly 3 digits (rejects "1.2.3", "1,234.567.890"). */
         size_t grp_digits = 0u;
         int seen_grp_sep = 0;
+        char grp_sep_ch = '\0';
         for (size_t i = tok_start; i < dec_pos; ++i) {
             char c = str[i];
             if (cp_is_digit(c)) {
                 ++grp_digits;
             } else {
-                if (seen_grp_sep && grp_digits != 3u) return 0;
-                if (!seen_grp_sep && (grp_digits == 0u || grp_digits > 3u)) return 0;
-                seen_grp_sep = 1;
+                if (seen_grp_sep) {
+                    if (c != grp_sep_ch || grp_digits != 3u) return 0;
+                } else {
+                    if (grp_digits == 0u || grp_digits > 3u) return 0;
+                    grp_sep_ch = c;
+                    seen_grp_sep = 1;
+                }
                 grp_digits = 0u;
             }
         }
@@ -1307,8 +1326,12 @@ static int chdbus_send_msg1(DBusConnection *conn, uint32_t maneuver, uint16_t di
              dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_BYTE, &dist_unit) &&
              dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_UINT16, &spd) &&
              dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_BYTE, &spd_unit) &&
-             dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_BYTE, &sync_bit) &&
-             dbus_message_iter_close_container(&it, &st);
+             dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_BYTE, &sync_bit);
+        if (ok) {
+            ok = dbus_message_iter_close_container(&it, &st) ? 1 : 0;
+        } else {
+            dbus_message_iter_abandon_container(&it, &st);
+        }
     }
     if (ok) {
         ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;
@@ -1332,8 +1355,12 @@ static int chdbus_send_msg2(DBusConnection *conn, const char *street, uint8_t sy
     int ok = 0;
     if (dbus_message_iter_open_container(&it, OC_CHDBUS_TYPE_STRUCT, NULL, &st)) {
         ok = dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_STRING, &s) &&
-             dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_BYTE, &sync_bit) &&
-             dbus_message_iter_close_container(&it, &st);
+             dbus_message_iter_append_basic(&st, OC_CHDBUS_TYPE_BYTE, &sync_bit);
+        if (ok) {
+            ok = dbus_message_iter_close_container(&it, &st) ? 1 : 0;
+        } else {
+            dbus_message_iter_abandon_container(&it, &st);
+        }
     }
     if (ok) {
         ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;

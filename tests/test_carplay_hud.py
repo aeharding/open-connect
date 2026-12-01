@@ -106,13 +106,6 @@ typedef struct {
     uint8_t _pad3;
 } t_guidance_t;
 
-typedef struct {
-    uint32_t dev_type;
-    void *dev_h;
-    uint8_t pad[0x848 - 2 * sizeof(void *)];
-    uint32_t notify_state;
-} t_dev_info_t;
-
 _Static_assert(sizeof(t_maneuver_t) == 812u, "mn size");
 _Static_assert(sizeof(t_guidance_t) == 1600u, "rg size");
 
@@ -417,12 +410,28 @@ static void test_maneuver_and_distance_mapping(void) {
     assert(d == 3000u && u == OC_HUD_UNIT_YD);
     oc_test_cp_hud_map_distance(1, 99999, 1, "99999", 5, 1, 2, &d, &u);
     assert(d == 65535u && u == OC_HUD_UNIT_M);
-    /* Malformed strings fall back cleanly to dist_meters */
+    /* Malformed, space/NBSP/NNBSP/apostrophe-grouped, and mixed-sep strings fall back to dist_meters */
     oc_test_cp_hud_map_distance(1, 450, 1, "1/0", 3, 1, 1, &d, &u);
     assert(d == 4500u && u == OC_HUD_UNIT_M);
     oc_test_cp_hud_map_distance(1, 450, 1, "1/2/3", 5, 1, 1, &d, &u);
     assert(d == 4500u && u == OC_HUD_UNIT_M);
+    oc_test_cp_hud_map_distance(1, 450, 1, "1/2 3", 5, 1, 1, &d, &u);
+    assert(d == 4500u && u == OC_HUD_UNIT_M);
     oc_test_cp_hud_map_distance(1, 450, 1, "1.2.3", 5, 1, 1, &d, &u);
+    assert(d == 4500u && u == OC_HUD_UNIT_M);
+    oc_test_cp_hud_map_distance(1, 1500, 1, "1 500 m", 7, 1, 2, &d, &u);
+    assert(d == 15u && u == OC_HUD_UNIT_KM);
+    oc_test_cp_hud_map_distance(1, 1500, 1, "1\xc2\xa0" "500 m", 8, 1, 2, &d, &u);
+    assert(d == 15u && u == OC_HUD_UNIT_KM);
+    oc_test_cp_hud_map_distance(1, 1500, 1, "1\xe2\x80\xaf" "500 m", 9, 1, 2, &d, &u);
+    assert(d == 15u && u == OC_HUD_UNIT_KM);
+    oc_test_cp_hud_map_distance(1, 1500, 1, "1'500 m", 7, 1, 2, &d, &u);
+    assert(d == 15u && u == OC_HUD_UNIT_KM);
+    oc_test_cp_hud_map_distance(1, 450, 1, "1..5", 4, 1, 1, &d, &u);
+    assert(d == 4500u && u == OC_HUD_UNIT_M);
+    oc_test_cp_hud_map_distance(1, 450, 1, "1,.5", 4, 1, 1, &d, &u);
+    assert(d == 4500u && u == OC_HUD_UNIT_M);
+    oc_test_cp_hud_map_distance(1, 450, 1, "1,234.567.890", 13, 1, 1, &d, &u);
     assert(d == 4500u && u == OC_HUD_UNIT_M);
     oc_test_cp_hud_map_distance(1, 450, 0, NULL, 0, 0, 0, &d, &u);
     assert(d == 4500u && u == OC_HUD_UNIT_M);

@@ -14,7 +14,7 @@ BEGIN {
     if ($0 !~ /^<config><name>bOOBSupport<\/name><value>(FALSE|TRUE)<\/value><\/config>\r?$/) { bad = 1; exit 1 }
     if (wireless == "1") sub(/<value>FALSE<\/value>/, "<value>TRUE</value>")
 }
-/NaviSupported/ {
+/(^|[^A-Za-z0-9_])NaviSupported/ {
     navi++
     if ($0 !~ /^<config><name>NaviSupported<\/name><value>(FALSE|TRUE)<\/value><\/config>\r?$/) { bad = 1; exit 1 }
     if (hud_nav == "1") sub(/<value>FALSE<\/value>/, "<value>TRUE</value>")

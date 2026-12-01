@@ -1710,6 +1710,7 @@ def part_b_full_lifecycle(
         ), (r_wa0.returncode, r_wa0.stdout, r_wa0.stderr)
         dm_wcp = chroot / "tmp/dm-wcp.xml"
         dm_wcp.write_text(
+            "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>bWifiSupport</name><value>TRUE</value></config>\n"
             "<config><name>bOOBSupport</name><value>TRUE</value></config>\n"
             "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
@@ -1721,6 +1722,8 @@ def part_b_full_lifecycle(
                 "awk",
                 "-v",
                 "wireless=0",
+                "-v",
+                "hud_nav=0",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/tmp/dm-wcp.xml",
@@ -1729,24 +1732,27 @@ def part_b_full_lifecycle(
         dm_wcp.unlink()
         assert (
             r_wcp0.returncode == 0
+            and "<config><name>NaviSupported</name><value>FALSE</value></config>" in r_wcp0.stdout
             and "<config><name>bWifiSupport</name><value>TRUE</value></config>" in r_wcp0.stdout
             and "<config><name>bOOBSupport</name><value>TRUE</value></config>" in r_wcp0.stdout
             and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
             in r_wcp0.stdout
         ), (r_wcp0.returncode, r_wcp0.stdout, r_wcp0.stderr)
-        # Exercise BusyBox awk exit-to-END bad=1 guard on malformed 3rd line (wifi==1 && oob==1 && charge==1)
-        # and missing/invalid -v wireless mode.
+        # Exercise BusyBox awk exit-to-END bad=1 guard on malformed line and missing/invalid modes.
         dm_bad3 = chroot / "tmp/dm-bad3.xml"
         dm_bad3.write_text(
+            "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
             "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
             "<config><name>uiIAPRestartChargingThreshold</name><value>BAD</value></config>\n"
         )
         for bad_args in (
-            ["-v", "wireless=1", "/tmp/dm-bad3.xml"],
-            ["-v", "wireless=0", "/tmp/dm-bad3.xml"],
+            ["-v", "wireless=1", "-v", "hud_nav=0", "/tmp/dm-bad3.xml"],
+            ["-v", "wireless=0", "-v", "hud_nav=0", "/tmp/dm-bad3.xml"],
             ["/tmp/dm-bad3.xml"],
-            ["-v", "wireless=2", "/tmp/dm-bad3.xml"],
+            ["-v", "wireless=0", "/tmp/dm-bad3.xml"],
+            ["-v", "wireless=2", "-v", "hud_nav=0", "/tmp/dm-bad3.xml"],
+            ["-v", "wireless=0", "-v", "hud_nav=2", "/tmp/dm-bad3.xml"],
         ):
             r_b3 = chroot_run(
                 chroot,
@@ -1772,6 +1778,8 @@ def part_b_full_lifecycle(
                 "awk",
                 "-v",
                 "wireless=1",
+                "-v",
+                "hud_nav=0",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/etc/devmgr_config_master.xml",

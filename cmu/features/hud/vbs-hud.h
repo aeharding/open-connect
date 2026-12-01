@@ -121,8 +121,8 @@ static inline uint32_t oc_hud_roundabout_icon(int is_left_traffic, int32_t angle
     if (angle_deg > 0 && angle_deg <= 360) {
         uint32_t adj = (uint32_t)angle_deg + 15u;
         k = oc_hud_mod_u32(oc_hud_div_u32(adj, 30u), 12u);
-    } else if (exit_num >= 1 && exit_num <= 4) {
-        k = oc_hud_mod_u32((uint32_t)exit_num * 3u, 12u);
+    } else if (exit_num >= 1) {
+        k = (exit_num <= 3) ? ((uint32_t)exit_num * 3u) : 0u;
     }
     return (is_left_traffic ? OC_HUD_ICON_ROUNDABOUT_LHT_0 : OC_HUD_ICON_ROUNDABOUT_RHT_0) + k;
 }

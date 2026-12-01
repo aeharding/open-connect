@@ -669,8 +669,8 @@ static int hdbus_send_msg1(DBusConnection *conn, uint32_t maneuver, uint16_t dis
              dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &dist_unit) &&
              dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_UINT16, &spd) &&
              dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &spd_unit) &&
-             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit);
-        if (!dbus_message_iter_close_container(&it, &st)) ok = 0;
+             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit) &&
+             dbus_message_iter_close_container(&it, &st);
     }
     if (ok) {
         ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;
@@ -694,8 +694,8 @@ static int hdbus_send_msg2(DBusConnection *conn, const char *street, uint8_t syn
     int ok = 0;
     if (dbus_message_iter_open_container(&it, OC_HDBUS_TYPE_STRUCT, NULL, &st)) {
         ok = dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_STRING, &s) &&
-             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit);
-        if (!dbus_message_iter_close_container(&it, &st)) ok = 0;
+             dbus_message_iter_append_basic(&st, OC_HDBUS_TYPE_BYTE, &sync_bit) &&
+             dbus_message_iter_close_container(&it, &st);
     }
     if (ok) {
         ok = dbus_connection_send(conn, msg, NULL) ? 1 : 0;

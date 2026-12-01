@@ -17,7 +17,12 @@ static int run(int argc, char **argv) {
         return ok?0:1;
     }
     if (argc==3 && oc_equal(argv[1],"--write-diag") && oc_key(argv[2])) {
-        ok=oc_usb_export_diag(root,argv[2]);
+        const char *derr=0;
+        ok=oc_usb_export_diag_err(root,argv[2],&derr);
+        if (!ok && derr) {
+            (void)oc_write_all(1,derr,oc_length(derr));
+            (void)oc_write_all(1,"\n",1);
+        }
         (void)oc_close(root);
         return ok?0:1;
     }

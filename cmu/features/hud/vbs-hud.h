@@ -217,4 +217,52 @@ static inline void oc_hud_copy_utf8(char dst[OC_HUD_STREET_CAP], const char *src
     dst[out] = '\0';
 }
 
+/* Tiny no-division / no-libc ASCII formatters for /tmp/open-connect/hud-*.diag. */
+static inline void oc_hud_buf_str(char *buf, size_t cap, size_t *pos, const char *s) {
+    while (*s && *pos + 1u < cap) {
+        buf[(*pos)++] = *s++;
+    }
+    if (*pos < cap) buf[*pos] = '\0';
+}
+
+static inline void oc_hud_buf_u32(char *buf, size_t cap, size_t *pos, uint32_t v) {
+    char tmp[12];
+    size_t n = 0u;
+    do {
+        uint32_t q = oc_hud_div_u32(v, 10u);
+        tmp[n++] = (char)('0' + (v - q * 10u));
+        v = q;
+    } while (v != 0u && n < sizeof(tmp));
+    while (n > 0u && *pos + 1u < cap) {
+        buf[(*pos)++] = tmp[--n];
+    }
+    if (*pos < cap) buf[*pos] = '\0';
+}
+
+static inline void oc_hud_buf_i32(char *buf, size_t cap, size_t *pos, int32_t v) {
+    uint32_t mag;
+    if (v < 0) {
+        if (*pos + 1u < cap) buf[(*pos)++] = '-';
+        mag = (uint32_t)(-(v + 1)) + 1u;
+    } else {
+        mag = (uint32_t)v;
+    }
+    oc_hud_buf_u32(buf, cap, pos, mag);
+}
+
+static inline void oc_hud_buf_hex(char *buf, size_t cap, size_t *pos, uint32_t v) {
+    char tmp[8];
+    size_t n = 0u;
+    do {
+        uint32_t nib = v & 0xfu;
+        tmp[n++] = (char)(nib < 10u ? ('0' + nib) : ('a' + (nib - 10u)));
+        v >>= 4;
+    } while (v != 0u && n < sizeof(tmp));
+    oc_hud_buf_str(buf, cap, pos, "0x");
+    while (n > 0u && *pos + 1u < cap) {
+        buf[(*pos)++] = tmp[--n];
+    }
+    if (*pos < cap) buf[*pos] = '\0';
+}
+
 #endif

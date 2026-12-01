@@ -5,10 +5,12 @@
  * Linked into carplay-dialog.so alongside dialog.c inside jciCARPLAY. Works
  * identically over both Wired USB CarPlay and Wireless CarPlay:
  *
- *   1. wireless.sh + wireless-device.awk flips NaviSupported=TRUE in
- *      /tmp/devmgr_config_edit.xml when /tmp/open-connect/feature/hud-nav.on
- *      is staged, so ipoddev_full_auth advertises RouteGuidanceDisplayComponent
- *      (NaviCompId 0x5555) during iAP2 identification.
+ *   1. wireless.sh + wireless-device.awk flips NaviSupported=TRUE and rewrites
+ *      NaviCompId to decimal 21845 (fixing Mazda's stock 0x5555 parsed via
+ *      base-10 strtol(..., 10) -> 0) in /tmp/devmgr_config_edit.xml when
+ *      /tmp/open-connect/feature/hud-nav.on is staged, so ipoddev_full_auth
+ *      advertises RouteGuidanceDisplayComponent (NaviCompId 0x5555) during
+ *      iAP2 identification.
  *   2. Interposes eDevMgrRegisterProcess (wraps mirroring service callbacks
  *      DisabledCap and DeviceNotify for Wired USB and Wireless detach clearing),
  *      eDevMgrRegisterMirroringCallback (13-slot callback struct, slots [8] =
@@ -64,6 +66,10 @@ typedef ssize_t oc_chssize_t;
 #else
 #define RTLD_NEXT ((void *)-1)
 #define OC_CHO_RDONLY 0
+#define OC_CHO_WRONLY 01
+#define OC_CHO_CREAT 0100
+#define OC_CHO_TRUNC 01000
+#define OC_CHO_NOFOLLOW 0100000
 #define OC_CHO_CLOEXEC 02000000
 #define OC_CHF_SETFD 2
 #define OC_CHF_GETFL 3
@@ -498,6 +504,92 @@ static uint8_t g_desired_dist_unit;
 static char g_desired_street[OC_HUD_STREET_CAP];
 static char g_dest_name[OC_HUD_STREET_CAP];
 static uint32_t g_desired_seq;
+
+/* Lightweight runtime diagnostic counters written to /tmp/open-connect/hud-cp.diag. */
+static uint32_t g_diag_reg_proc;
+static uint32_t g_diag_reg_mirror;
+static uint32_t g_diag_open_ok;
+static uint32_t g_diag_open_miss;
+static int32_t g_diag_start_rc = -999;
+static uint32_t g_diag_guid_cnt;
+static uint32_t g_diag_guid_drop;
+static uint32_t g_diag_man_cnt;
+static uint32_t g_diag_man_drop;
+static uint32_t g_diag_rg_valid;
+static uint32_t g_diag_rg_state;
+static uint32_t g_diag_mn_valid;
+static uint32_t g_diag_mn_type;
+static uint32_t g_diag_vbs_ok;
+static uint32_t g_diag_vbs_err;
+static uint32_t g_diag_last_icon;
+static uint32_t g_diag_last_dist;
+static uint32_t g_diag_last_unit;
+static uint32_t g_diag_last_sync;
+static int cp_hud_enabled(void);
+
+static void cp_diag_write(void) {
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+    (void)g_diag_reg_proc; (void)g_diag_reg_mirror; (void)g_diag_open_ok; (void)g_diag_open_miss;
+    (void)g_diag_start_rc; (void)g_diag_guid_cnt; (void)g_diag_guid_drop; (void)g_diag_man_cnt;
+    (void)g_diag_man_drop; (void)g_diag_rg_valid; (void)g_diag_rg_state; (void)g_diag_mn_valid;
+    (void)g_diag_mn_type; (void)g_diag_vbs_ok; (void)g_diag_vbs_err; (void)g_diag_last_icon;
+    (void)g_diag_last_dist; (void)g_diag_last_unit; (void)g_diag_last_sync;
+    return;
+#else
+    char buf[384];
+    size_t pos = 0u;
+    oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, cp_hud_enabled() ? 1u : 0u);
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " reg_p=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_reg_proc, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " reg_m=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_reg_mirror, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " open_ok=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_open_ok, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " open_miss=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_open_miss, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " start_rc=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_start_rc, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nguid=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_guid_cnt, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " guid_drop=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_guid_drop, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " rg_v=");
+    oc_hud_buf_hex(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_rg_valid, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " rg_st=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_rg_state, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nman=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_man_cnt, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " man_drop=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_man_drop, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " mn_v=");
+    oc_hud_buf_hex(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_mn_valid, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " mn_t=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_mn_type, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nvbs_ok=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_err=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " icon=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_icon, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " dist=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_dist, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " unit=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_unit, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " sync=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
+    static const char kDiag[] = "/tmp/open-connect/hud-cp.diag";
+    int fd = open(kDiag,
+                  OC_CHO_WRONLY | OC_CHO_CREAT | OC_CHO_TRUNC | OC_CHO_NOFOLLOW | OC_CHO_NONBLOCK |
+                      OC_CHO_CLOEXEC,
+                  0644);
+    if (fd >= 0) {
+        (void)write(fd, buf, pos);
+        close(fd);
+    }
+#endif
+}
 
 static void cp_ensure_sync(void) {
     if (__atomic_load_n(&g_cp_sync_state, __ATOMIC_ACQUIRE) == 2) return;
@@ -1028,6 +1120,9 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
     if (!data) return;
 
     const oc_cp_maneuver_update_t *m = (const oc_cp_maneuver_update_t *)data;
+    uint32_t mc = __atomic_add_fetch(&g_diag_man_cnt, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mn_valid, m->valid_info, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mn_type, m->maneuver_type, __ATOMIC_RELAXED);
     if (!(m->valid_info & OC_IAP2_MN_BIT_INDEX)) return;
 
     uint32_t mtype = (m->valid_info & OC_IAP2_MN_BIT_TYPE) ? m->maneuver_type : 0u;
@@ -1049,6 +1144,8 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
 
     pthread_mutex_lock(&g_cp_hud_lock);
     if (!g_hud_proc || proc_h != g_hud_proc || !g_active_dev || dev_h != g_active_dev) {
+        __atomic_add_fetch(&g_diag_man_drop, 1u, __ATOMIC_RELAXED);
+        if (mc == 1u || (mc & 15u) == 0u) cp_wake_locked();
         pthread_mutex_unlock(&g_cp_hud_lock);
         return;
     }
@@ -1087,6 +1184,8 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
     if (changed) {
         ++g_desired_seq;
         cp_wake_locked();
+    } else if (mc == 1u || (mc & 15u) == 0u) {
+        cp_wake_locked();
     }
     pthread_mutex_unlock(&g_cp_hud_lock);
 }
@@ -1102,6 +1201,11 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
 
     const oc_cp_guidance_update_t *g = (const oc_cp_guidance_update_t *)data;
     uint32_t v = g->valid_info;
+    uint32_t gc = __atomic_add_fetch(&g_diag_guid_cnt, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_rg_valid, v, __ATOMIC_RELAXED);
+    if (v & OC_IAP2_RG_BIT_ROUTE_STATE) {
+        __atomic_store_n(&g_diag_rg_state, g->route_state, __ATOMIC_RELAXED);
+    }
 
     char dest_buf[OC_HUD_STREET_CAP];
     int have_dest_update = 0;
@@ -1127,6 +1231,8 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
 
     pthread_mutex_lock(&g_cp_hud_lock);
     if (!g_hud_proc || proc_h != g_hud_proc || !g_active_dev || dev_h != g_active_dev) {
+        __atomic_add_fetch(&g_diag_guid_drop, 1u, __ATOMIC_RELAXED);
+        if (gc == 1u || (gc & 15u) == 0u) cp_wake_locked();
         pthread_mutex_unlock(&g_cp_hud_lock);
         return;
     }
@@ -1217,6 +1323,8 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
 
     if (changed) {
         ++g_desired_seq;
+        cp_wake_locked();
+    } else if (gc == 1u || (gc & 15u) == 0u) {
         cp_wake_locked();
     }
     pthread_mutex_unlock(&g_cp_hud_lock);
@@ -1477,6 +1585,7 @@ static void cp_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retry
         }
         c = chdbus_open();
         if (!c) {
+            __atomic_add_fetch(&g_diag_vbs_err, 1u, __ATOMIC_RELAXED);
             *retry_pending_io = 1;
             *retry_at_io = cp_now_ms() + OC_CP_HUD_RECONNECT_MS;
             return;
@@ -1490,6 +1599,7 @@ static void cp_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retry
         ok2 = chdbus_send_msg2(c, street, sync_bit);
     }
     if (!ok1 || !ok2) {
+        __atomic_add_fetch(&g_diag_vbs_err, 1u, __ATOMIC_RELAXED);
         if (ok1 && !is_clear) {
             *has_sent_io = 1;
             *last_valid_io = 0;
@@ -1503,6 +1613,11 @@ static void cp_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retry
         *retry_at_io = cp_now_ms() + OC_CP_HUD_RECONNECT_MS;
         return;
     }
+    __atomic_add_fetch(&g_diag_vbs_ok, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_icon, maneuver, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_dist, dist_tenths, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_unit, dist_unit, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_sync, sync_bit, __ATOMIC_RELAXED);
     *retry_pending_io = 0;
     *sync_counter = next_sync;
     last_sent->maneuver = maneuver;
@@ -1628,6 +1743,7 @@ static void *cp_hud_worker_main(void *arg) {
         }
 
         oc_chpollfd_t pfds[2];
+        cp_diag_write();
         pfds[0].fd = stop_fd;
         pfds[0].events = OC_CHPOLLIN;
         pfds[0].revents = 0;
@@ -1834,6 +1950,7 @@ int eDevMgrRegisterProcess(void **proc_h_out, uint32_t svc_type, const void *svc
         pthread_mutex_lock(&g_cp_hud_lock);
         g_hud_proc = *proc_h_out;
         pthread_mutex_unlock(&g_cp_hud_lock);
+        __atomic_add_fetch(&g_diag_reg_proc, 1u, __ATOMIC_RELAXED);
     }
     return rc;
 }
@@ -1881,6 +1998,7 @@ int eDevMgrRegisterMirroringCallback(void *proc_h, void *cbs, void *user_ctx) {
         return rc;
     }
 
+    __atomic_add_fetch(&g_diag_reg_mirror, 1u, __ATOMIC_RELAXED);
     cp_start_worker(proc_h);
     return rc;
 }
@@ -1913,11 +2031,18 @@ int eDevMgrOpenDevice(void *proc_h, void *dev_h) {
     pthread_mutex_unlock(&g_cp_hud_lock);
 
     if (should_start) {
+        __atomic_add_fetch(&g_diag_open_ok, 1u, __ATOMIC_RELAXED);
         /* Invoke synchronously right after real_open inside SessionActive::EnableCap
          * (matching stock iPodStartCallStateUpdates for both Wired & Wireless CarPlay)
          * while device->open_clients is guaranteed live in ipoddev_full_auth. */
-        (void)call_start_navi(proc_h, dev_h);
+        int nav_rc = call_start_navi(proc_h, dev_h);
+        __atomic_store_n(&g_diag_start_rc, (int32_t)nav_rc, __ATOMIC_RELAXED);
+    } else {
+        __atomic_add_fetch(&g_diag_open_miss, 1u, __ATOMIC_RELAXED);
     }
+    pthread_mutex_lock(&g_cp_hud_lock);
+    cp_wake_locked();
+    pthread_mutex_unlock(&g_cp_hud_lock);
     return rc;
 }
 

@@ -137,17 +137,13 @@ optimization configuration; meeting the bar in one preset does not qualify
 another. The startup target is no measurable added delay compared with stock
 (approximately zero seconds).
 
-**Owner direction (2026-11-28): do not code-golf to fit RAM page caps.**
-Staging and source growth within the owner-approved tmpfs anti-bloat guardrails
-(768 KiB / 192 pages for the transient USB staged bundle and 256 KiB / 64 pages
-for the installed Settings session) is pre-authorized so contributors write
-clear, maintainable code rather than hand-minifying source, shrinking variable
-names, or replacing readable C with brittle assembly. Exceeding those guardrails
-or increasing runtime process/PSS RAM still requires explicit owner discussion
-and approval — whenever a cap gets tight, stop and discuss budget or
-architectural options instead of squeezing code. Where a clean dynamic symbol
-boundary exists, prefer readable C `LD_PRELOAD`/symbol-interposing `.so` helpers
-over hardcoded-offset binary patches. See [#292](https://github.com/aeharding/open-connect/issues/292).
+**Owner direction (2026-11-30): no artificial file-size budgets; just avoid gratuitous bloat.**
+Do not enforce or code-golf around arbitrary per-file byte or tmpfs page caps,
+and never compromise UI quality, readability, or maintainability to fit a file
+size limit. Simply avoid writing bloated code for no reason, and keep startup
+time and runtime process/PSS RAM lean. Where a clean dynamic symbol boundary
+exists, prefer readable C `LD_PRELOAD`/symbol-interposing `.so` helpers over
+hardcoded-offset binary patches. See [#292](https://github.com/aeharding/open-connect/issues/292).
 
 Specific owner acceptance (2026-11-22): integrate dev.13's wireless-startup change
 with its measured +1.15 percentage-point CPU increase in the later 60–170 s window

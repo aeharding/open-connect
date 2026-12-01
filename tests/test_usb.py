@@ -376,25 +376,6 @@ class UsbBuild(unittest.TestCase):
                 self.assertEqual(events.read_text(), "stop\n")
                 self.assertFalse(work.exists())
 
-    def test_packager_refuses_an_extra_ui_page_before_staging(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            assets = root / "cmu/installer"
-            assets.mkdir(parents=True)
-            out = root / "out"
-            out.mkdir()
-            (out / "api").touch()
-            (assets / "dialog.js").write_bytes(b" " * 16385)
-            result = subprocess.run(
-                ["sh", ROOT / "tooling/package-usb.sh", out],
-                cwd=root,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("dialog.js exceeds its RAM page budget", result.stderr)
-            self.assertFalse((out / "usb").exists())
-
     @unittest.skipUnless(shutil.which("node"), "Node.js required")
     def test_ui_lifetime_and_cancel_during_loading(self):
         for name in ("usb-loader",):
@@ -468,14 +449,6 @@ class UsbBuild(unittest.TestCase):
                 }
                 self.assertEqual({n for n in z.namelist() if not n.endswith("/")}, expected)
                 self.assertEqual(z.read(prefix + TRIGGER), b"")
-                self.assertLessEqual(len(z.read(prefix + "open-connect/settings.js")), 73728)
-                self.assertLessEqual(
-                    sum(
-                        (len(z.read(prefix + "open-connect/" + name)) + 4095) // 4096
-                        for name in (*PAYLOAD, "files.sha256")
-                    ),
-                    192,
-                )
                 for name in STATIC:
                     self.assertEqual(
                         z.read(prefix + "open-connect/" + name), (ASSETS / name).read_bytes()

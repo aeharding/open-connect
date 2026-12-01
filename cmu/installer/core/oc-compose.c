@@ -1874,11 +1874,13 @@ static __attribute__((noinline)) void dg_slot_name(unsigned idx, char out[40]) {
     (void)oc_join4(out,40,"open-connect-diagnostics.",d,".txt",0);
 }
 
-int oc_usb_export_diag(int root, const char *reason) {
+int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
+    if (err_out) *err_out="export_failed";
     if (root<0 || !reason || !*reason) return 0;
+    int manual=oc_equal(reason,"manual");
     static const char *const vnames[4]={"sda1","sdb1","sdc1","sdd1"};
     long mnt=oc_beneath(root,"tmp/mnt",OC_DIRECTORY,0);
-    if (mnt<0) return 0;
+    if (mnt<0) { if (err_out) *err_out="usb_not_found"; return 0; }
     int vfd=-1, was_ro=0, dup=0; char mnt_path[32]; mnt_path[0]=0;
     for (unsigned i=0; i<4; ++i) {
         char vabs[32]; OcMeta tm={0};
@@ -1887,12 +1889,17 @@ int oc_usb_export_diag(int root, const char *reason) {
         if (!mode) continue;
         long vd=oc_openat((int)mnt,vnames[i],OC_DIRECTORY,0);
         if (vd<0) continue;
-        if (oc_metadata((int)vd,"open-connect-log",&tm)<0 || (tm.mode&OC_TYPE)!=OC_REGULAR) { (void)oc_close((int)vd); continue; }
+        if (!manual && (oc_metadata((int)vd,"open-connect-log",&tm)<0 || (tm.mode&OC_TYPE)!=OC_REGULAR)) {
+            (void)oc_close((int)vd); continue;
+        }
         if (vfd>=0 || dup) { (void)oc_close((int)vd); if (vfd>=0) { (void)oc_close(vfd); vfd=-1; } dup=1; continue; }
         vfd=(int)vd; was_ro=(mode==2); (void)oc_join(mnt_path,sizeof mnt_path,vabs,"");
     }
     (void)oc_close((int)mnt);
-    if (vfd<0) return 0;
+    if (vfd<0) {
+        if (err_out) *err_out=dup?"multiple_usb_volumes":"usb_not_found";
+        return 0;
+    }
 
     for (unsigned i=0; i<=10; ++i) {
         char nm[40]; OcMeta sm={0};
@@ -1945,6 +1952,8 @@ int oc_usb_export_diag(int root, const char *reason) {
             {"feature/wireless-applied","wireless_applied",0,5},
             {"startup-times","startup_times",1024,4},
             {"feature/carplay.xml","carplay_xml",4096,4},
+            {"hud-cp.diag","hud_cp_diag",512,4},
+            {"hud-aa.diag","hud_aa_diag",512,4},
         };
         for (unsigned i=0; i<sizeof items/sizeof *items; ++i) {
             int fd=(items[i].flags&4)?ram:root;
@@ -1986,5 +1995,10 @@ done:
     if (remounted && !oc_usb_remount(root,mnt_path,0)) ok=0;
     if (dlfd>=0) (void)oc_close(dlfd);
     if (ram>=0) (void)oc_close(ram);
+    if (ok && err_out) *err_out=0;
     return ok;
+}
+
+int oc_usb_export_diag(int root, const char *reason) {
+    return oc_usb_export_diag_err(root, reason, 0);
 }

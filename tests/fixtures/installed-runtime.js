@@ -738,6 +738,13 @@ assert.equal(f.operation('export')[0].body,`${f.token}|${'b'.repeat(64)}|export|
 f.reply(f.operation('export')[0],null);
 f.reply(f.requests.at(-1),f.state({...developer,touch:1,touchCurrent:1,restart:false}));
 assert.equal(f.pages.at(-1).list2Ctrl.title.text1,'Restart Mazda Connect');
+// Developer options -> Export diagnostic log wire framing.
+f=warm({...developer,touch:1,touchCurrent:1,restart:false});
+select(f,'developer');select(f,'exportDiag');f.pick('export');
+assert.equal(f.operation('export')[0].body,`${f.token}|${'b'.repeat(64)}|export|diag|-|-`);
+f.reply(f.operation('export')[0],f.state({...developer,touch:1,touchCurrent:1,restart:false}));
+assert.equal(f.dialog.props.title,'Diagnostic log exported');
+f.pick('ok');
 f=warm({...developer,touch:1,touchCurrent:1,restart:false});
 select(f,'backup');select(f,'importPrefs');f.pick('import');
 assert.equal(f.operation('import')[0].body,`${f.token}|${'b'.repeat(64)}|import|prefs|-|-`);

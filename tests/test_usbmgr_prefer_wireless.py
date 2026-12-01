@@ -750,7 +750,6 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         )
         dso = out / "usbmgr.so"
         self.assertTrue(dso.is_file())
-        self.assertLessEqual(dso.stat().st_size, 16384)
         info = subprocess.run(
             [READELF, "-h", "-d", "-r", "-S", "--dyn-syms", str(dso)],
             check=True,

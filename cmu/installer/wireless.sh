@@ -143,25 +143,35 @@ stop_worker() {
     worker_done=1
 }
 applied_policy() {
-    local sz w o c nv n cr l expect_navi
+    local sz w o c nv nid n cr l expect_navi
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1
     sz=$(stat -c %s "$T") || return 1
     case "$sz" in ''|*[!0-9]*) return 1;; esac
     test "$sz" -le 65536 || return 1
     expect_navi=FALSE
     if is_hud_nav; then expect_navi=TRUE; fi
-    w=0; o=0; c=0; nv=0; n=0; cr=$(printf '\r')
+    w=0; o=0; c=0; nv=0; nid=0; n=0; cr=$(printf '\r')
     while IFS= read -r l || test -n "$l"; do
         n=$((n+1)); test "$n" -le 512 || return 1
         l=${l%"$cr"}
         case "$l" in
             *bWifiSupport*) test "$l" = '<config><name>bWifiSupport</name><value>TRUE</value></config>' || return 1; w=$((w+1));;
             *bOOBSupport*) test "$l" = '<config><name>bOOBSupport</name><value>TRUE</value></config>' || return 1; o=$((o+1));;
-            *'>NaviSupported'*) test "$l" = "<config><name>NaviSupported</name><value>$expect_navi</value></config>" || return 1; nv=$((nv+1));;
+            *'>NaviSupported<'*) test "$l" = "<config><name>NaviSupported</name><value>$expect_navi</value></config>" || return 1; nv=$((nv+1));;
+            *'>NaviCompId<'*)
+                if test "$expect_navi" = TRUE; then
+                    test "$l" = '<config><name>NaviCompId</name><value>21845</value></config>' || return 1
+                else
+                    case "$l" in
+                        '<config><name>NaviCompId</name><value>'*'</value></config>') ;;
+                        *) return 1;;
+                    esac
+                fi
+                nid=$((nid+1));;
             *uiIAPRestartChargingThreshold*) test "$l" = '<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>' || return 1; c=$((c+1));;
         esac
     done < "$T"
-    test "$w:$o:$nv:$c" = 1:1:1:1
+    test "$w:$o:$nv:$nid:$c" = 1:1:1:1:1
 }
 finish() {
     trap - EXIT

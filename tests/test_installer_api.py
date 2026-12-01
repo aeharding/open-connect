@@ -187,7 +187,9 @@ class InstallerApi(unittest.TestCase):
             self.request((TOKEN + "|-|uninstall|confirm|-|-").encode()),
             self.request((TOKEN + "|-|export|-|-|-").encode()),
             self.request((TOKEN + "|-|export|other|-|-").encode()),
+            self.request((TOKEN + "|-|export|diag|0|-").encode()),
             self.request((TOKEN + "|-|import|other|-|-").encode()),
+            self.request((TOKEN + "|-|import|diag|-|-").encode()),
             valid.replace(b"status", b"sta\x00us"),
             self.request((TOKEN + "|-|status|-|-|-|extra").encode()),
             self.request((TOKEN + "|-|set|" + "a" * 33 + "|0|1").encode()),
@@ -226,6 +228,11 @@ class InstallerApi(unittest.TestCase):
             self.assertEqual(
                 json.loads(response.split(b"\r\n\r\n", 1)[1]), {"ok": True, "closed": False}
             )
+
+    def test_export_diag_passes_http_framing(self):
+        result = self.invoke(self.request((TOKEN + "|-|export|diag|-|-").encode()))
+        self.assertIn(b"200 OK", result.stdout)
+        self.assertNotIn(b"bad_request", result.stdout)
 
 
 @unittest.skipUnless(shutil.which("clang"), "Clang required")

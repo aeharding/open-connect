@@ -35,7 +35,17 @@ Export your Open Connect preferences to a plain-text file on a USB drive, restor
 
 Open Connect writes `open-connect.prefs` at the root of the USB drive (replacing any existing `open-connect.prefs`).
 
-## Automatic USB diagnostic logs
+## Diagnostic logs
+
+### Export on demand
+
+1. Insert a single **FAT32** USB drive.
+2. Open **Settings → System → Open Connect → Developer options**.
+3. Select **Export diagnostic log** and confirm **Export**.
+
+Open Connect writes `open-connect-diagnostics.txt` at the root of the USB drive (rotating previous snapshots up to `.9.txt`) without needing an `open-connect-log` sentinel file.
+
+### Automatic USB diagnostic logs
 
 To capture real-car diagnostic snapshots without enabling SSH or navigating Settings before turning off the car:
 

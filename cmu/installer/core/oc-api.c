@@ -1066,6 +1066,88 @@ static __attribute__((noinline)) int oc_handle_export_prefs(OcApiCtx *c) {
     return ok ? oc_api_emit_ctx(c,0,0) : api_err(c,"export_failed");
 }
 
+static __attribute__((noinline)) int oc_handle_export_diag(OcApiCtx *c) {
+    if (c->is_usb || !oc_equal(c->exp,"-") || !oc_equal(c->des,"-")) return api_err(c,"invalid_request");
+    if (!c->exists || !oc_equal(c->rec[1],"active")) return api_err(c,"not_installed");
+    char cur_pkg[65];
+    if (!oc_snap_package_only(c->data,c->rec[5],cur_pkg) || !oc_equal(cur_pkg,c->settings_pkg))
+        return api_err(c,"restart_required");
+    if (!oc_equal(cur_pkg,c->rec[3]) || !oc_session_mf_matches(c->session_dir,c->rec[3]))
+        return api_err(c,"state_changed");
+    if (c->ram<0) return api_err(c,"export_failed");
+
+    /* Fail fast before collecting diagnostics while holding /tmp/open-connect/lock. */
+    {
+        static const char *const vnames[4]={"sda1","sdb1","sdc1","sdd1"};
+        long mnt=oc_beneath(c->root,"tmp/mnt",OC_DIRECTORY,0);
+        if (mnt<0) return api_err(c,"usb_not_found");
+        unsigned vcnt=0;
+        for (unsigned i=0; i<4; ++i) {
+            if (oc_absent_at((int)mnt,vnames[i])) continue;
+            char vabs[32];
+            if (oc_join(vabs,sizeof vabs,"/tmp/mnt/",vnames[i]) && oc_vfat_mount_mode(c->root,vabs)) ++vcnt;
+        }
+        (void)oc_close((int)mnt);
+        if (vcnt==0) return api_err(c,"usb_not_found");
+        if (vcnt>1) return api_err(c,"multiple_usb_volumes");
+    }
+
+    OcManifest pmf;
+    int pdir=oc_open_pkg_verified(c->data,c->rec[3],api_mem.mf_buf,sizeof api_mem.mf_buf,&pmf);
+    if (pdir<0) return api_err(c,"state_changed");
+    const char *sdig=oc_digest(&pmf,"session.sh"), *idig=oc_digest(&pmf,"install");
+    char sgot[65], igot[65]; OcMeta sm={0}, im={0};
+    int vok=sdig && idig &&
+        oc_hash_file_at(pdir,"session.sh",sgot,&sm) && oc_equal(sgot,sdig) &&
+        sm.size<=262144 && (sm.mode&OC_TYPE)==OC_REGULAR &&
+        sm.uid==(unsigned)c->owner && sm.gid==(unsigned)c->group &&
+        oc_hash_file_at(pdir,"install",igot,&im) && oc_equal(igot,idig) &&
+        im.size<=4194304 && im.mode==(OC_REGULAR|0700) &&
+        im.uid==(unsigned)c->owner && im.gid==(unsigned)c->group;
+    (void)oc_close(pdir);
+    if (!vok) return api_err(c,"state_changed");
+
+    char dbase[320], sess_path[512], inst_path[512];
+    if (!oc_data_base(c->root_path,dbase,sizeof dbase) ||
+        !oc_join4(sess_path,sizeof sess_path,dbase,"/packages/",c->rec[3],"/session.sh") ||
+        !oc_join4(inst_path,sizeof inst_path,dbase,"/packages/",c->rec[3],"/install"))
+        return api_err(c,"export_failed");
+
+    long tfd=oc_openat(c->ram,"diag-body.tmp",OC_RW|OC_CREATE|OC_TRUNC,0600);
+    if (tfd<0) return api_err(c,"export_failed");
+#ifdef OC_HOST
+    char *s_argv[]={"/bin/sh",sess_path,"--diag-body",0};
+    (void)oc_run_cmd("/bin/sh",s_argv,(int)tfd,0,0,-1);
+#else
+    char *s_argv[]={"/bin/busybox","timeout","-t","15","/bin/sh",sess_path,"--diag-body",0};
+    (void)oc_run_cmd("/bin/busybox",s_argv,(int)tfd,0,0,-1);
+#endif
+    if (oc_seek_set((int)tfd,0)<0) {
+        (void)oc_close((int)tfd);
+        (void)oc_unlink(c->ram,"diag-body.tmp");
+        return api_err(c,"export_failed");
+    }
+    char ebuf[64];
+    ebuf[0]=0;
+#ifdef OC_HOST
+    char *i_argv[]={inst_path,"--write-diag","manual",0};
+    int rc=oc_run_cmd_io(inst_path,i_argv,(int)tfd,-1,ebuf,sizeof ebuf,-1);
+#else
+    char *i_argv[]={"/bin/busybox","timeout","-t","15",inst_path,"--write-diag","manual",0};
+    int rc=oc_run_cmd_io("/bin/busybox",i_argv,(int)tfd,-1,ebuf,sizeof ebuf,-1);
+#endif
+    (void)oc_close((int)tfd);
+    (void)oc_unlink(c->ram,"diag-body.tmp");
+    if (rc==0) return oc_api_emit_ctx(c,0,0);
+
+    for (unsigned i=0; ebuf[i]; ++i) {
+        if (ebuf[i]=='\n' || ebuf[i]=='\r') { ebuf[i]=0; break; }
+    }
+    if (oc_equal(ebuf,"usb_not_found")) return api_err(c,"usb_not_found");
+    if (oc_equal(ebuf,"multiple_usb_volumes")) return api_err(c,"multiple_usb_volumes");
+    return api_err(c,"export_failed");
+}
+
 static __attribute__((noinline)) int oc_handle_import_prefs(OcApiCtx *c) {
     if (!oc_equal(c->exp,"-") || !oc_equal(c->des,"-")) return api_err(c,"invalid_request");
     char bs_path[512]; OcCatalog cat;
@@ -1208,7 +1290,7 @@ static __attribute__((noinline)) int oc_handle_install(OcApiCtx *c) {
 enum {
     OP_DM_USB=1, OP_DM_DONE=2, OP_ST_SET=3, OP_ST_COMP=4, OP_ST_FULL=5,
     OP_RESTART=6, OP_UNINSTALL=7, OP_RECOVER=8, OP_IMPORT=9, OP_ACC_SET=10,
-    OP_FAST_SET=11, OP_INSTALL=12, OP_EXPORT_PREFS=13, OP_IMPORT_PREFS=14
+    OP_FAST_SET=11, OP_INSTALL=12, OP_EXPORT_PREFS=13, OP_IMPORT_PREFS=14, OP_EXPORT_DIAG=15
 };
 
 static int oc_api_dispatch(OcApiCtx *c, int kind) {
@@ -1348,6 +1430,7 @@ static int oc_api_dispatch(OcApiCtx *c, int kind) {
     if (kind==OP_UNINSTALL) return oc_handle_uninstall(c);
     if (kind==OP_IMPORT || kind==OP_ACC_SET) return oc_handle_access(c,kind==OP_IMPORT);
     if (kind==OP_EXPORT_PREFS) return oc_handle_export_prefs(c);
+    if (kind==OP_EXPORT_DIAG) return oc_handle_export_diag(c);
     if (kind==OP_IMPORT_PREFS) return oc_handle_import_prefs(c);
     return oc_handle_fast_set(c);
 }
@@ -1366,6 +1449,8 @@ static int oc_api_handle_dir(const char *session_dir, const char *rev, const cha
         kind=(oc_equal(arg,"uart")||oc_equal(arg,"ssh")) ? OP_ACC_SET : OP_FAST_SET;
     } else if (oc_equal(op,"export") && oc_equal(arg,"prefs")) {
         kind=OP_EXPORT_PREFS;
+    } else if (oc_equal(op,"export") && oc_equal(arg,"diag")) {
+        kind=OP_EXPORT_DIAG;
     } else if (oc_equal(op,"import") && oc_equal(arg,"prefs")) {
         kind=OP_IMPORT_PREFS;
     } else if (arg_dash) {

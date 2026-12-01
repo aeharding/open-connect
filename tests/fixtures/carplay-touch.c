@@ -418,7 +418,8 @@ int main(int argc, char **argv) {
                     buf[n] = '\0';
                     fclose(fp);
                     if (strstr(buf, " in=0 ") && strstr(buf, " max_in=19 ") &&
-                        strstr(buf, " derr=2 ")) {
+                        strstr(buf, " sent=35 ") && strstr(buf, " derr=2 ") &&
+                        strstr(buf, " done=28 ")) {
                         settled = 1;
                         break;
                     }

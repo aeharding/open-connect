@@ -625,7 +625,33 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
                 (sess_fw / exe).chmod(0o700)
             data_bak = chroot / "tmp/mnt/data_persist/.oc-bak"
             data.rename(data_bak)
+            ver_path = chroot / "jci/version.ini"
+            orig_ver = ver_path.read_text()
             try:
+                # WRONG_VER fails closed in unmodified `install` with unsupported_firmware + oc_diag.
+                r_inst_fw = chroot_run(
+                    chroot,
+                    [
+                        "/tmp/open-connect/sessions/session-usbfw/install",
+                        "/tmp/open-connect/sessions/session-usbfw",
+                    ],
+                )
+                fw_lines = r_inst_fw.stdout.splitlines()
+                assert (
+                    r_inst_fw.returncode == 1
+                    and len(fw_lines) >= 2
+                    and fw_lines[0] == "unsupported_firmware"
+                    and fw_lines[1].startswith(
+                        "DIAG|firmware_guard|/jci/version.ini|version_mismatch|"
+                    )
+                ), (r_inst_fw.returncode, r_inst_fw.stdout, r_inst_fw.stderr)
+
+                # With valid NA version.ini, unmodified `install` proceeds to stock dependency SHA-256 checks.
+                ver_path.write_text(
+                    'JCI_SW_VER="MAZ_CMU-150_74.00.324"\n'
+                    'JCI_SW_VER_PATCH="A"\n'
+                    'JCI_SW_FLAVOR="cmu150_NA"\n'
+                )
                 r_inst2 = chroot_run(
                     chroot,
                     [
@@ -634,6 +660,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
                     ],
                 )
             finally:
+                ver_path.write_text(orig_ver)
                 data_bak.rename(data)
             inst2_lines = r_inst2.stdout.splitlines()
             assert (

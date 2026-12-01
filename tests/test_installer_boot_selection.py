@@ -3555,7 +3555,7 @@ class NativeBootSelection(unittest.TestCase):
                     self.assertFalse(cp_flag.exists())
                     self.assertFalse(aa_flag.exists())
 
-    def test_hud_nav_stages_aa_so_and_flag_only_with_android_auto(self):
+    def test_hud_nav_stages_carplay_flag_and_aapa_shim(self):
         for hud, aa_svc in ((0, 1), (1, 0), (1, 1)):
             with self.subTest(hud=hud, aa_svc=aa_svc):
                 self.setUp()
@@ -3571,8 +3571,12 @@ class NativeBootSelection(unittest.TestCase):
                 res = self.invoke()
                 self.assertEqual(res.returncode, 0, res.stderr)
                 aa_so = self.ram / "feature/aa.so"
+                cp_so = self.ram / "feature/carplay-dialog.so"
                 hud_flag = self.ram / "feature/hud-nav.on"
-                self.assertEqual(hud_flag.is_file(), bool(hud and aa_svc))
+                self.assertEqual(hud_flag.is_file(), bool(hud))
+                self.assertEqual(cp_so.is_file(), bool(hud))
+                if hud:
+                    self.assertEqual(cp_so.stat().st_mode & 0o777, 0o755)
                 if hud and aa_svc:
                     self.assertTrue(aa_so.is_file())
                     self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "cmu/installer"
 XML = (
     b"<root>\n<config><name>serial</name><value>example-vehicle</value></config>\r\n"
+    b"<config><name>NaviSupported</name><value>FALSE</value></config>\n"
     b"<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
     b"<config><name>location</name><value>actual-gps-provider</value></config>\n"
     b"<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
@@ -480,7 +481,15 @@ class InstallerWireless(unittest.TestCase):
         content = self.interrupt_at(marker, 1)
         self.assertEqual(
             content,
-            XML.replace(b">FALSE<", b">TRUE<").replace(
+            XML.replace(
+                b"<name>bWifiSupport</name><value>FALSE</value>",
+                b"<name>bWifiSupport</name><value>TRUE</value>",
+            )
+            .replace(
+                b"<name>bOOBSupport</name><value>FALSE</value>",
+                b"<name>bOOBSupport</name><value>TRUE</value>",
+            )
+            .replace(
                 b"<name>uiIAPRestartChargingThreshold</name><value>90</value>",
                 b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
             ),
@@ -1062,11 +1071,55 @@ class InstallerWireless(unittest.TestCase):
                     timeout=5,
                 )
                 self.assertNotEqual(r.returncode, 0)
-        # Missing or invalid wireless mode variable must refuse.
-        for extra in ([], ["-v", "wireless=2"]):
+        # Missing or invalid wireless or hud_nav mode variable must refuse.
+        for extra in ([], ["-v", "wireless=2"], ["-v", "wireless=0", "-v", "hud_nav=2"]):
             r = subprocess.run(
                 [*awk_cmd, *extra, "-f", awk_path],
                 input=XML,
+                capture_output=True,
+                timeout=5,
+            )
+            self.assertNotEqual(r.returncode, 0)
+
+    def test_hud_nav_enables_navi_supported_with_or_without_wireless(self):
+        for wl_on in (False, True):
+            with self.subTest(wireless=wl_on):
+                self.setUp()
+                if not wl_on:
+                    (self.feature / "wireless.on").unlink()
+                (self.feature / "hud-nav.on").write_text("1\n")
+                result = self.run_helper()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                out = self.target.read_bytes()
+                self.assertIn(
+                    b"<config><name>NaviSupported</name><value>TRUE</value></config>", out
+                )
+                if wl_on:
+                    self.assertIn(
+                        b"<config><name>bWifiSupport</name><value>TRUE</value></config>", out
+                    )
+                    self.assert_released(1)
+                else:
+                    self.assertIn(
+                        b"<config><name>bWifiSupport</name><value>FALSE</value></config>", out
+                    )
+                    self.assert_released(0)
+
+        # Missing, malformed, or duplicate NaviSupported with hud_nav=1 must refuse.
+        awk_path = str(self.feature / "wireless-device.awk")
+        busybox = shutil.which("busybox")
+        awk_cmd = [busybox, "awk"] if busybox else ["awk"]
+        for bad_xml in (
+            XML.replace(b"<config><name>NaviSupported</name><value>FALSE</value></config>\n", b""),
+            XML.replace(
+                b"<config><name>NaviSupported</name><value>FALSE</value></config>",
+                b"<config><name>NaviSupported</name><value>MAYBE</value></config>",
+            ),
+            XML + b"<config><name>NaviSupported</name><value>FALSE</value></config>\n",
+        ):
+            r = subprocess.run(
+                [*awk_cmd, "-v", "wireless=0", "-v", "hud_nav=1", "-f", awk_path],
+                input=bad_xml,
                 capture_output=True,
                 timeout=5,
             )

@@ -463,7 +463,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             ("ignition", 8192, 8),
             ("touch-disable.so", 8192, 8),
             ("carplay-touch.so", 16384, 16),
-            ("carplay-dialog.so", 8192, 8),
+            ("carplay-dialog.so", 24576, 24),
             ("aa.so", 57344, 56),
             ("aa-nms.so", 8192, 8),
             ("usbmgr.so", 16384, 16),
@@ -1658,6 +1658,7 @@ def part_b_full_lifecycle(
         # Real BusyBox `wireless-device.awk` (positive transform + fail-closed) & `defer-*` guards.
         dm_in = chroot / "tmp/dm-test.xml"
         dm_in.write_text(
+            "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
             "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
             "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
             "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n"
@@ -1669,6 +1670,8 @@ def part_b_full_lifecycle(
                 "awk",
                 "-v",
                 "wireless=1",
+                "-v",
+                "hud_nav=1",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/tmp/dm-test.xml",
@@ -1681,6 +1684,8 @@ def part_b_full_lifecycle(
                 "awk",
                 "-v",
                 "wireless=0",
+                "-v",
+                "hud_nav=0",
                 "-f",
                 f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}/wireless-device.awk",
                 "/tmp/dm-test.xml",
@@ -1689,6 +1694,7 @@ def part_b_full_lifecycle(
         dm_in.unlink()
         assert (
             r_wa.returncode == 0
+            and "<config><name>NaviSupported</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>bWifiSupport</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>bOOBSupport</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
@@ -1696,6 +1702,7 @@ def part_b_full_lifecycle(
         ), (r_wa.returncode, r_wa.stdout, r_wa.stderr)
         assert (
             r_wa0.returncode == 0
+            and "<config><name>NaviSupported</name><value>FALSE</value></config>" in r_wa0.stdout
             and "<config><name>bWifiSupport</name><value>FALSE</value></config>" in r_wa0.stdout
             and "<config><name>bOOBSupport</name><value>FALSE</value></config>" in r_wa0.stdout
             and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"

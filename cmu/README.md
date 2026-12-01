@@ -103,7 +103,9 @@ After VBS renders its normal Device Manager XML, one bounded pre-Device-Manager
 process (`open_connect_wireless`, running `wireless.sh` + `wireless-device.awk`)
 runs on every selected boot before releasing Device Manager initialization: it
 sets `uiIAPRestartChargingThreshold` to `101` in all modes (disabling the legacy
-iAP2 100%→90% stop/restart charging cycle, #339) and, only when Wireless CarPlay
+iAP2 100%→90% stop/restart charging cycle, #339), sets `NaviSupported` to `TRUE`
+when `hud-nav.on` is staged (enabling iAP2 CarPlay RouteGuidance on wired and
+wireless CarPlay), and, only when Wireless CarPlay
 (`wireless=1`) is enabled, changes `bWifiSupport` and `bOOBSupport` to `TRUE`
 along with wireless service arguments in the selected RAM profile.
 The physical master XML, board detection, GPS and native modules stay original.
@@ -122,7 +124,10 @@ and native `MDModeDisplayFirstDialog` consent bypass, gated independently by
 (`blm_nms_svc` interposer used only when `aa-wireless=1` with `wireless=0` so
 stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and
 `features/carplay/` holds the CarPlay multi-touch shim (`carplay-touch.so`) and
-native `DisplayDialogSignal` consent bypass shim (`carplay-dialog.so`), and
+the `jciCARPLAY` interposer (`carplay-dialog.so`, linking `dialog.c` for native
+`DisplayDialogSignal` consent bypass gated on `warning.on` and `hud.c` + shared
+`features/hud/vbs-hud.h` for CarPlay iAP2 RouteGuidance HUD forwarding gated on
+`hud-nav.on`), and
 `features/usbmgr/` builds `usbmgr.so` (boot-scoped `jciUSBMGR` interposer loaded
 only when `prefer-wireless=1`, keeping paired Wireless CarPlay iPhones and
 AOA-capable Android phones charge-only on USB so active wireless sessions are

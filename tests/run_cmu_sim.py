@@ -1830,6 +1830,7 @@ def _run_features_suite(
                 "/tmp/open-connect/feature/wireless-new.xml "
                 "/tmp/open-connect/feature/wireless-applied.next && "
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
@@ -1842,6 +1843,7 @@ def _run_features_suite(
             )
             assert r_wl.returncode == 0 and r_wl.output.splitlines() == [
                 "0",
+                "<config><name>NaviSupported</name><value>TRUE</value></config>",
                 "<config><name>bWifiSupport</name><value>FALSE</value></config>",
                 "<config><name>bOOBSupport</name><value>FALSE</value></config>",
                 "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",

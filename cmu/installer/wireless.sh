@@ -88,9 +88,11 @@ prepare_aa_wireless() {
 }
 is_wireless() { test -f "$R/wireless.on" && test ! -L "$R/wireless.on"; }
 is_aa_wireless() { test -f "$R/aa-wireless.on" && test ! -L "$R/aa-wireless.on"; }
+is_hud_nav() { test -f "$R/hud-nav.on" && test ! -L "$R/hud-nav.on"; }
 prepare_devmgr() {
-    local wl=0 before id m o
+    local wl=0 hn=0 before id m o
     if is_wireless; then wl=1; fi
+    if is_hud_nav; then hn=1; fi
     sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || return 1
     sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || return 1
     sha_is /jci/devicemanager/libdevicemanager.so 88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563 || return 1
@@ -102,7 +104,7 @@ prepare_devmgr() {
     o=$(stat -c '%u:%g' "$T") || return 1
     (set -C; cat "$T" > "$R/wireless-original.xml") || return 1
     sha_is "$R/wireless-original.xml" "$before" || return 1
-    awk -v wireless="$wl" -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || return 1
+    awk -v wireless="$wl" -v hud_nav="$hn" -f "$R/wireless-device.awk" "$R/wireless-original.xml" > "$R/wireless-new.xml" || return 1
     chmod "$m" "$R/wireless-new.xml" || return 1
     chown "$o" "$R/wireless-new.xml" || return 1
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1

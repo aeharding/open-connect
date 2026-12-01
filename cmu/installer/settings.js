@@ -655,6 +655,7 @@ var OpenConnectSettings = (function () {
           has(values, "carplayAutoshow") ||
           has(values, "carplayEnhanced") ||
           has(values, "carplayHd") ||
+          has(values, "hudNav") ||
           has(values, "preferWireless")
         ) {
           addAction("Apple CarPlay", "carplay", true);
@@ -699,6 +700,7 @@ var OpenConnectSettings = (function () {
         addEntry(2);
         addToggle("Enhanced CarPlay", "carplayEnhanced");
         addToggle("High-resolution CarPlay", "carplayHd");
+        addToggle("HUD navigation", "hudNav");
       } else if (index === "androidAuto") {
         title = "Android Auto";
         row = findService(values, "android-auto");
@@ -1046,14 +1048,16 @@ var OpenConnectSettings = (function () {
           if (!has(values, item) || values[item] === desired) {
             return;
           }
-          row = findService(values, "android-auto");
-          if (row && !row.saved) {
-            return;
+          if (choice === "androidAuto") {
+            row = findService(values, "android-auto");
+            if (row && !row.saved) {
+              return;
+            }
           }
           label = "HUD navigation";
           text = enabling
-            ? "Shows Android Auto turn-by-turn directions on the Active Driving Display (HUD) after restarting Mazda Connect."
-            : "Stops sending Android Auto turn-by-turn directions to the Active Driving Display (HUD) after restarting Mazda Connect.";
+            ? "Shows CarPlay and Android Auto turn-by-turn directions on Mazda's HUD after restarting Mazda Connect."
+            : "Stops sending CarPlay and Android Auto turn-by-turn directions to Mazda's HUD after restarting Mazda Connect.";
         } else if (item === "carplayEnhanced" || item === "carplayHd") {
           if (!has(values, item) || values[item] === desired) {
             return;

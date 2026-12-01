@@ -86,24 +86,34 @@ NON_NA_ABSENT_VUI = frozenset(
 )
 
 
+def _parse_quoted(line, key):
+    prefix = key + '="'
+    if not (line.startswith(prefix) and line.endswith('"')):
+        raise ValueError(f"malformed {key} line in /jci/version.ini")
+    return line[len(prefix) : -1]
+
+
 def detect_region(firmware):
     vpath = firmware / "jci/version.ini"
-    if not vpath.is_file():
-        return "NA"
+    if not vpath.is_file() or vpath.is_symlink():
+        raise ValueError("missing or non-regular /jci/version.ini")
+    raw = vpath.read_text()
+    if not raw.endswith("\n"):
+        raise ValueError("unterminated /jci/version.ini")
     ver = patch_v = flavor = None
-    for line in vpath.read_text().splitlines():
+    for line in raw.splitlines():
         if line.startswith("JCI_SW_VER="):
             if ver is not None:
                 raise ValueError("duplicate JCI_SW_VER in /jci/version.ini")
-            ver = line.split("=", 1)[1].strip('"')
+            ver = _parse_quoted(line, "JCI_SW_VER")
         elif line.startswith("JCI_SW_VER_PATCH="):
             if patch_v is not None:
                 raise ValueError("duplicate JCI_SW_VER_PATCH in /jci/version.ini")
-            patch_v = line.split("=", 1)[1].strip('"')
+            patch_v = _parse_quoted(line, "JCI_SW_VER_PATCH")
         elif line.startswith("JCI_SW_FLAVOR="):
             if flavor is not None:
                 raise ValueError("duplicate JCI_SW_FLAVOR in /jci/version.ini")
-            flavor = line.split("=", 1)[1].strip('"')
+            flavor = _parse_quoted(line, "JCI_SW_FLAVOR")
     region = REGION_VERSION.get((ver, patch_v, flavor))
     if region is None:
         raise ValueError(f"unsupported firmware tuple: {ver} {patch_v} {flavor}")
@@ -186,9 +196,6 @@ def inputs(firmware):
     paths = {}
     for name, target, digest in entries:
         source = firmware / target.removeprefix("/")
-        if not source.is_file() and name.startswith(("carplay/", "wireless/")):
-            # Minimal unit fixtures in test_firmware_check.py only mock core+base+vui pins.
-            continue
         if sha(source) != digest:
             raise ValueError("unsupported exact original: " + target)
         paths[name] = source
@@ -516,6 +523,7 @@ def main(argv=None):
             "OC_FIRMWARE_CHECK_DIR": str(output),
             "OC_HOST_CC": host_cc,
             "OC_OBJDUMP": objdump,
+            "OC_REGION": detect_region(paths["version.ini"].parents[1]),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         run(

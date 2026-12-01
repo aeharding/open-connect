@@ -39,6 +39,13 @@ typedef struct { char *name, *digest; } OcMember;
 typedef struct { OcMember rows[OC_MEMBERS]; unsigned count; } OcManifest;
 typedef struct { const char *key, *path, *digest; int stock; } OcPin;
 
+typedef enum {
+    OC_REGION_UNKNOWN = 0,
+    OC_REGION_NA = 1,
+    OC_REGION_EU = 2,
+    OC_REGION_ADR = 3
+} OcRegion;
+
 typedef struct {
     int root, data, ram, lock, snapshot, baseline, package, composed, stage, observer, log;
     char record[1024], next[1024], config[1024], access[320], selector[256], base_config[1024], base_access[320];
@@ -54,6 +61,7 @@ typedef struct {
     long owner, group, parent;
     int selected, access_present, base_access_present, input_failure;
     int gated, gate_sent, released, metadata_drift, touch_drift;
+    OcRegion region;
     unsigned ui_aliases; /* Low three bits: attempted; next three: linked. */
     OcMeta ui_identity[3];
 } OcBoot;
@@ -248,12 +256,6 @@ extern OcDiag oc_diag;
 void oc_diag_clear(void);
 void oc_diag_set(const char *step, const char *path, const char *reason,
                  const char *expected, const char *actual);
-typedef enum {
-    OC_REGION_UNKNOWN = 0,
-    OC_REGION_NA = 1,
-    OC_REGION_EU = 2,
-    OC_REGION_ADR = 3
-} OcRegion;
 extern const char *const oc_root_names[19];
 extern const char *const oc_root_paths[19];
 extern const char oc_manager_digest[];
@@ -277,6 +279,8 @@ const char *oc_region_name(OcRegion region);
 const char *oc_root_digest_for(OcRegion region, unsigned idx);
 const char *oc_wl128x_digest_for(OcRegion region);
 const char *oc_wl128x_composed_for(OcRegion region);
+int oc_vui_plugin_allowed(OcRegion region, const char *name);
+int oc_vui_plugin_is_dab(const char *name);
 OcRegion oc_version_region_text(char *text);
 OcRegion oc_version_region(int root, char *scratch, unsigned cap);
 OcRegion oc_version_region_or_host_default(int root, char *scratch, unsigned cap);

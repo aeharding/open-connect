@@ -62,7 +62,9 @@ class PrivateFirmware(unittest.TestCase):
             '  p.svc_ids[1] = "pandora"; p.svc_vals[1] = argv[8];\n'
             '  p.svc_ids[2] = "siriusxm"; p.svc_vals[2] = getenv("OC_SXM");\n'
             "  p.svc_count = 3;\n"
-            "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p, OC_REGION_NA) ? 0 : 1;\n"
+            '  const char *rs = getenv("OC_REGION");\n'
+            "  OcRegion reg = (rs && rs[0]=='E') ? OC_REGION_EU : ((rs && rs[0]=='A') ? OC_REGION_ADR : OC_REGION_NA);\n"
+            "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p, reg) ? 0 : 1;\n"
             "}\n"
         )
         core = ROOT / "cmu/installer/core"
@@ -102,65 +104,72 @@ class PrivateFirmware(unittest.TestCase):
             check=True,
         )
         rows = []
-        for base, warning, aa, pandora, sxm, autoshow in itertools.product((0, 1), repeat=6):
-            destination = folder / "".join(map(str, (base, warning, aa, pandora, sxm, autoshow)))
-            destination.mkdir(mode=0o700)
-            subprocess.run(
-                [
-                    str(idx_bin),
-                    str(package),
-                    str(self.composed),
-                    str(destination),
-                    str(warning),
-                    str(base),
-                    str(autoshow),
-                    str(aa),
-                    str(pandora),
-                ],
-                env={**os.environ, "OC_SXM": str(sxm)},
-                check=True,
-                capture_output=True,
-                timeout=10,
-            )
-            template = (destination / "index.html").read_text()
-            applied = re.search(r'\}\(framework,\s*\[[01],"([^"]*)"\]\)\);', template)
-            hidden = applied.group(1).split(",") if applied else []
-            self.assertEqual("dvd" in hidden, bool(base))
-            insertion = '</script>\n<script src="file:///tmp/open-connect/feature/carplay.js"></script>\n<script>\n'
-            self.assertEqual(template.count(insertion), autoshow)
-            self.assertEqual(template.count("@BOOT@"), 1)
-            if autoshow:
-                self.assertLess(
-                    template.index("feature/carplay.js"), template.index("framework.init();")
+        for region in ("NA", "EU", "ADR"):
+            for base, warning, aa, pandora, sxm, autoshow in itertools.product((0, 1), repeat=6):
+                destination = folder / (
+                    f"{region}-" + "".join(map(str, (base, warning, aa, pandora, sxm, autoshow)))
                 )
-            for notice in ("-", "installed", "removed", "undone", "restart"):
-                selected = (
-                    template.replace("@TOKEN@", "a" * 32)
-                    .replace("@VERSION@", "0.3.0-dev.18")
-                    .replace("@NOTICE@", notice)
-                    .replace("@BOOT@", "12345678-1234-1234-1234-123456789abc")
+                destination.mkdir(mode=0o700)
+                subprocess.run(
+                    [
+                        str(idx_bin),
+                        str(package),
+                        str(self.composed),
+                        str(destination),
+                        str(warning),
+                        str(base),
+                        str(autoshow),
+                        str(aa),
+                        str(pandora),
+                    ],
+                    env={**os.environ, "OC_SXM": str(sxm), "OC_REGION": region},
+                    check=True,
+                    capture_output=True,
+                    timeout=10,
                 )
+                template = (destination / "index.html").read_text()
+                applied = re.search(r'\}\(framework,\s*\[[01],"([^"]*)"\]\)\);', template)
+                hidden = applied.group(1).split(",") if applied else []
+                self.assertEqual("dvd" in hidden, bool(base))
+                self.assertEqual("dab" in hidden, bool(base and region == "NA"))
+                insertion = '</script>\n<script src="file:///tmp/open-connect/feature/carplay.js"></script>\n<script>\n'
+                self.assertEqual(template.count(insertion), autoshow)
+                self.assertEqual(template.count("@BOOT@"), 1)
+                if autoshow:
+                    self.assertLess(
+                        template.index("feature/carplay.js"), template.index("framework.init();")
+                    )
+                for notice in ("-", "installed", "removed", "undone", "restart"):
+                    selected = (
+                        template.replace("@TOKEN@", "a" * 32)
+                        .replace("@VERSION@", "0.3.0-dev.18")
+                        .replace("@NOTICE@", notice)
+                        .replace("@BOOT@", "12345678-1234-1234-1234-123456789abc")
+                    )
 
-                def pages(s):
-                    return (len(s.encode()) + 4095) // 4096
+                    def pages(s):
+                        return (len(s.encode()) + 4095) // 4096
 
-                # service.sh still refuses to append OCUSB1 if it needs an extra page.
-                trailer = (
-                    "\n<!-- OCUSB1|12345678-1234-1234-1234-123456789abc|" + "1-1:1;" * 16 + " -->\n"
-                )
-                fits = len(trailer.encode()) <= pages(selected) * 4096 - len(selected.encode())
-                self.assertTrue(fits, destination.name)
-                self.assertEqual(pages(selected + trailer), pages(selected), destination.name)
-                rows.append(
-                    {
-                        "choices": destination.name,
-                        "notice": notice,
-                        "bytes": len(selected.encode()),
-                        "pages": pages(selected),
-                        "maximum_usb_observation_fits": fits,
-                    }
-                )
-        self.assertEqual(len(rows), 320)
+                    # service.sh still refuses to append OCUSB1 if it needs an extra page.
+                    trailer = (
+                        "\n<!-- OCUSB1|12345678-1234-1234-1234-123456789abc|"
+                        + "1-1:1;" * 16
+                        + " -->\n"
+                    )
+                    fits = len(trailer.encode()) <= pages(selected) * 4096 - len(selected.encode())
+                    self.assertTrue(fits, destination.name)
+                    self.assertEqual(pages(selected + trailer), pages(selected), destination.name)
+                    rows.append(
+                        {
+                            "region": region,
+                            "choices": destination.name,
+                            "notice": notice,
+                            "bytes": len(selected.encode()),
+                            "pages": pages(selected),
+                            "maximum_usb_observation_fits": fits,
+                        }
+                    )
+        self.assertEqual(len(rows), 320 * 3)
         (folder / "sizes.json").write_text(json.dumps(rows, indent=2) + "\n")
 
     def test_voice_redirect_changes_only_the_exact_data_span(self):
@@ -196,100 +205,110 @@ class PrivateFirmware(unittest.TestCase):
     def test_all_board_choice_graphs_keep_nav_independent_of_projection(self):
         assets = ROOT / "cmu/installer"
         config = self.output / "matrix-config"
-        for board, base, wireless, aa, pandora, sxm, warning in itertools.product((0, 1), repeat=7):
-            with self.subTest(
-                board=board,
-                base=base,
-                wireless=wireless,
-                aa=aa,
-                pandora=pandora,
-                sxm=sxm,
-                warning=warning,
+        for region in ("NA", "EU", "ADR"):
+            for board, base, wireless, aa, pandora, sxm, warning in itertools.product(
+                (0, 1), repeat=7
             ):
-                fields = {
-                    "base": base,
-                    "wireless": wireless,
-                    "warning": warning,
-                    "touch": 1,
-                    "service.android-auto": aa,
-                    "service.pandora": pandora,
-                    "service.siriusxm": sxm,
-                    "service-ids": "android-auto,pandora,siriusxm",
-                    "metadata": "755:0:0",
-                    "nvram": "disable",
-                    "package": self.composed.name,
-                }
-                config.write_text(
-                    "OC2\n" + "".join(f"{k}={v}\n" for k, v in sorted(fields.items()))
-                )
-                path = self.composed / (
-                    "sm-"
-                    + ("wcp" if board else "normal")
-                    + "-"
-                    + ("on" if warning else "off")
-                    + ".conf"
-                )
-                rendered = subprocess.check_output(
-                    [
-                        "awk",
-                        "-v",
-                        "operation=compose",
-                        "-v",
-                        "catalog=" + str(assets / "services.tsv"),
-                        "-v",
-                        "catalog_bytes=" + str((assets / "services.tsv").stat().st_size),
-                        "-v",
-                        "input=" + str(config),
-                        "-v",
-                        "input_bytes=" + str(config.stat().st_size),
-                        "-f",
-                        assets / "preferences.awk",
-                        "-f",
-                        assets / "sm-profile.awk",
-                        path,
-                    ],
-                    timeout=5,
-                )
-                jobs = {n.get("name"): n for n in ET.fromstring(rendered).iter("service")}
-                self.assertEqual(jobs["jcidvd"].get("autorun"), "no" if base else "yes")
-                original_jobs = {n.get("name"): n for n in ET.parse(path).iter("service")}
-                self.assertEqual(jobs["jciCD"].attrib, original_jobs["jciCD"].attrib)
-                parents = {
-                    name: [
-                        n.get("value")
-                        for n in node.findall("dependency")
-                        if n.get("type") == "service"
-                    ]
-                    for name, node in jobs.items()
-                }
-                visiting, visited = set(), set()
+                with self.subTest(
+                    region=region,
+                    board=board,
+                    base=base,
+                    wireless=wireless,
+                    aa=aa,
+                    pandora=pandora,
+                    sxm=sxm,
+                    warning=warning,
+                ):
+                    fields = {
+                        "base": base,
+                        "wireless": wireless,
+                        "warning": warning,
+                        "touch": 1,
+                        "service.android-auto": aa,
+                        "service.pandora": pandora,
+                        "service.siriusxm": sxm,
+                        "service-ids": "android-auto,pandora,siriusxm",
+                        "metadata": "755:0:0",
+                        "nvram": "disable",
+                        "package": self.composed.name,
+                    }
+                    config.write_text(
+                        "OC2\n" + "".join(f"{k}={v}\n" for k, v in sorted(fields.items()))
+                    )
+                    path = self.composed / (
+                        "sm-"
+                        + ("wcp" if board else "normal")
+                        + "-"
+                        + ("on" if warning else "off")
+                        + ".conf"
+                    )
+                    rendered = subprocess.check_output(
+                        [
+                            "awk",
+                            "-v",
+                            "operation=compose",
+                            "-v",
+                            f"region={region}",
+                            "-v",
+                            "catalog=" + str(assets / "services.tsv"),
+                            "-v",
+                            "catalog_bytes=" + str((assets / "services.tsv").stat().st_size),
+                            "-v",
+                            "input=" + str(config),
+                            "-v",
+                            "input_bytes=" + str(config.stat().st_size),
+                            "-f",
+                            assets / "preferences.awk",
+                            "-f",
+                            assets / "sm-profile.awk",
+                            path,
+                        ],
+                        timeout=5,
+                    )
+                    jobs = {n.get("name"): n for n in ET.fromstring(rendered).iter("service")}
+                    self.assertEqual(jobs["jcidvd"].get("autorun"), "no" if base else "yes")
+                    self.assertEqual(
+                        jobs["jciDAB"].get("autorun"),
+                        "no" if (base and region == "NA") else "yes",
+                    )
+                    original_jobs = {n.get("name"): n for n in ET.parse(path).iter("service")}
+                    self.assertEqual(jobs["jciCD"].attrib, original_jobs["jciCD"].attrib)
+                    parents = {
+                        name: [
+                            n.get("value")
+                            for n in node.findall("dependency")
+                            if n.get("type") == "service"
+                        ]
+                        for name, node in jobs.items()
+                    }
+                    visiting, visited = set(), set()
 
-                def visit(name):
-                    self.assertIn(name, jobs)
-                    self.assertNotIn(name, visiting)
-                    if name in visited:
-                        return
-                    visiting.add(name)
-                    for parent in parents[name]:
-                        visit(parent)
-                    visiting.remove(name)
-                    visited.add(name)
+                    def visit(name):
+                        self.assertIn(name, jobs)
+                        self.assertNotIn(name, visiting)
+                        if name in visited:
+                            return
+                        visiting.add(name)
+                        for parent in parents[name]:
+                            visit(parent)
+                        visiting.remove(name)
+                        visited.add(name)
 
-                for name in jobs:
-                    visit(name)
-                self.assertEqual(jobs["jciBLMSettings"].get("autorun"), "yes")
-                self.assertIn("jciBLMSettings", parents["jciUSBMGR"])
-                self.assertEqual(jobs["jciVBS"].get("autorun"), "yes")
-                self.assertIn("open_connect_wireless", parents["devicemanager"])
-                if base and wireless:
-                    self.assertEqual(parents["open_connect_nav"], ["stage_3"])
-                    self.assertIn("open_connect_nav", parents["jcinavi"])
-                    self.assertNotIn("stage_gap2", parents["jcinavi"])
-                    self.assertNotIn("jciCARPLAY", parents["jcinavi"])
-                    self.assertNotIn("blm_nms_svc", parents["jcinavi"])
-                else:
-                    self.assertNotIn("open_connect_nav", jobs)
-                self.assertEqual(jobs["NNG"].get("autorun"), "no")
+                    for name in jobs:
+                        visit(name)
+                    self.assertEqual(jobs["jciBLMSettings"].get("autorun"), "yes")
+                    self.assertIn("jciBLMSettings", parents["jciUSBMGR"])
+                    self.assertEqual(jobs["jciVBS"].get("autorun"), "yes")
+                    self.assertIn("open_connect_wireless", parents["devicemanager"])
+                    if base and wireless:
+                        self.assertEqual(parents["open_connect_nav"], ["stage_3"])
+                        self.assertIn("open_connect_nav", parents["jcinavi"])
+                        self.assertNotIn("stage_gap2", parents["jcinavi"])
+                        self.assertNotIn("jciCARPLAY", parents["jcinavi"])
+                        self.assertNotIn("blm_nms_svc", parents["jcinavi"])
+                    else:
+                        self.assertNotIn("open_connect_nav", jobs)
+                    self.assertEqual(jobs["NNG"].get("autorun"), "no")
 
     def test_all_original_sections_symbols_addresses_and_segment_alignment(self):
         self.assertEqual(len(self.candidate), len(self.original) + ALIGN)

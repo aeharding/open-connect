@@ -1060,6 +1060,15 @@ class InstallerApiNative(unittest.TestCase):
                 "    if (!oc_equal(oc_wl128x_digest_for(OC_REGION_ADR), oc_wl128x_adr_digest)) return 41;\n"
                 "    if (!oc_equal(oc_wl128x_composed_for(OC_REGION_EU), oc_wl128x_composed_na_eu_digest)) return 42;\n"
                 "    if (!oc_equal(oc_wl128x_composed_for(OC_REGION_ADR), oc_wl128x_composed_adr_digest)) return 43;\n"
+                "    if (oc_root_digest_for(OC_REGION_UNKNOWN, 11) != 0) return 44;\n"
+                "    if (oc_root_digest_for(OC_REGION_UNKNOWN, 18) != 0) return 45;\n"
+                "    if (oc_wl128x_digest_for(OC_REGION_UNKNOWN) != 0) return 46;\n"
+                "    if (oc_wl128x_composed_for(OC_REGION_UNKNOWN) != 0) return 47;\n"
+                '    if (oc_vui_plugin_allowed(OC_REGION_UNKNOWN, "vui_plugin_dab.so")) return 48;\n'
+                '    if (oc_vui_plugin_allowed(OC_REGION_NA, "vui_plugin_dab.so")) return 49;\n'
+                '    if (!oc_vui_plugin_allowed(OC_REGION_EU, "vui_plugin_dab.so")) return 50;\n'
+                '    if (oc_vui_plugin_allowed(OC_REGION_EU, "vui_plugin_xmaudio.so")) return 51;\n'
+                '    if (oc_vui_plugin_allowed(OC_REGION_ADR, "vui_plugin_xmdata.xml")) return 52;\n'
                 "    /* oc_factory_wireless must classify shell exec/signal failures (>=126) as unavailable (2). */\n"
                 "    int wroot = open(argv[9], O_RDONLY | O_DIRECTORY);\n"
                 "    if (wroot < 0) return 26;\n"

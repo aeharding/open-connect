@@ -298,7 +298,18 @@ int oc_identity_coverage(OcBoot *b) {
     if (!version||version->used||!oc_equal(version->path,"/jci/version.ini")||version->absent||
         !oc_verified_text(b->root,"jci/version.ini",version->digest,b->scratch,sizeof b->scratch)) return 0;
     version->used=1;
-    if (!oc_version_text_ok(b->scratch)) return 0;
+    b->region=oc_version_region_text(b->scratch);
+    if (b->region==OC_REGION_UNKNOWN) return 0;
+    const char *dm_base=oc_root_digest_for(b->region,11);
+    const char *lv_base=oc_root_digest_for(b->region,18);
+    const char *wl_base=oc_wl128x_composed_for(b->region);
+    OcInput *dm=oc_find(b,"root/device-master.xml");
+    OcInput *lv=oc_find(b,"root/lvds-service");
+    const char *wl=oc_digest(&b->composition,"wl128x-fw-4-sr.bin");
+    if (!dm_base||!lv_base||!wl_base||!dm||!lv||!wl||
+        !oc_equal(dm->digest,oc_pin_digest("root/device-master.xml",dm_base))||
+        !oc_equal(lv->digest,oc_pin_digest("root/lvds-service",lv_base))||
+        !oc_equal(wl,oc_pin_digest("composed/wl128x-fw-4-sr.bin",wl_base))) return 0;
     if (oc_equal(b->flags[1],"2")) {
         OcMeta stock;
         if (!oc_stock_meta(b->root,&stock)) return 0;
@@ -319,19 +330,21 @@ int oc_identity_coverage(OcBoot *b) {
     }
     b->plugins=b->dependencies;
     if (!oc_saved_text(b->snapshot,&b->current,"vui-plugins.list",b->plugins,4096)) return 0;
-    char *plugin=b->plugins; unsigned count=0;
+    char *plugin=b->plugins; unsigned count=0, dab_seen=0;
     while (*plugin) {
         char *name=plugin;
         while (*plugin&&*plugin!='\n') ++plugin;
         if (!*plugin) return 0;
         *plugin++=0;
-        if (!oc_equal(b->flags[6],"1")||!oc_leaf(name)||++count>48) return 0;
+        if (!oc_equal(b->flags[6],"1")||!oc_leaf(name)||++count>48||
+            !oc_vui_plugin_allowed(b->region,name)) return 0;
+        if (oc_vui_plugin_is_dab(name)) ++dab_seen;
         char key[192], path[192];
         if (!oc_join(key,sizeof key,"base/vui/",name)||!oc_join(path,sizeof path,"/jci/vui/plugins/",name)) return 0;
         OcInput *row=oc_find(b,key);
         if (!row||!oc_hex(row->digest,64)||!oc_expect(b,key,path,row->digest)) return 0;
     }
-    if (oc_equal(b->flags[6],"1")&&count<36) return 0;
+    if (oc_equal(b->flags[6],"1")&&(count<36||(b->region!=OC_REGION_NA&&dab_seen!=2))) return 0;
     for (unsigned i=0; i<b->input_count; ++i) if (!b->inputs[i].used) return 0;
     return 1;
 }

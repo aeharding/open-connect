@@ -21,7 +21,6 @@ function ui_enabled(group, name) {
     return prefs["base"]!="1" || group=="keep" || (group!="base" && prefs["service." group]=="1")
 }
 BEGIN {
-    if(region=="") region="NA"
     if(region!="NA" && region!="EU" && region!="ADR") ui_reject()
     if(operation!="compose" || invalid || (ui_mode!="mmui" && ui_mode!="plugins")) ui_reject()
     while((ui_read=getline ui_line < modules)>0) {

@@ -75,10 +75,12 @@ static int oc_originals_save(int root, int data_fd, const char **err_out) {
 }
 
 static int oc_stock_dependencies_ok(int root, OcRegion region) {
+    if (!oc_region_name(region)) return 0;
     for (unsigned i=0; i<19; ++i) {
         char k[48], dig[65]; OcMeta m={0};
-        if (!oc_join(k,sizeof k,"root/",oc_root_names[i])) return 0;
-        const char *pin=oc_pin_digest(k,oc_root_digest_for(region,i));
+        const char *base_dig=oc_root_digest_for(region,i);
+        if (!base_dig || !oc_join(k,sizeof k,"root/",oc_root_names[i])) return 0;
+        const char *pin=oc_pin_digest(k,base_dig);
         long fd=oc_beneath(root,oc_root_paths[i]+1,OC_READ,0);
         int hr=fd>=0 ? oc_hash_copy((int)fd,-1,33554432,dig,&m) : OC_COPY_SOURCE;
         int ok=fd>=0 && hr==OC_COPY_OK && oc_equal(dig,pin);
@@ -745,8 +747,13 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
 }
 
 static int oc_open_verified_wl128x(int root, OcRegion region, int *fwdir_out) {
+    const char *base_dig=oc_wl128x_digest_for(region);
+    if (!base_dig) {
+        oc_diag_set("compose",oc_wl128x_pin.path,"wl128x_inputs_changed",0,0);
+        return 0;
+    }
     long fdir=oc_beneath(root,"lib/firmware/ti-connectivity",OC_DIRECTORY,0);
-    const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,oc_wl128x_digest_for(region));
+    const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,base_dig);
     if (fdir>=0 && oc_verify_file_sha((int)fdir,"wl128x-fw-4-sr.bin",fw_pin,1048576)) {
         *fwdir_out=(int)fdir;
         return 1;
@@ -784,6 +791,7 @@ static int oc_compose_wl128x(int fdir, OcRegion region, int work_fd, const char 
         {0x3f372u,1u,b_03},{0x3f37cu,2u,b_wl},{0x3f380u,1u,b_03},{0x3f382u,1u,b_03},
         {0x3f386u,1u,b_03},{0x3f388u,1u,b_03},{0x3f395u,1u,b_30},{0x3f3a1u,1u,b_30}
     };
+    if (!oc_region_name(region) || !fw_pin) return 0;
     unsigned delta=(region==OC_REGION_ADR)?8u:0u;
     long sfd=oc_openat(fdir,"wl128x-fw-4-sr.bin",OC_READ,0);
     OcMeta sm={0};
@@ -889,13 +897,18 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (comp_root<0) { (void)oc_close(pdir); return cerr(err_out,"compose_create_failed"); }
     unsigned comp_n=sizeof oc_composed_names/sizeof *oc_composed_names;
     if (!oc_absent_at(comp_root,pkg_id)) {
-        int existing=oc_open_private(comp_root,pkg_id);
+        OcRegion region=oc_version_region_or_host_default(root,cm.io,sizeof cm.io);
+        const char *wl_exp=oc_wl128x_composed_for(region);
+        const char *wl_pin=wl_exp ? oc_pin_digest("composed/wl128x-fw-4-sr.bin",wl_exp) : 0;
+        int existing=wl_pin ? oc_open_private(comp_root,pkg_id) : -1;
         OcManifest emf;
+        const char *wd=0;
         int eok=existing>=0 && oc_verify_dir_manifest(existing,&emf,cm.mf,sizeof cm.mf) &&
-            emf.count==comp_n && oc_members(existing,&emf,1);
+            emf.count==comp_n && oc_members(existing,&emf,1) &&
+            (wd=oc_digest(&emf,"wl128x-fw-4-sr.bin"))!=0 && oc_equal(wd,wl_pin);
         if (existing>=0) (void)oc_close(existing);
         (void)oc_close(comp_root); (void)oc_close(pdir);
-        return eok ? 1 : cerr(err_out,"composed_files_changed");
+        return eok ? 1 : cerr(err_out,wl_pin?"composed_files_changed":"unsupported_firmware");
     }
     char nonce[33], wleaf[48];
     if (!oc_random(root,nonce) || !oc_join(wleaf,sizeof wleaf,".new-",nonce) ||
@@ -1320,6 +1333,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
 
     OcRegion region=oc_version_region_or_host_default(root,cm.io,sizeof cm.io);
     if (region==OC_REGION_UNKNOWN) {
+        oc_diag_set("firmware_guard","/jci/version.ini","version_mismatch",0,0);
         if (data_fd>=0) (void)oc_close(data_fd);
         return cerr(err_out,"unsupported_firmware");
     }

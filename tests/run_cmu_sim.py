@@ -805,9 +805,39 @@ def _run_lifecycle_suite(
             r_reg = cmu.exec(
                 'flavor=$(grep "^JCI_SW_FLAVOR=" /jci/version.ini) && '
                 "dab=$(grep -F 'name=\"jciDAB\"' /tmp/open-connect/feature/sm.conf) && "
+                "wl_sha=$(sha256sum /tmp/open-connect/feature/wl128x-fw-4-sr.bin | awk '{print $1}') && "
                 'case "$flavor" in '
-                '  *cmu150_NA*) echo "$dab" | grep -Fq \'autorun="no"\' ;; '
-                '  *cmu150_EU*|*cmu150_ADR*) echo "$dab" | grep -Fq \'autorun="yes"\' ;; '
+                "  *cmu150_NA*) "
+                '    echo "$dab" | grep -Fq \'autorun="no"\' && '
+                "    ! grep -Fq 'name=\"dab\"' /tmp/open-connect/feature/mmui.xml && "
+                "    grep -Fq 'stitcher,dab,tv,aharadio,dvd' /tmp/open-connect/feature/index.html && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.xml && "
+                '    test "$wl_sha" = "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc" ;; '
+                "  *cmu150_EU*) "
+                '    echo "$dab" | grep -Fq \'autorun="yes"\' && '
+                "    grep -Fq 'name=\"dab\"' /tmp/open-connect/feature/mmui.xml && "
+                "    ! grep -Fq 'stitcher,dab,tv' /tmp/open-connect/feature/index.html && "
+                "    grep -Fq 'stitcher,tv,aharadio,dvd' /tmp/open-connect/feature/index.html && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.so && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.xml && "
+                '    test "$wl_sha" = "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc" ;; '
+                "  *cmu150_ADR*) "
+                '    echo "$dab" | grep -Fq \'autorun="yes"\' && '
+                "    grep -Fq 'name=\"dab\"' /tmp/open-connect/feature/mmui.xml && "
+                "    ! grep -Fq 'stitcher,dab,tv' /tmp/open-connect/feature/index.html && "
+                "    grep -Fq 'stitcher,tv,aharadio,dvd' /tmp/open-connect/feature/index.html && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.so && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.xml && "
+                '    test "$wl_sha" = "56830be3a72bcd018853076e32e1131e1478912b37951269d6d65488a3f46c6c" ;; '
                 "  *) exit 1 ;; "
                 "esac && "
                 'for p in /tmp/open-connect/feature/vui-plugins/*; do test -f "$p" || exit 1; done && '

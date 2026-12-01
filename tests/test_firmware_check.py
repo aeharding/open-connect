@@ -119,6 +119,21 @@ class FirmwareCheck(unittest.TestCase):
             re.search(r"oc_base_pins\[5\]=\{([^;]+)\};", guard, re.S)[1],
         ):
             digests[rel.lstrip("/")] = dig
+        for _, rel, dig in re.findall(
+            r'\{"([^"]+)","([^"]+)","([a-f0-9]{64})"',
+            re.search(r"oc_carplay_pins\[3\]=\{([^;]+)\};", guard, re.S)[1],
+        ):
+            digests[rel.lstrip("/")] = dig
+        wl_m = re.search(
+            r'oc_wl128x_pin=\{\s*"[^"]+",\s*"([^"]+)",\s*"([a-f0-9]{64})"', guard, re.S
+        )
+        digests[wl_m[1].lstrip("/")] = wl_m[2]
+        for _, rel, dig in re.findall(
+            r'\{"([^"]+)","([^"]+)",\s*"([a-f0-9]{64})"',
+            re.search(r"oc_wireless_cfg_pins\[4\]=\{([^;]+)\};", guard, re.S)[1],
+            re.S,
+        ):
+            digests[rel.lstrip("/")] = dig
         for row in (ROOT / "cmu/installer/ui-modules.tsv").read_text().splitlines():
             if row.startswith("vui\t"):
                 _, name, _, dig = row.split("\t")
@@ -128,6 +143,11 @@ class FirmwareCheck(unittest.TestCase):
             fw = Path(td)
             (fw / "jci/gui/framework/js").mkdir(parents=True)
             (fw / "jci/gui/framework/js/Websockets.js").write_bytes(b"ws\n")
+            (fw / "jci/version.ini").write_text(
+                'JCI_SW_VER="MAZ_CMU-150_74.00.324"\n'
+                'JCI_SW_VER_PATCH="A"\n'
+                'JCI_SW_FLAVOR="cmu150_NA"\n'
+            )
             with patch.object(
                 checker, "sha", side_effect=lambda p: digests[p.relative_to(fw).as_posix()]
             ):
@@ -136,12 +156,17 @@ class FirmwareCheck(unittest.TestCase):
             self.assertEqual(paths["lvds-service"], fw / "jci/lvds/lvds_service")
             self.assertEqual(paths["display"], fw / "jci/lvds/lvds_service")
             self.assertEqual(paths["framework"], fw / "jci/gui/framework/js/GuiFramework.js")
+            self.assertIn("wireless/wl128x-fw-4-sr.bin", paths)
 
     def test_inputs_supports_eu_and_adr_and_refuses_mismatched_tuples(self):
         guard = (ROOT / "cmu/installer/core/oc-guard.c").read_text()
         mgr_dig = re.search(r'oc_manager_digest\[\]="([a-f0-9]{64})"', guard)[1]
         dm_eu = re.search(r'oc_device_master_eu_adr_digest\[\]="([a-f0-9]{64})"', guard)[1]
         lvds_adr = re.search(r'oc_lvds_adr_digest\[\]="([a-f0-9]{64})"', guard)[1]
+        wl_na_eu = re.search(
+            r'oc_wl128x_pin=\{\s*"[^"]+",\s*"([^"]+)",\s*"([a-f0-9]{64})"', guard, re.S
+        )
+        wl_adr = re.search(r'oc_wl128x_adr_digest\[\]="([a-f0-9]{64})"', guard)[1]
         rpaths = re.findall(
             r'"([^"]+)"', re.search(r"oc_root_paths\[19\]=\{([^}]+)\}", guard, re.S)[1]
         )
@@ -160,14 +185,25 @@ class FirmwareCheck(unittest.TestCase):
             re.search(r"oc_base_pins\[5\]=\{([^;]+)\};", guard, re.S)[1],
         ):
             base_digests[rel.lstrip("/")] = dig
+        for _, rel, dig in re.findall(
+            r'\{"([^"]+)","([^"]+)","([a-f0-9]{64})"',
+            re.search(r"oc_carplay_pins\[3\]=\{([^;]+)\};", guard, re.S)[1],
+        ):
+            base_digests[rel.lstrip("/")] = dig
+        for _, rel, dig in re.findall(
+            r'\{"([^"]+)","([^"]+)",\s*"([a-f0-9]{64})"',
+            re.search(r"oc_wireless_cfg_pins\[4\]=\{([^;]+)\};", guard, re.S)[1],
+            re.S,
+        ):
+            base_digests[rel.lstrip("/")] = dig
         for row in (ROOT / "cmu/installer/ui-modules.tsv").read_text().splitlines():
             if row.startswith("vui\t"):
                 _, name, _, dig = row.split("\t")
                 base_digests[f"jci/vui/plugins/{name}"] = dig
 
-        for region, ver, flavor, expect_lvds in (
-            ("EU", "MAZ_CMU-150_74.00.324", "cmu150_EU", rdigs[18]),
-            ("ADR", "MAZ_CMU-150_74.00.333", "cmu150_ADR", lvds_adr),
+        for region, ver, flavor, expect_lvds, expect_wl in (
+            ("EU", "MAZ_CMU-150_74.00.324", "cmu150_EU", rdigs[18], wl_na_eu[2]),
+            ("ADR", "MAZ_CMU-150_74.00.333", "cmu150_ADR", lvds_adr, wl_adr),
         ):
             with self.subTest(region=region), tempfile.TemporaryDirectory() as td:
                 fw = Path(td)
@@ -179,6 +215,7 @@ class FirmwareCheck(unittest.TestCase):
                 digs = dict(base_digests)
                 digs["etc/devmgr_config_master.xml"] = dm_eu
                 digs["jci/lvds/lvds_service"] = expect_lvds
+                digs[wl_na_eu[1].lstrip("/")] = expect_wl
                 for xm in checker.NON_NA_ABSENT_VUI:
                     digs.pop(f"jci/vui/plugins/{xm}", None)
                 with patch.object(
@@ -186,12 +223,23 @@ class FirmwareCheck(unittest.TestCase):
                 ):
                     paths = checker.inputs(fw)
                 self.assertEqual(paths["version.ini"], fw / "jci/version.ini")
+                self.assertIn("wireless/wl128x-fw-4-sr.bin", paths)
                 for xm in checker.NON_NA_ABSENT_VUI:
                     self.assertNotIn(xm, paths)
 
         with tempfile.TemporaryDirectory() as td:
             fw = Path(td)
+            # Missing version.ini must fail closed (no NA fallback)
+            with self.assertRaisesRegex(ValueError, "missing or non-regular /jci/version.ini"):
+                checker.inputs(fw)
             (fw / "jci").mkdir(parents=True)
+            # Unquoted version.ini must fail closed
+            (fw / "jci/version.ini").write_text(
+                "JCI_SW_VER=MAZ_CMU-150_74.00.324\nJCI_SW_VER_PATCH=A\nJCI_SW_FLAVOR=cmu150_NA\n"
+            )
+            with self.assertRaisesRegex(ValueError, "malformed JCI_SW_VER"):
+                checker.inputs(fw)
+            # Mismatched tuple fails closed
             (fw / "jci/version.ini").write_text(
                 'JCI_SW_VER="MAZ_CMU-150_74.00.324"\nJCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="cmu150_ADR"\n'
             )

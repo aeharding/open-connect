@@ -155,7 +155,7 @@ const char *oc_region_name(OcRegion region) {
 }
 
 const char *oc_root_digest_for(OcRegion region, unsigned idx) {
-    if (idx>=19) return 0;
+    if (idx>=19 || !oc_region_name(region)) return 0;
     if (idx==11 && (region==OC_REGION_EU || region==OC_REGION_ADR))
         return oc_device_master_eu_adr_digest;
     if (idx==18 && region==OC_REGION_ADR)
@@ -164,13 +164,28 @@ const char *oc_root_digest_for(OcRegion region, unsigned idx) {
 }
 
 const char *oc_wl128x_digest_for(OcRegion region) {
+    if (!oc_region_name(region)) return 0;
     if (region==OC_REGION_ADR) return oc_wl128x_adr_digest;
     return oc_wl128x_pin.digest;
 }
 
 const char *oc_wl128x_composed_for(OcRegion region) {
+    if (!oc_region_name(region)) return 0;
     if (region==OC_REGION_ADR) return oc_wl128x_composed_adr_digest;
     return oc_wl128x_composed_na_eu_digest;
+}
+
+int oc_vui_plugin_is_dab(const char *name) {
+    return oc_equal(name,"vui_plugin_dab.so") || oc_equal(name,"vui_plugin_dab.xml");
+}
+
+int oc_vui_plugin_allowed(OcRegion region, const char *name) {
+    if (!oc_region_name(region)) return 0;
+    if (region==OC_REGION_NA) return !oc_vui_plugin_is_dab(name);
+    return !oc_equal(name,"vui_plugin_xmaudio.so") &&
+           !oc_equal(name,"vui_plugin_xmaudio.xml") &&
+           !oc_equal(name,"vui_plugin_xmdata.so") &&
+           !oc_equal(name,"vui_plugin_xmdata.xml");
 }
 
 OcRegion oc_version_region_text(char *text) {

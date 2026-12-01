@@ -2329,9 +2329,10 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
                 f'JCI_SW_VER="{ver}"',
                 'JCI_SW_VER_PATCH="A"',
                 f'JCI_SW_FLAVOR="{flavor}"',
-                *(f'JCI_PAD_{i:03d}="PADDING_{i:03d}_XXXXXXXX"' for i in range(280)),
+                *(f'JCI_PAD_{i:03d}="PADDING_{i:03d}_XXXXXXXX"' for i in range(420)),
             ]
             (chroot / "jci/version.ini").write_text("\n".join(version_lines) + "\n")
+            assert (chroot / "jci/version.ini").stat().st_size >= 15000
             (ram / "lock").write_bytes(b"")
             (ram / "lock").chmod(0o600)
 
@@ -2633,7 +2634,122 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
             for plug in (ram / "feature/vui-plugins").iterdir():
                 assert (chroot / os.readlink(plug).lstrip("/")).is_file(), (region, plug.name)
 
-            # 3) Mismatched version tuple fails closed inside ARMv7 install
+            # 3) ARMv7 Settings API toggle (`set siriusxm 1 0`) exercises seal-publish + DAB retention
+            (ram / "sessions").mkdir(mode=0o700, exist_ok=True)
+            set_sess = ram / "sessions/session-setreg"
+            set_sess.mkdir(mode=0o700)
+            for nm in ("files.sha256", "api", "VERSION"):
+                shutil.copyfile(data / "packages" / pkg_id / nm, set_sess / nm)
+                (set_sess / nm).chmod(0o700 if nm == "api" else 0o600)
+            (ram / "runtime").symlink_to("/tmp/open-connect/sessions/session-setreg")
+            r_api = chroot_run(
+                chroot,
+                [
+                    "/tmp/open-connect/sessions/session-setreg/api",
+                    "--handle",
+                    "/tmp/open-connect/sessions/session-setreg",
+                    snap_id,
+                    "set",
+                    "siriusxm",
+                    "1",
+                    "0",
+                ],
+            )
+            assert r_api.returncode == 0 and '"ok":true' in r_api.stdout, (
+                f"{region} api set siriusxm failed: {r_api.returncode} {r_api.stdout!r} {r_api.stderr!r}"
+            )
+            rec2 = (data / "record").read_text().strip().split("|")
+            snap2 = rec2[5]
+            assert snap2 != snap_id
+            snap2_dir = data / "snapshots" / snap2
+            dab_line2 = next(
+                ln
+                for ln in (snap2_dir / "sm-normal.conf").read_text().splitlines()
+                if 'name="jciDAB"' in ln
+            )
+            assert 'autorun="yes"' in dab_line2
+            assert 'name="dab"' in (snap2_dir / "mmui.xml").read_text()
+            vui2 = (snap2_dir / "vui-plugins.list").read_text().splitlines()
+            assert "vui_plugin_dab.so" in vui2 and "vui_plugin_dab.xml" in vui2
+            assert "vui_plugin_satradio.so" not in vui2
+
+            # 4) ARMv7 wireless.sh region-specific devmgr_config_master.xml pin check
+            openssl_shim = chroot / "usr/bin/openssl"
+            openssl_shim.write_text(
+                "#!/bin/sh\nexec /bin/busybox sha256sum | /bin/busybox awk '{print \"(stdin)= \" $1}'\n"
+            )
+            openssl_shim.chmod(0o755)
+            wsh = chroot / "tmp/wireless-region-test.sh"
+            w_src = (ASSETS / "wireless.sh").read_text()
+            w_src = (
+                w_src.replace(
+                    "54edd9874f89fd7fa497f9a07f1bdb4af4e0ce1f0805f030f827568ff10c99d2",
+                    hashlib.sha256(
+                        (chroot / "etc/devmgr_config_master.xml").read_bytes()
+                    ).hexdigest(),
+                )
+                .replace(
+                    "0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9",
+                    hashlib.sha256(
+                        (chroot / "jci/vbs/modules/libjcimod_eem.so").read_bytes()
+                    ).hexdigest(),
+                )
+                .replace(
+                    "88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563",
+                    hashlib.sha256(
+                        (chroot / "jci/devicemanager/libdevicemanager.so").read_bytes()
+                    ).hexdigest(),
+                )
+            )
+            wsh.write_text(w_src)
+            wsh.chmod(0o700)
+            devmgr_xml = (
+                "<root>\n<config><name>serial</name><value>example-vehicle</value></config>\r\n"
+                "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
+                "<config><name>NaviCompId</name><value>0x5555</value></config>\n"
+                "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
+                "<config><name>location</name><value>actual-gps-provider</value></config>\n"
+                "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
+                "<config><name>NativeNaviSupported</name><value>FALSE</value></config>\n"
+                "<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>\n</root>\n"
+            )
+            (chroot / "tmp/devmgr_config_edit.xml").write_text(devmgr_xml)
+            r_wsh = chroot_run(
+                chroot,
+                [
+                    "/bin/sh",
+                    "-c",
+                    'printf "go\\n" > /tmp/wgo && '
+                    'exec /tmp/wireless-region-test.sh --prepare "$$" 3>/tmp/wack 4</tmp/wgo',
+                ],
+            )
+            assert r_wsh.returncode == 0, (
+                f"{region} wireless.sh --prepare failed: {r_wsh.returncode} {r_wsh.stdout!r} {r_wsh.stderr!r}"
+            )
+            edited_xml = (chroot / "tmp/devmgr_config_edit.xml").read_text()
+            assert "<config><name>bWifiSupport</name><value>TRUE</value></config>" in edited_xml, (
+                region,
+                edited_xml,
+            )
+            # Cross-region master mismatch must fail closed when wireless=1
+            orig_dm = (chroot / "etc/devmgr_config_master.xml").read_bytes()
+            (chroot / "etc/devmgr_config_master.xml").write_bytes(b"<wrong-na-master/>\n")
+            (chroot / "tmp/devmgr_config_edit.xml").write_text(devmgr_xml)
+            for fn in ("wireless-original.xml", "wireless-new.xml"):
+                (ram / "feature" / fn).unlink(missing_ok=True)
+            r_wsh_bad = chroot_run(
+                chroot,
+                [
+                    "/bin/sh",
+                    "-c",
+                    'printf "go\\n" > /tmp/wgo && '
+                    'exec /tmp/wireless-region-test.sh --prepare "$$" 3>/tmp/wack 4</tmp/wgo',
+                ],
+            )
+            (chroot / "etc/devmgr_config_master.xml").write_bytes(orig_dm)
+            assert r_wsh_bad.returncode != 0, (region, r_wsh_bad.stdout, r_wsh_bad.stderr)
+
+            # 5) Mismatched version tuple fails closed inside ARMv7 install
             (chroot / "jci/version.ini").write_text(
                 f'JCI_SW_VER="MAZ_CMU-150_74.00.{"333" if region == "EU" else "324"}"\n'
                 f'JCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="{flavor}"\n'
@@ -2657,6 +2773,19 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
                 f"  [C] ARMv7 {region} ({ver}A) install + WL128x (+{wl_delta}B) + DAB/VUI + select-gated + mismatch guard OK"
             )
         finally:
+            for rel in (
+                "jci/nms/ap_profiles.xml",
+                "jci/scripts/start_wifi.sh",
+                "jci/bds/BdsConfiguration.xml",
+                "jci/scripts/jci-fw.sh",
+                "lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
+                "tmp/open-connect-orig/ap_profiles.xml",
+                "tmp/open-connect-orig/start_wifi.sh",
+                "tmp/open-connect-orig/BdsConfiguration.xml",
+                "tmp/open-connect-orig/jci-fw.sh",
+                "tmp/open-connect-orig/wl128x-fw-4-sr.bin",
+            ):
+                umount_quiet(chroot / rel)
             umount_quiet(chroot_tmp)
 
 

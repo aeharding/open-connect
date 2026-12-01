@@ -222,13 +222,15 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
             if (pr) { err_rc=pr==1?93:1; ok=0; }
         }
         if (ok) ok=oc_saved_text(b->package,&b->pkg,"ui-modules.tsv",b->scratch,sizeof b->scratch);
-        char *p=oc_pub.vui_list; unsigned vcount=0;
+        char *p=oc_pub.vui_list; unsigned vcount=0, dab_seen=0;
         while (ok && *p) {
             char *name=p;
             while (*p && *p!='\n') ++p;
             if (!*p) { ok=0; break; }
             *p++=0;
-            if (!oc_leaf(name)||vcount==48||oc_length(name)>=64) { ok=0; break; }
+            if (!oc_leaf(name)||vcount==48||oc_length(name)>=64||
+                !oc_vui_plugin_allowed(b->region,name)) { ok=0; break; }
+            if (oc_vui_plugin_is_dab(name)) ++dab_seen;
             for (unsigned j=0; ok&&j<vcount; ++j) if (oc_equal(oc_pub.seen_v[j],name)) ok=0;
             if (!ok) break;
             for (unsigned j=0;; ++j) { oc_pub.seen_v[vcount][j]=name[j]; if (!name[j]) break; }
@@ -240,7 +242,7 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
             int pr=oc_emit_external_pin((int)plan_fd,b,key,path,pin,1);
             if (pr) { err_rc=pr==1?93:1; ok=0; }
         }
-        if (ok && vcount<36) ok=0;
+        if (ok && (vcount<36||(b->region!=OC_REGION_NA&&dab_seen!=2))) ok=0;
     } else if (ok && !oc_equal(new_flags[6],"1") && oc_pub.vui_list[0]!=0) ok=0;
     if (plan_fd>=0) {
         if (ok) ok=oc_mode((int)plan_fd,0600)>=0 && oc_sync((int)plan_fd)>=0;

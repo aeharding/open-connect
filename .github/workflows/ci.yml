@@ -206,26 +206,44 @@ jobs:
           CMU_FIRMWARE_TOKEN: ${{ secrets.CMU_FIRMWARE_TOKEN }}
           REGION: ${{ matrix.region }}
           NA_TAG: ${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}
-          NA_SHA: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
           EU_TAG: ${{ vars.CMU_FIRMWARE_EU_TAG || 'v74.00.324A-EU' }}
           EU_SHA: ${{ vars.CMU_FIRMWARE_EU_SHA256 || secrets.CMU_FIRMWARE_EU_SHA256 }}
           ADR_TAG: ${{ vars.CMU_FIRMWARE_ADR_TAG || 'v74.00.333A-ADR' }}
           ADR_SHA: ${{ vars.CMU_FIRMWARE_ADR_SHA256 || secrets.CMU_FIRMWARE_ADR_SHA256 }}
         run: |
           case "$REGION" in
-            na)  tag="$NA_TAG";  sha="$NA_SHA" ;;
-            eu)  tag="$EU_TAG";  sha="$EU_SHA" ;;
-            adr) tag="$ADR_TAG"; sha="$ADR_SHA" ;;
-            *)   echo "::error::Unknown region $REGION"; exit 1 ;;
+            na)
+              if [ -n "$CMU_FIRMWARE_TOKEN" ]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+                echo "tag=$NA_TAG" >> "$GITHUB_OUTPUT"
+              else
+                echo "::notice::Skipping CMU simulator E2E (na): CMU_FIRMWARE_TOKEN secret is not configured."
+                echo "enabled=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            eu)
+              if [ -n "$CMU_FIRMWARE_TOKEN" ] && [ -n "$EU_SHA" ]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+                echo "tag=$EU_TAG" >> "$GITHUB_OUTPUT"
+              else
+                echo "::notice::Skipping CMU simulator E2E (eu): firmware token or EU SHA256 is not configured."
+                echo "enabled=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            adr)
+              if [ -n "$CMU_FIRMWARE_TOKEN" ] && [ -n "$ADR_SHA" ]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+                echo "tag=$ADR_TAG" >> "$GITHUB_OUTPUT"
+              else
+                echo "::notice::Skipping CMU simulator E2E (adr): firmware token or ADR SHA256 is not configured."
+                echo "enabled=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            *)
+              echo "::error::Unknown region $REGION"
+              exit 1
+              ;;
           esac
-          if [ -n "$CMU_FIRMWARE_TOKEN" ] && [ -n "$sha" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            echo "tag=$tag" >> "$GITHUB_OUTPUT"
-            echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Skipping CMU simulator E2E ($REGION): firmware token or SHA256 is not configured."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.enabled == 'true'
         with:
@@ -263,13 +281,22 @@ jobs:
         if: steps.gate.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.CMU_FIRMWARE_TOKEN }}
+          REGION: ${{ matrix.region }}
           CMU_FIRMWARE_REPO: ${{ vars.CMU_FIRMWARE_REPO || 'aeharding/open-connect-private-fixtures' }}
           CMU_FIRMWARE_TAG: ${{ steps.gate.outputs.tag }}
-          CMU_FIRMWARE_SHA256: ${{ steps.gate.outputs.sha }}
+          NA_SHA: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
+          EU_SHA: ${{ vars.CMU_FIRMWARE_EU_SHA256 || secrets.CMU_FIRMWARE_EU_SHA256 }}
+          ADR_SHA: ${{ vars.CMU_FIRMWARE_ADR_SHA256 || secrets.CMU_FIRMWARE_ADR_SHA256 }}
         run: |
           set -euo pipefail
+          case "$REGION" in
+            na)  CMU_FIRMWARE_SHA256="$NA_SHA" ;;
+            eu)  CMU_FIRMWARE_SHA256="$EU_SHA" ;;
+            adr) CMU_FIRMWARE_SHA256="$ADR_SHA" ;;
+            *)   echo "::error::Unknown region $REGION"; exit 1 ;;
+          esac
           if [ -z "$CMU_FIRMWARE_SHA256" ]; then
-            echo "::error::CMU_FIRMWARE_SHA256 must be configured (variable or secret) for firmware integrity verification."
+            echo "::error::CMU_FIRMWARE_SHA256 ($REGION) must be configured (variable or secret) for firmware integrity verification."
             exit 1
           fi
           state_dir="$HOME/.cache/open-connect-sim"

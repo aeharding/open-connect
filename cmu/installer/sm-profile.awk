@@ -31,7 +31,6 @@ BEGIN {
     carplay_enh=(prefs["carplay-enhanced"]=="1")
     carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")
     carplay_prio=(prefs["wireless"]=="1" || carplay_enh)
-    if(region=="") region="NA"
     if(region!="NA" && region!="EU" && region!="ADR") refuse()
     if(region=="NA") nbase=split("jciDAB jcitv blm_ira_stitcher irsstitcher_server blm_ira_aha offboard_service jcidvd",base_names," ")
     else nbase=split("jcitv blm_ira_stitcher irsstitcher_server blm_ira_aha offboard_service jcidvd",base_names," ")

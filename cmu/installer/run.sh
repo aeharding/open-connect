@@ -9,6 +9,7 @@ export LC_ALL
 umask 077
 refuse() { logger -t open-connect "USB refused: $1"; exit 1; }
 test "$(id -u)" = 0 || refuse privileges
+test -f /jci/version.ini && test ! -L /jci/version.ini || refuse firmware
 ver=$(grep '^JCI_SW_VER=' /jci/version.ini || true)
 patch=$(grep '^JCI_SW_VER_PATCH=' /jci/version.ini || true)
 flavor=$(grep '^JCI_SW_FLAVOR=' /jci/version.ini || true)

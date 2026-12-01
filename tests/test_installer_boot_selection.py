@@ -103,8 +103,14 @@ class NativeBootSelection(unittest.TestCase):
         for name, _, data, _ in cls.TOUCH_INPUTS:
             pin_lines.append(f"touch/devices/{name}={sha(data.encode())}\n")
         mgr_sha = sha(b"stock manager.so\n")
+        dm_sha = sha(b"stock device-master.xml\n")
+        lvds_sha = sha(b"stock lvds-service\n")
+        wl_comp_sha = sha(b"composed wl128x-fw-4-sr.bin\n")
         mmui_sha = sha(b"stock original mmui.xml\n")
         pin_lines.append(f"root/manager.so={mgr_sha}\n")
+        pin_lines.append(f"root/device-master.xml={dm_sha}\n")
+        pin_lines.append(f"root/lvds-service={lvds_sha}\n")
+        pin_lines.append(f"composed/wl128x-fw-4-sr.bin={wl_comp_sha}\n")
         pin_lines.append(f"originals/mmui.xml={mmui_sha}\n")
         cls.pins_file.write_text("".join(pin_lines))
         from tests.host_bins import copy_host_boot_select, copy_host_flush

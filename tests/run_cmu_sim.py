@@ -802,6 +802,51 @@ def _run_lifecycle_suite(
             assert r_stage.returncode == 0 and r_stage.output.strip() == "COMMON_LOG_LEVEL=Warn", (
                 f"Expected early_wireless staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
             )
+            r_reg = cmu.exec(
+                f"wl_file=/tmp/mnt/data_persist/open-connect/composed/{rec2[3]}/wl128x-fw-4-sr.bin && "
+                'flavor=$(grep "^JCI_SW_FLAVOR=" /jci/version.ini) && '
+                "dab=$(grep -F 'name=\"jciDAB\"' /tmp/open-connect/feature/sm.conf) && "
+                'wl_out=$(openssl dgst -sha256 < "$wl_file") && wl_sha=${wl_out##* } && '
+                'case "$flavor" in '
+                "  *cmu150_NA*) "
+                '    echo "$dab" | grep -Fq \'autorun="no"\' && '
+                "    ! grep -Fq 'name=\"dab\"' /tmp/open-connect/feature/mmui.xml && "
+                "    grep -Fq 'stitcher,dab,tv,aharadio,dvd' /tmp/open-connect/feature/index.html && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.xml && "
+                '    test "$wl_sha" = "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc" ;; '
+                "  *cmu150_EU*) "
+                '    echo "$dab" | grep -Fq \'autorun="yes"\' && '
+                "    grep -Fq 'name=\"dab\"' /tmp/open-connect/feature/mmui.xml && "
+                "    ! grep -Fq 'stitcher,dab,tv' /tmp/open-connect/feature/index.html && "
+                "    grep -Fq 'stitcher,tv,aharadio,dvd' /tmp/open-connect/feature/index.html && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.so && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.xml && "
+                '    test "$wl_sha" = "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc" ;; '
+                "  *cmu150_ADR*) "
+                '    echo "$dab" | grep -Fq \'autorun="yes"\' && '
+                "    grep -Fq 'name=\"dab\"' /tmp/open-connect/feature/mmui.xml && "
+                "    ! grep -Fq 'stitcher,dab,tv' /tmp/open-connect/feature/index.html && "
+                "    grep -Fq 'stitcher,tv,aharadio,dvd' /tmp/open-connect/feature/index.html && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.so && "
+                "    test -f /tmp/open-connect/feature/vui-plugins/vui_plugin_dab.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmaudio.xml && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.so && "
+                "    test ! -e /tmp/open-connect/feature/vui-plugins/vui_plugin_xmdata.xml && "
+                '    test "$wl_sha" = "56830be3a72bcd018853076e32e1131e1478912b37951269d6d65488a3f46c6c" ;; '
+                "  *) exit 1 ;; "
+                "esac && "
+                'for p in /tmp/open-connect/feature/vui-plugins/*; do test -f "$p" || exit 1; done && '
+                "echo REGION_OK"
+            )
+            assert r_reg.returncode == 0 and r_reg.output.strip() == "REGION_OK", (
+                f"Regional DAB/VUI check failed: {r_reg.output!r}"
+            )
 
             # Execute real wireless.sh prepare_devmgr() against real stock OEM SHA-256 pins
             # (/etc/devmgr_config_master.xml, libjcimod_eem.so, libdevicemanager.so) and a
@@ -1707,8 +1752,14 @@ def _run_features_suite(
                 ),
                 ("jci-fw.sh symlink", "test -L /tmp/open-connect/feature/jci-fw.sh"),
                 (
-                    "wl128x-fw-4-sr.bin symlink",
-                    "test -L /tmp/open-connect/feature/wl128x-fw-4-sr.bin",
+                    "wl128x-fw-4-sr.bin symlink + region sha256",
+                    "test -L /tmp/open-connect/feature/wl128x-fw-4-sr.bin && "
+                    "wl_out=$(openssl dgst -sha256 < /tmp/open-connect/feature/wl128x-fw-4-sr.bin) && "
+                    'wl_sha=${wl_out##* } && flavor=$(grep "^JCI_SW_FLAVOR=" /jci/version.ini) && '
+                    'case "$flavor" in '
+                    '*cmu150_ADR*) test "$wl_sha" = "56830be3a72bcd018853076e32e1131e1478912b37951269d6d65488a3f46c6c" ;; '
+                    '*cmu150_NA*|*cmu150_EU*) test "$wl_sha" = "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc" ;; '
+                    "*) exit 1 ;; esac",
                 ),
                 ("wireless.on absent", "test ! -e /tmp/open-connect/feature/wireless.on"),
                 ("carplay.js staged", "test -f /tmp/open-connect/feature/carplay.js"),

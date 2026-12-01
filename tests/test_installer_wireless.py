@@ -122,6 +122,11 @@ class InstallerWireless(unittest.TestCase):
             source = source.replace(
                 "IFS= read -r -t 12 permission <&4", f"permission=$({command} 4 12)"
             ).replace("IFS= read -r -t 1 acknowledged <&3", f"acknowledged=$({command} 3 1)")
+        self.version_ini = self.root / "version.ini"
+        self.version_ini.write_text(
+            'JCI_SW_VER="MAZ_CMU-150_74.00.324"\nJCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="cmu150_NA"\n'
+        )
+        source = source.replace("/jci/version.ini", str(self.version_ini))
         self.originals = []
         for name, path, digest in (
             (
@@ -1197,4 +1202,143 @@ class InstallerWireless(unittest.TestCase):
         (self.feature / "wireless-original.xml").write_text("blocker\n")
         r_navid = self.run_helper()
         self.assertEqual(r_navid.returncode, 0, r_navid.stderr)
+        self.assert_released(0)
+
+    def test_region_specific_devmgr_master_pin_matrix(self):
+        """wireless.sh accepts EU 324A and ADR 333A with EU/ADR master digest and refuses cross-region swaps."""
+        raw_src = (ROOT / "cmu/installer/wireless.sh").read_text()
+        self.assertIn(
+            "54edd9874f89fd7fa497f9a07f1bdb4af4e0ce1f0805f030f827568ff10c99d2",
+            raw_src,
+        )
+        eu_master = self.root / "master_eu"
+        eu_master.write_text("synthetic original eu_adr master\n")
+        eu_sha = hashlib.sha256(eu_master.read_bytes()).hexdigest()
+        patched = self.script.read_text().replace(
+            "54edd9874f89fd7fa497f9a07f1bdb4af4e0ce1f0805f030f827568ff10c99d2",
+            eu_sha,
+        )
+        self.script.write_text(patched)
+        master_path = self.originals[0][0]
+        na_bytes = self.originals[0][1]
+
+        # EU 74.00.324A & ADR 74.00.333A succeed with EU/ADR master bytes and fail with NA master bytes.
+        for ver, flavor in (
+            ("MAZ_CMU-150_74.00.324", "cmu150_EU"),
+            ("MAZ_CMU-150_74.00.333", "cmu150_ADR"),
+        ):
+            with self.subTest(region=flavor):
+                self.version_ini.write_text(
+                    f'JCI_SW_VER="{ver}"\nJCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="{flavor}"\n'
+                )
+                # 1) Matching EU/ADR master succeeds
+                master_path.write_bytes(eu_master.read_bytes())
+                self.target.write_bytes(XML)
+                for fn in (
+                    "wireless-ready",
+                    "wireless-applied",
+                    "wireless-original.xml",
+                    "wireless-new.xml",
+                    "wireless-ack",
+                    "wireless-go",
+                ):
+                    (self.feature / fn).unlink(missing_ok=True)
+                r_ok = self.run_helper()
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                self.assert_released(1)
+
+                # 2) Swapping NA master bytes onto EU/ADR fails closed!
+                master_path.write_bytes(na_bytes)
+                self.target.write_bytes(XML)
+                for fn in (
+                    "wireless-ready",
+                    "wireless-applied",
+                    "wireless-original.xml",
+                    "wireless-new.xml",
+                    "wireless-ack",
+                    "wireless-go",
+                ):
+                    (self.feature / fn).unlink(missing_ok=True)
+                r_bad = self.run_helper()
+                self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+                self.assert_released(0)
+
+        # 3) NA 74.00.324A with EU/ADR master bytes fails closed!
+        self.version_ini.write_text(
+            'JCI_SW_VER="MAZ_CMU-150_74.00.324"\nJCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="cmu150_NA"\n'
+        )
+        master_path.write_bytes(eu_master.read_bytes())
+        self.target.write_bytes(XML)
+        for fn in (
+            "wireless-ready",
+            "wireless-applied",
+            "wireless-original.xml",
+            "wireless-new.xml",
+            "wireless-ack",
+            "wireless-go",
+        ):
+            (self.feature / fn).unlink(missing_ok=True)
+        r_na_bad = self.run_helper()
+        self.assertEqual(r_na_bad.returncode, 0, r_na_bad.stderr)
+        self.assert_released(0)
+
+        # 4) Mismatched tuples (ADR on 324, NA on 333, EU on 333) fail closed!
+        for bad_ver, bad_flavor in (
+            ("MAZ_CMU-150_74.00.324", "cmu150_ADR"),
+            ("MAZ_CMU-150_74.00.333", "cmu150_NA"),
+            ("MAZ_CMU-150_74.00.333", "cmu150_EU"),
+        ):
+            with self.subTest(bad_tuple=(bad_ver, bad_flavor)):
+                self.version_ini.write_text(
+                    f'JCI_SW_VER="{bad_ver}"\nJCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="{bad_flavor}"\n'
+                )
+                master_path.write_bytes(
+                    na_bytes if bad_flavor == "cmu150_NA" else eu_master.read_bytes()
+                )
+                self.target.write_bytes(XML)
+                for fn in (
+                    "wireless-ready",
+                    "wireless-applied",
+                    "wireless-original.xml",
+                    "wireless-new.xml",
+                    "wireless-ack",
+                    "wireless-go",
+                ):
+                    (self.feature / fn).unlink(missing_ok=True)
+                r_ver = self.run_helper()
+                self.assertEqual(r_ver.returncode, 0, r_ver.stderr)
+                self.assert_released(0)
+
+        # 5) Missing or symlinked /jci/version.ini fails closed!
+        self.version_ini.unlink()
+        master_path.write_bytes(na_bytes)
+        self.target.write_bytes(XML)
+        for fn in (
+            "wireless-ready",
+            "wireless-applied",
+            "wireless-original.xml",
+            "wireless-new.xml",
+            "wireless-ack",
+            "wireless-go",
+        ):
+            (self.feature / fn).unlink(missing_ok=True)
+        self.assertEqual(self.run_helper().returncode, 0)
+        self.assert_released(0)
+
+        real_ini = self.root / "version-real.ini"
+        real_ini.write_text(
+            'JCI_SW_VER="MAZ_CMU-150_74.00.324"\nJCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="cmu150_NA"\n'
+        )
+        self.version_ini.symlink_to(real_ini)
+        self.target.write_bytes(XML)
+        for fn in (
+            "wireless-ready",
+            "wireless-applied",
+            "wireless-original.xml",
+            "wireless-new.xml",
+            "wireless-ack",
+            "wireless-go",
+        ):
+            (self.feature / fn).unlink(missing_ok=True)
+        self.assertEqual(self.run_helper().returncode, 0)
         self.assert_released(0)

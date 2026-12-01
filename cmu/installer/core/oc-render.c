@@ -83,16 +83,19 @@ int oc_open_composed_verified(int data_fd, const char *pkg_id, const char *snap_
 
 static int oc_run_awk_profile(const char *dbase, const char *pkg_id, const char *cfg_path,
                        const char *cfg_bytes, const char *cat_bytes,
-                       const char *script_name, const char *ui_mode, const char *in_path,
-                       int out_dir, const char *out_name) {
+                       const char *script_name, const char *ui_mode, OcRegion region,
+                       const char *in_path, int out_dir, const char *out_name) {
     char pdir[256], prefs_awk[320], sc_awk[320], cat_arg[320], mod_arg[320];
-    char cb_arg[48], ib_arg[48], in_arg[320], mode_arg[32];
-    if (!oc_join4(pdir,sizeof pdir,dbase,"/packages/",pkg_id,0) ||
+    char cb_arg[48], ib_arg[48], in_arg[320], mode_arg[32], reg_arg[24];
+    const char *rname=oc_region_name(region);
+    if (!rname ||
+        !oc_join4(pdir,sizeof pdir,dbase,"/packages/",pkg_id,0) ||
         !oc_join(prefs_awk,sizeof prefs_awk,pdir,"/preferences.awk") ||
         !oc_join4(sc_awk,sizeof sc_awk,pdir,"/",script_name,0) ||
         !oc_join4(cat_arg,sizeof cat_arg,"catalog=",pdir,"/services.tsv",0) ||
         !oc_join(cb_arg,sizeof cb_arg,"catalog_bytes=",cat_bytes) ||
-        !oc_join(in_arg,sizeof in_arg,"input=",cfg_path) || !oc_join(ib_arg,sizeof ib_arg,"input_bytes=",cfg_bytes)) return 0;
+        !oc_join(in_arg,sizeof in_arg,"input=",cfg_path) || !oc_join(ib_arg,sizeof ib_arg,"input_bytes=",cfg_bytes) ||
+        !oc_join(reg_arg,sizeof reg_arg,"region=",rname)) return 0;
     long ofd=oc_openat(out_dir,out_name,OC_WRITE|OC_CREATE|OC_EXCLUSIVE,0600);
     if (ofd<0) return 0;
     const char *awk_bin="/bin/busybox";
@@ -100,8 +103,9 @@ static int oc_run_awk_profile(const char *dbase, const char *pkg_id, const char 
     awk_bin=getenv("OC_HOST_AWK");
     if (!awk_bin || !*awk_bin) awk_bin="/usr/bin/awk";
 #endif
-    char *argv[24]; unsigned n=0;
+    char *argv[28]; unsigned n=0;
     argv[n++]="awk"; argv[n++]="-v"; argv[n++]="operation=compose";
+    argv[n++]="-v"; argv[n++]=reg_arg;
     if (ui_mode) {
         if (!oc_join4(mod_arg,sizeof mod_arg,"modules=",pdir,"/ui-modules.tsv",0) ||
             !oc_join(mode_arg,sizeof mode_arg,"ui_mode=",ui_mode)) { (void)oc_close((int)ofd); return 0; }
@@ -119,7 +123,8 @@ static int oc_run_awk_profile(const char *dbase, const char *pkg_id, const char 
 
 int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
                            int comp_fd, OcManifest *comp_mf,
-                           int work_fd, const OcPrefs *p) {
+                           int work_fd, const OcPrefs *p, OcRegion region) {
+    if (!oc_region_name(region)) return 0;
     const char *tpl_name=oc_equal(p->warning,"1")?"index-on.html":"index-off.html";
     const char *tpl_dig=oc_digest(comp_mf,tpl_name);
     if (!tpl_dig) return 0;
@@ -137,7 +142,7 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
     }
     int is_waa=oc_equal(p->aa_wireless,"1") && !aa_off;
     char h[160]; h[0]=0;
-    if (is_base) (void)oc_join(h,sizeof h,h,"stitcher,dab,tv,aharadio,dvd,");
+    if (is_base) (void)oc_join(h,sizeof h,h,region==OC_REGION_NA?"stitcher,dab,tv,aharadio,dvd,":"stitcher,tv,aharadio,dvd,");
     if (pandora_off) (void)oc_join(h,sizeof h,h,"pandora,");
     if (sxm_off) (void)oc_join(h,sizeof h,h,"satradio,xmaudio,xmdata,");
     int ag=is_base && aa_off;
@@ -278,7 +283,7 @@ static int oc_verify_pkg_awk_inputs(int pdir, OcManifest *pmf, const char *const
 
 int oc_render_sm_profiles(int data_fd, const char *root_path, const char *pkg_id,
                           const char *snap_id, const char *cfg_path, unsigned cfg_len,
-                          const char *warning_val, int out_dir) {
+                          const char *warning_val, OcRegion region, int out_dir) {
     OcManifest pmf, cmf; char cmf_buf[4096], dbase[320], cfg_len_s[24], cat_len_s[24];
     int pdir=oc_open_pkg_verified(data_fd,pkg_id,oc_rmem.out_buf,sizeof oc_rmem.out_buf,&pmf);
     if (pdir<0) return 0;
@@ -300,7 +305,7 @@ int oc_render_sm_profiles(int data_fd, const char *root_path, const char *pkg_id
             oc_verify_file_sha(cdir,tnm,oc_digest(&cmf,tnm),262144) &&
             oc_join4(tin,sizeof tin,dbase,"/composed/",pkg_id,"/") &&
             oc_join(tin,sizeof tin,tin,tnm) &&
-            oc_run_awk_profile(dbase,pkg_id,cfg_path,cfg_len_s,cat_len_s,"sm-profile.awk",0,tin,out_dir,onm);
+            oc_run_awk_profile(dbase,pkg_id,cfg_path,cfg_len_s,cat_len_s,"sm-profile.awk",0,region,tin,out_dir,onm);
     }
     if (oc_close(cdir)<0) ok=0;
     return ok;
@@ -308,7 +313,7 @@ int oc_render_sm_profiles(int data_fd, const char *root_path, const char *pkg_id
 
 int oc_render_ui_profiles(int data_fd, const char *root_path, const char *pkg_id,
                           const char *cfg_path, unsigned cfg_len,
-                          int need_mmui, int need_plugins, int out_dir) {
+                          int need_mmui, int need_plugins, OcRegion region, int out_dir) {
     if (!need_mmui && !need_plugins) return 1;
     OcManifest pmf; char dbase[320], cfg_len_s[24], cat_len_s[24];
     int pdir=oc_open_pkg_verified(data_fd,pkg_id,oc_rmem.out_buf,sizeof oc_rmem.out_buf,&pmf);
@@ -326,23 +331,23 @@ int oc_render_ui_profiles(int data_fd, const char *root_path, const char *pkg_id
         if (orig>=0) (void)oc_close(orig);
         char mmui_in[320];
         ok=mok && oc_join(mmui_in,sizeof mmui_in,dbase,"/originals/mmui.xml") &&
-            oc_run_awk_profile(dbase,pkg_id,cfg_path,cfg_len_s,cat_len_s,"ui-profile.awk","mmui",mmui_in,out_dir,"mmui.xml");
+            oc_run_awk_profile(dbase,pkg_id,cfg_path,cfg_len_s,cat_len_s,"ui-profile.awk","mmui",region,mmui_in,out_dir,"mmui.xml");
     }
     if (ok && need_plugins)
-        ok=oc_run_awk_profile(dbase,pkg_id,cfg_path,cfg_len_s,cat_len_s,"ui-profile.awk","plugins","/dev/null",out_dir,"vui-plugins.list");
+        ok=oc_run_awk_profile(dbase,pkg_id,cfg_path,cfg_len_s,cat_len_s,"ui-profile.awk","plugins",region,"/dev/null",out_dir,"vui-plugins.list");
     return ok;
 }
 
 int oc_render_all_profiles(int data_fd, const char *root_path, const char *pkg_id,
                            const char *cfg_path, unsigned cfg_len,
-                           const OcPrefs *p, int out_dir) {
+                           const OcPrefs *p, OcRegion region, int out_dir) {
     OcManifest pmf, cmf; char cmf_buf[4096];
     int pdir=oc_open_pkg_verified(data_fd,pkg_id,oc_rmem.mf_buf,sizeof oc_rmem.mf_buf,&pmf);
     int cdir=pdir>=0 ? oc_open_composed_verified(data_fd,pkg_id,0,cmf_buf,&cmf) : -1;
-    int ok=pdir>=0 && cdir>=0 && oc_render_index_native(pdir,&pmf,cdir,&cmf,out_dir,p);
+    int ok=pdir>=0 && cdir>=0 && oc_render_index_native(pdir,&pmf,cdir,&cmf,out_dir,p,region);
     if (cdir>=0) (void)oc_close(cdir);
     if (pdir>=0) (void)oc_close(pdir);
-    if (ok) ok=oc_render_ui_profiles(data_fd,root_path,pkg_id,cfg_path,cfg_len,1,1,out_dir);
-    if (ok) ok=oc_render_sm_profiles(data_fd,root_path,pkg_id,0,cfg_path,cfg_len,p->warning,out_dir);
+    if (ok) ok=oc_render_ui_profiles(data_fd,root_path,pkg_id,cfg_path,cfg_len,1,1,region,out_dir);
+    if (ok) ok=oc_render_sm_profiles(data_fd,root_path,pkg_id,0,cfg_path,cfg_len,p->warning,region,out_dir);
     return ok;
 }

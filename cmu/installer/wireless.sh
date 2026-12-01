@@ -90,10 +90,23 @@ is_wireless() { test -f "$R/wireless.on" && test ! -L "$R/wireless.on"; }
 is_aa_wireless() { test -f "$R/aa-wireless.on" && test ! -L "$R/aa-wireless.on"; }
 is_hud_nav() { test -f "$R/hud-nav.on" && test ! -L "$R/hud-nav.on"; }
 prepare_devmgr() {
-    local wl=0 hn=0 before id m o
+    local wl=0 hn=0 ver patch flavor dm_sha before id m o
     if is_wireless; then wl=1; fi
     if is_hud_nav; then hn=1; fi
-    sha_is /etc/devmgr_config_master.xml 9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b || return 1
+    test -f /jci/version.ini && test ! -L /jci/version.ini || return 1
+    ver=$(grep '^JCI_SW_VER=' /jci/version.ini 2>/dev/null) || return 1
+    patch=$(grep '^JCI_SW_VER_PATCH=' /jci/version.ini 2>/dev/null) || return 1
+    flavor=$(grep '^JCI_SW_FLAVOR=' /jci/version.ini 2>/dev/null) || return 1
+    test "$patch" = 'JCI_SW_VER_PATCH="A"' || return 1
+    case "$flavor|$ver" in
+        'JCI_SW_FLAVOR="cmu150_NA"|JCI_SW_VER="MAZ_CMU-150_74.00.324"')
+            dm_sha=9f1811e2d9a905ba9060a9c20b8d91c18aaa5c079512e3261b51cf0114fc857b;;
+        'JCI_SW_FLAVOR="cmu150_EU"|JCI_SW_VER="MAZ_CMU-150_74.00.324"'|\
+        'JCI_SW_FLAVOR="cmu150_ADR"|JCI_SW_VER="MAZ_CMU-150_74.00.333"')
+            dm_sha=54edd9874f89fd7fa497f9a07f1bdb4af4e0ce1f0805f030f827568ff10c99d2;;
+        *) return 1;;
+    esac
+    sha_is /etc/devmgr_config_master.xml "$dm_sha" || return 1
     sha_is /jci/vbs/modules/libjcimod_eem.so 0160354861d0dddf09f05dc69df95f14be074de706a4d7656166666d587439d9 || return 1
     sha_is /jci/devicemanager/libdevicemanager.so 88d6291d74fe993536ec724064b8ccfbc133b2341282b93cfc7fb2927fbbc563 || return 1
     test -f "$T" && test ! -L "$T" && test "$(readlink -f "$T")" = "$T" || return 1

@@ -358,6 +358,8 @@ class InstallerPreferences(unittest.TestCase):
                 "-v",
                 "operation=compose",
                 "-v",
+                "region=NA",
+                "-v",
                 f"catalog={self.catalog}",
                 "-v",
                 f"catalog_bytes={self.catalog.stat().st_size}",

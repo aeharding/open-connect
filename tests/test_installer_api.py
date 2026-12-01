@@ -491,7 +491,7 @@ class InstallerApiNative(unittest.TestCase):
                 '  p.svc_ids[1] = "pandora"; p.svc_vals[1] = argv[8];\n'
                 '  p.svc_ids[2] = "siriusxm"; p.svc_vals[2] = getenv("OC_SXM");\n'
                 "  p.svc_count = 3;\n"
-                "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p) ? 0 : 1;\n"
+                "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p, OC_REGION_NA) ? 0 : 1;\n"
                 "}\n"
             )
             core = ROOT / "cmu/installer/core"
@@ -1031,13 +1031,44 @@ class InstallerApiNative(unittest.TestCase):
                 '    if (oc_access_compose(rfd, argv[3], dfd2, argv[6], argv[7], 0, wfd, "work",\n'
                 '                          "0", "1", argv[8], oc_owner(), oc_group()) != 0) return 22;\n'
                 "    close(wfd); close(dfd2); close(rfd);\n"
-                "    /* oc_version_text_ok must require a trailing newline and reject conflicting keys. */\n"
-                '    char vok[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"\\n";\n'
+                "    /* oc_version_region_text / oc_version_text_ok must enforce exact (ver, patch, flavor) tuples. */\n"
+                '    char vok_na[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"\\n";\n'
+                '    char vok_eu[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_EU\\"\\n";\n'
+                '    char vok_adr[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.333\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_ADR\\"\\n";\n'
                 '    char vno_nl[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"";\n'
                 '    char vextra[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER=\\"OTHER\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"\\n";\n'
-                "    if (!oc_version_text_ok(vok)) return 23;\n"
+                '    char vbad_na333[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.333\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_NA\\"\\n";\n'
+                '    char vbad_eu333[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.333\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_EU\\"\\n";\n'
+                '    char vbad_adr324[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_ADR\\"\\n";\n'
+                '    char vbad_jp[] = "JCI_SW_VER=\\"MAZ_CMU-150_74.00.324\\"\\nJCI_SW_VER_PATCH=\\"A\\"\\nJCI_SW_FLAVOR=\\"cmu150_JP\\"\\n";\n'
+                "    if (oc_version_region_text(vok_na) != OC_REGION_NA) return 23;\n"
+                "    if (oc_version_region_text(vok_eu) != OC_REGION_EU) return 28;\n"
+                "    if (oc_version_region_text(vok_adr) != OC_REGION_ADR) return 29;\n"
                 "    if (oc_version_text_ok(vno_nl)) return 24;\n"
                 "    if (oc_version_text_ok(vextra)) return 25;\n"
+                "    if (oc_version_text_ok(vbad_na333)) return 30;\n"
+                "    if (oc_version_text_ok(vbad_eu333)) return 31;\n"
+                "    if (oc_version_text_ok(vbad_adr324)) return 32;\n"
+                "    if (oc_version_text_ok(vbad_jp)) return 33;\n"
+                "    if (!oc_equal(oc_root_digest_for(OC_REGION_NA, 11), oc_root_digests[11])) return 34;\n"
+                "    if (!oc_equal(oc_root_digest_for(OC_REGION_EU, 11), oc_device_master_eu_adr_digest)) return 35;\n"
+                "    if (!oc_equal(oc_root_digest_for(OC_REGION_ADR, 11), oc_device_master_eu_adr_digest)) return 36;\n"
+                "    if (!oc_equal(oc_root_digest_for(OC_REGION_NA, 18), oc_root_digests[18])) return 37;\n"
+                "    if (!oc_equal(oc_root_digest_for(OC_REGION_EU, 18), oc_root_digests[18])) return 38;\n"
+                "    if (!oc_equal(oc_root_digest_for(OC_REGION_ADR, 18), oc_lvds_adr_digest)) return 39;\n"
+                "    if (!oc_equal(oc_wl128x_digest_for(OC_REGION_EU), oc_wl128x_pin.digest)) return 40;\n"
+                "    if (!oc_equal(oc_wl128x_digest_for(OC_REGION_ADR), oc_wl128x_adr_digest)) return 41;\n"
+                "    if (!oc_equal(oc_wl128x_composed_for(OC_REGION_EU), oc_wl128x_composed_na_eu_digest)) return 42;\n"
+                "    if (!oc_equal(oc_wl128x_composed_for(OC_REGION_ADR), oc_wl128x_composed_adr_digest)) return 43;\n"
+                "    if (oc_root_digest_for(OC_REGION_UNKNOWN, 11) != 0) return 44;\n"
+                "    if (oc_root_digest_for(OC_REGION_UNKNOWN, 18) != 0) return 45;\n"
+                "    if (oc_wl128x_digest_for(OC_REGION_UNKNOWN) != 0) return 46;\n"
+                "    if (oc_wl128x_composed_for(OC_REGION_UNKNOWN) != 0) return 47;\n"
+                '    if (oc_vui_plugin_allowed(OC_REGION_UNKNOWN, "vui_plugin_dab.so")) return 48;\n'
+                '    if (oc_vui_plugin_allowed(OC_REGION_NA, "vui_plugin_dab.so")) return 49;\n'
+                '    if (!oc_vui_plugin_allowed(OC_REGION_EU, "vui_plugin_dab.so")) return 50;\n'
+                '    if (oc_vui_plugin_allowed(OC_REGION_EU, "vui_plugin_xmaudio.so")) return 51;\n'
+                '    if (oc_vui_plugin_allowed(OC_REGION_ADR, "vui_plugin_xmdata.xml")) return 52;\n'
                 "    /* oc_factory_wireless must classify shell exec/signal failures (>=126) as unavailable (2). */\n"
                 "    int wroot = open(argv[9], O_RDONLY | O_DIRECTORY);\n"
                 "    if (wroot < 0) return 26;\n"

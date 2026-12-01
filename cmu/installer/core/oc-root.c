@@ -108,12 +108,12 @@ int oc_nvram_change(int root, const char *expected, const char *desired) {
     int skip_fw=0;
 #endif
     if (!skip_fw) {
-        if (!oc_version_ok(root,oc_big_buf,sizeof oc_big_buf)) return 0;
+        OcRegion region=oc_version_region(root,oc_big_buf,sizeof oc_big_buf);
+        if (region==OC_REGION_UNKNOWN) return 0;
         long lfd=oc_beneath(root,"jci/lvds/lvds_service",OC_READ,0);
         char dig[65]; OcMeta lm={0};
         int lok=lfd>=0 && oc_hash_copy((int)lfd,-1,33554432,dig,&lm)==OC_COPY_OK &&
-            oc_equal(dig,oc_pin_digest("root/lvds-service",
-                "19a56b9e7b9f7399b152dbc7e8bd8de3fa01f154e45e8981becec6e96d3f70eb"));
+            oc_equal(dig,oc_pin_digest("root/lvds-service",oc_root_digest_for(region,18)));
         if (lfd>=0 && oc_close((int)lfd)<0) lok=0;
         if (!lok) return 0;
     }

@@ -23,6 +23,11 @@ const char *const oc_root_paths[19]={
     "/jci/gui/framework/js/GuiFramework.js","/jci/lvds/lvds_service"
 };
 const char oc_manager_digest[]="1d2c6c1d583493a5b1128a52a75937c6bed720117b1344168bc9b27df6893e29";
+const char oc_device_master_eu_adr_digest[]="54edd9874f89fd7fa497f9a07f1bdb4af4e0ce1f0805f030f827568ff10c99d2";
+const char oc_lvds_adr_digest[]="61aad6495051c1d3ce4adc85d6e45fd524a9dfac21fd179357bcce6dcab8d646";
+const char oc_wl128x_adr_digest[]="585031331eb0873d3a325dc2e7556e05b7852598478256790a447811dbbad186";
+const char oc_wl128x_composed_na_eu_digest[]="1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc";
+const char oc_wl128x_composed_adr_digest[]="56830be3a72bcd018853076e32e1131e1478912b37951269d6d65488a3f46c6c";
 const char *const oc_root_digests[19]={
     "fa3484d7c644393ab6cb083990e483201129a207e7755459296dde8ec82a4d84",
     "92034449e76689b995fcd369d584f441829a0ee6e8d74c858cd92f4049f7b27d",
@@ -142,24 +147,101 @@ static int oc_mounts_persist_ok(int root, char *scratch, unsigned cap) {
     return mr==0 && data==1;
 }
 
-int oc_version_text_ok(char *text) {
+const char *oc_region_name(OcRegion region) {
+    if (region==OC_REGION_NA) return "NA";
+    if (region==OC_REGION_EU) return "EU";
+    if (region==OC_REGION_ADR) return "ADR";
+    return 0;
+}
+
+const char *oc_root_digest_for(OcRegion region, unsigned idx) {
+    if (idx>=19 || !oc_region_name(region)) return 0;
+    if (idx==11 && (region==OC_REGION_EU || region==OC_REGION_ADR))
+        return oc_device_master_eu_adr_digest;
+    if (idx==18 && region==OC_REGION_ADR)
+        return oc_lvds_adr_digest;
+    return oc_root_digests[idx];
+}
+
+const char *oc_wl128x_digest_for(OcRegion region) {
+    if (!oc_region_name(region)) return 0;
+    if (region==OC_REGION_ADR) return oc_wl128x_adr_digest;
+    return oc_wl128x_pin.digest;
+}
+
+const char *oc_wl128x_composed_for(OcRegion region) {
+    if (!oc_region_name(region)) return 0;
+    if (region==OC_REGION_ADR) return oc_wl128x_composed_adr_digest;
+    return oc_wl128x_composed_na_eu_digest;
+}
+
+int oc_vui_plugin_is_dab(const char *name) {
+    return oc_equal(name,"vui_plugin_dab.so") || oc_equal(name,"vui_plugin_dab.xml");
+}
+
+int oc_vui_plugin_allowed(OcRegion region, const char *name) {
+    if (!oc_region_name(region)) return 0;
+    if (region==OC_REGION_NA) return !oc_vui_plugin_is_dab(name);
+    return !oc_equal(name,"vui_plugin_xmaudio.so") &&
+           !oc_equal(name,"vui_plugin_xmaudio.xml") &&
+           !oc_equal(name,"vui_plugin_xmdata.so") &&
+           !oc_equal(name,"vui_plugin_xmdata.xml");
+}
+
+OcRegion oc_version_region_text(char *text) {
     unsigned v=0, pa=0, fl=0;
+    int ver_kind=0, fl_kind=0;
     char *p=text;
     while (*p) {
         char *line=p;
         while (*p && *p!='\n') ++p;
-        if (!*p) return 0;
+        if (!*p) return OC_REGION_UNKNOWN;
         *p++=0;
-        if (oc_prefix(line,"JCI_SW_VER=")) { if (!oc_equal(line,"JCI_SW_VER=\"MAZ_CMU-150_74.00.324\"")) return 0; ++v; }
-        if (oc_prefix(line,"JCI_SW_VER_PATCH=")) { if (!oc_equal(line,"JCI_SW_VER_PATCH=\"A\"")) return 0; ++pa; }
-        if (oc_prefix(line,"JCI_SW_FLAVOR=")) { if (!oc_equal(line,"JCI_SW_FLAVOR=\"cmu150_NA\"")) return 0; ++fl; }
+        if (oc_prefix(line,"JCI_SW_VER=")) {
+            if (oc_equal(line,"JCI_SW_VER=\"MAZ_CMU-150_74.00.324\"")) ver_kind=324;
+            else if (oc_equal(line,"JCI_SW_VER=\"MAZ_CMU-150_74.00.333\"")) ver_kind=333;
+            else return OC_REGION_UNKNOWN;
+            ++v;
+        }
+        if (oc_prefix(line,"JCI_SW_VER_PATCH=")) {
+            if (!oc_equal(line,"JCI_SW_VER_PATCH=\"A\"")) return OC_REGION_UNKNOWN;
+            ++pa;
+        }
+        if (oc_prefix(line,"JCI_SW_FLAVOR=")) {
+            if (oc_equal(line,"JCI_SW_FLAVOR=\"cmu150_NA\"")) fl_kind=OC_REGION_NA;
+            else if (oc_equal(line,"JCI_SW_FLAVOR=\"cmu150_EU\"")) fl_kind=OC_REGION_EU;
+            else if (oc_equal(line,"JCI_SW_FLAVOR=\"cmu150_ADR\"")) fl_kind=OC_REGION_ADR;
+            else return OC_REGION_UNKNOWN;
+            ++fl;
+        }
     }
-    return v==1 && pa==1 && fl==1;
+    if (v!=1 || pa!=1 || fl!=1) return OC_REGION_UNKNOWN;
+    if (fl_kind==OC_REGION_NA && ver_kind==324) return OC_REGION_NA;
+    if (fl_kind==OC_REGION_EU && ver_kind==324) return OC_REGION_EU;
+    if (fl_kind==OC_REGION_ADR && ver_kind==333) return OC_REGION_ADR;
+    return OC_REGION_UNKNOWN;
+}
+
+OcRegion oc_version_region(int root, char *scratch, unsigned cap) {
+    int n=oc_text(root,"jci/version.ini",scratch,cap,0);
+    return n>0 ? oc_version_region_text(scratch) : OC_REGION_UNKNOWN;
+}
+
+OcRegion oc_version_region_or_host_default(int root, char *scratch, unsigned cap) {
+    int n=oc_text(root,"jci/version.ini",scratch,cap,0);
+    if (n>0) return oc_version_region_text(scratch);
+#ifdef OC_HOST
+    if (getenv("OC_HOST_SKIP_FW_GUARD")) return OC_REGION_NA;
+#endif
+    return OC_REGION_UNKNOWN;
+}
+
+int oc_version_text_ok(char *text) {
+    return oc_version_region_text(text)!=OC_REGION_UNKNOWN;
 }
 
 int oc_version_ok(int root, char *scratch, unsigned cap) {
-    int n=oc_text(root,"jci/version.ini",scratch,cap,0);
-    return n>0 && oc_version_text_ok(scratch);
+    return oc_version_region(root,scratch,cap)!=OC_REGION_UNKNOWN;
 }
 
 OcDiag oc_diag;
@@ -220,7 +302,8 @@ int oc_firmware_guard(int root, const char *op_tag, char *scratch, unsigned cap,
     if (getenv("OC_HOST_SKIP_FW_GUARD")) return 1;
 #endif
     if (!oc_nonroot_allowed() && oc_owner()!=0) { *err_out="root_required"; return 0; }
-    if (!oc_version_ok(root,scratch,cap)) {
+    OcRegion region=oc_version_region(root,scratch,cap);
+    if (region==OC_REGION_UNKNOWN) {
         oc_diag_set("firmware_guard","/jci/version.ini","version_mismatch",0,0);
         *err_out="unsupported_firmware"; return 0;
     }
@@ -230,7 +313,7 @@ int oc_firmware_guard(int root, const char *op_tag, char *scratch, unsigned cap,
             *err_out="unsupported_framework"; return 0;
         }
         if (!oc_check_sha_file(root,"jci/lvds/lvds_service",
-            oc_pin_digest("root/lvds-service","19a56b9e7b9f7399b152dbc7e8bd8de3fa01f154e45e8981becec6e96d3f70eb"))) {
+            oc_pin_digest("root/lvds-service",oc_root_digest_for(region,18)))) {
             *err_out="unsupported_display"; return 0;
         }
     }

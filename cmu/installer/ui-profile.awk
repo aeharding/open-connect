@@ -10,10 +10,18 @@ function ui_attr(line, name, value) {
     value=substr(line,RSTART,RLENGTH);sub("^[ \t]" name "=\"","",value);sub(/"$/,"",value)
     return value
 }
-function ui_enabled(group) {
+function ui_enabled(group, name) {
+    if(region!="NA") {
+        if(ui_mode=="mmui" && name=="dab") return 1
+        if(ui_mode=="plugins") {
+            if(name=="vui_plugin_dab.so" || name=="vui_plugin_dab.xml") return 1
+            if(name~/^vui_plugin_xm(audio|data)\.(so|xml)$/) return 0
+        }
+    }
     return prefs["base"]!="1" || group=="keep" || (group!="base" && prefs["service." group]=="1")
 }
 BEGIN {
+    if(region!="NA" && region!="EU" && region!="ADR") ui_reject()
     if(operation!="compose" || invalid || (ui_mode!="mmui" && ui_mode!="plugins")) ui_reject()
     while((ui_read=getline ui_line < modules)>0) {
         if(ui_line~/^#/) continue
@@ -34,7 +42,7 @@ BEGIN {
     if(ui_mode=="plugins") {
         if(prefs["base"]=="1") for(ui_i=1;ui_i<=ui_plugins;ui_i++) {
             ui_name=ui_order[ui_i]
-            if(ui_enabled(ui_plugin_group[ui_name])) print ui_name
+            if(ui_enabled(ui_plugin_group[ui_name],ui_name)) print ui_name
         }
         exit
     }
@@ -45,7 +53,7 @@ ui_mode=="mmui" {
         ui_name=ui_attr($0,"name");ui_id=ui_attr($0,"uiaid")
         if(!(ui_name in ui_ids) || ui_seen[ui_name]++ || ui_ids[ui_name]!=ui_id) ui_reject()
         ui_hits++
-        ui_omit=!ui_enabled(ui_groups[ui_name])
+        ui_omit=!ui_enabled(ui_groups[ui_name],ui_name)
         if(ui_name=="system" && prefs["warning"]=="1") {
             if(sub(/libpath="\/jci\/mmui\/uia\/" lib="libjciuiasystem.so"/,"libpath=\"/tmp/open-connect/feature/\" lib=\"uia.so\"")!=1) ui_reject()
         }

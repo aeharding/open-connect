@@ -187,7 +187,7 @@ jobs:
         run: sudo OC_TEST_BUSYBOX="$OC_TEST_BUSYBOX" OC_LLD="$OC_LLD" "$(command -v python3)" -B tests/run_arm_qemu.py
 
   cmu-sim-e2e:
-    name: CMU simulator E2E (${{ matrix.suite }}, optional)
+    name: CMU simulator E2E (${{ matrix.region }} / ${{ matrix.suite }}, optional)
     if: >-
       github.repository == 'aeharding/open-connect' &&
       (github.event_name != 'pull_request' ||
@@ -197,19 +197,53 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        region: [na, eu, adr]
         suite: [lifecycle, features]
     steps:
       - name: Check firmware fixture access
         id: gate
         env:
           CMU_FIRMWARE_TOKEN: ${{ secrets.CMU_FIRMWARE_TOKEN }}
+          REGION: ${{ matrix.region }}
+          NA_TAG: ${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}
+          EU_TAG: ${{ vars.CMU_FIRMWARE_EU_TAG || 'v74.00.324A-EU' }}
+          EU_SHA: ${{ vars.CMU_FIRMWARE_EU_SHA256 || secrets.CMU_FIRMWARE_EU_SHA256 }}
+          ADR_TAG: ${{ vars.CMU_FIRMWARE_ADR_TAG || 'v74.00.333A-ADR' }}
+          ADR_SHA: ${{ vars.CMU_FIRMWARE_ADR_SHA256 || secrets.CMU_FIRMWARE_ADR_SHA256 }}
         run: |
-          if [ -n "$CMU_FIRMWARE_TOKEN" ]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::Skipping CMU simulator E2E: CMU_FIRMWARE_TOKEN secret is not configured."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          fi
+          case "$REGION" in
+            na)
+              if [ -n "$CMU_FIRMWARE_TOKEN" ]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+                echo "tag=$NA_TAG" >> "$GITHUB_OUTPUT"
+              else
+                echo "::notice::Skipping CMU simulator E2E (na): CMU_FIRMWARE_TOKEN secret is not configured."
+                echo "enabled=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            eu)
+              if [ -n "$CMU_FIRMWARE_TOKEN" ] && [ -n "$EU_SHA" ]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+                echo "tag=$EU_TAG" >> "$GITHUB_OUTPUT"
+              else
+                echo "::notice::Skipping CMU simulator E2E (eu): firmware token or EU SHA256 is not configured."
+                echo "enabled=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            adr)
+              if [ -n "$CMU_FIRMWARE_TOKEN" ] && [ -n "$ADR_SHA" ]; then
+                echo "enabled=true" >> "$GITHUB_OUTPUT"
+                echo "tag=$ADR_TAG" >> "$GITHUB_OUTPUT"
+              else
+                echo "::notice::Skipping CMU simulator E2E (adr): firmware token or ADR SHA256 is not configured."
+                echo "enabled=false" >> "$GITHUB_OUTPUT"
+              fi
+              ;;
+            *)
+              echo "::error::Unknown region $REGION"
+              exit 1
+              ;;
+          esac
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.gate.outputs.enabled == 'true'
         with:
@@ -247,13 +281,22 @@ jobs:
         if: steps.gate.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ secrets.CMU_FIRMWARE_TOKEN }}
+          REGION: ${{ matrix.region }}
           CMU_FIRMWARE_REPO: ${{ vars.CMU_FIRMWARE_REPO || 'aeharding/open-connect-private-fixtures' }}
-          CMU_FIRMWARE_TAG: ${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}
-          CMU_FIRMWARE_SHA256: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
+          CMU_FIRMWARE_TAG: ${{ steps.gate.outputs.tag }}
+          NA_SHA: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
+          EU_SHA: ${{ vars.CMU_FIRMWARE_EU_SHA256 || secrets.CMU_FIRMWARE_EU_SHA256 }}
+          ADR_SHA: ${{ vars.CMU_FIRMWARE_ADR_SHA256 || secrets.CMU_FIRMWARE_ADR_SHA256 }}
         run: |
           set -euo pipefail
+          case "$REGION" in
+            na)  CMU_FIRMWARE_SHA256="$NA_SHA" ;;
+            eu)  CMU_FIRMWARE_SHA256="$EU_SHA" ;;
+            adr) CMU_FIRMWARE_SHA256="$ADR_SHA" ;;
+            *)   echo "::error::Unknown region $REGION"; exit 1 ;;
+          esac
           if [ -z "$CMU_FIRMWARE_SHA256" ]; then
-            echo "::error::CMU_FIRMWARE_SHA256 must be configured (variable or secret) for firmware integrity verification."
+            echo "::error::CMU_FIRMWARE_SHA256 ($REGION) must be configured (variable or secret) for firmware integrity verification."
             exit 1
           fi
           state_dir="$HOME/.cache/open-connect-sim"
@@ -294,16 +337,16 @@ jobs:
           trap 'rm -rf "$state_dir/runs" "$state_dir/firmware"' EXIT
           xvfb-run -a -s "-screen 0 800x480x24" python3 -B tests/run_cmu_sim.py \
             --suite "${{ matrix.suite }}" \
-            --run-name "open-connect-e2e-${{ matrix.suite }}" \
+            --run-name "open-connect-e2e-${{ matrix.region }}-${{ matrix.suite }}" \
             --sim-dir "$PWD/.cmu-sim" \
             --state-dir "$state_dir" \
-            --artifacts-dir "runs/cmu-sim-e2e-${{ matrix.suite }}"
+            --artifacts-dir "runs/cmu-sim-e2e-${{ matrix.region }}-${{ matrix.suite }}"
       - name: Save simulator E2E summary
         if: always() && steps.gate.outputs.enabled == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: cmu-sim-e2e-summary-${{ matrix.suite }}
-          path: runs/cmu-sim-e2e-${{ matrix.suite }}/summary.json
+          name: cmu-sim-e2e-summary-${{ matrix.region }}-${{ matrix.suite }}
+          path: runs/cmu-sim-e2e-${{ matrix.region }}-${{ matrix.suite }}/summary.json
           if-no-files-found: ignore
           retention-days: 7
 
@@ -387,9 +430,9 @@ jobs:
           args=(--verify-tag --title "$GITHUB_REF_NAME" --notes-file release/NOTES.md)
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             args+=(--prerelease)
-            banner='Development prerelease for North American Mazda Connect `74.00.324 NA N` (`74.00.324A NA`). Real-car qualification is still pending.'
+            banner='Development prerelease for Mazda Connect `74.00.324A NA`, `74.00.324A EU`, and `74.00.333A ADR`. Real-car qualification is still pending.'
           else
-            banner='Release for North American Mazda Connect `74.00.324 NA N` (`74.00.324A NA`).'
+            banner='Release for Mazda Connect `74.00.324A NA`, `74.00.324A EU`, and `74.00.333A ADR`.'
           fi
           changelog="$(cat release/CHANGELOG.md)"
           {

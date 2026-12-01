@@ -887,9 +887,10 @@ class NativeMaintenance(unittest.TestCase):
         vui_dir.mkdir(parents=True, exist_ok=True)
         ui_lines = (ASSETS / "ui-modules.tsv").read_text().splitlines()
         vui_pins = [
-            ln.split("\t")
+            parts
             for ln in ui_lines
             if ln and not ln.startswith("#") and ln.startswith("vui\t")
+            if (parts := ln.split("\t"))[2] != "base"
         ][:40]
         for row in vui_pins:
             (vui_dir / row[1]).write_bytes(b"vui-plugin-" + row[1].encode() + b"\n")

@@ -56,6 +56,8 @@ class UIProfile(unittest.TestCase):
                                 "-v",
                                 "operation=compose",
                                 "-v",
+                                "region=NA",
+                                "-v",
                                 "ui_mode=" + mode,
                                 "-v",
                                 "modules=" + str(ASSETS / "ui-modules.tsv"),
@@ -122,35 +124,47 @@ class UIProfile(unittest.TestCase):
             }
             config.write_text("OC2\n" + "".join(f"{k}={v}\n" for k, v in sorted(values.items())))
 
-            def run_awk(*, mode="mmui", tsv_path=ASSETS / "ui-modules.tsv", xml_path=None):
+            def run_awk(
+                *, mode="mmui", region="NA", tsv_path=ASSETS / "ui-modules.tsv", xml_path=None
+            ):
                 target_xml = xml_path or (ROOT / "tests/fixtures/ui-profile.xml")
+                args = [
+                    "awk",
+                    "-v",
+                    "operation=compose",
+                    "-v",
+                    "ui_mode=" + mode,
+                    "-v",
+                    "modules=" + str(tsv_path),
+                    "-v",
+                    "catalog=" + str(ASSETS / "services.tsv"),
+                    "-v",
+                    "catalog_bytes=" + str((ASSETS / "services.tsv").stat().st_size),
+                    "-v",
+                    "input=" + str(config),
+                    "-v",
+                    "input_bytes=" + str(config.stat().st_size),
+                ]
+                if region is not None:
+                    args += ["-v", "region=" + region]
+                args += [
+                    "-f",
+                    ASSETS / "preferences.awk",
+                    "-f",
+                    ASSETS / "ui-profile.awk",
+                    str(target_xml),
+                ]
                 return subprocess.run(
-                    [
-                        "awk",
-                        "-v",
-                        "operation=compose",
-                        "-v",
-                        "ui_mode=" + mode,
-                        "-v",
-                        "modules=" + str(tsv_path),
-                        "-v",
-                        "catalog=" + str(ASSETS / "services.tsv"),
-                        "-v",
-                        "catalog_bytes=" + str((ASSETS / "services.tsv").stat().st_size),
-                        "-v",
-                        "input=" + str(config),
-                        "-v",
-                        "input_bytes=" + str(config.stat().st_size),
-                        "-f",
-                        ASSETS / "preferences.awk",
-                        "-f",
-                        ASSETS / "ui-profile.awk",
-                        str(target_xml),
-                    ],
+                    args,
                     capture_output=True,
                     text=True,
                     timeout=5,
                 )
+
+            # 0) Missing or invalid region fails closed
+            self.assertNotEqual(run_awk(region=None).returncode, 0)
+            self.assertNotEqual(run_awk(region="").returncode, 0)
+            self.assertNotEqual(run_awk(region="JP").returncode, 0)
 
             # 1) Invalid ui_mode
             self.assertNotEqual(run_awk(mode="invalid").returncode, 0)

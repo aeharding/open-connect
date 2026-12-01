@@ -22,8 +22,8 @@ Reduce background logging and stop unused services at startup. Previously called
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-startup-optimizations.png" alt="Startup optimizations highlighted and enabled in Open Connect." width="800" height="480"></div>
-  <figcaption>Startup optimizations highlighted (dev.19); shown on, with a fresh-install default of Off.</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-startup-optimizations.png" alt="Startup optimizations highlighted and off in Open Connect." width="800" height="480"></div>
+  <figcaption>Startup optimizations highlighted in Open Connect (fresh-install default: Off).</figcaption>
 </figure>
 
 ## Notes

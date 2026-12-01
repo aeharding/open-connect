@@ -22,8 +22,8 @@ Control Mazda’s built-in Android Auto support.
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-android-auto.png" alt="Android Auto highlighted and enabled in the CarPlay and Android Auto submenu." width="800" height="480"></div>
-  <figcaption>Android Auto highlighted (dev.19).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-android-auto.png" alt="Android Auto submenu showing Android Auto highlighted and on, Wireless Android Auto off, Prefer wireless over USB off, Touchscreen on, and HUD navigation off." width="800" height="480"></div>
+  <figcaption>Android Auto submenu showing fresh-install defaults (Android Auto and Touchscreen On; Wireless Android Auto, Prefer wireless over USB, and HUD navigation Off).</figcaption>
 </figure>
 
 ## Notes

@@ -204,6 +204,10 @@ it is disabled when clean, confirms Restart and applies saved choices with an
 automatic Mazda Connect restart. Keep older screenshots labeled with their actual
 capture version.
 
+## Simulator guide capture provenance
+
+Current Settings guide screenshots are captured reproducibly by `tests/run_cmu_sim.py --suite screenshots` (automated via the manual `.github/workflows/capture-screenshots.yml` workflow) inside [`open-connect-sim`](https://github.com/aeharding/open-connect-sim) running real stock **74.00.324A NA (`cmu150_NA`)** firmware and an unmodified `make release` bundle. Every PNG is an unedited native **800×480** readback verified visually before publication and explicitly attributed as a simulator capture (not physical bench hardware or real-car evidence) in the [simulator capture provenance table](assets/guide/README.md#simulator-guide-captures-2026-12-01).
+
 ## Dev.20 video and Apply changes provenance
 
 The five Home-first Commander Dial MP4s and three native Apply changes PNGs were

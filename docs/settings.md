@@ -22,8 +22,8 @@ Change your preferences in Mazda’s own menus. Choices save automatically; use 
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-touchscreen.png" alt="Open Connect settings showing Touchscreen set to Always enabled, Startup disclaimer, Startup optimizations, CarPlay and Android Auto, and Audio sources." width="800" height="480"></div>
-  <figcaption>Open Connect settings with Touchscreen set to Always enabled (pre-dev.24 CI build; same UI).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-touchscreen.png" alt="Open Connect settings showing Touchscreen set to Always enabled, Startup disclaimer set to Skip, Startup optimizations off, Apple CarPlay, and Android Auto." width="800" height="480"></div>
+  <figcaption>Open Connect settings with fresh-install defaults.</figcaption>
 </figure>
 
 ## Notes

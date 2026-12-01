@@ -21,6 +21,11 @@ Export your Open Connect preferences to a plain-text file on a USB drive, restor
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-backup-restore.png" alt="Backup and restore submenu showing Export preferences highlighted above Import preferences." width="800" height="480"></div>
+  <figcaption>Backup &amp; restore submenu showing Export preferences and Import preferences.</figcaption>
+</figure>
+
 ## Notes
 
 <p>Preferences are stored in a plain-text file named <code>open-connect.prefs</code> at the root of a single FAT32 USB drive. Insert only one USB drive while exporting or importing.</p>

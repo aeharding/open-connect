@@ -22,8 +22,8 @@ Restart Mazda Connect to activate your saved choices. You don’t need a USB dri
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-apply-changes-enabled.png" alt="Apply changes highlighted in Open Connect, above Uninstall, with saved changes waiting for a restart." width="800" height="480"></div>
-  <figcaption>Apply changes is available when saved choices are waiting for a restart (dev.20).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-apply-changes-enabled.png" alt="Apply changes highlighted in Open Connect, between Developer options and Uninstall, with saved changes waiting for a restart." width="800" height="480"></div>
+  <figcaption>Apply changes is available when saved choices are waiting for a restart.</figcaption>
 </figure>
 
 ## Notes
@@ -47,7 +47,7 @@ Restart Mazda Connect to activate your saved choices. You don’t need a USB dri
 
 <figure class="oc-screen">
   <div class="oc-screen-frame"><img src="assets/guide/setting-apply-changes-disabled.png" alt="Apply changes greyed out because there are no pending changes; the Commander Dial highlights Uninstall below it." width="800" height="480" loading="lazy"></div>
-  <figcaption>No pending changes: Apply changes is disabled (dev.20).</figcaption>
+  <figcaption>No pending changes: Apply changes is disabled and skipped by the Commander Dial.</figcaption>
 </figure>
 
 [Back to Settings](settings.md)

@@ -22,8 +22,8 @@ Open CarPlay when your iPhone connects, including after startup and reconnection
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-show-carplay-on-connection.png" alt="Show CarPlay on connection highlighted in the CarPlay and Android Auto submenu, with Factory displayed." width="800" height="480"></div>
-  <figcaption>Show CarPlay on connection highlighted (dev.19), showing the Factory default.</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-show-carplay-on-connection.png" alt="Show CarPlay on connection highlighted in the Apple CarPlay submenu, with Factory displayed." width="800" height="480"></div>
+  <figcaption>Show CarPlay on connection highlighted in Apple CarPlay (fresh-install default: Factory).</figcaption>
 </figure>
 
 ## Notes

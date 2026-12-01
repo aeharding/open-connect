@@ -2449,7 +2449,7 @@ def _run_screenshots_suite(
             init_snap = rec_init[5]
 
             r_meta = cmu.exec(
-                "grep -E '^(JCI_SW_VERSION|JCI_SW_FLAVOR)=' /jci/version.ini; "
+                "grep -E '^(JCI_SW_VER|JCI_SW_FLAVOR)=' /jci/version.ini; "
                 f"printf 'OC_VERSION=%s\\n' \"$(cat /tmp/mnt/data_persist/open-connect/packages/{rec_init[3]}/VERSION)\""
             )
             meta_lines = dict(
@@ -2735,7 +2735,7 @@ def _run_screenshots_suite(
             )
 
             manifest_payload = {
-                "firmware_version": meta_lines.get("JCI_SW_VERSION", ""),
+                "firmware_version": meta_lines.get("JCI_SW_VER", ""),
                 "firmware_flavor": meta_lines.get("JCI_SW_FLAVOR", ""),
                 "open_connect_version": meta_lines.get("OC_VERSION", ""),
                 "usb_bundle": usb_bundle.name,

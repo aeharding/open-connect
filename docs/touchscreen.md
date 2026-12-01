@@ -22,8 +22,8 @@ Choose how Mazda Connect handles touch input. The Commander knob and normal Mazd
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/touchscreen-choices.png" alt="Touchscreen submenu showing Factory behavior, Always enabled, and Always disabled with Always disabled selected." width="800" height="480"></div>
-  <figcaption>Touchscreen choices with Always disabled selected (pre-dev.24 CI build, captured before Always enabled (menus &amp; nav) was added).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/touchscreen-choices.png" alt="Touchscreen submenu showing Factory behavior, Always enabled selected, Always disabled, and Always enabled (menus and nav)." width="800" height="480"></div>
+  <figcaption>Touchscreen choices with the fresh-install default (Always enabled) selected.</figcaption>
 </figure>
 
 <span id="published-v030-dev23-usb"></span>

@@ -2,8 +2,6 @@ name: Capture guide screenshots
 
 on:
   workflow_dispatch:
-  push:
-    branches: [docs/simulator-guide-screenshots]
 
 permissions:
   contents: read

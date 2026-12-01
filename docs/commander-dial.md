@@ -21,6 +21,11 @@ Adjust how Mazda Connect’s Commander knob scrolls through menus and lists.
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-commander-dial.png" alt="Commander Dial submenu showing Wrap-around menus and lists highlighted and Faster hold-scroll below it, both off." width="800" height="480"></div>
+  <figcaption>Commander Dial submenu showing Wrap-around menus &amp; lists and Faster hold-scroll (both Off by default).</figcaption>
+</figure>
+
 ## Notes
 
 <p>Both options default to <span class="oc-default oc-default--off">Off</span> so fresh installations keep Mazda’s factory Commander Dial behavior. Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away).</p>

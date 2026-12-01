@@ -121,10 +121,100 @@ static inline uint32_t oc_hud_roundabout_icon(int is_left_traffic, int32_t angle
     if (angle_deg > 0 && angle_deg <= 360) {
         uint32_t adj = (uint32_t)angle_deg + 15u;
         k = oc_hud_mod_u32(oc_hud_div_u32(adj, 30u), 12u);
-    } else if (exit_num >= 1 && exit_num <= 4) {
-        k = oc_hud_mod_u32((uint32_t)exit_num * 3u, 12u);
+    } else if (exit_num >= 1) {
+        k = (exit_num <= 3) ? ((uint32_t)exit_num * 3u) : 0u;
     }
     return (is_left_traffic ? OC_HUD_ICON_ROUNDABOUT_LHT_0 : OC_HUD_ICON_ROUNDABOUT_RHT_0) + k;
+}
+
+/*
+ * Copy a bounded, RFC 3629 + libdbus-1 valid UTF-8 street name into dst.
+ * Replaces ASCII line/tab controls with a single collapsed space, strips other
+ * ASCII control bytes, skips invalid/overlong/surrogate/noncharacter sequences,
+ * and truncates cleanly at a UTF-8 codepoint boundary <= OC_HUD_STREET_CAP - 1
+ * so libdbus-1 DBUS_TYPE_STRING validation can never abort or drop the socket.
+ */
+static inline void oc_hud_copy_utf8(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len) {
+    size_t out = 0u;
+    const size_t max_out = OC_HUD_STREET_CAP - 1u;
+    if (src && len > 0u) {
+        size_t lim = (len < (OC_HUD_STREET_CAP * 4u)) ? (size_t)len : (OC_HUD_STREET_CAP * 4u);
+        size_t pos = 0u;
+        int pending_sp = 0;
+        while (pos < lim) {
+            uint8_t b0 = (uint8_t)src[pos];
+            if (b0 == 0u) break;
+
+            if (b0 < 0x80u) {
+                ++pos;
+                if (b0 == (uint8_t)'\r' || b0 == (uint8_t)'\n' || b0 == (uint8_t)'\t') {
+                    if (out > 0u) pending_sp = 1;
+                    continue;
+                }
+                if (b0 < 0x20u || b0 == 0x7fu) continue;
+                size_t need_sp =
+                    (pending_sp && b0 != (uint8_t)' ' && out > 0u && dst[out - 1u] != ' ') ? 1u
+                                                                                           : 0u;
+                if (out + need_sp + 1u > max_out) break;
+                if (need_sp) dst[out++] = ' ';
+                pending_sp = 0;
+                dst[out++] = (char)b0;
+                continue;
+            }
+
+            size_t seq_len = 0u;
+            if (b0 >= 0xC2u && b0 <= 0xDFu) {
+                if (pos + 1u < lim) {
+                    uint8_t b1 = (uint8_t)src[pos + 1u];
+                    if ((b1 & 0xC0u) == 0x80u) seq_len = 2u;
+                }
+            } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+                if (pos + 2u < lim) {
+                    uint8_t b1 = (uint8_t)src[pos + 1u];
+                    uint8_t b2 = (uint8_t)src[pos + 2u];
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                                      ((uint32_t)(b1 & 0x3Fu) << 6) |
+                                      (uint32_t)(b2 & 0x3Fu);
+                        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu) &&
+                            !(cp >= 0xFDD0u && cp <= 0xFDEFu) && (cp & 0xFFFEu) != 0xFFFEu) {
+                            seq_len = 3u;
+                        }
+                    }
+                }
+            } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+                if (pos + 3u < lim) {
+                    uint8_t b1 = (uint8_t)src[pos + 1u];
+                    uint8_t b2 = (uint8_t)src[pos + 2u];
+                    uint8_t b3 = (uint8_t)src[pos + 3u];
+                    if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u &&
+                        (b3 & 0xC0u) == 0x80u) {
+                        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                                      ((uint32_t)(b1 & 0x3Fu) << 12) |
+                                      ((uint32_t)(b2 & 0x3Fu) << 6) |
+                                      (uint32_t)(b3 & 0x3Fu);
+                        if (cp >= 0x10000u && cp <= 0x10FFFFu && (cp & 0xFFFEu) != 0xFFFEu) {
+                            seq_len = 4u;
+                        }
+                    }
+                }
+            }
+
+            if (seq_len == 0u) {
+                ++pos;
+                continue;
+            }
+            size_t need_sp = (pending_sp && out > 0u && dst[out - 1u] != ' ') ? 1u : 0u;
+            if (out + need_sp + seq_len > max_out) break;
+            if (need_sp) dst[out++] = ' ';
+            pending_sp = 0;
+            for (size_t k = 0u; k < seq_len; ++k) {
+                dst[out++] = src[pos + k];
+            }
+            pos += seq_len;
+        }
+    }
+    dst[out] = '\0';
 }
 
 #endif

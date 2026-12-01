@@ -820,8 +820,10 @@ def _run_lifecycle_suite(
                 "grep -Fq '<beacon_int>40<' /tmp/open-connect/feature/ap_profiles.xml && "
                 "grep -Fq 'ap_ch_is_dominant=1' /tmp/open-connect/feature/start_wifi.sh || exit 1\n"
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' "
                 "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
@@ -838,8 +840,10 @@ def _run_lifecycle_suite(
             )
             assert r_wcp_sh.returncode == 0 and r_wcp_sh.output.splitlines() == [
                 "1",
+                "<config><name>NaviSupported</name><value>FALSE</value></config>",
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
                 "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
             ], f"wireless.sh prepare_devmgr() failed: {r_wcp_sh.output!r}"
@@ -1830,8 +1834,10 @@ def _run_features_suite(
                 "/tmp/open-connect/feature/wireless-new.xml "
                 "/tmp/open-connect/feature/wireless-applied.next && "
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' "
                 "> /tmp/devmgr_config_edit.xml && chmod 644 /tmp/devmgr_config_edit.xml && "
@@ -1842,8 +1848,10 @@ def _run_features_suite(
             )
             assert r_wl.returncode == 0 and r_wl.output.splitlines() == [
                 "0",
+                "<config><name>NaviSupported</name><value>TRUE</value></config>",
                 "<config><name>bWifiSupport</name><value>FALSE</value></config>",
                 "<config><name>bOOBSupport</name><value>FALSE</value></config>",
+                "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
                 "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
             ], f"wireless.sh aa-wireless-only execution failed: {r_wl.output!r}"
@@ -1852,51 +1860,61 @@ def _run_features_suite(
             wl_awk = f"/tmp/mnt/data_persist/open-connect/packages/{rec_f3[3]}/wireless-device.awk"
             r_awk = cmu.exec(
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' | "
-                f"/bin/busybox awk -v wireless=1 -f {wl_awk}"
+                f"/bin/busybox awk -v wireless=1 -v hud_nav=1 -f {wl_awk}"
             )
             assert r_awk.returncode == 0 and r_awk.output.splitlines() == [
+                "<config><name>NaviSupported</name><value>TRUE</value></config>",
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
+                "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
                 "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
-            ], f"wireless-device.awk wireless=1 transform failed: {r_awk.output!r}"
+            ], f"wireless-device.awk wireless=1 hud_nav=1 transform failed: {r_awk.output!r}"
             r_awk0 = cmu.exec(
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
+                "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' "
                 "'<config><name>Other</name><value>KEEP</value></config>' | "
-                f"/bin/busybox awk -v wireless=0 -f {wl_awk}"
+                f"/bin/busybox awk -v wireless=0 -v hud_nav=0 -f {wl_awk}"
             )
             assert r_awk0.returncode == 0 and r_awk0.output.splitlines() == [
+                "<config><name>NaviSupported</name><value>FALSE</value></config>",
                 "<config><name>bWifiSupport</name><value>FALSE</value></config>",
                 "<config><name>bOOBSupport</name><value>FALSE</value></config>",
+                "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
                 "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>",
                 "<config><name>Other</name><value>KEEP</value></config>",
-            ], f"wireless-device.awk wireless=0 transform failed: {r_awk0.output!r}"
+            ], f"wireless-device.awk wireless=0 hud_nav=0 transform failed: {r_awk0.output!r}"
             r_awk_bad = cmu.exec(
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>BAD</value></config>' | "
-                f"/bin/busybox awk -v wireless=1 -f {wl_awk}"
+                f"/bin/busybox awk -v wireless=1 -v hud_nav=0 -f {wl_awk}"
             )
             assert r_awk_bad.returncode != 0, (
-                "wireless-device.awk should fail on malformed 3rd line (bad=1 END guard)"
+                "wireless-device.awk should fail on malformed line (bad=1 END guard)"
             )
             r_awk_nomode = cmu.exec(
                 "printf '%s\\n' "
+                "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>uiIAPRestartChargingThreshold</name><value>90</value></config>' | "
                 f"/bin/busybox awk -f {wl_awk}"
             )
             assert r_awk_nomode.returncode != 0, (
-                "wireless-device.awk should fail without -v wireless"
+                "wireless-device.awk should fail without -v wireless and -v hud_nav"
             )
 
             # Live Opera 12 DOM/JS runtime verification (read-only ES5 probe against real OEM HMI):

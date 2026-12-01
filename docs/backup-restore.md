@@ -107,7 +107,7 @@ wireless=0
 | `carplay-enhanced` | `0`, `1` | Enhanced CarPlay (`0` Off, `1` On; direct touch drag, pinch-to-zoom, and CarPlay CPU/priority fix) |
 | `carplay-hd` | `0`, `1` | High-resolution CarPlay (`0` Off / `800×480`, `1` On / `1024×608` hardware-scaled) |
 | `hold-scroll` | `0`, `1` | [Commander Dial — Faster hold-scroll](commander-dial.md#faster-hold-scroll) |
-| `hud-nav` | `0`, `1` | [HUD navigation](android-auto.md#hud-navigation) (`0` Off, `1` On; forwards Android Auto turn-by-turn directions to Mazda’s Active Driving Display) |
+| `hud-nav` | `0`, `1` | [HUD navigation](android-auto.md#hud-navigation) (`0` Off, `1` On; forwards CarPlay and Android Auto turn-by-turn directions to Mazda’s Active Driving Display) |
 | `menu-loop` | `0`, `1` | [Commander Dial — Wrap-around menus & lists](commander-dial.md#wrap-around-menus-lists) |
 | `prefer-wireless` | `0`, `1` | [Prefer wireless over USB](settings.md#change-a-preference) (`0` Off, `1` On; keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones while wireless is enabled) |
 | `service.android-auto` | `0`, `1` | [Android Auto](android-auto.md) (`0` Off, `1` On) |

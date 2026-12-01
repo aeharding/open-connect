@@ -16,7 +16,7 @@ for limit in dialog.js:16384 runtime.js:32768 maintenance.js:32768 settings.js:7
         echo "$name exceeds its RAM page budget ($bytes bytes)." >&2; exit 1;
     }
 done
-for limit in touch-disable.so:8192 carplay-touch.so:16384 carplay-dialog.so:8192 aa.so:57344 aa-nms.so:8192 usbmgr.so:16384 flush:4096 api:131072 install:131072 boot-select:65536 ignition:8192; do
+for limit in touch-disable.so:8192 carplay-touch.so:16384 carplay-dialog.so:24576 aa.so:57344 aa-nms.so:8192 usbmgr.so:16384 flush:4096 api:131072 install:131072 boot-select:65536 ignition:8192; do
     name=${limit%:*}; bytes=${limit#*:}
     test "$(wc -c < "$out/$name")" -le "$bytes" || {
         echo "$name exceeds its RAM page budget ($bytes bytes)." >&2; exit 1;

@@ -176,14 +176,17 @@ $(OUT)/carplay-touch.so: $(OUT)/carplay-touch.o $(OUT)/touch-stubs/libCoreUtils.
 $(OUT)/carplay-dialog.o: cmu/features/carplay/dialog.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/touch-stubs/blmjcicarplay.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/carplay-hud.o: cmu/features/carplay/hud.c cmu/features/hud/vbs-hud.h | $(OUT)
+	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
+
+$(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/carplay-hud.o $(OUT)/touch-stubs/blmjcicarplay.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
-	    --disable-new-dtags -rpath /tmp/open-connect/feature:/jci/carplay:/jci/lib:/usr/lib -o "$@.tmp" "$<" \
+	    --disable-new-dtags -rpath /tmp/open-connect/feature:/jci/carplay:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/carplay-dialog.o" "$(OUT)/carplay-hud.o" \
 	    --no-as-needed "$(OUT)/touch-stubs/blmjcicarplay.so" "$(OUT)/touch-stubs/libjcidbus.so" \
-	    "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/libdl.so.2" \
-	    "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
-	test "$$(wc -c < "$@.tmp")" -le 8192; \
+	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
+	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
+	test "$$(wc -c < "$@.tmp")" -le 24576; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/aa-touch.o: cmu/features/aa/touch.c cmu/features/aa/aa-internal.h | $(OUT)

@@ -1068,20 +1068,23 @@ class InstallerPreferences(unittest.TestCase):
         bad_src = self.profile(False).replace(stock, "/wrong/usbmgr.so")
         self.assertNotEqual(self.compose(bad_src, cfg_on).returncode, 0)
 
-    def test_hud_nav_sm_profile_wraps_aapa(self):
-        stock = "/jci/aapa/blmjciaapa.so"
-        shim = "/tmp/open-connect/feature/aa.so"
-        for hud, aa_svc, expected in (
-            ("0", "1", stock),
-            ("1", "0", stock),
-            ("1", "1", shim),
+    def test_hud_nav_sm_profile_wraps_aapa_and_carplay(self):
+        aa_stock = "/jci/aapa/blmjciaapa.so"
+        aa_shim = "/tmp/open-connect/feature/aa.so"
+        cp_stock = "/jci/carplay/blmjcicarplay.so"
+        cp_shim = "/tmp/open-connect/feature/carplay-dialog.so"
+        for hud, aa_svc, expected_aa, expected_cp in (
+            ("0", "1", aa_stock, cp_stock),
+            ("1", "0", aa_stock, cp_shim),
+            ("1", "1", aa_shim, cp_shim),
         ):
             with self.subTest(hud=hud, aa_svc=aa_svc):
                 cfg = self.fresh(**{"hud-nav": hud, "service.android-auto": aa_svc, "warning": "0"})
                 res = self.compose(self.profile(False), cfg)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 jobs = {n.get("name"): n for n in ET.fromstring(res.stdout)}
-                self.assertEqual(jobs["jciAAPA"].get("path"), expected)
+                self.assertEqual(jobs["jciAAPA"].get("path"), expected_aa)
+                self.assertEqual(jobs["jciCARPLAY"].get("path"), expected_cp)
 
 
 @unittest.skipUnless(BUSYBOX, "BusyBox awk required")

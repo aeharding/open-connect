@@ -30,7 +30,7 @@ class CarPlayDialogInterposer(unittest.TestCase):
         )
         shim = out / "carplay-dialog.so"
         self.assertTrue(shim.is_file())
-        self.assertLessEqual(shim.stat().st_size, 8192)
+        self.assertLessEqual(shim.stat().st_size, 24576)
 
         phdr = subprocess.check_output([READELF, "-l", str(shim)], text=True)
         loads = [ln for ln in phdr.splitlines() if ln.strip().startswith("LOAD ")]
@@ -53,7 +53,9 @@ class CarPlayDialogInterposer(unittest.TestCase):
             [
                 "blmjcicarplay.so",
                 "libjcidbus.so",
+                "libdevmgr_interface.so",
                 "libdbus-1.so.3",
+                "librt.so.1",
                 "libdl.so.2",
                 "libpthread.so.0",
                 "libc.so.6",
@@ -84,6 +86,12 @@ class CarPlayDialogInterposer(unittest.TestCase):
                 "JCIDBUS_add_ui32_param",
                 "JCIDBUS_signal_send",
                 "JCIDBUS_signal_free",
+                "eDevMgrRegisterProcess",
+                "eDevMgrRegisterMirroringCallback",
+                "eDevMgrOpenDevice",
+                "eDevMgrSessionStatusUpdate",
+                "eDevMgrCloseDevice",
+                "eDevMgrDeRegisterProcess",
             },
         )
 

@@ -61,13 +61,13 @@ Turning **Touchscreen** off restores Mazda’s Commander-only Android Auto behav
 
 ## HUD navigation
 
-**Open Connect → Android Auto → HUD navigation** (default **Off**) forwards Android Auto turn-by-turn navigation maneuvers, distances, and street names to Mazda’s Active Driving Display (HUD) over Mazda’s built-in `com.jci.vbs.navi` service, over both wired USB and Wireless Android Auto — even without a Mazda Navigation SD card inserted.
+**Open Connect → Apple CarPlay → HUD navigation** or **Android Auto → HUD navigation** (default **Off**, shared preference `hud-nav`) forwards turn-by-turn navigation maneuvers, distances, and street names from both **Apple CarPlay** and **Android Auto** to Mazda’s Active Driving Display (HUD) over Mazda’s built-in `com.jci.vbs.navi` service, over both wired USB and wireless connections — even without a Mazda Navigation SD card inserted.
 
 - **Monochrome blue flip-up HUD:** displays the next turn/roundabout icon, distance, and unit (`ft`, `mi`, `m`, `km`, `yd`).
 - **Full-color J78 HUD:** additionally displays the next street/guidance name synced with each maneuver.
-- Clears the HUD automatically when navigation ends, Android Auto stops, or the phone disconnects. This option is disabled while **Android Auto** itself is turned off.
+- Clears the HUD automatically when navigation ends, CarPlay or Android Auto stops, or the phone disconnects. On the **Android Auto** page, this option is disabled while **Android Auto** itself is turned off (it remains accessible under **Apple CarPlay**).
 
-Live bench verification on `74.00.324A NA` confirmed `<navigation>` `ENUM` negotiation in `aap_service` and end-to-end `libaap_interface.so` SysV IPC → `aa.so` → `com.jci.vbs.navi` `SetHUDDisplayMsgReq`/`SetHUD_Display_Msg2` delivery (`9/9` `VBS_OK` replies). Live phone GPS route generation and visual inspection on a physical Active Driving Display remain pending real-car qualification.
+Live bench verification on `74.00.324A NA` confirmed Android Auto `<navigation>` `ENUM` negotiation and end-to-end `libaap_interface.so` → `aa.so` → `com.jci.vbs.navi` (`9/9` `VBS_OK` replies), as well as CarPlay `NaviSupported=TRUE` and `libdevmgr_interface.so` → `carplay-dialog.so` → `com.jci.vbs.navi` (`9/9` `VBS_OK` replies; subsequent `eDevMgrOpenDevice`/`eDevMgrRegisterProcess` gating refinements are covered in ASan/UBSan host tests). Live on-road GPS route generation and visual inspection on a physical Active Driving Display remain pending real-car qualification.
 
 ## Change the setting
 

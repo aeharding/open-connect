@@ -103,16 +103,6 @@ class PrivateFirmware(unittest.TestCase):
         )
         rows = []
         for base, warning, aa, pandora, sxm, autoshow in itertools.product((0, 1), repeat=6):
-            fields = {
-                "base": base,
-                "carplay-autoshow": autoshow,
-                "warning": warning,
-                "touch": 1,
-                "wireless": 1,
-                "service.android-auto": aa,
-                "service.pandora": pandora,
-                "service.siriusxm": sxm,
-            }
             destination = folder / "".join(map(str, (base, warning, aa, pandora, sxm, autoshow)))
             destination.mkdir(mode=0o700)
             subprocess.run(
@@ -150,13 +140,17 @@ class PrivateFirmware(unittest.TestCase):
                     .replace("@NOTICE@", notice)
                     .replace("@BOOT@", "12345678-1234-1234-1234-123456789abc")
                 )
-                predecessor = selected.replace(insertion, "").replace(
-                    ' data-boot="12345678-1234-1234-1234-123456789abc"', ""
-                )
 
                 def pages(s):
                     return (len(s.encode()) + 4095) // 4096
 
+                # service.sh still refuses to append OCUSB1 if it needs an extra page.
+                trailer = (
+                    "\n<!-- OCUSB1|12345678-1234-1234-1234-123456789abc|" + "1-1:1;" * 16 + " -->\n"
+                )
+                fits = len(trailer.encode()) <= pages(selected) * 4096 - len(selected.encode())
+                self.assertTrue(fits, destination.name)
+                self.assertEqual(pages(selected + trailer), pages(selected), destination.name)
                 rows.append(
                     {
                         "choices": destination.name,

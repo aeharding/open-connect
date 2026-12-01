@@ -1102,9 +1102,7 @@ class InstallerWireless(unittest.TestCase):
                 self.assertIn(
                     b"<config><name>NaviSupported</name><value>TRUE</value></config>", out
                 )
-                self.assertIn(
-                    b"<config><name>NaviCompId</name><value>21845</value></config>", out
-                )
+                self.assertIn(b"<config><name>NaviCompId</name><value>21845</value></config>", out)
                 self.assertIn(
                     b"<config><name>NativeNaviSupported</name><value>FALSE</value></config>", out
                 )
@@ -1173,4 +1171,30 @@ class InstallerWireless(unittest.TestCase):
         (self.feature / "wireless-original.xml").write_text("blocker\n")
         r_mismatch = self.run_helper()
         self.assertEqual(r_mismatch.returncode, 0, r_mismatch.stderr)
+        self.assert_released(0)
+
+        # applied_policy() must also reject NaviSupported=TRUE when NaviCompId is still 0x5555.
+        self.setUp()
+        (self.feature / "hud-nav.on").write_text("1\n")
+        self.target.write_bytes(
+            XML.replace(
+                b"<name>bWifiSupport</name><value>FALSE</value>",
+                b"<name>bWifiSupport</name><value>TRUE</value>",
+            )
+            .replace(
+                b"<name>bOOBSupport</name><value>FALSE</value>",
+                b"<name>bOOBSupport</name><value>TRUE</value>",
+            )
+            .replace(
+                b"<name>NaviSupported</name><value>FALSE</value>",
+                b"<name>NaviSupported</name><value>TRUE</value>",
+            )
+            .replace(
+                b"<name>uiIAPRestartChargingThreshold</name><value>90</value>",
+                b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
+            )
+        )
+        (self.feature / "wireless-original.xml").write_text("blocker\n")
+        r_navid = self.run_helper()
+        self.assertEqual(r_navid.returncode, 0, r_navid.stderr)
         self.assert_released(0)

@@ -60,7 +60,7 @@ typedef ssize_t oc_hssize_t;
 #define OC_HO_WRONLY 01
 #define OC_HO_CREAT 0100
 #define OC_HO_TRUNC 01000
-#define OC_HO_NOFOLLOW 0400000
+#define OC_HO_NOFOLLOW 0100000
 #define OC_HO_CLOEXEC 02000000
 #define OC_HF_SETFD 2
 #define OC_HF_GETFL 3
@@ -375,7 +375,9 @@ static void hud_diag_write(void) {
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
     static const char kDiag[] = "/tmp/open-connect/hud-aa.diag";
-    int fd = open(kDiag, OC_HO_WRONLY | OC_HO_CREAT | OC_HO_TRUNC | OC_HO_NOFOLLOW | OC_HO_CLOEXEC,
+    int fd = open(kDiag,
+                  OC_HO_WRONLY | OC_HO_CREAT | OC_HO_TRUNC | OC_HO_NOFOLLOW | OC_HO_NONBLOCK |
+                      OC_HO_CLOEXEC,
                   0644);
     if (fd >= 0) {
         (void)write(fd, buf, pos);

@@ -2654,6 +2654,56 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", (root / "proc/self/mounts").read_text())
 
+            # 5b) Settings session export|diag (USB session refused, usb_not_found,
+            #     multiple_usb_volumes, restart_required on unbooted package, and full export).
+            p_usb_dg, r_usb_dg = self._call_api(
+                api_bin, usb_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertNotEqual(p_usb_dg.returncode, 0)
+            self.assertEqual(r_usb_dg["error"], "invalid_request")
+
+            # Successful manual export without open-connect-log sentinel on RO vfat.
+            p_dg, r_dg = self._call_api(api_bin, set_sess, snap2, "export", "diag", env=env_wl)
+            self.assertEqual(p_dg.returncode, 0, (r_dg, p_dg.stderr))
+            self.assertTrue(r_dg["ok"] and r_dg["revision"] == snap2)
+            self.assertIn("reason=manual\n", (vol / "open-connect-diagnostics.txt").read_text())
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", (root / "proc/self/mounts").read_text())
+
+            # Unbooted package mismatch (ram/selected points to older pkg) -> restart_required.
+            alt_cfg = (
+                (data / "snapshots" / snap2 / "config")
+                .read_text()
+                .replace(f"package={pkg2}\n", f"package={'a' * 64}\n")
+            )
+            alt_mf = hashlib.sha256(alt_cfg.encode()).hexdigest() + "  config\n"
+            alt_snap = hashlib.sha256(alt_mf.encode()).hexdigest()
+            alt_dir = data / "snapshots" / alt_snap
+            alt_dir.mkdir(mode=0o700)
+            (alt_dir / "config").write_text(alt_cfg)
+            (alt_dir / "config").chmod(0o600)
+            (alt_dir / "files.sha256").write_text(alt_mf)
+            (alt_dir / "files.sha256").chmod(0o600)
+            (ram / "selected").write_text(alt_snap + "\n")
+            p_dg_rs, r_dg_rs = self._call_api(
+                api_bin, set_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertNotEqual(p_dg_rs.returncode, 0)
+            self.assertEqual(r_dg_rs["error"], "restart_required")
+            (ram / "selected").write_text(snap2 + "\n")
+            shutil.rmtree(alt_dir)
+
+            # Missing USB mount -> fast usb_not_found.
+            saved_mounts = (root / "proc/self/mounts").read_text()
+            (root / "proc/self/mounts").write_text(
+                "".join(ln for ln in saved_mounts.splitlines(True) if "/tmp/mnt/sda1" not in ln)
+            )
+            p_dg_no, r_dg_no = self._call_api(
+                api_bin, set_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertNotEqual(p_dg_no.returncode, 0)
+            self.assertEqual(r_dg_no["error"], "usb_not_found")
+            (root / "proc/self/mounts").write_text(saved_mounts)
+
             # Export with symlink open-connect.prefs refused BEFORE RW remount (env_wl lets remount run if reached;
             # sentinel mtime on proc/self/mounts proves oc_usb_remount never touched it!)
             mounts_p = root / "proc/self/mounts"
@@ -3097,7 +3147,9 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_man.returncode, 0, r_man.stderr)
             man_text = diag_p.read_text()
             self.assertIn("reason=manual\n", man_text)
-            self.assertIn("--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text)
+            self.assertIn(
+                "--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text
+            )
             self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
             self.assertIn("manual-body\n", man_text)
             (vol / "open-connect-log").write_text("")

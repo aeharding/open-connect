@@ -1101,18 +1101,39 @@ idle();
     devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
   });
   assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.appData), ["show", "dev:3", "addDevice"]);
-  // Open Pixel 7a subpage and click Connect (no CarPlay active -> direct Connecting... spinner, no confirm modal).
+  // Open Pixel 7a subpage from Applications: must NOT show syssettings stockToggle (H3)
+  // even though syssettings is loaded with _cachedAndroidAutoDisable === false.
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:3");
   settle();
+  assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.appData), ["connect"]);
+
+  // H2: Voice/foreign/non-idle blocks input while open and blocks entry from Applications.
+  fw._frameworkState = 0;
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
+  assert.equal(connCalls.length, 2, "Non-idle framework must block select()");
+  fw._frameworkState = fw._FWK_STATE_IDLE;
+
+  // M6: Declined showWait (e.g. VUI help dialog) must NOT set busy or call aaConnect.
+  fw.common._vuiHelpDialog = {};
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
+  assert.equal(connCalls.length, 2, "Declined showWait must not dispatch aaConnect");
+  delete fw.common._vuiHelpDialog;
+
+  // Normal Connect (no CarPlay active -> direct Connecting... spinner, no confirm modal).
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
   assert.equal(connCalls.length, 3);
   assert.equal(modal.props.contentStyle, "style27");
   assert.equal(modal.props.text1, "Connecting...");
   connCalls[2][1]({ok: true, id: 3, switched: false});
   settle();
-  // StatusMenu Available while open triggers live reload.
+  // StatusMenu Available while open triggers live reload (once even if _messageTable delegates).
   devCb = null;
+  let statusLoads = 0;
+  const origAaDevices = aaStore.aaDevices;
+  aaStore.aaDevices = cb => { statusLoads += 1; return origAaDevices(cb); };
   sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+  aaStore.aaDevices = origAaDevices;
+  assert.equal(statusLoads, 1, "StatusMenu(androidauto) must trigger exactly one live reload");
   assert.ok(devCb, "StatusMenu(androidauto) must refresh open AA menu");
   devCb({
     ok: true,

@@ -5,10 +5,12 @@
  * Linked into carplay-dialog.so alongside dialog.c inside jciCARPLAY. Works
  * identically over both Wired USB CarPlay and Wireless CarPlay:
  *
- *   1. wireless.sh + wireless-device.awk flips NaviSupported=TRUE in
- *      /tmp/devmgr_config_edit.xml when /tmp/open-connect/feature/hud-nav.on
- *      is staged, so ipoddev_full_auth advertises RouteGuidanceDisplayComponent
- *      (NaviCompId 0x5555) during iAP2 identification.
+ *   1. wireless.sh + wireless-device.awk flips NaviSupported=TRUE and rewrites
+ *      NaviCompId to decimal 21845 (fixing Mazda's stock 0x5555 parsed via
+ *      base-10 strtol(..., 10) -> 0) in /tmp/devmgr_config_edit.xml when
+ *      /tmp/open-connect/feature/hud-nav.on is staged, so ipoddev_full_auth
+ *      advertises RouteGuidanceDisplayComponent (NaviCompId 0x5555) during
+ *      iAP2 identification.
  *   2. Interposes eDevMgrRegisterProcess (wraps mirroring service callbacks
  *      DisabledCap and DeviceNotify for Wired USB and Wireless detach clearing),
  *      eDevMgrRegisterMirroringCallback (13-slot callback struct, slots [8] =
@@ -67,7 +69,7 @@ typedef ssize_t oc_chssize_t;
 #define OC_CHO_WRONLY 01
 #define OC_CHO_CREAT 0100
 #define OC_CHO_TRUNC 01000
-#define OC_CHO_NOFOLLOW 0400000
+#define OC_CHO_NOFOLLOW 0100000
 #define OC_CHO_CLOEXEC 02000000
 #define OC_CHF_SETFD 2
 #define OC_CHF_GETFL 3
@@ -534,7 +536,7 @@ static void cp_diag_write(void) {
     (void)g_diag_last_dist; (void)g_diag_last_unit; (void)g_diag_last_sync;
     return;
 #else
-    char buf[320];
+    char buf[384];
     size_t pos = 0u;
     oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, cp_hud_enabled() ? 1u : 0u);
@@ -578,7 +580,9 @@ static void cp_diag_write(void) {
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
     static const char kDiag[] = "/tmp/open-connect/hud-cp.diag";
-    int fd = open(kDiag, OC_CHO_WRONLY | OC_CHO_CREAT | OC_CHO_TRUNC | OC_CHO_NOFOLLOW | OC_CHO_CLOEXEC,
+    int fd = open(kDiag,
+                  OC_CHO_WRONLY | OC_CHO_CREAT | OC_CHO_TRUNC | OC_CHO_NOFOLLOW | OC_CHO_NONBLOCK |
+                      OC_CHO_CLOEXEC,
                   0644);
     if (fd >= 0) {
         (void)write(fd, buf, pos);
@@ -1947,7 +1951,6 @@ int eDevMgrRegisterProcess(void **proc_h_out, uint32_t svc_type, const void *svc
         g_hud_proc = *proc_h_out;
         pthread_mutex_unlock(&g_cp_hud_lock);
         __atomic_add_fetch(&g_diag_reg_proc, 1u, __ATOMIC_RELAXED);
-        cp_diag_write();
     }
     return rc;
 }
@@ -2037,7 +2040,9 @@ int eDevMgrOpenDevice(void *proc_h, void *dev_h) {
     } else {
         __atomic_add_fetch(&g_diag_open_miss, 1u, __ATOMIC_RELAXED);
     }
-    cp_diag_write();
+    pthread_mutex_lock(&g_cp_hud_lock);
+    cp_wake_locked();
+    pthread_mutex_unlock(&g_cp_hud_lock);
     return rc;
 }
 

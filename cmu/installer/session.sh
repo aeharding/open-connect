@@ -64,6 +64,8 @@ if test "${1:-}" = --diag-body; then
         timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :
     fi
 
+    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
+
     printf '=== HUD / DEVMGR ===\n'
     if test -f /tmp/open-connect/feature/hud-nav.on && test ! -L /tmp/open-connect/feature/hud-nav.on; then
         printf 'hud_nav_flag=1\n'
@@ -77,11 +79,12 @@ if test "${1:-}" = --diag-body; then
     fi
     if test -f /tmp/devmgr_debug.txt && test ! -L /tmp/devmgr_debug.txt; then
         printf '%s\n' '--- devmgr_debug (non-ping tail) ---'
-        grep -v 'Ping handler Called' /tmp/devmgr_debug.txt 2>/dev/null | tail -n 80 || :
+        tail -n 1000 /tmp/devmgr_debug.txt 2>/dev/null |
+            grep -v 'Ping handler Called' |
+            awk -v d="$redact" 'tolower($0) !~ d' | tail -n 80 || :
     fi
 
     printf '=== DMESG (tail) ===\n'
-    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
     timeout -t 2 /bin/busybox dmesg 2>/dev/null | tail -n 250 |
         awk -v d="$redact" 'tolower($0) !~ d' || :
 

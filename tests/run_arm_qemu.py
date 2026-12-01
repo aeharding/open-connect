@@ -2773,6 +2773,14 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
                 f"  [C] ARMv7 {region} ({ver}A) install + WL128x (+{wl_delta}B) + DAB/VUI + select-gated + mismatch guard OK"
             )
         finally:
+            try:
+                active_mounts = {
+                    line.split()[1]
+                    for line in Path("/proc/self/mounts").read_text().splitlines()
+                    if len(line.split()) >= 2
+                }
+            except OSError:
+                active_mounts = set()
             for rel in (
                 "jci/nms/ap_profiles.xml",
                 "jci/scripts/start_wifi.sh",
@@ -2785,7 +2793,12 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
                 "tmp/open-connect-orig/jci-fw.sh",
                 "tmp/open-connect-orig/wl128x-fw-4-sr.bin",
             ):
-                umount_quiet(chroot / rel)
+                target = chroot / rel
+                if str(target) in active_mounts:
+                    try:
+                        umount_quiet(target)
+                    except subprocess.CalledProcessError:
+                        pass
             umount_quiet(chroot_tmp)
 
 

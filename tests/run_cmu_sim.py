@@ -803,9 +803,10 @@ def _run_lifecycle_suite(
                 f"Expected early_wireless staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
             )
             r_reg = cmu.exec(
+                f"wl_file=/tmp/mnt/data_persist/open-connect/composed/{rec2[3]}/wl128x-fw-4-sr.bin && "
                 'flavor=$(grep "^JCI_SW_FLAVOR=" /jci/version.ini) && '
                 "dab=$(grep -F 'name=\"jciDAB\"' /tmp/open-connect/feature/sm.conf) && "
-                "wl_sha=$(sha256sum /tmp/open-connect/feature/wl128x-fw-4-sr.bin | awk '{print $1}') && "
+                'wl_out=$(openssl dgst -sha256 < "$wl_file") && wl_sha=${wl_out##* } && '
                 'case "$flavor" in '
                 "  *cmu150_NA*) "
                 '    echo "$dab" | grep -Fq \'autorun="no"\' && '
@@ -1751,8 +1752,14 @@ def _run_features_suite(
                 ),
                 ("jci-fw.sh symlink", "test -L /tmp/open-connect/feature/jci-fw.sh"),
                 (
-                    "wl128x-fw-4-sr.bin symlink",
-                    "test -L /tmp/open-connect/feature/wl128x-fw-4-sr.bin",
+                    "wl128x-fw-4-sr.bin symlink + region sha256",
+                    "test -L /tmp/open-connect/feature/wl128x-fw-4-sr.bin && "
+                    "wl_out=$(openssl dgst -sha256 < /tmp/open-connect/feature/wl128x-fw-4-sr.bin) && "
+                    'wl_sha=${wl_out##* } && flavor=$(grep "^JCI_SW_FLAVOR=" /jci/version.ini) && '
+                    'case "$flavor" in '
+                    '*cmu150_ADR*) test "$wl_sha" = "56830be3a72bcd018853076e32e1131e1478912b37951269d6d65488a3f46c6c" ;; '
+                    '*cmu150_NA*|*cmu150_EU*) test "$wl_sha" = "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc" ;; '
+                    "*) exit 1 ;; esac",
                 ),
                 ("wireless.on absent", "test ! -e /tmp/open-connect/feature/wireless.on"),
                 ("carplay.js staged", "test -f /tmp/open-connect/feature/carplay.js"),

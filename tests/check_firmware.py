@@ -163,11 +163,15 @@ def inputs(firmware):
         r'\{"([^"]+)","([^"]+)","([a-f0-9]{64})"',
         re.search(r"oc_carplay_pins\[3\]=\{([^;]+)\};", guard_c, re.S)[1],
     )
+    if len(cp_rows) != 3:
+        raise ValueError("oc-guard.c carplay pin table count mismatch")
     wcfg_rows = re.findall(
         r'\{"([^"]+)","([^"]+)",\s*"([a-f0-9]{64})"',
         re.search(r"oc_wireless_cfg_pins\[4\]=\{([^;]+)\};", guard_c, re.S)[1],
         re.S,
     )
+    if len(wcfg_rows) != 4:
+        raise ValueError("oc-guard.c wireless cfg pin table count mismatch")
     entries = [
         ("autostart", "/usr/bin/autostart", auto_dig),
         *zip(names, rpaths, rdigests, strict=True),
@@ -245,8 +249,7 @@ def build(output, paths):
     (root_dir / "jci/vui").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(paths["vui.so"], root_dir / "jci/vui/svcjcivui.so")
     shutil.copyfile(paths["vui.xml"], root_dir / "jci/vui/vui_config.xml")
-    if "version.ini" in paths:
-        shutil.copyfile(paths["version.ini"], root_dir / "jci/version.ini")
+    shutil.copyfile(paths["version.ini"], root_dir / "jci/version.ini")
     for key, dst_rel in (
         ("carplay/blmjcicarplay.so", "jci/carplay/blmjcicarplay.so"),
         ("carplay/carplayd", "usr/bin/carplayd"),
@@ -360,7 +363,7 @@ def base_logging_contract(output, paths, host_cc, node, composed):
         output,
         "build-idx-harness",
     )
-    region = detect_region(paths["version.ini"].parents[1]) if "version.ini" in paths else "NA"
+    region = detect_region(paths["version.ini"].parents[1])
     for base in (0, 1):
         for warning in (0, 1):
             destination = output / f"base-{base}-warning-{warning}"

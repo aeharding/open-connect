@@ -750,52 +750,250 @@ class RegionalEndToEndMatrixTest(unittest.TestCase):
                     self.assertNotIn("vui_plugin_dab.so", vui1)
 
                 # 2) boot-select / seal-publish reject tampered vui-plugins.list violating regional DAB/XM policy
-                work_bad = data / "snapshots/.new-bad-vui"
-                work_bad.mkdir(mode=0o700)
-                # Copy snap1 -> work_bad, flip base=0->1 from snap0 with wrong region vui-plugins.list
-                for fn in (
-                    "autostart",
+                #    (with positive control using only the 6 allowed work files so the test is non-vacuous!)
+                allowed_work_files = (
                     "config",
-                    "dependencies",
-                    "selector",
                     "sm-normal.conf",
                     "sm-wcp.conf",
                     "mmui.xml",
                     "index.html",
                     "vui-plugins.list",
-                ):
-                    shutil.copyfile(s1 / fn, work_bad / fn)
-                    (work_bad / fn).chmod(0o600)
-                if reg["keep_dab"]:
-                    # Drop DAB plugins (simulating misrendered NA list on EU/ADR)
-                    bad_vui = [p for p in vui1 if not p.startswith("vui_plugin_dab.")]
-                else:
-                    # Inject DAB plugins on NA
-                    bad_vui = [*vui1, "vui_plugin_dab.so", "vui_plugin_dab.xml"]
-                (work_bad / "vui-plugins.list").write_text("\n".join(bad_vui) + "\n")
-                (work_bad / "vui-plugins.list").chmod(0o600)
-                # Switch active record temporarily to snap0 (base=0) so seal-publish checks new vui-plugins.list
+                )
                 rec_lines = (data / "record").read_text()
                 rec_snap0 = rec_lines.replace(f"|{snap1}|", f"|{snap0}|")
                 (data / "record").write_text(rec_snap0)
-                r_bad_seal = subprocess.run(
+
+                def run_seal_publish(work_name, vui_entries):
+                    wdir = data / "snapshots" / work_name
+                    if wdir.exists():
+                        shutil.rmtree(wdir)
+                    wdir.mkdir(mode=0o700)
+                    for fn in allowed_work_files:
+                        shutil.copyfile(s1 / fn, wdir / fn)
+                        (wdir / fn).chmod(0o600)
+                    (wdir / "vui-plugins.list").write_text("\n".join(vui_entries) + "\n")
+                    (wdir / "vui-plugins.list").chmod(0o600)
+                    res = subprocess.run(
+                        [
+                            str(root / "usr/bin/open-connect-boot-select"),
+                            "seal-publish",
+                            str(root),
+                            snap0,
+                            str(wdir.relative_to(root)),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=30,
+                    )
+                    shutil.rmtree(wdir, ignore_errors=True)
+                    return res
+
+                # Positive control: valid regional vui-plugins.list succeeds (proves non-vacuous!)
+                r_ok_seal = run_seal_publish(".new-ok-vui", vui1)
+                self.assertEqual(r_ok_seal.returncode, 0, r_ok_seal.stdout + r_ok_seal.stderr)
+                ok_pub_id = r_ok_seal.stdout.strip()
+                if ok_pub_id and ok_pub_id != snap1:
+                    shutil.rmtree(data / "snapshots" / ok_pub_id, ignore_errors=True)
+
+                # Negative controls: cross-region DAB/XM violations MUST fail closed!
+                if reg["keep_dab"]:
+                    bad_cases = [
+                        ("missing_dab", [p for p in vui1 if not p.startswith("vui_plugin_dab.")]),
+                        ("injected_xm", [*vui1, "vui_plugin_xmaudio.so"]),
+                    ]
+                    xm_file = root / "jci/vui/plugins/vui_plugin_xmaudio.so"
+                    xm_file.write_bytes(b"synthetic-xm-for-policy-test\n")
+                else:
+                    bad_cases = [
+                        ("injected_dab", [*vui1, "vui_plugin_dab.so", "vui_plugin_dab.xml"]),
+                    ]
+                    xm_file = None
+                for label, bad_vui in bad_cases:
+                    r_bad_seal = run_seal_publish(f".new-bad-{label}", bad_vui)
+                    self.assertNotEqual(
+                        r_bad_seal.returncode,
+                        0,
+                        f"{reg['name']} seal-publish must reject {label}",
+                    )
+                if xm_file is not None:
+                    xm_file.unlink(missing_ok=True)
+                (data / "record").write_text(rec_lines)
+
+                # 2b) boot-select audit (oc_identity_coverage) rejects cross-region pin mismatches!
+                r_aud_ok = subprocess.run(
                     [
                         str(root / "usr/bin/open-connect-boot-select"),
-                        "seal-publish",
+                        "audit",
                         str(root),
-                        snap0,
-                        str(work_bad.relative_to(root)),
+                        snap1,
                     ],
                     capture_output=True,
                     text=True,
                     env=env,
                     timeout=30,
                 )
-                self.assertNotEqual(
-                    r_bad_seal.returncode, 0, f"{reg['name']} must reject cross-region vui list"
+                self.assertEqual(r_aud_ok.returncode, 0, r_aud_ok.stdout + r_aud_ok.stderr)
+                pins_path = Path(env["OC_HOST_PINS"])
+                orig_pins_txt = pins_path.read_text()
+                for pin_key in (
+                    "root/device-master.xml",
+                    "root/lvds-service",
+                    "composed/wl128x-fw-4-sr.bin",
+                ):
+                    swapped = "".join(
+                        f"{pin_key}={'0' * 64}\n" if ln.startswith(f"{pin_key}=") else ln
+                        for ln in orig_pins_txt.splitlines(keepends=True)
+                    )
+                    pins_path.write_text(swapped)
+                    r_aud_bad = subprocess.run(
+                        [
+                            str(root / "usr/bin/open-connect-boot-select"),
+                            "audit",
+                            str(root),
+                            snap1,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=30,
+                    )
+                    self.assertNotEqual(
+                        r_aud_bad.returncode,
+                        0,
+                        f"{reg['name']} boot-select audit must reject mismatched {pin_key}",
+                    )
+                pins_path.write_text(orig_pins_txt)
+
+                # 2c) boot-select audit (oc_identity_coverage) rejects a sealed snapshot whose
+                #     vui-plugins.list violates regional DAB/XM policy (even with valid boot.plan/manifest)!
+                def build_tampered_sealed_snap(tampered_vui):
+                    tdir = data / "snapshots/.new-audit-vui"
+                    if tdir.exists():
+                        shutil.rmtree(tdir)
+                    tdir.mkdir(mode=0o700)
+                    for p in s1.iterdir():
+                        if p.name in ("files.sha256", "boot.plan", "vui-plugins.list"):
+                            continue
+                        shutil.copyfile(p, tdir / p.name)
+                        (tdir / p.name).chmod(0o600)
+                    vui_txt = "\n".join(tampered_vui) + "\n"
+                    (tdir / "vui-plugins.list").write_text(vui_txt)
+                    (tdir / "vui-plugins.list").chmod(0o600)
+                    plan_in = []
+                    for i, ln in enumerate((s1 / "boot.plan").read_text().splitlines()):
+                        if i == 0:
+                            plan_in.append(ln)
+                            continue
+                        parts = ln.split("|")
+                        key, path, dig = parts[0], parts[1], parts[2]
+                        if key == "current/vui-plugins.list":
+                            plan_in.append(f"{key}|{path}|{_sha(vui_txt.encode())}")
+                        elif key.startswith("base/vui/") and path.startswith("/jci/vui/plugins/"):
+                            plug_name = key.split("base/vui/", 1)[1]
+                            if plug_name in tampered_vui:
+                                plan_in.append(f"{key}|{path}|{dig}")
+                        else:
+                            plan_in.append(f"{key}|{path}|{dig}")
+                    existing_vui_keys = {
+                        ln.split("|", 1)[0] for ln in plan_in[1:] if ln.startswith("base/vui/")
+                    }
+                    for plug in tampered_vui:
+                        k = f"base/vui/{plug}"
+                        if k not in existing_vui_keys:
+                            pf = root / "jci/vui/plugins" / plug
+                            plan_in.append(f"{k}|/jci/vui/plugins/{plug}|{_sha(pf.read_bytes())}")
+                    with (tdir / "boot.plan").open("wb") as plan_out:
+                        r_seal = subprocess.run(
+                            [
+                                str(root / "usr/bin/open-connect-boot-select"),
+                                "seal",
+                                str(root),
+                                str(tdir.relative_to(root)),
+                            ],
+                            input=("\n".join(plan_in) + "\n").encode(),
+                            stdout=plan_out,
+                            stderr=subprocess.PIPE,
+                            env=env,
+                            timeout=30,
+                        )
+                    self.assertEqual(r_seal.returncode, 0, r_seal.stderr.decode(errors="replace"))
+                    (tdir / "boot.plan").chmod(0o600)
+                    mf_rows = [
+                        f"{_sha(p.read_bytes())}  {p.name}\n"
+                        for p in sorted(tdir.iterdir())
+                        if p.name != "files.sha256"
+                    ]
+                    mf_txt = "".join(mf_rows)
+                    (tdir / "files.sha256").write_text(mf_txt)
+                    (tdir / "files.sha256").chmod(0o600)
+                    tid = _sha(mf_txt.encode())
+                    final_tdir = data / "snapshots" / tid
+                    if final_tdir.exists():
+                        shutil.rmtree(final_tdir)
+                    tdir.rename(final_tdir)
+                    return tid, final_tdir
+
+                # Positive control for build_tampered_sealed_snap: valid vui1 passes boot-select audit!
+                ok_tid, ok_tdir = build_tampered_sealed_snap(vui1)
+                (data / "record").write_text(rec_lines.replace(f"|{snap1}|", f"|{ok_tid}|"))
+                r_aud_ctrl = subprocess.run(
+                    [
+                        str(root / "usr/bin/open-connect-boot-select"),
+                        "audit",
+                        str(root),
+                        ok_tid,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=30,
                 )
-                shutil.rmtree(work_bad, ignore_errors=True)
                 (data / "record").write_text(rec_lines)
+                if ok_tid != snap1:
+                    shutil.rmtree(ok_tdir, ignore_errors=True)
+                self.assertEqual(
+                    r_aud_ctrl.returncode,
+                    0,
+                    f"{reg['name']} audit helper positive control failed: {r_aud_ctrl.stdout + r_aud_ctrl.stderr}",
+                )
+
+                if reg["keep_dab"]:
+                    xm_f = root / "jci/vui/plugins/vui_plugin_xmaudio.so"
+                    xm_f.write_bytes(b"synthetic-xm-audit-test\n")
+                    audit_vui_cases = [
+                        ("missing_dab", [p for p in vui1 if not p.startswith("vui_plugin_dab.")]),
+                        ("injected_xm", [*vui1, "vui_plugin_xmaudio.so"]),
+                    ]
+                else:
+                    xm_f = None
+                    audit_vui_cases = [
+                        ("injected_dab", [*vui1, "vui_plugin_dab.so", "vui_plugin_dab.xml"]),
+                    ]
+                for label, bad_vui in audit_vui_cases:
+                    bad_tid, bad_tdir = build_tampered_sealed_snap(bad_vui)
+                    (data / "record").write_text(rec_lines.replace(f"|{snap1}|", f"|{bad_tid}|"))
+                    r_aud_vui = subprocess.run(
+                        [
+                            str(root / "usr/bin/open-connect-boot-select"),
+                            "audit",
+                            str(root),
+                            bad_tid,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        env=env,
+                        timeout=30,
+                    )
+                    (data / "record").write_text(rec_lines)
+                    shutil.rmtree(bad_tdir, ignore_errors=True)
+                    self.assertNotEqual(
+                        r_aud_vui.returncode,
+                        0,
+                        f"{reg['name']} boot-select audit must reject {label}",
+                    )
+                if xm_f is not None:
+                    xm_f.unlink(missing_ok=True)
 
                 # 3) import prefs with base=1 on EU/ADR
                 if reg["keep_dab"]:

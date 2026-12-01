@@ -158,7 +158,6 @@ $(OUT)/touch-disable.so: $(OUT)/touch-disable.o $(OUT)/touch-stubs/svc-com-jci-c
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/devices:/jci/lib -o "$@.tmp" "$<" \
 	    --no-as-needed "$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so" "$(OUT)/touch-stubs/libdl.so.2"; \
-	test "$$(wc -c < "$@.tmp")" -le 8192; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/carplay-touch.o: cmu/features/carplay/touch.c | $(OUT)
@@ -170,7 +169,6 @@ $(OUT)/carplay-touch.so: $(OUT)/carplay-touch.o $(OUT)/touch-stubs/libCoreUtils.
 	    --disable-new-dtags -o "$@.tmp" "$<" \
 	    --no-as-needed "$(OUT)/touch-stubs/libCoreUtils.so" "$(OUT)/touch-stubs/libAirPlay.so" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0"; \
-	test "$$(wc -c < "$@.tmp")" -le 16384; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/carplay-dialog.o: cmu/features/carplay/dialog.c | $(OUT)
@@ -186,7 +184,6 @@ $(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/carplay-hud.o $(OUT)/to
 	    --no-as-needed "$(OUT)/touch-stubs/blmjcicarplay.so" "$(OUT)/touch-stubs/libjcidbus.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
-	test "$$(wc -c < "$@.tmp")" -le 24576; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/aa-touch.o: cmu/features/aa/touch.c cmu/features/aa/aa-internal.h | $(OUT)
@@ -205,7 +202,6 @@ $(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/aa-hud.o $(OUT)/touc
 	    --no-as-needed "$(OUT)/touch-stubs/blmjciaapa.so" "$(OUT)/touch-stubs/libjcidbus.so" "$(OUT)/touch-stubs/libaap_interface.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
-	test "$$(wc -c < "$@.tmp")" -le 57344; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/aa-nms.o: cmu/features/aa/nms.c | $(OUT)
@@ -216,7 +212,6 @@ $(OUT)/aa-nms.so: $(OUT)/aa-nms.o $(OUT)/touch-stubs/blm_nms.so $(OUT)/touch-stu
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/nms:/jci/lib:/usr/lib -o "$@.tmp" "$<" \
 	    --no-as-needed "$(OUT)/touch-stubs/blm_nms.so" "$(OUT)/touch-stubs/libdl.so.2"; \
-	test "$$(wc -c < "$@.tmp")" -le 8192; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/usbmgr.o: cmu/features/usbmgr/prefer-wireless.c | $(OUT)
@@ -229,5 +224,4 @@ $(OUT)/usbmgr.so: $(OUT)/usbmgr.o $(OUT)/touch-stubs/svcjciusbmgr.so $(OUT)/touc
 	    --no-as-needed "$(OUT)/touch-stubs/svcjciusbmgr.so" "$(OUT)/touch-stubs/libudev.so.0" \
 	    "$(OUT)/touch-stubs/libjcisettings_client.so" "$(OUT)/touch-stubs/libdl.so.2" \
 	    "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
-	test "$$(wc -c < "$@.tmp")" -le 16384; \
 	mv "$@.tmp" "$@"

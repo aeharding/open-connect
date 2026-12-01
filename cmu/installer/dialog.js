@@ -52,7 +52,8 @@ var OpenConnectInstaller = (function () {
       window.__ocUSBLoading ||
       (document.querySelector && document.querySelector(".Dialog3Ctrl_Style19_NoTemplateInstance")) ||
       (settings
-        ? !/^(syssettings|audiosettings|vehsettings)$/.test(app) || !/Tab$/.test(context)
+        ? (!/^(syssettings|audiosettings|vehsettings)$/.test(app) || !/Tab$/.test(context)) &&
+          !(app === "system" && context === "Applications" && common._openConnectPage)
         : app !== "system" || context !== "HomeScreen")
     ) {
       return false;
@@ -263,8 +264,18 @@ var OpenConnectInstaller = (function () {
     return version;
   }
 
+  function hostOverlay(fw) {
+    var app = fw.getCurrentApp();
+    return (
+      /settings$/.test(app) ||
+      (app === "system" &&
+        fw.getCurrCtxtId() === "Applications" &&
+        !!(fw.common && fw.common._openConnectPage))
+    );
+  }
+
   function message(fw, title, text, buttons, done) {
-    return show(fw, title, text, buttons, done, /settings$/.test(fw.getCurrentApp()));
+    return show(fw, title, text, buttons, done, hostOverlay(fw));
   }
 
   return {
@@ -273,7 +284,7 @@ var OpenConnectInstaller = (function () {
     foreign: foreign,
     message: message,
     progress: function (fw, action, warning, suspended) {
-      return show(fw, action, warning, null, suspended, /settings$/.test(fw.getCurrentApp()), true);
+      return show(fw, action, warning, null, suspended, hostOverlay(fw), true);
     },
     about: function (fw, version, done) {
       return message(

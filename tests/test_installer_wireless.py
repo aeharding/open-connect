@@ -17,6 +17,7 @@ ASSETS = ROOT / "cmu/installer"
 XML = (
     b"<root>\n<config><name>serial</name><value>example-vehicle</value></config>\r\n"
     b"<config><name>NaviSupported</name><value>FALSE</value></config>\n"
+    b"<config><name>NaviCompId</name><value>0x5555</value></config>\n"
     b"<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
     b"<config><name>location</name><value>actual-gps-provider</value></config>\n"
     b"<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
@@ -1102,6 +1103,9 @@ class InstallerWireless(unittest.TestCase):
                     b"<config><name>NaviSupported</name><value>TRUE</value></config>", out
                 )
                 self.assertIn(
+                    b"<config><name>NaviCompId</name><value>21845</value></config>", out
+                )
+                self.assertIn(
                     b"<config><name>NativeNaviSupported</name><value>FALSE</value></config>", out
                 )
                 if wl_on:
@@ -1131,6 +1135,12 @@ class InstallerWireless(unittest.TestCase):
                 b"<config><name>NaviSupported<value>FALSE</value></config>",
             ),
             XML + b"<config><name>NaviSupported</name><value>FALSE</value></config>\n",
+            XML.replace(b"<config><name>NaviCompId</name><value>0x5555</value></config>\n", b""),
+            XML.replace(
+                b"<config><name>NaviCompId</name><value>0x5555</value></config>",
+                b"<config><name>NaviCompId</name><value>BAD</value></config>",
+            ),
+            XML + b"<config><name>NaviCompId</name><value>0x5555</value></config>\n",
         ):
             for hn in ("0", "1"):
                 r = subprocess.run(

@@ -84,6 +84,8 @@ var OpenConnect = (function () {
     var view;
     var app;
     var detach;
+    var sysApp;
+    var detachSys;
     var ui;
     var menus;
     var job;
@@ -486,6 +488,9 @@ var OpenConnect = (function () {
       exportPrefs: function (reply) {
         run("export", ["prefs", "-", "-"], reply);
       },
+      exportDiag: function (reply) {
+        run("export", ["diag", "-", "-"], reply);
+      },
       importPrefs: function (reply) {
         run("import", ["prefs", "-", "-"], reply);
       },
@@ -647,6 +652,20 @@ var OpenConnect = (function () {
         app = current;
         detach = menus.attach(framework, app, store);
       }
+      var sys = framework.getAppInstance("system");
+      if (
+        sys &&
+        sys._contextTable &&
+        sys._contextTable.Applications &&
+        sys !== sysApp &&
+        typeof menus.attachSystem === "function"
+      ) {
+        if (detachSys) {
+          detachSys();
+        }
+        sysApp = sys;
+        detachSys = menus.attachSystem(framework, sysApp, store);
+      }
     }
 
     function wake() {
@@ -689,7 +708,7 @@ var OpenConnect = (function () {
         if (initialize) {
           framework._initApp = function (id) {
             var result = initialize.apply(this, arguments);
-            if (id === "syssettings") {
+            if (id === "syssettings" || id === "system") {
               bind();
             }
             return result;

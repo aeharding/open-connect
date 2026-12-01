@@ -27,7 +27,7 @@ if test "${1:-}" = --diag-body; then
     for proc_dir in /proc/[0-9]*; do
         read -r comm < "$proc_dir/comm" 2>/dev/null || continue
         case "$comm" in
-            carplayd|L_jciCARPLAY|L_jciMMUI|opera|ignition|hostapd|aap_service)
+            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|opera|ignition|hostapd|aap_service|ipoddev_full_auth|dmserver)
                 printf 'pid=%s comm=%s ' "${proc_dir##*/}" "$comm"
                 awk '{ sub(/^.*\) /, ""); printf "nice=%s utime=%s stime=%s ", $17, $12, $13 }' \
                     "$proc_dir/stat" 2>/dev/null || :
@@ -64,6 +64,22 @@ if test "${1:-}" = --diag-body; then
         timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :
     fi
 
+    printf '=== HUD / DEVMGR ===\n'
+    if test -f /tmp/open-connect/feature/hud-nav.on && test ! -L /tmp/open-connect/feature/hud-nav.on; then
+        printf 'hud_nav_flag=1\n'
+    else
+        printf 'hud_nav_flag=0\n'
+    fi
+    if test -f /tmp/devmgr_config_edit.xml && test ! -L /tmp/devmgr_config_edit.xml; then
+        printf '%s\n' '--- devmgr_config_edit ---'
+        grep -E 'NaviSupported|NaviCompId|NativeNaviSupported|bWifiSupport|bOOBSupport|uiIAPRestartChargingThreshold' \
+            /tmp/devmgr_config_edit.xml 2>/dev/null | head -n 16 || :
+    fi
+    if test -f /tmp/devmgr_debug.txt && test ! -L /tmp/devmgr_debug.txt; then
+        printf '%s\n' '--- devmgr_debug (non-ping tail) ---'
+        grep -v 'Ping handler Called' /tmp/devmgr_debug.txt 2>/dev/null | tail -n 80 || :
+    fi
+
     printf '=== DMESG (tail) ===\n'
     redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
     timeout -t 2 /bin/busybox dmesg 2>/dev/null | tail -n 250 |
@@ -73,7 +89,7 @@ if test "${1:-}" = --diag-body; then
         printf '=== SYSTEM LOG (filtered) ===\n'
         tail -n 2500 /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
-                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport/ &&
+                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS/ &&
                 tolower($0) !~ d
             ' | tail -n 250 || :
     fi

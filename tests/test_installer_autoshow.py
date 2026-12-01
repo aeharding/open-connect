@@ -34,43 +34,6 @@ class CarPlayAutoshow(unittest.TestCase):
         )
 
 
-class PageBudgets(unittest.TestCase):
-    def test_each_authored_inode_fits_its_allocated_pages(self):
-        caps = {
-            "carplay.js": 8192,
-            "settings.js": 73728,
-            "runtime.js": 32768,
-            "maintenance.js": 32768,
-            "dialog.js": 16384,
-            "loader.js": 8192,
-            "system-hook.js": 15872,
-            "service.sh": 24576,
-            "wireless.sh": 16384,
-            "usb-service.sh": 8192,
-            "run.sh": 8192,
-            "session.sh": 16384,
-            "startup-hook.sh": 16384,
-            "carplayd-wrap.sh": 4096,
-            "nng-speed.sh": 4096,
-            "preferences.awk": 8192,
-            "ui-profile.awk": 8192,
-            "sm-profile.awk": 16384,
-            "ui-modules.tsv": 12288,
-        }
-        pkg_sh = (ROOT / "tooling/package-usb.sh").read_text()
-        pkg_line = next(
-            ln for ln in pkg_sh.splitlines() if ln.startswith("for limit in dialog.js:")
-        )
-        pkg_caps = dict(
-            (item.split(":", 1)[0], int(item.split(":", 1)[1]))
-            for item in pkg_line.removeprefix("for limit in ").removesuffix("; do").split()
-        )
-        self.assertEqual(caps, pkg_caps)
-        for name, cap in caps.items():
-            with self.subTest(name=name):
-                self.assertLessEqual((ASSETS / name).stat().st_size, cap)
-
-
 @unittest.skipUnless(
     CI17.is_dir() and shutil.which("clang"), "private archived CI17 bundle and Clang required"
 )

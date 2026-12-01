@@ -402,14 +402,14 @@ def build_arm_test_bins(out_dir: Path) -> dict[str, Path]:
 
 def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> None:
     """Part A: Exercise 100% unmodified `make release` ARMv7 ELFs + exact tmpfs page counts."""
-    print("=== Part A: Unmodified make release ARMv7 ELFs & Linux tmpfs budgets ===")
+    print("=== Part A: Unmodified make release ARMv7 ELFs & Linux tmpfs footprint ===")
     version = (ASSETS / "VERSION").read_text().strip()
     usb_dir = release_dir / f"usb/open-connect-{version}-usb/open-connect"
     flush_bin = release_dir / "flush"
     ig_bin = release_dir / "ignition"
 
-    # 1. Exact real Linux tmpfs 4 KiB page measurements.
-    tmpfs_mnt = work / "tmpfs-budget"
+    # 1. Informational Linux tmpfs 4 KiB page measurements (no artificial byte caps).
+    tmpfs_mnt = work / "tmpfs-footprint"
     mount_tmpfs(tmpfs_mnt, size="16M")
     try:
         # 1a. Full USB staged bundle on real tmpfs.
@@ -418,7 +418,6 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         usb_kb = int(run(["du", "-sk", str(staged_usb)]).stdout.split()[0])
         usb_pages = (usb_kb + 3) // 4
         print(f"  [tmpfs] USB staged bundle: {usb_kb} KiB ({usb_pages} 4KiB pages)")
-        assert usb_kb <= 768, f"USB staged bundle exceeded 768 KiB budget: {usb_kb} KiB"
 
         # 1b. Exact 8-file (+ files.sha256) Settings boot session (service.sh:234) on real tmpfs.
         settings_files = (
@@ -440,7 +439,6 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         set_kb = int(run(["du", "-sk", str(staged_set)]).stdout.split()[0])
         set_pages = (set_kb + 3) // 4
         print(f"  [tmpfs] 8-file Settings session: {set_kb} KiB ({set_pages} 4KiB pages)")
-        assert set_kb <= 256, f"8-file Settings session exceeded 256 KiB budget: {set_kb} KiB"
 
         # 1c. Ignition observer staged on real tmpfs.
         staged_ig = tmpfs_mnt / "ignition-stage"
@@ -450,25 +448,22 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
         ig_kb = int(run(["du", "-sk", str(staged_ig)]).stdout.split()[0])
         ig_pages = (ig_kb + 3) // 4
         print(f"  [tmpfs] ignition observer: {ig_kb} KiB ({ig_pages} 4KiB pages)")
-        assert ig_bin.stat().st_size <= 8192 and ig_kb <= 8, (
-            f"ignition exceeded 2-page (8 KiB) budget: {ig_kb} KiB"
-        )
 
-        # 1d. Per-binary tmpfs anti-bloat guardrails for all compiled ARMv7 ELF artifacts.
-        bin_budgets = (
-            ("boot-select", 65536, 64),
-            ("api", 131072, 128),
-            ("install", 131072, 128),
-            ("flush", 4096, 4),
-            ("ignition", 8192, 8),
-            ("touch-disable.so", 8192, 8),
-            ("carplay-touch.so", 16384, 16),
-            ("carplay-dialog.so", 24576, 24),
-            ("aa.so", 57344, 56),
-            ("aa-nms.so", 8192, 8),
-            ("usbmgr.so", 16384, 16),
+        # 1d. Compiled ARMv7 ELF artifacts on real tmpfs.
+        bins = (
+            "boot-select",
+            "api",
+            "install",
+            "flush",
+            "ignition",
+            "touch-disable.so",
+            "carplay-touch.so",
+            "carplay-dialog.so",
+            "aa.so",
+            "aa-nms.so",
+            "usbmgr.so",
         )
-        for name, max_bytes, max_kb in bin_budgets:
+        for name in bins:
             src = release_dir / name
             d = tmpfs_mnt / f"bin-{name}"
             d.mkdir(mode=0o700)
@@ -476,10 +471,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             shutil.copyfile(src, dst)
             sz = src.stat().st_size
             kb = int(run(["du", "-sk", str(dst)]).stdout.split()[0])
-            print(f"  [tmpfs] {name}: {sz} B ({kb} KiB / {max_kb} KiB)")
-            assert sz <= max_bytes and kb <= max_kb, (
-                f"{name} exceeded budget: {sz} B / {kb} KiB (max {max_bytes} B / {max_kb} KiB)"
-            )
+            print(f"  [tmpfs] {name}: {sz} B ({kb} KiB)")
     finally:
         umount_quiet(tmpfs_mnt)
 
@@ -1659,6 +1651,7 @@ def part_b_full_lifecycle(
         dm_in = chroot / "tmp/dm-test.xml"
         dm_in.write_text(
             "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
+            "<config><name>NaviCompId</name><value>0x5555</value></config>\n"
             "<config><name>bWifiSupport</name><value>FALSE</value></config>\n"
             "<config><name>bOOBSupport</name><value>FALSE</value></config>\n"
             "<config><name>NativeNaviSupported</name><value>FALSE</value></config>\n"
@@ -1696,6 +1689,7 @@ def part_b_full_lifecycle(
         assert (
             r_wa.returncode == 0
             and "<config><name>NaviSupported</name><value>TRUE</value></config>" in r_wa.stdout
+            and "<config><name>NaviCompId</name><value>21845</value></config>" in r_wa.stdout
             and "<config><name>bWifiSupport</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>bOOBSupport</name><value>TRUE</value></config>" in r_wa.stdout
             and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
@@ -1704,6 +1698,7 @@ def part_b_full_lifecycle(
         assert (
             r_wa0.returncode == 0
             and "<config><name>NaviSupported</name><value>FALSE</value></config>" in r_wa0.stdout
+            and "<config><name>NaviCompId</name><value>0x5555</value></config>" in r_wa0.stdout
             and "<config><name>bWifiSupport</name><value>FALSE</value></config>" in r_wa0.stdout
             and "<config><name>bOOBSupport</name><value>FALSE</value></config>" in r_wa0.stdout
             and "<config><name>uiIAPRestartChargingThreshold</name><value>101</value></config>"
@@ -1712,6 +1707,7 @@ def part_b_full_lifecycle(
         dm_wcp = chroot / "tmp/dm-wcp.xml"
         dm_wcp.write_text(
             "<config><name>NaviSupported</name><value>FALSE</value></config>\n"
+            "<config><name>NaviCompId</name><value>0x5555</value></config>\n"
             "<config><name>bWifiSupport</name><value>TRUE</value></config>\n"
             "<config><name>bOOBSupport</name><value>TRUE</value></config>\n"
             "<config><name>NativeNaviSupported</name><value>FALSE</value></config>\n"

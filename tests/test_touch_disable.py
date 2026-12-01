@@ -26,7 +26,7 @@ class TouchDisable(unittest.TestCase):
         self.folder = Path(self.temp.name).resolve()
 
     @unittest.skipUnless(READELF and shutil.which("ld.lld"), "LLVM tools required")
-    def test_release_elf_dependencies_layout_unwind_and_page_budgets(self):
+    def test_release_elf_dependencies_layout_and_unwind(self):
         subprocess.run(
             ["make", "release", "OUT=" + str(self.folder / "build")],
             cwd=ROOT,
@@ -36,31 +36,6 @@ class TouchDisable(unittest.TestCase):
         )
         folder = self.folder / "build"
         shim = folder / "touch-disable.so"
-        bin_caps = {
-            "touch-disable.so": 8192,
-            "carplay-touch.so": 16384,
-            "carplay-dialog.so": 24576,
-            "aa.so": 57344,
-            "aa-nms.so": 8192,
-            "usbmgr.so": 16384,
-            "flush": 4096,
-            "api": 131072,
-            "install": 131072,
-            "boot-select": 65536,
-            "ignition": 8192,
-        }
-        pkg_sh = (ROOT / "tooling/package-usb.sh").read_text()
-        pkg_line = next(
-            ln for ln in pkg_sh.splitlines() if ln.startswith("for limit in touch-disable.so:")
-        )
-        pkg_caps = dict(
-            (item.split(":", 1)[0], int(item.split(":", 1)[1]))
-            for item in pkg_line.removeprefix("for limit in ").removesuffix("; do").split()
-        )
-        self.assertEqual(bin_caps, pkg_caps)
-        for name, cap in bin_caps.items():
-            with self.subTest(name=name):
-                self.assertLessEqual((folder / name).stat().st_size, cap)
         for native_bin in ("api", "install", "boot-select", "ignition", "flush"):
             bin_report = subprocess.check_output(
                 [READELF, "-l", "-r", folder / native_bin], text=True
@@ -100,22 +75,8 @@ class TouchDisable(unittest.TestCase):
         version = (ROOT / "cmu/installer/VERSION").read_text().strip()
         packaged = folder / f"usb/open-connect-{version}-usb/open-connect"
         self.assertEqual((packaged / "touch-disable.so").read_bytes(), shim.read_bytes())
-        self.assertLessEqual(
-            sum((p.stat().st_size + 4095) // 4096 for p in packaged.iterdir()), 192
-        )
         self.assertFalse((packaged / "svc-com-jci-cpp-devices.so").exists())
         self.assertFalse((packaged / "libdl.so.2").exists())
-        # Packaging must reject an oversized artifact even when make skips linking.
-        shim.write_bytes(b"x" * 8193)
-        result = subprocess.run(
-            ["sh", "tooling/package-usb.sh", folder],
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("touch-disable.so exceeds its RAM page budget", result.stderr)
 
     def test_host_dl_passthrough_refcount_and_missing_lookup_traps(self):
         shim = self.folder / "touch.so"

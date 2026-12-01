@@ -3079,6 +3079,34 @@ class NativeInstall(unittest.TestCase):
                 self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
+            # 8b) Manual export (--write-diag manual) requires a single FAT32 USB drive
+            #     without open-connect-log sentinel, refuses 0 or >1 drives with clear codes,
+            #     and includes hud-cp.diag / hud-aa.diag telemetry when present.
+            (vol / "open-connect-log").unlink()
+            (ram / "hud-cp.diag").write_text("en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n")
+            (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
+            r_multi = run_diag("manual", "manual-body\n")
+            self.assertNotEqual(r_multi.returncode, 0)
+            self.assertEqual(r_multi.stdout.strip(), "multiple_usb_volumes")
+            mounts_p.write_text(base_mounts)
+            r_none = run_diag("manual", "manual-body\n")
+            self.assertNotEqual(r_none.returncode, 0)
+            self.assertEqual(r_none.stdout.strip(), "usb_not_found")
+            mounts_p.write_text(base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n")
+            r_man = run_diag("manual", "manual-body\n")
+            self.assertEqual(r_man.returncode, 0, r_man.stderr)
+            man_text = diag_p.read_text()
+            self.assertIn("reason=manual\n", man_text)
+            self.assertIn("--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text)
+            self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
+            self.assertIn("manual-body\n", man_text)
+            (vol / "open-connect-log").write_text("")
+            mounts_p.write_text(
+                base_mounts
+                + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+                + "/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime 0 0\n"
+            )
+
             # 9) Actual session.sh reason=usb snippet (no stdin clobbering!) writes --diag-body output
             #    into open-connect-diagnostics.txt, and case-insensitive syslog filter drops
             #    OCUSB|<token>|start, token=, lowercase ssid=/psk=, SerialNumber, PhoneBook, GPS.

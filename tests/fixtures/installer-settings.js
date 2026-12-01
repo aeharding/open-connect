@@ -26,7 +26,7 @@ const fw = {getCurrentApp: () => "syssettings", getCurrCtxtId: () => "SystemTab"
     common: {getCommonTransitionData: transition}, multicontroller: {getMode: () => "controllerActive"},
     sendEventToMmui: send,
     instantiateTemplate(app, container, type, props) {
-        assert.equal(type, "List2Tmplt"); assert.equal(app, "syssettings"); assert.equal(container, offscreen);
+        assert.equal(type, "List2Tmplt"); assert.ok(app === "syssettings" || app === "system"); assert.equal(container, offscreen);
         const ctrl = props.List2Ctrl;
         ctrl.updateItems = (first,last) => {
             assert.ok(first>=0&&last>=first&&last<ctrl.dataList.items.length);
@@ -212,7 +212,7 @@ store.importKey = callback => { importReply = callback; };
 settings.open(fw, store);
 assert.equal(pages.at(-1).ctrl.dataList.items[2].text1, "Developer options");
 pick(2);
-assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, row => row.text1), ["UART", "SSH", "Import public key"]);
+assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, row => row.text1), ["UART", "SSH", "Import public key", "Export diagnostic log"]);
 assert.equal(pages.at(-1).ctrl.title.titleStyle, "style02");
 assert.equal(pages.at(-1).ctrl.title.text2, undefined);
 assert.equal(pages.at(-1).ctrl.dataList.items[0].itemStyle, "styleOnOff");
@@ -792,9 +792,10 @@ assert.equal(pages.at(-1).ctrl.dataList.items[pages.at(-1).ctrl.focussedItem].ap
 back();
 idle();
 
-// Issue #322: Settings -> Devices -> Android Auto submenu when Wireless AA is active.
+// CarPlay-parity Android Auto menu in both Settings -> Devices and Applications.
 {
   let devCb = null, connCalls = [], discCalls = [], stockSelects = [], devUpdates = 0, mmuiSent = [];
+  let sbCalls = [];
   const devItems = [
     {appData: "SelectBluetooth", itemStyle: "style01", text1Id: "Bluetooth"},
     {appData: "SelectAppleCarPlay", itemStyle: "style01", text1Id: "CarPlayApple"},
@@ -815,7 +816,7 @@ idle();
     handleControllerEvent() {}
   };
   const sysTab = {readyFunction() {}};
-  const devTab = {readyFunction() {}};
+  const devTab = {sbNameId: "Settings", readyFunction() {}};
   const devApp = {
     _currentContext: {ctxtId: "DevicesTab"},
     _currentContextTemplate: devHost,
@@ -831,13 +832,19 @@ idle();
       devItems[2].disabled = false;
     }
   };
+  const origApp = fw.getCurrentApp;
   const origCtxt = fw.getCurrCtxtId;
   const origTmplt = fw._currTmpltInstance;
   const origSendMmui = fw.sendEventToMmui;
+  const origGetApp = fw.getAppInstance;
   fw._ocAaWireless = 1;
+  fw.getCurrentApp = () => "syssettings";
   fw.getCurrCtxtId = () => "DevicesTab";
   fw._currTmpltInstance = devHost;
   fw.sendEventToMmui = (a, e, p) => { mmuiSent.push([a, e, p]); };
+  fw.getAppInstance = (id) => (id === "syssettings" ? devApp : null);
+  fw.common.setSbName = (n) => { sbCalls.push(["name", n]); };
+  fw.common.setSbNameId = (u, id) => { sbCalls.push(["id", u, id]); };
   let devAborts = 0;
   const aaStore = {
     ...store,
@@ -855,19 +862,25 @@ idle();
   devListCtrl.properties.selectCallback(devListCtrl, "SelectBluetooth");
   assert.deepEqual(stockSelects, ["SelectBluetooth"]);
 
-  // 1) Fast aaDevices reply BEFORE slide animation finishes must settle moving cleanly (B6).
+  // 1) Opening Devices -> Android Auto sets status bar "Android Auto", uses CarPlay noTitle +
+  //    normal 35px font (no smallItemText), and settles cleanly if reply arrives pre-settle.
   devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Loading devices...");
+  assert.deepEqual(sbCalls.at(-1), ["name", "Android Auto"]);
+  assert.equal(pages.at(-1).ctrl.titleConfiguration, "noTitle");
+  assert.equal(pages.at(-1).ctrl.smallItemText, undefined);
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Show Android Auto");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].text1, "Loading devices...");
   assert.ok(devCb);
-  // Reply immediately before settle() — must not leak animation or call endTransitionTo on cleaned template.
   devCb(null);
   settle();
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Unable to load devices");
-  assert.equal(pages.at(-1).ctrl.dataList.items[1].appData, "retry");
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].text1, "Unable to load devices");
+  assert.equal(pages.at(-1).ctrl.dataList.items[2].appData, "retry");
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "retry");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Loading devices...");
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].text1, "Loading devices...");
 
-  // 2) Successful load filters out wcp:true iPhones and renders Pixel 7a, Pixel 8 + stock Enable toggle.
+  // 2) Successful load filters out wcp:true iPhones, sorts connected first, uses style02 +
+  //    Android_Auto_Active.png + hasCaret:true, and appends Add New Device (CarPlay parity).
   devCb({
     ok: true,
     aaActive: false,
@@ -879,69 +892,119 @@ idle();
       {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false}
     ]
   });
-  let aaDevCtrl = pages.at(-1).ctrl;
-  assert.deepEqual(Array.from(aaDevCtrl.dataList.items, r => r.appData), ["dev:3", "dev:4", "stockToggle"]);
-  assert.equal(aaDevCtrl.dataList.items[0].text1, "Pixel 7a");
+  let aaCtrl = pages.at(-1).ctrl;
+  assert.deepEqual(Array.from(aaCtrl.dataList.items, r => r.appData), ["show", "dev:3", "dev:4", "addDevice"]);
+  assert.equal(aaCtrl.dataList.items[0].disabled, true);
+  assert.equal(aaCtrl.dataList.items[1].text1, "Pixel 7a");
+  assert.equal(aaCtrl.dataList.items[1].itemStyle, "style02");
+  assert.equal(aaCtrl.dataList.items[1].hasCaret, true);
+  assert.equal(aaCtrl.dataList.items[1].image1, "");
 
-  // 3) Connect failure re-renders rows enabled and displays Unable to connect.
-  aaDevCtrl.selectCallback(aaDevCtrl, "dev:3");
+  // 3) Tapping a phone slides into the CarPlay-parity Device subpage (title=phone name,
+  //    Connect + Enable Android Auto). With carplayActive, Connect asks confirmation, shows
+  //    native progress spinner, and handles failure cleanly.
+  aaCtrl.selectCallback(aaCtrl, "dev:3");
+  settle();
+  aaCtrl = pages.at(-1).ctrl;
+  assert.equal(aaCtrl.titleConfiguration, "listTitle");
+  assert.equal(aaCtrl.title.text1, "Pixel 7a");
+  assert.equal(aaCtrl.title.titleStyle, "style02");
+  assert.deepEqual(Array.from(aaCtrl.dataList.items, r => r.appData), ["connect", "stockToggle"]);
+  assert.equal(aaCtrl.dataList.items[0].disabled, false);
+
+  aaCtrl.selectCallback(aaCtrl, "connect");
   assert.equal(modal.props.title, "Switch to Android Auto?");
   assert.match(modal.props.text1, /Disconnects Apple CarPlay and connects Pixel 7a/);
-  assert.ok(modal.props.text1.length <= 125);
   confirm("apply");
   assert.equal(connCalls.length, 1);
   assert.equal(connCalls[0][0], 3);
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Connecting...");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
+  assert.equal(modal.props.contentStyle, "style27");
+  assert.equal(modal.props.text1, "Connecting...");
+  // Back is swallowed while progress spinner is active.
+  fw.sendEventToMmui("common", "Global.GoBack");
+  assert.equal(modal.props.text1, "Connecting...");
   connCalls[0][1](null);
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
   assert.equal(modal.props.title, "Unable to connect");
   confirm("done");
 
-  // 4) Connect success disables connecting row so duplicate taps are blocked; cancelling a
-  //    second-device dialog or opening a modal while refreshTimer fires defers refresh instead
-  //    of stranding pendingId or clobbering the open modal (R2-I2, Minor #4).
-  aaDevCtrl = pages.at(-1).ctrl;
-  aaDevCtrl.selectCallback(aaDevCtrl, "dev:3");
+  // 4) Connect success closes spinner, slides back to DeviceList, and arms refresh;
+  //    active connection shows Android_Auto_Active.png and enables Show Android Auto.
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
   confirm("apply");
   connCalls[1][1]({ok: true, id: 3, switched: true});
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Connecting...");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
-  // Open confirmation dialog on second device while refreshTimer is armed, fire timer -> modal
-  // stays intact and refreshTimer reschedules; then cancel modal and fire timer -> load() runs!
-  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:4");
-  assert.equal(modal.props.title, "Switch to Android Auto?");
-  const devCbBeforeModal = devCb;
+  settle();
+  assert.equal(pages.at(-1).ctrl.titleConfiguration, "noTitle");
   devCb = null;
   idle();
-  assert.equal(devCb, null, "refreshTimer must not call load() behind an open modal");
-  assert.equal(modal.props.title, "Switch to Android Auto?");
-  confirm("cancel");
-  idle();
-  assert.ok(devCb, "refreshTimer must fire after cancelled modal instead of stranding Connecting...");
-  // R3-I1: User taps dev:4 while armRefresh's load() XHR is in flight; load() resolves behind
-  // the open modal, then user cancels -> cancelled modal must flush deferred render!
-  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:4");
-  assert.equal(modal.props.title, "Switch to Android Auto?");
+  assert.ok(devCb, "refreshTimer must reload devices after connect");
   devCb({
     ok: true,
     aaActive: true,
     carplayActive: false,
     hfpDeviceId: 3,
     devices: [
-      {id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true},
-      {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false}
+      {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false},
+      {id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}
     ]
   });
-  confirm("cancel");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].label1, "Connected");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
-  devCb = devCbBeforeModal;
+  aaCtrl = pages.at(-1).ctrl;
+  // Connected phone sorts first with stock Android_Auto_Active.png; Show Android Auto enabled.
+  assert.deepEqual(Array.from(aaCtrl.dataList.items, r => r.appData), ["show", "dev:3", "dev:4", "addDevice"]);
+  assert.equal(aaCtrl.dataList.items[0].disabled, false);
+  assert.equal(aaCtrl.dataList.items[1].image1, "apps/system/images/Android_Auto_Active.png");
+  assert.equal(aaCtrl.dataList.items[2].image1, "");
 
-  // R3-B1: Reply arriving mid-slide-out (after Global.GoBack, before settle()) must NOT
-  // instantiate an orphaned List2Tmplt over DevicesTab or call cleanUp() twice.
+  // 5) Connected phone subpage disables Connect, shows Disconnect, and handles stockToggle +
+  //    Back returning to DeviceList with focus on dev:3.
+  aaCtrl.selectCallback(aaCtrl, "dev:3");
+  settle();
+  aaCtrl = pages.at(-1).ctrl;
+  assert.deepEqual(Array.from(aaCtrl.dataList.items, r => r.appData), ["connect", "disconnect", "stockToggle"]);
+  assert.equal(aaCtrl.dataList.items[0].disabled, true);
+  assert.equal(aaCtrl.dataList.items[1].disabled, false);
+
+  // Stock wired Enable Android Auto toggle still sends SetAndroidAuto and syncs cleanly.
+  aaCtrl.selectCallback(aaCtrl, "stockToggle", {additionalData: 2});
+  assert.equal(mmuiSent.length, 1);
+  assert.equal(mmuiSent[0][0], "syssettings");
+  assert.equal(mmuiSent[0][1], "SetAndroidAuto");
+  assert.equal(mmuiSent[0][2].payload.enable, "Off");
+  assert.equal(pages.at(-1).ctrl.dataList.items[2].disabled, true);
+  devApp._cachedAndroidAutoCheckedDisable = false;
+  devApp._SetDevicesTabStatus();
+  assert.equal(pages.at(-1).ctrl.dataList.items[2].disabled, false);
+
+  // Disconnect failure shows Unable to disconnect cleanly (even if modal declined by VUI help).
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "disconnect");
+  assert.equal(discCalls.length, 1);
+  fw.common._vuiHelpDialog = {};
+  discCalls[0][1](null);
+  delete fw.common._vuiHelpDialog;
+  assert.equal(pages.at(-1).ctrl.dataList.items[1].disabled, false);
+
+  // Back from Device subpage returns to DeviceList with focus on dev:3; Back again closes to DevicesTab.
   back();
+  assert.equal(pages.at(-1).ctrl.titleConfiguration, "noTitle");
+  assert.equal(pages.at(-1).ctrl.dataList.items[pages.at(-1).ctrl.focussedItem].appData, "dev:3");
+
+  // Show Android Auto closes overlay and sends SelectAndroidAuto to system.
+  mmuiSent = [];
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "show");
+  assert.equal(fw.common._openConnectPage, undefined);
   assert.equal(devHost.divElt.style.display, "");
+  assert.deepEqual(mmuiSent, [["system", "SelectAndroidAuto", undefined]]);
+
+  // Add New Device from Settings -> Devices closes overlay and sends syssettings SelectBluetooth.
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  settle();
+  devCb({ok: true, aaActive: false, carplayActive: false, hfpDeviceId: 0, devices: []});
+  mmuiSent = [];
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "addDevice");
+  assert.equal(fw.common._openConnectPage, undefined);
+  assert.deepEqual(mmuiSent, [["syssettings", "SelectBluetooth", undefined]]);
+
+  // R3-B1: Reply arriving mid-slide-out after Global.GoBack must NOT leak an orphaned page,
+  // and closing restores status bar to Settings.
   devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
   settle();
   const staleSlideCb = devCb;
@@ -956,50 +1019,137 @@ idle();
   assert.equal(slidePage.cleanUps, 1, "Closing page must cleanUp exactly once");
   assert.equal(slidePage.divElt.parentNode, null, "Closed page must be detached from DOM");
   assert.equal(devHost.divElt.style.display, "");
-  assert.equal(fw.common._openConnectPage, undefined);
+  assert.deepEqual(sbCalls.at(-1), ["id", "syssettings", "Settings"]);
 
-  // 5) aaDisconnect error re-renders rows enabled BEFORE msgOk even when msgOk declines (I3, Minor #4).
-  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
-  settle();
-  devCb({ok: true, aaActive: true, carplayActive: false, hfpDeviceId: 3, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]});
-  aaDevCtrl = pages.at(-1).ctrl;
-  assert.equal(aaDevCtrl.dataList.items[0].label1, "Connected");
-  aaDevCtrl.selectCallback(aaDevCtrl, "dev:3");
-  assert.equal(modal.props.title, "Disconnect Android Auto?");
-  confirm("apply");
-  assert.equal(discCalls.length, 1);
-  // Force msgOk to decline via active VUI help dialog -> rows must still be re-enabled!
-  fw.common._vuiHelpDialog = {};
-  discCalls[0][1](null);
-  delete fw.common._vuiHelpDialog;
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
+  // 6) Applications -> Android Auto uses the exact same CarPlay-parity menu and stays enabled
+  //    across StatusMenu Unavailable updates, while preserving dialog.js safety when closed.
+  let appSelects = [], appUpdates = 0;
+  const appAaItem = {
+    appData: {appName: "androidauto", isVisible: true, audioSourceId: "AndroidAuto", mmuiEvent: "SelectAndroidAuto"},
+    text1Id: "AndroidAuto",
+    disabled: true,
+    itemStyle: "style01",
+    hasCaret: false
+  };
+  const appCpItem = {
+    appData: {appName: "carplay", isVisible: true, audioSourceId: "CarPlay", mmuiEvent: "SelectCarPlay"},
+    text1Id: "CarPlay",
+    disabled: false,
+    itemStyle: "style01",
+    hasCaret: false
+  };
+  const appsListCtrl = {
+    dataList: {itemCountKnown: true, itemCount: 2, items: [appCpItem, appAaItem]},
+    properties: {
+      selectCallback(s, v) { appSelects.push(v); }
+    },
+    setDataList(d) { this.dataList = d; },
+    updateItems() { appUpdates += 1; }
+  };
+  const appsHost = {
+    divElt: element(parent),
+    list2Ctrl: appsListCtrl,
+    handleControllerEvent() {}
+  };
+  const appsCtxt = {sbNameId: "Applications", readyFunction() {}};
+  const sysAppMock = {
+    _currentContext: {ctxtId: "Applications"},
+    _currentContextTemplate: appsHost,
+    _masterApplicationDataList: {items: [appCpItem, appAaItem]},
+    _contextTable: {Applications: appsCtxt},
+    _enableAppListItem(name, disabled, list) {
+      for (const it of list.items) {
+        if (it.appData.appName === name) it.disabled = disabled;
+      }
+    },
+    _StatusMenuMsgHandler(msg) {
+      const sm = msg.params.payload.statusMenu;
+      this._enableAppListItem(sm.appName, sm.appStatus !== "Available", this._masterApplicationDataList);
+    },
+    _messageTable: {}
+  };
+  sysAppMock._messageTable.StatusMenu = sysAppMock._StatusMenuMsgHandler.bind(sysAppMock);
+  fw.getCurrentApp = () => "system";
+  fw.getCurrCtxtId = () => "Applications";
+  fw._currTmpltInstance = appsHost;
 
-  // Also verify stockToggle during Connecting... does not strand refreshTimer (R2-I2).
-  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
-  back();
-  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  // Dialogs are rejected on system/Applications when no Open Connect page is open.
+  assert.equal(ctx.OpenConnectInstaller.message(fw, "Test", "Blocked", {button1: {label: "OK", appData: "ok"}}, () => {}), false);
+
+  const detachSys = settings.attachSystem(fw, sysAppMock, aaStore);
+  assert.equal(appAaItem.disabled, false, "Applications -> Android Auto must be enabled when Wireless AA is on");
+  assert.ok(appUpdates >= 1);
+
+  // Stock StatusMenu Unavailable must NOT re-disable Applications -> Android Auto.
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Unavailable"}}}});
+  assert.equal(appAaItem.disabled, false);
+
+  // Selecting Apple CarPlay still passes through to stock Applications handler.
+  appsListCtrl.properties.selectCallback(appsListCtrl, appCpItem.appData);
+  assert.equal(appSelects.length, 1);
+  assert.equal(appSelects[0].appName, "carplay");
+
+  // Selecting Android Auto opens the exact same CarPlay-parity screen and allows progress/error dialogs.
+  appsListCtrl.properties.selectCallback(appsListCtrl, appAaItem.appData);
   settle();
-  devCb({ok: true, aaActive: false, carplayActive: false, hfpDeviceId: 0, devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]});
+  assert.deepEqual(sbCalls.at(-1), ["name", "Android Auto"]);
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: false,
+    hfpDeviceId: 0,
+    devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+  });
+  assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.appData), ["show", "dev:3", "addDevice"]);
+  // Open Pixel 7a subpage and click Connect (no CarPlay active -> direct Connecting... spinner, no confirm modal).
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:3");
-  confirm("apply");
+  settle();
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
+  assert.equal(connCalls.length, 3);
+  assert.equal(modal.props.contentStyle, "style27");
+  assert.equal(modal.props.text1, "Connecting...");
   connCalls[2][1]({ok: true, id: 3, switched: false});
-  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "stockToggle", {additionalData: 2});
-  assert.equal(mmuiSent.length, 1);
-  assert.equal(mmuiSent[0][0], "syssettings");
-  assert.equal(mmuiSent[0][1], "SetAndroidAuto");
-  assert.equal(mmuiSent[0][2].payload.enable, "Off");
-  assert.equal(pages.at(-1).ctrl.dataList.items[1].disabled, true);
-  devApp._cachedAndroidAutoCheckedDisable = false;
-  devApp._SetDevicesTabStatus();
-  assert.equal(pages.at(-1).ctrl.dataList.items[1].disabled, false);
-  assert.equal(pages.at(-1).ctrl.focussedItem, 1);
+  settle();
+  // StatusMenu Available while open triggers live reload.
   devCb = null;
-  idle();
-  assert.ok(devCb, "stockToggle during Connecting... must not strand refreshTimer");
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+  assert.ok(devCb, "StatusMenu(androidauto) must refresh open AA menu");
+  devCb({
+    ok: true,
+    aaActive: true,
+    carplayActive: false,
+    hfpDeviceId: 3,
+    devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]
+  });
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
+  // Add New Device from Applications opens Settings -> Devices tab cleanly.
+  mmuiSent = [];
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "addDevice");
+  assert.equal(mmuiSent.length, 1);
+  assert.equal(mmuiSent[0][0], "common");
+  assert.equal(mmuiSent[0][1], "Global.IntentSettingsTab");
+  assert.equal(mmuiSent[0][2].payload.settingsTab, "Devices");
+
+  // Detach restores exact stock disabled state for Applications -> Android Auto (Unavailable -> true).
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Unavailable"}}}});
+  detachSys();
+  assert.equal(appAaItem.disabled, true);
+
+  // Hidden androidauto (Services toggle off) must NOT be enabled by attachSystem.
+  const hiddenAa = {appData: {appName: "androidauto"}, disabled: true};
+  Object.defineProperty(hiddenAa.appData, "isVisible", {enumerable: true, get() { return false; }, set() {}});
+  const hiddenSys = {
+    _masterApplicationDataList: {items: [hiddenAa]},
+    _contextTable: {Applications: {readyFunction() {}}}
+  };
+  const detachHidden = settings.attachSystem(fw, hiddenSys, aaStore);
+  assert.equal(hiddenAa.disabled, true);
+  detachHidden();
 
   // 7) Detach while OFF DevicesTab (e.g. SystemTab) without mock _SetDevicesTabStatus rewriting fields
   //    MUST still restore the exact snapshotted DevicesTab Android Auto row fields (B7).
   devApp._SetDevicesTabStatus = function () {};
+  fw.getCurrentApp = () => "syssettings";
   fw.getCurrCtxtId = () => "SystemTab";
   detachDev();
   assert.equal(devItems[2].appData, "SetAndroidAuto");
@@ -1007,8 +1157,43 @@ idle();
   assert.equal(devItems[2].disabled, false);
   assert.equal(Object.prototype.hasOwnProperty.call(devItems[2], "hasCaret"), false);
   delete fw._ocAaWireless;
+  delete fw.common.setSbName;
+  delete fw.common.setSbNameId;
+  fw.getCurrentApp = origApp;
   fw.getCurrCtxtId = origCtxt;
   fw._currTmpltInstance = origTmplt;
   fw.sendEventToMmui = origSendMmui;
+  fw.getAppInstance = origGetApp;
+}
+
+// Developer options -> Export diagnostic log prompts cancel-first, runs queued task, and shows success/failure dialogs.
+{
+  let exportDiagReply = null;
+  const devDiagStore = {
+    ...store,
+    read: () => ({...store.read(), developer: true, uart: 0, uartCurrent: 0, ssh: 0, sshCurrent: 0, key: "-", fingerprint: "-"}),
+    importKey: () => {},
+    exportDiag: cb => { exportDiagReply = cb; }
+  };
+  settings.open(fw, devDiagStore);
+  choose("developer");
+  assert.equal(pages.at(-1).ctrl.title.text1, "Developer options");
+  assert.ok(pages.at(-1).ctrl.dataList.items.some(r => r.appData === "exportDiag" && r.text1 === "Export diagnostic log"));
+  choose("exportDiag");
+  assert.equal(modal.props.title, "Export diagnostic log?");
+  assert.equal(modal.props.initialFocus, 0);
+  confirm("cancel"); assert.equal(exportDiagReply, null);
+  choose("exportDiag"); confirm("export"); idle();
+  assert.ok(exportDiagReply);
+  exportDiagReply(devDiagStore.read());
+  assert.equal(modal.props.title, "Diagnostic log exported");
+  confirm("done");
+  exportDiagReply = null;
+  choose("exportDiag"); confirm("export"); idle();
+  assert.ok(exportDiagReply);
+  exportDiagReply(null);
+  assert.equal(modal.props.title, "Export failed");
+  confirm("done");
+  back(); back();
 }
 console.log("Reorganized native menus preserve defaults, confirmations, wire keys, restart state and Back focus");

@@ -821,6 +821,7 @@ def _run_lifecycle_suite(
                 "grep -Fq 'ap_ch_is_dominant=1' /tmp/open-connect/feature/start_wifi.sh || exit 1\n"
                 "printf '%s\\n' "
                 "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
+                "'<config><name>NaviCompId</name><value>0x5555</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
@@ -841,6 +842,7 @@ def _run_lifecycle_suite(
             assert r_wcp_sh.returncode == 0 and r_wcp_sh.output.splitlines() == [
                 "1",
                 "<config><name>NaviSupported</name><value>FALSE</value></config>",
+                "<config><name>NaviCompId</name><value>0x5555</value></config>",
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
                 "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
@@ -1835,6 +1837,7 @@ def _run_features_suite(
                 "/tmp/open-connect/feature/wireless-applied.next && "
                 "printf '%s\\n' "
                 "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
+                "'<config><name>NaviCompId</name><value>0x5555</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
@@ -1849,6 +1852,7 @@ def _run_features_suite(
             assert r_wl.returncode == 0 and r_wl.output.splitlines() == [
                 "0",
                 "<config><name>NaviSupported</name><value>TRUE</value></config>",
+                "<config><name>NaviCompId</name><value>21845</value></config>",
                 "<config><name>bWifiSupport</name><value>FALSE</value></config>",
                 "<config><name>bOOBSupport</name><value>FALSE</value></config>",
                 "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
@@ -1861,6 +1865,7 @@ def _run_features_suite(
             r_awk = cmu.exec(
                 "printf '%s\\n' "
                 "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
+                "'<config><name>NaviCompId</name><value>0x5555</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
@@ -1870,6 +1875,7 @@ def _run_features_suite(
             )
             assert r_awk.returncode == 0 and r_awk.output.splitlines() == [
                 "<config><name>NaviSupported</name><value>TRUE</value></config>",
+                "<config><name>NaviCompId</name><value>21845</value></config>",
                 "<config><name>bWifiSupport</name><value>TRUE</value></config>",
                 "<config><name>bOOBSupport</name><value>TRUE</value></config>",
                 "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",
@@ -1879,6 +1885,7 @@ def _run_features_suite(
             r_awk0 = cmu.exec(
                 "printf '%s\\n' "
                 "'<config><name>NaviSupported</name><value>FALSE</value></config>' "
+                "'<config><name>NaviCompId</name><value>0x5555</value></config>' "
                 "'<config><name>bWifiSupport</name><value>FALSE</value></config>' "
                 "'<config><name>bOOBSupport</name><value>FALSE</value></config>' "
                 "'<config><name>NativeNaviSupported</name><value>FALSE</value></config>' "
@@ -1888,6 +1895,7 @@ def _run_features_suite(
             )
             assert r_awk0.returncode == 0 and r_awk0.output.splitlines() == [
                 "<config><name>NaviSupported</name><value>FALSE</value></config>",
+                "<config><name>NaviCompId</name><value>0x5555</value></config>",
                 "<config><name>bWifiSupport</name><value>FALSE</value></config>",
                 "<config><name>bOOBSupport</name><value>FALSE</value></config>",
                 "<config><name>NativeNaviSupported</name><value>FALSE</value></config>",

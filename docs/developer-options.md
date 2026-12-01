@@ -1,11 +1,11 @@
 # Developer options
 
-Use direct SSH or UART access to the head unit for your own purposes. Neither is needed for normal installation, settings or removal.
+Use direct SSH or UART access to the head unit or export sanitized diagnostic logs to USB. None of these are needed for normal installation, settings or removal.
 
 <dl class="oc-spec">
   <div>
     <dt>Menu</dt>
-    <dd><span class="oc-nav-path" data-walkthrough="developer-options">Open Connect</span></dd>
+    <dd><span class="oc-nav-path" data-walkthrough="developer-options">Open Connect → Developer options</span></dd>
   </div>
   <div>
     <dt>Default</dt>
@@ -17,7 +17,7 @@ Use direct SSH or UART access to the head unit for your own purposes. Neither is
   </div>
   <div>
     <dt>Applies</dt>
-    <dd>Next full startup</dd>
+    <dd>UART/SSH: next full startup; export: immediate</dd>
   </div>
 </dl>
 
@@ -30,9 +30,9 @@ Use direct SSH or UART access to the head unit for your own purposes. Neither is
 
 <p>Both UART and SSH are <span class="oc-default oc-default--off">Off</span> by default, with no Open Connect public key imported. Turning SSH on can start an SSH daemon; neither toggle has an isolated startup or memory benchmark (see <a href="performance.md">Performance evidence</a>).</p>
 
-<p>UART enables a passwordless root serial shell; SSH authorizes your imported public key. Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away). <strong>0.3.0-dev.27</strong> is a development prerelease for <strong>74.00.324A NA</strong>; real-car qualification remains pending.</p>
+<p>UART enables a passwordless root serial shell; SSH authorizes your imported public key. Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away). Supported on <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong>, and <strong>74.00.333A ADR</strong> (live bench checks cover NA; EU and ADR are verified via offline firmware checks and ARMv7 QEMU; real-car qualification remains pending).</p>
 
-Restore any changes you make to head-unit storage before installing, upgrading or uninstalling Open Connect. Leaving storage modified can cause maintenance to stop rather than overwrite unexpected files. If you cannot return it cleanly to stock, reinstall Mazda firmware **74.00.324 NA N** first.
+Restore any changes you make to head-unit storage before installing, upgrading or uninstalling Open Connect. Leaving storage modified can cause maintenance to stop rather than overwrite unexpected files. If you cannot return it cleanly to stock, reinstall your region’s exact supported Mazda firmware (**74.00.324 NA N**, **74.00.324 EU N**, or **74.00.333 4A N**) first.
 
 ## UART
 
@@ -89,6 +89,34 @@ ssh -p 36000 -i ~/.ssh/open-connect cmu@CMU_ADDRESS
 ```
 
 Importing a new key replaces only the previously imported Open Connect key; private keys, key options, and multi-key files are rejected.
+
+## Diagnostic logs
+
+### Export diagnostic log (on demand)
+
+1. Insert a single **FAT32** USB drive.
+2. Open **Settings → System → Open Connect → Developer options**.
+3. Select **Export diagnostic log** and confirm **Export**.
+
+Open Connect writes the latest snapshot to `open-connect-diagnostics.txt` at the root of the USB drive and appends it to `open-connect-logs/` without needing an `open-connect-log` trigger file.
+
+### Automatic 12-hour USB diagnostic logging
+
+To capture real-car diagnostic snapshots passively across drives without enabling SSH or navigating Settings:
+
+1. Create an empty plain file named **`open-connect-log`** at the root of any **FAT32** USB drive.
+2. Leave that USB drive plugged into the car.
+
+While a single FAT32 USB drive carrying `open-connect-log` is mounted, Open Connect captures bounded, sanitized snapshots (`OCDIAG1`, up to 128 KiB each). The latest snapshot is always written to `open-connect-diagnostics.txt` at the root, and rolling history is stored in `open-connect-logs/` as a **720-slot ring** (`diag-000.txt` through `diag-719.txt` tracked by `index.txt`, holding ~12 hours at 60 s intervals) plus a pinned `open-connect-logs/boot.txt` for the latest boot:
+
+- **On boot or USB plug-in** (`reason=boot`) — runs on both normal boots and stock fallback boots (`budget=0`), so fallback causes are still captured even when Open Connect Settings is not loaded, and updates `open-connect-logs/boot.txt`.
+- **Every ~60 seconds while driving** (`reason=periodic`, `ACC_Sense=1`) — captures live CarPlay, Wi-Fi, TCP, input-device, CPU, and log state during a drive.
+- **On ignition off** (`reason=acc_off`, `ACC_Sense: 1 → 0`) — captures one final snapshot before power-down.
+- **From an installer USB drive** (`reason=usb`) — captures once when inserting an installer drive that also contains `open-connect-log`.
+
+Each snapshot remounts a read-only USB drive `rw` only for the brief atomic write and `fsync`, then immediately restores `ro`. Without `open-connect-log`, no background diagnostic probes or USB writes run.
+
+Snapshots include Open Connect version/config/sanitized boot-budget status (`phase`, `budget`, `acc_off`, `last_boot`, `notice`), `ACC_Sense`, NVRAM state, startup timings, staged `carplay.xml`, runtime HUD & CarPlay touch-latency telemetry (`hud-cp.diag`, `hud-aa.diag`, `touch-cp.diag`), load/thermal/memory/mount/process & top-CPU counters, input devices, network & `wlan0` info/station/DSCP/RTT stats, and filtered tails of `dmesg` and `/var/log/running_log/log`. Session tokens, transaction nonces, and SSH keys are never read; MAC addresses and Wi-Fi SSIDs are redacted; and syslog/`dmesg` lines matching common serial/credential/PII patterns are dropped. Because kernel and Mazda logs can still contain unexpected device strings, inspect `open-connect-diagnostics.txt` and `open-connect-logs/` before sharing them publicly.
 
 ## Uninstall and recovery
 

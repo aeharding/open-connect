@@ -1,6 +1,6 @@
 [project]
 site_name = "Mazda Open Connect"
-site_description = "Optional changes for first-generation Mazda Connect. Owner guide for the 74.00.324A NA development preview."
+site_description = "Optional changes for first-generation Mazda Connect. Owner guide for 74.00.324A NA, 74.00.324A EU, and 74.00.333A ADR."
 site_url = "https://aeharding.github.io/open-connect/"
 repo_url = "https://github.com/aeharding/open-connect"
 repo_name = "aeharding/open-connect"
@@ -24,7 +24,11 @@ nav = [
     { "Startup optimizations" = "startup-optimizations.md" },
     { "Apple CarPlay" = [
       { "Wireless CarPlay" = "wireless-carplay.md" },
-      { "Show CarPlay on connection" = "carplay-on-connection.md" }
+      { "Prefer wireless over USB" = "prefer-wireless.md" },
+      { "Show CarPlay on connection" = "carplay-on-connection.md" },
+      { "Enhanced CarPlay" = "enhanced-carplay.md" },
+      { "High-resolution CarPlay" = "high-resolution-carplay.md" },
+      { "HUD navigation" = "hud-navigation.md" }
     ] },
     { "Android Auto" = "android-auto.md" },
     { "Audio sources" = [

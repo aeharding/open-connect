@@ -30,4 +30,4 @@ Startup and memory measurements live in [Performance evidence](performance.md); 
 
 This restores the state found before installation. It is not a factory reset.
 
-**0.3.0-dev.27** is a development prerelease for North American version **74.00.324**. Real-car qualification remains pending.
+Open Connect development prereleases support exact Mazda Connect firmware versions **74.00.324 NA N** (`74.00.324A NA`), **74.00.324 EU N** (`74.00.324A EU`), and **74.00.333 4A N** (`74.00.333A ADR`). Live bench checks cover NA; EU and ADR are verified via offline firmware checks and ARMv7 QEMU end-to-end tests. Real-car qualification remains pending.

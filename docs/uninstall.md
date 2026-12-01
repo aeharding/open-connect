@@ -30,7 +30,7 @@ Remove Open Connect directly from Mazda Settings. You don’t need a USB drive o
 
 <p>Confirming <strong>Uninstall</strong> restores the configuration saved before installation, removes Open Connect and its backups, and automatically restarts Mazda Connect. Keep the car on until the restart finishes.</p>
 
-<p>Your radio presets, phone pairings and other normal Mazda preferences are left untouched. <strong>0.3.0-dev.27</strong> is a development prerelease for <strong>74.00.324A NA</strong>; real-car removal remains unqualified.</p>
+<p>Your radio presets, phone pairings and other normal Mazda preferences are left untouched. Open Connect is a development prerelease for <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> (NA bench-verified; EU/ADR verified offline and in ARMv7 QEMU); real-car removal remains unqualified.</p>
 
 ## Remove from Settings
 
@@ -48,7 +48,7 @@ If another modification changed files Open Connect needs to restore, removal sto
 
 ## Remove using USB
 
-If Settings is unavailable, [prepare a USB drive](usb-installer.md) with a compatible bundle (use **0.3.0-dev.24** or newer if Touchscreen is set to **Always disabled**). Insert it on Mazda Connect’s main screen and choose **Uninstall**. Keep the drive connected and the car on until the restart finishes.
+If Settings is unavailable, [prepare a USB drive](usb-installer.md) with a compatible bundle (use **0.3.0-dev.24** or newer if Touchscreen is set to **Always disabled**, and **0.3.0-dev.32** or newer if Touchscreen is set to **Always enabled (menus & nav)**). Insert it on Mazda Connect’s main screen and choose **Uninstall**. Keep the drive connected and the car on until the restart finishes.
 
 Any compatible USB drive works — you don’t need the original stick.
 

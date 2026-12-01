@@ -30,11 +30,11 @@ Reduce background logging and stop unused services at startup. Previously called
 
 <p><strong>Bench results (dev.20, n=3 cold boots):</strong> the main screen appeared at <strong>32.2 s</strong> — about <strong>7.7 s earlier than Stock</strong> (39.9 s, Stock Show vs installed Skip) and <strong>3.4 s earlier than Open Connect defaults</strong> (35.6 s) — with <strong>+21.2 MiB available RAM proxy</strong> (−17.8 MiB AnonPages; 500 KiB own allocated tmpfs) and <strong>−4.8 percentage points boot CPU</strong> versus Stock. See <a href="performance.md#published-dev20-cold-acc-off-comparison-2026-11-25">Performance evidence</a> for memory definitions, full cohorts and trial limits.</p>
 
-<p>Stops unused services including Aha, Stitcher, DAB, TV, and Mazda’s unused North American <a href="dvd.md">DVD</a> service (audio CDs use a separate service and continue to work). Android Auto, Pandora and SiriusXM remain independent toggles.</p>
+<p>Stops unused services including Aha, Stitcher, TV, and Mazda’s <a href="dvd.md">DVD</a> service (audio CDs use a separate service and continue to work). <strong>Regional DAB handling:</strong> on North American (<strong>74.00.324A NA</strong>) units, DAB is also stopped because NA hardware has no DAB tuner; on European (<strong>74.00.324A EU</strong>) and ADR (<strong>74.00.333A ADR</strong>) units, <strong>DAB digital radio is preserved</strong> so broadcast radio keeps working normally. Android Auto, Pandora and SiriusXM remain independent toggles.</p>
 
 <p><strong>Navigation delay note:</strong> Mazda Navigation starts about <strong>20 s later</strong> when <strong>both</strong> Startup optimizations and the saved Open Connect <a href="wireless-carplay.md">Wireless CarPlay</a> override are turned on, even if no phone connects. Units with <strong>factory enabled</strong> wireless CarPlay are not affected.</p>
 
-<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. <strong>0.3.0-dev.27</strong> is a development prerelease for <strong>74.00.324A NA</strong>; real-car qualification remains pending.</p>
+<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Live bench measurements above were collected on <strong>74.00.324A NA</strong>; <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> are verified via offline firmware checks and ARMv7 QEMU end-to-end tests, and real-car qualification remains pending.</p>
 
 ## Change the setting
 

@@ -201,9 +201,14 @@ oc bench watch --host my-cmu --ssh-config /path/to/config \
   --bundle runs/bench-logs/session1 --sync-time --live
 ~~~
 
+Useful optional flags on `oc bench watch`:
+
+- `--seconds N`: stop automatically after `N` seconds instead of running until `Ctrl-C`.
+- `--process NAME` (repeatable): override the default watched process list (`L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`) for early-boot and watchdog forensic snapshots.
+- `--uart-port PORT` and `--owner NAME`: attach the optional read-only UART logger (`115200 8N1`, exclusive `AdapterLock`, RTS/DTR inactive before open) under an explicit lock-owner label.
+
 At the bundle root (`<bundle>/`), `oc bench watch` saves `events.jsonl`, `summary.json`,
-and (when `--uart-port` is passed) `uart.log` (read-only `115200 8N1`, exclusive open with
-`AdapterLock` serialization and RTS/DTR inactive before open).
+and (when `--uart-port` is passed) `uart.log`.
 
 Per boot (`boot-NNN-<boot_id[:8]>/`), `oc bench watch` saves:
 

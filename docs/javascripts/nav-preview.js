@@ -36,7 +36,11 @@
     uninstall: root,
     about: root,
     "wireless-carplay": phone,
+    "prefer-wireless": phone,
     "carplay-on-connection": phone,
+    "enhanced-carplay": phone,
+    "high-resolution-carplay": phone,
+    "hud-navigation": phone,
     "android-auto": phone,
     "wireless-setup": phone,
     "phone-connections": phone,
@@ -48,12 +52,16 @@
     "developer-options": ["developer-options.mp4", `${root[1]} → Developer options`],
     "version-info": ["version-info.mp4", "Home → Settings → System → About → Version Information"],
   };
-  const audioNote = "This dev.20 video shows the older Audio sources layout with a separate DVD row. In 0.3.0-dev.27 on North American units, Audio sources contains Source order, Pandora and SiriusXM, and DVD is managed by Startup optimizations.";
+  const audioNote = "This dev.20 video shows the older Audio sources layout with a separate DVD row. Audio sources now contains Source order, Pandora and SiriusXM, while DVD is managed by Startup optimizations.";
   const notes = {
-    touchscreen: "Select Touchscreen, then choose Factory behavior, Always enabled or Always disabled. (This walkthrough video was recorded on dev.20, which called the row Touchscreen While Driving.)",
+    touchscreen: "Select Touchscreen, then choose Factory behavior, Always enabled, Always disabled, or Always enabled (menus & nav). (This walkthrough video was recorded on dev.20, which called the row Touchscreen While Driving.)",
     disclaimer: "Select Startup disclaimer, then choose Skip or Show.",
     "wireless-carplay": "Turn on Wireless CarPlay and confirm Enable. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
+    "prefer-wireless": "Open Apple CarPlay or Android Auto and toggle Prefer wireless over USB. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
     "carplay-on-connection": "Select Show CarPlay on connection, then choose Factory behavior or Automatically show. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
+    "enhanced-carplay": "Open Apple CarPlay and toggle Enhanced CarPlay. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
+    "high-resolution-carplay": "Open Apple CarPlay and toggle High-resolution CarPlay. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
+    "hud-navigation": "Open Apple CarPlay or Android Auto and toggle HUD navigation. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
     "android-auto": "Turn Android Auto on or off and confirm the change. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
     "wireless-setup": "Open Apple CarPlay, turn on Wireless CarPlay, and confirm Enable. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
     "phone-connections": "Apple CarPlay and Android Auto each have their own submenu under Open Connect. (This dev.20 video shows the older combined CarPlay & Android Auto submenu.)",
@@ -63,6 +71,7 @@
     siriusxm: "Turn SiriusXM on or off and confirm the change. This controls satellite radio and SiriusXM data.",
     "commander-dial": "Select Commander Dial to toggle Wrap-around menus & lists or Faster hold-scroll. (This walkthrough video was recorded before Commander Dial was added to the Open Connect menu.)",
     "backup-restore": "Select Backup & restore to export or import open-connect.prefs on a single FAT32 USB drive. (This walkthrough video was recorded before Backup & restore was added to the Open Connect menu.)",
+    "developer-options": "Select Developer options for UART, SSH, Import public key, and Export diagnostic log. (This dev.20 video predates Export diagnostic log.)",
     "apply-changes": "Select Apply changes, then confirm Restart to apply saved choices. It is disabled when there are no pending changes. Keep the car on until Mazda Connect restarts.",
     uninstall: "Select Uninstall and confirm Uninstall. Keep the car on until the automatic restart finishes.",
     about: "Select About to see the installed Open Connect version.",

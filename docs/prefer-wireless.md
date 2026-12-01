@@ -13,7 +13,7 @@ Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and A
   </div>
   <div>
     <dt>Impact</dt>
-    <dd>Negligible (USB device filter)</dd>
+    <dd>Not measured separately</dd>
   </div>
   <div>
     <dt>Applies</dt>
@@ -25,7 +25,7 @@ Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and A
 
 <p>This is a single shared preference (<code>prefer-wireless</code>) shown under both <strong>Apple CarPlay</strong> and <strong>Android Auto</strong> — toggling it in either submenu updates both. On the <strong>Android Auto</strong> submenu it is disabled while Android Auto itself is turned off, but remains accessible under <strong>Apple CarPlay</strong>.</p>
 
-<p>Choices save automatically and take effect on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Bench checks verified selective USB filtering on <strong>74.00.324A NA</strong>; <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> share the exact same USB manager binary (verified offline and in ARMv7 QEMU), while real-car and live EU/ADR hardware qualification remain pending.</p>
+<p>Choices save automatically and take effect on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Bench checks verified selective USB filtering on <strong>74.00.324A NA</strong>; for <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong>, offline and ARMv7 QEMU checks verify installer composition, Service Manager wiring, regional guards, and lifecycle flows. Real-car and live EU/ADR hardware qualification remain pending.</p>
 
 ## How it behaves
 

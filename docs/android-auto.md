@@ -32,7 +32,7 @@ Control Mazda’s built-in Android Auto support.
 
 <p>Turning Android Auto off makes built-in Android Auto unavailable. CarPlay, Bluetooth audio, USB music and audio CDs still work.</p>
 
-<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Live bench checks verified Android Auto projection, wireless connection, touch, and HUD forwarding with a Pixel 7a on <strong>74.00.324A NA</strong>; <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> share the exact same Android Auto binaries (verified offline and in ARMv7 QEMU). Real-car driving and live EU/ADR hardware qualification remain pending.</p>
+<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Live bench checks verified Android Auto projection, wireless connection, touch, and HUD forwarding with a Pixel 7a on <strong>74.00.324A NA</strong>; for <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong>, offline firmware and ARMv7 QEMU checks verify installer composition, Service Manager wiring, regional guards, and lifecycle flows. Real-car driving and live EU/ADR hardware qualification remain pending.</p>
 
 ## Wireless Android Auto
 
@@ -48,7 +48,7 @@ Control Mazda’s built-in Android Auto support.
 When **Wireless Android Auto** is active, Open Connect adds CarPlay-style device management directly inside Mazda’s native menus:
 
 - **Applications → Android Auto:** stays selectable even when no phone is plugged into USB. Selecting it opens the Android Auto device list with **Show Android Auto** (when a session is active), your paired Bluetooth phones (showing the active-session icon plus **Connect** / **Disconnect**, and prompting **Switch to Android Auto?** if CarPlay is currently active), and **Add New Device** (jumps to **Settings → Devices**).
-- **Settings → Devices → Android Auto:** opens the same device list alongside Mazda’s stock **Enable Android Auto** toggle.
+- **Settings → Devices → Android Auto:** opens the same device list, with Mazda’s stock **Enable Android Auto** toggle shown inside each paired phone’s screen (or on the top list when no phones are paired).
 - **Settings → Devices → Wi-Fi:** relabels **Apple CarPlay** to **CarPlay / Android Auto** (summary **CarPlay / AA**) so the Wi-Fi mode reflects both wireless projection modes.
 
 ### First-time phone setup

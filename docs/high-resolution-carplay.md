@@ -13,7 +13,7 @@ Render Apple CarPlay at `1024×608` (hardware-scaled to Mazda’s `800×480` dis
   </div>
   <div>
     <dt>Impact</dt>
-    <dd>Unmeasured (higher video resolution)</dd>
+    <dd>Not measured separately</dd>
   </div>
   <div>
     <dt>Applies</dt>
@@ -31,7 +31,7 @@ Render Apple CarPlay at `1024×608` (hardware-scaled to Mazda’s `800×480` dis
 
 - **Sharper text and maps:** iOS renders CarPlay at `1024×608`, and Mazda’s display hardware scales the frame cleanly to `800×480`.
 - **UI sizing by iOS version:** newer iOS versions with **Smart Display Zoom** keep CarPlay controls comfortably sized at the higher resolution. Older iOS versions without Smart Display Zoom may draw smaller buttons and text.
-- **Independent of Enhanced CarPlay:** can be enabled with [Enhanced CarPlay](enhanced-carplay.md) on or off (when **Enhanced CarPlay** is off, Open Connect still loads its CarPlay configuration loader to apply `1024×608` without enabling enhanced touch changes).
+- **Independent of Enhanced CarPlay:** can be enabled with [Enhanced CarPlay](enhanced-carplay.md) on or off (when **Enhanced CarPlay** is off, Open Connect still stages the patched `blmjcicarplay.so` service binary to apply `1024×608` while leaving enhanced touch and `nice -15` priority off).
 
 ## Change the setting
 

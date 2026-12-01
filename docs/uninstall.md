@@ -48,7 +48,7 @@ If another modification changed files Open Connect needs to restore, removal sto
 
 ## Remove using USB
 
-If Settings is unavailable, [prepare a USB drive](usb-installer.md) with a compatible bundle (use **0.3.0-dev.24** or newer if Touchscreen is set to **Always disabled** or **CarPlay & Android Auto only**). Insert it on Mazda Connect’s main screen and choose **Uninstall**. Keep the drive connected and the car on until the restart finishes.
+If Settings is unavailable, [prepare a USB drive](usb-installer.md) with a compatible bundle (use **0.3.0-dev.24** or newer if Touchscreen is set to **Always disabled**, and **0.3.0-dev.32** or newer if Touchscreen is set to **Always enabled (menus & nav)**). Insert it on Mazda Connect’s main screen and choose **Uninstall**. Keep the drive connected and the car on until the restart finishes.
 
 Any compatible USB drive works — you don’t need the original stick.
 

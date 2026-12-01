@@ -94,12 +94,14 @@ stat/readlink are needed. Explicit tool paths can be supplied with `--host-cc`,
 
 Checks preserve every original section and symbol address, validate segment
 alignment and PIC relocations, and require the interception point to lie in the
-ordinary event callback. They cover both MMUI XML consumers, both stock board
-configurations across all three regions (`NA`, `EU`, `ADR`), the real v74
-BaseApp/frame-completion lifecycle and the native C wrapper with all 13 actual
-continuation rules. Source/input hashes and outputs are retained. The host
-composition stubs durability flushes and the C contract uses fakes: these checks
-do not execute ARM code, access a CMU or prove recovery.
+ordinary event callback. Each run validates both stock board configurations for
+the supplied regional firmware tree (`NA`, `EU`, or `ADR`), while
+`tests/test_firmware.py` exercises `index.html` page-fit and Service Manager
+graphs across all three regions, and the real v74 BaseApp/frame-completion
+lifecycle and native C wrapper checks cover all 13 actual continuation rules.
+Source/input hashes and outputs are retained. The host composition stubs
+durability flushes and the C contract uses fakes: these checks do not execute
+ARM code, access a CMU or prove recovery.
 
 Without explicit private inputs, the public offline suite reports a skip for
 these firmware checks, while `tests/test_installer_regions.py` and the ARMv7

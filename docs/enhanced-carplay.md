@@ -13,7 +13,7 @@ Improve Apple CarPlay touch responsiveness, multi-touch support, and service pri
   </div>
   <div>
     <dt>Impact</dt>
-    <dd>Lower CarPlay CPU; higher priority</dd>
+    <dd>Lower CarPlay CPU; boot/RAM unmeasured</dd>
   </div>
   <div>
     <dt>Applies</dt>
@@ -36,6 +36,6 @@ Improve Apple CarPlay touch responsiveness, multi-touch support, and service pri
 
 ## Turning it off
 
-Clear **Enhanced CarPlay** in **Open Connect → Apple CarPlay**, confirm **Disable**, and restart via [Apply changes](apply-changes.md). Mazda’s original CarPlay touch configuration returns on the next full startup. *(If [High-resolution CarPlay](high-resolution-carplay.md) stays on, Open Connect still loads its CarPlay configuration loader to apply the higher display resolution.)*
+Clear **Enhanced CarPlay** in **Open Connect → Apple CarPlay**, confirm **Disable**, and restart via [Apply changes](apply-changes.md). Mazda’s original CarPlay touch configuration returns on the next full startup. *(If [High-resolution CarPlay](high-resolution-carplay.md) stays on, Open Connect still stages the patched `blmjcicarplay.so` service binary to load the `1024×608` configuration while leaving enhanced touch and `nice -15` priority off.)*
 
 [Back to Settings](settings.md)

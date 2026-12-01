@@ -13,7 +13,7 @@ Forward turn-by-turn navigation directions from both Apple CarPlay and Android A
   </div>
   <div>
     <dt>Impact</dt>
-    <dd>Negligible (event-driven)</dd>
+    <dd>Not measured separately</dd>
   </div>
   <div>
     <dt>Applies</dt>
@@ -25,7 +25,7 @@ Forward turn-by-turn navigation directions from both Apple CarPlay and Android A
 
 <p>This is a single shared preference (<code>hud-nav</code>) shown under both <strong>Apple CarPlay</strong> and <strong>Android Auto</strong> — toggling it in either submenu updates both. On the <strong>Android Auto</strong> submenu it is disabled while Android Auto itself is turned off, but remains accessible under <strong>Apple CarPlay</strong>.</p>
 
-<p>Choices save automatically and take effect on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Live bench verification on <strong>74.00.324A NA</strong> confirmed end-to-end maneuver forwarding to Mazda’s built-in navigation HUD service for both CarPlay and Android Auto; <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> share the exact same CarPlay, Android Auto, and navigation binaries (verified offline and in ARMv7 QEMU). On-road GPS route generation and visual inspection on a physical Active Driving Display remain pending real-car qualification.</p>
+<p>Choices save automatically and take effect on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Bench verification on <strong>74.00.324A NA</strong> confirmed Android Auto HUD forwarding with a Pixel 7a and CarPlay HUD forwarding via synthetic SysV IPC maneuver frames (<code>0x8058</code>/<code>0x8059</code>) into Mazda’s navigation HUD service (with iAP2 <code>RouteGuidance</code> parsing and <code>NaviCompId=21845</code> gating covered in host tests); for <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong>, offline firmware checks verify pinned CarPlay assets while offline and ARMv7 QEMU tests verify installer composition, Service Manager wiring, regional guards, and lifecycle flows. Live iPhone Apple Maps / Google Maps iAP2 route-guidance negotiation, on-road GPS route generation, visual inspection on a physical Active Driving Display, and live EU/ADR hardware checks remain pending real-car qualification.</p>
 
 ## What is shown on the HUD
 

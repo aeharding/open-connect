@@ -71,8 +71,48 @@ def private_output(path):
     return path
 
 
+REGION_VERSION = {
+    ("MAZ_CMU-150_74.00.324", "A", "cmu150_NA"): "NA",
+    ("MAZ_CMU-150_74.00.324", "A", "cmu150_EU"): "EU",
+    ("MAZ_CMU-150_74.00.333", "A", "cmu150_ADR"): "ADR",
+}
+NON_NA_ABSENT_VUI = frozenset(
+    {
+        "vui_plugin_xmaudio.so",
+        "vui_plugin_xmaudio.xml",
+        "vui_plugin_xmdata.so",
+        "vui_plugin_xmdata.xml",
+    }
+)
+
+
+def detect_region(firmware):
+    vpath = firmware / "jci/version.ini"
+    if not vpath.is_file():
+        return "NA"
+    ver = patch_v = flavor = None
+    for line in vpath.read_text().splitlines():
+        if line.startswith("JCI_SW_VER="):
+            if ver is not None:
+                raise ValueError("duplicate JCI_SW_VER in /jci/version.ini")
+            ver = line.split("=", 1)[1].strip('"')
+        elif line.startswith("JCI_SW_VER_PATCH="):
+            if patch_v is not None:
+                raise ValueError("duplicate JCI_SW_VER_PATCH in /jci/version.ini")
+            patch_v = line.split("=", 1)[1].strip('"')
+        elif line.startswith("JCI_SW_FLAVOR="):
+            if flavor is not None:
+                raise ValueError("duplicate JCI_SW_FLAVOR in /jci/version.ini")
+            flavor = line.split("=", 1)[1].strip('"')
+    region = REGION_VERSION.get((ver, patch_v, flavor))
+    if region is None:
+        raise ValueError(f"unsupported firmware tuple: {ver} {patch_v} {flavor}")
+    return region
+
+
 def inputs(firmware):
     """The maintained native C guard is the authority for original-file hashes."""
+    region = detect_region(firmware)
     guard_c = (ASSETS / "core/oc-guard.c").read_text()
     names = re.findall(
         r'"([^"]+)"', re.search(r"oc_root_names\[19\]=\{([^}]+)\}", guard_c, re.S)[1]
@@ -81,6 +121,14 @@ def inputs(firmware):
         r'"([^"]+)"', re.search(r"oc_root_paths\[19\]=\{([^}]+)\}", guard_c, re.S)[1]
     )
     mgr_dig = re.search(r'oc_manager_digest\[\]="([a-f0-9]{64})"', guard_c)[1]
+    dm_eu_adr = re.search(r'oc_device_master_eu_adr_digest\[\]="([a-f0-9]{64})"', guard_c)[1]
+    lvds_adr = re.search(r'oc_lvds_adr_digest\[\]="([a-f0-9]{64})"', guard_c)[1]
+    wl_na_eu = re.search(
+        r'oc_wl128x_pin=\{\s*"[^"]+",\s*"([^"]+)",\s*"([a-f0-9]{64})"', guard_c, re.S
+    )
+    if not wl_na_eu:
+        raise ValueError("oc-guard.c wl128x pin missing")
+    wl_adr = re.search(r'oc_wl128x_adr_digest\[\]="([a-f0-9]{64})"', guard_c)[1]
     rdigests = [
         lit or mgr_dig
         for lit, ident in re.findall(
@@ -90,6 +138,10 @@ def inputs(firmware):
     ]
     if not (len(names) == len(rpaths) == len(rdigests) == 19):
         raise ValueError("oc-guard.c root pin table count mismatch")
+    if region in ("EU", "ADR"):
+        rdigests[11] = dm_eu_adr
+    if region == "ADR":
+        rdigests[18] = lvds_adr
     auto_dig = re.search(r'oc_orig_autostart_digest="([a-f0-9]{64})"', guard_c)[1]
     base_rows = re.findall(
         r'\{"([^"]+)","([^"]+)","([a-f0-9]{64})"',
@@ -97,6 +149,15 @@ def inputs(firmware):
     )
     if len(base_rows) != 5:
         raise ValueError("oc-guard.c base pin table count mismatch")
+    cp_rows = re.findall(
+        r'\{"([^"]+)","([^"]+)","([a-f0-9]{64})"',
+        re.search(r"oc_carplay_pins\[3\]=\{([^;]+)\};", guard_c, re.S)[1],
+    )
+    wcfg_rows = re.findall(
+        r'\{"([^"]+)","([^"]+)",\s*"([a-f0-9]{64})"',
+        re.search(r"oc_wireless_cfg_pins\[4\]=\{([^;]+)\};", guard_c, re.S)[1],
+        re.S,
+    )
     entries = [
         ("autostart", "/usr/bin/autostart", auto_dig),
         *zip(names, rpaths, rdigests, strict=True),
@@ -110,9 +171,24 @@ def inputs(firmware):
             else key.split("/")[-1]
         )
         entries.append((leaf, "/" + rel.lstrip("/"), dig))
+    for key, rel, dig in cp_rows:
+        entries.append((key, "/" + rel.lstrip("/"), dig))
+    if wl_na_eu:
+        entries.append(
+            (
+                "wireless/wl128x-fw-4-sr.bin",
+                "/" + wl_na_eu[1].lstrip("/"),
+                wl_adr if region == "ADR" else wl_na_eu[2],
+            )
+        )
+    for key, rel, dig in wcfg_rows:
+        entries.append((key, "/" + rel.lstrip("/"), dig))
     paths = {}
     for name, target, digest in entries:
         source = firmware / target.removeprefix("/")
+        if not source.is_file() and name.startswith(("carplay/", "wireless/")):
+            # Minimal unit fixtures in test_firmware_check.py only mock core+base+vui pins.
+            continue
         if sha(source) != digest:
             raise ValueError("unsupported exact original: " + target)
         paths[name] = source
@@ -120,9 +196,14 @@ def inputs(firmware):
         if row.startswith("vui\t"):
             _, name, _, digest = row.split("\t")
             source = firmware / "jci/vui/plugins" / name
+            if region != "NA" and name in NON_NA_ABSENT_VUI and not source.exists():
+                continue
             if sha(source) != digest:
                 raise ValueError("unsupported plugin " + name)
             paths[name] = source
+    vpath = firmware / "jci/version.ini"
+    if vpath.is_file():
+        paths["version.ini"] = vpath
     paths["framework"] = paths["framework.js"]
     paths["display"] = paths["lvds-service"]
     websockets = paths["framework"].parent / "Websockets.js"
@@ -157,6 +238,22 @@ def build(output, paths):
     (root_dir / "jci/vui").mkdir(parents=True, exist_ok=True)
     shutil.copyfile(paths["vui.so"], root_dir / "jci/vui/svcjcivui.so")
     shutil.copyfile(paths["vui.xml"], root_dir / "jci/vui/vui_config.xml")
+    if "version.ini" in paths:
+        shutil.copyfile(paths["version.ini"], root_dir / "jci/version.ini")
+    for key, dst_rel in (
+        ("carplay/blmjcicarplay.so", "jci/carplay/blmjcicarplay.so"),
+        ("carplay/carplayd", "usr/bin/carplayd"),
+        ("carplay/carplay.xml", "jci/carplay/carplay_config_create.xml"),
+        ("wireless/wl128x-fw-4-sr.bin", "lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin"),
+        ("wireless/ap_profiles.xml", "jci/nms/ap_profiles.xml"),
+        ("wireless/start_wifi.sh", "jci/scripts/start_wifi.sh"),
+        ("wireless/BdsConfiguration.xml", "jci/bds/BdsConfiguration.xml"),
+        ("wireless/jci-fw.sh", "jci/scripts/jci-fw.sh"),
+    ):
+        if key in paths:
+            dst = root_dir / dst_rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(paths[key], dst)
     (root_dir / "dev").mkdir(parents=True, exist_ok=True)
     (root_dir / "dev/urandom").write_bytes(os.urandom(4096))
     for name in (
@@ -220,7 +317,9 @@ def base_logging_contract(output, paths, host_cc, node, composed):
         '  p.svc_ids[1] = "pandora"; p.svc_vals[1] = argv[8];\n'
         '  p.svc_ids[2] = "siriusxm"; p.svc_vals[2] = getenv("OC_SXM");\n'
         "  p.svc_count = 3;\n"
-        "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p) ? 0 : 1;\n"
+        '  const char *rs = getenv("OC_REGION");\n'
+        "  OcRegion reg = (rs && rs[0]=='E') ? OC_REGION_EU : ((rs && rs[0]=='A') ? OC_REGION_ADR : OC_REGION_NA);\n"
+        "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p, reg) ? 0 : 1;\n"
         "}\n"
     )
     core = ROOT / "cmu/installer/core"
@@ -254,6 +353,7 @@ def base_logging_contract(output, paths, host_cc, node, composed):
         output,
         "build-idx-harness",
     )
+    region = detect_region(paths["version.ini"].parents[1]) if "version.ini" in paths else "NA"
     for base in (0, 1):
         for warning in (0, 1):
             destination = output / f"base-{base}-warning-{warning}"
@@ -272,7 +372,7 @@ def base_logging_contract(output, paths, host_cc, node, composed):
                 ],
                 output,
                 f"render-base-{base}-warning-{warning}",
-                env={**os.environ, "OC_SXM": "1"},
+                env={**os.environ, "OC_SXM": "1", "OC_REGION": region},
             )
             run(
                 [

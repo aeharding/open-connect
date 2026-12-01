@@ -248,9 +248,20 @@ extern OcDiag oc_diag;
 void oc_diag_clear(void);
 void oc_diag_set(const char *step, const char *path, const char *reason,
                  const char *expected, const char *actual);
+typedef enum {
+    OC_REGION_UNKNOWN = 0,
+    OC_REGION_NA = 1,
+    OC_REGION_EU = 2,
+    OC_REGION_ADR = 3
+} OcRegion;
 extern const char *const oc_root_names[19];
 extern const char *const oc_root_paths[19];
 extern const char oc_manager_digest[];
+extern const char oc_device_master_eu_adr_digest[];
+extern const char oc_lvds_adr_digest[];
+extern const char oc_wl128x_adr_digest[];
+extern const char oc_wl128x_composed_na_eu_digest[];
+extern const char oc_wl128x_composed_adr_digest[];
 extern const char *const oc_root_digests[19];
 extern const char *const oc_orig_autostart_digest;
 extern const char *const oc_composed_names[21];
@@ -262,6 +273,13 @@ extern const OcPin oc_wireless_cfg_pins[4];
 long oc_umount_detach(const char *target);
 int oc_mounts_next(char **cursor, char *f[6]);
 int oc_mounts_mode(int root, char *scratch, unsigned cap, int allow_rw);
+const char *oc_region_name(OcRegion region);
+const char *oc_root_digest_for(OcRegion region, unsigned idx);
+const char *oc_wl128x_digest_for(OcRegion region);
+const char *oc_wl128x_composed_for(OcRegion region);
+OcRegion oc_version_region_text(char *text);
+OcRegion oc_version_region(int root, char *scratch, unsigned cap);
+OcRegion oc_version_region_or_host_default(int root, char *scratch, unsigned cap);
 int oc_version_text_ok(char *text);
 int oc_version_ok(int root, char *scratch, unsigned cap);
 int oc_firmware_guard(int root, const char *op_tag, char *scratch, unsigned cap, const char **err_out);
@@ -360,16 +378,16 @@ int oc_open_composed_verified(int data_fd, const char *pkg_id, const char *snap_
                               char cmf_buf[4096], OcManifest *cmf);
 int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
                            int comp_fd, OcManifest *comp_mf,
-                           int work_fd, const OcPrefs *p);
+                           int work_fd, const OcPrefs *p, OcRegion region);
 int oc_render_sm_profiles(int data_fd, const char *root_path, const char *pkg_id,
                           const char *snap_id, const char *cfg_path, unsigned cfg_len,
-                          const char *warning_val, int out_dir);
+                          const char *warning_val, OcRegion region, int out_dir);
 int oc_render_ui_profiles(int data_fd, const char *root_path, const char *pkg_id,
                           const char *cfg_path, unsigned cfg_len,
-                          int need_mmui, int need_plugins, int out_dir);
+                          int need_mmui, int need_plugins, OcRegion region, int out_dir);
 int oc_render_all_profiles(int data_fd, const char *root_path, const char *pkg_id,
                            const char *cfg_path, unsigned cfg_len,
-                           const OcPrefs *p, int out_dir);
+                           const OcPrefs *p, OcRegion region, int out_dir);
 
 /* oc-compose.c */
 int oc_compose_pkg(int root, int data_fd, const char *root_path, const char *pkg_id,

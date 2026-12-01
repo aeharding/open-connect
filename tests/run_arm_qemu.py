@@ -2240,6 +2240,426 @@ def part_b_full_lifecycle(
         umount_quiet(chroot_tmp)
 
 
+def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Path], busybox: Path):
+    """ARMv7 QEMU end-to-end matrix for EU 74.00.324A and ADR 74.00.333A (NA covered in part_b)."""
+    print("=== Part C: ARMv7 regional E2E matrix (EU 74.00.324A, ADR 74.00.333A) ===")
+    non_na_absent_vui = frozenset(
+        {
+            "vui_plugin_xmaudio.so",
+            "vui_plugin_xmaudio.xml",
+            "vui_plugin_xmdata.so",
+            "vui_plugin_xmdata.xml",
+        }
+    )
+    for region, ver, flavor, wl_delta in (
+        ("EU", "MAZ_CMU-150_74.00.324", "cmu150_EU", 0),
+        ("ADR", "MAZ_CMU-150_74.00.333", "cmu150_ADR", 8),
+    ):
+        chroot = work / f"chroot-{region.lower()}"
+        chroot_tmp = chroot / "tmp"
+        chroot.mkdir(mode=0o755)
+        populate_busybox(chroot, busybox)
+        mount_tmpfs(chroot_tmp, size="32M")
+        try:
+            for d in (
+                chroot / "usr/bin",
+                chroot / "usr/sbin",
+                chroot / "etc/ssh",
+                chroot / "jci/sm",
+                chroot / "jci/scripts",
+                chroot / "jci/mmui/uia",
+                chroot / "jci/gui/apps/system/js",
+                chroot / "jci/gui/apps/syssettings/js",
+                chroot / "jci/gui/framework/js",
+                chroot / "jci/gui/common/js",
+                chroot / "jci/lib",
+                chroot / "jci/vbs/modules",
+                chroot / "jci/devicemanager",
+                chroot / "jci/lvds",
+                chroot / "jci/vui/plugins",
+                chroot / "jci/devices",
+                chroot / "jci/carplay",
+                chroot / "jci/nms",
+                chroot / "jci/bds",
+                chroot / "lib/firmware/ti-connectivity",
+                chroot / "config/common/log",
+                chroot / "proc/self",
+                chroot / "proc/sys/kernel/random",
+                chroot / "sys/class/nvram/nv-config/keys",
+                chroot / "dev",
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+            ram = chroot / "tmp/open-connect"
+            usb_sess = ram / "sessions/session-reg"
+            data_parent = chroot / "tmp/mnt/data_persist"
+            data = data_parent / "open-connect"
+            usb_vol = chroot / "tmp/mnt/sda1"
+            for d in (ram, ram / "sessions", usb_sess, data_parent, usb_vol / "open-connect"):
+                d.mkdir(parents=True, exist_ok=True)
+            for d in (ram, ram / "sessions", usb_sess):
+                d.chmod(0o700)
+
+            (chroot / "dev/urandom").write_bytes(os.urandom(8192))
+            subprocess.run(
+                ["mknod", "-m", "666", str(chroot / "dev/null"), "c", "1", "3"], check=True
+            )
+            (chroot / "proc/uptime").write_text("120.50 10.00\n")
+            boot_id = "92345678-1234-1234-1234-123456789abc"
+            (chroot / "proc/sys/kernel/random/boot_id").write_text(boot_id + "\n")
+            base_mounts = (
+                "rootfs / rootfs rw 0 0\n"
+                "/dev/ffx01p1 / relfs ro,noatime 0 0\n"
+                "/dev/mmcblk0p2 /tmp/mnt/data_persist relfs rw,noatime 0 0\n"
+            )
+            (chroot / "proc/self/mounts").write_text(
+                base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat rw,noatime 0 0\n"
+            )
+            (chroot / "proc/mounts").symlink_to("self/mounts")
+            for ctl in ("add", "remove", "commit"):
+                (chroot / "sys/class/nvram/nv-config" / ctl).write_text("")
+            (chroot / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").write_text(
+                "enable\n"
+            )
+            (chroot / "sys/devices/virtual/block/ffx01/queue").mkdir(parents=True, exist_ok=True)
+            (chroot / "sys/devices/virtual/block/ffx01/dev").write_text("253:16\n")
+            (chroot / "sys/devices/virtual/block/ffx01/queue/read_ahead_kb").write_text("128\n")
+            (chroot / "sys/devices/virtual/block/ffx01/queue/read_ahead_kb").chmod(0o644)
+            version_lines = [
+                "[VersionInfo]",
+                f'JCI_SW_VER="{ver}"',
+                'JCI_SW_VER_PATCH="A"',
+                f'JCI_SW_FLAVOR="{flavor}"',
+                *(f'JCI_PAD_{i:03d}="PADDING_{i:03d}_XXXXXXXX"' for i in range(280)),
+            ]
+            (chroot / "jci/version.ini").write_text("\n".join(version_lines) + "\n")
+            (ram / "lock").write_bytes(b"")
+            (ram / "lock").chmod(0o600)
+
+            autostart_bytes = (
+                b"#!/bin/sh\n"
+                b"if true; then\n"
+                b"        echo $MESSAGE_NORMALMODE\n"
+                b"                sleep 1\n"
+                b"                $(/jci/scripts/get_board_type.sh)\n"
+                b"fi\n"
+            )
+            sm_normal = stock_sm(False)
+            sm_wcp = stock_sm(True)
+            index_html = (
+                b"<!DOCTYPE html>\n<html>\n<head>\n"
+                b'  <script type="text/javascript" src="common/js/logDefaults.js"></script>\n'
+                b"</head>\n<body>\n"
+                b"  <script>\n"
+                b"  framework.init();\n"
+                b"  </script>\n"
+                b"</body>\n</html>\n"
+            )
+            mmui_xml = (ROOT / "tests/fixtures/ui-profile.xml").read_bytes()
+            vui_xml = b'<vui><PluginsFolder value="/jci/vui/plugins"/></vui>\n'
+            uia_so = bytes(674047)
+            mmui_so = bytes(20000)
+            vui_so = bytearray(95537)
+            vui_so[68196 : 68196 + 24] = b"/jci/vui/vui_config.xml\x00"
+            vui_so_bytes = bytes(vui_so)
+            vui_path_bin = (release_dir / "vui-path.bin").read_bytes()
+            vui_expected = bytearray(vui_so_bytes)
+            vui_expected[68196 : 68196 + len(vui_path_bin)] = vui_path_bin
+            cp_so = bytearray(0x1A8654 + 64)
+            cp_so[0x1A8654 : 0x1A8654 + 39] = b"/jci/carplay/carplay_config_create.xml\x00"
+            cp_so_bytes = bytes(cp_so)
+            cp_so_exp = bytearray(cp_so_bytes)
+            for off, rep in (
+                (0xCD79C, bytes.fromhex("270ca0e3")),
+                (0xD045C, bytes.fromhex("0000a0e1")),
+                (0xD1B4C, bytes.fromhex("0000a0e1")),
+                (0x11A110, bytes.fromhex("0230a0e3")),
+                (0x11A3C0, bytes.fromhex("0000a0e1")),
+                (0x11A3D0, bytes.fromhex("010053e3")),
+                (0x11A3E8, bytes.fromhex("0000a0e10000a0e1")),
+                (0x1A8654, b"/tmp/open-connect/feature/carplay.xml\x00\x00"),
+            ):
+                cp_so_exp[off : off + len(rep)] = rep
+            cp_xml_bytes = (
+                b'<carplay><hid lowFidelity="TRUE" multiTouch="FALSE"/>'
+                b'<screen heightPixel="480" widthPixel="800"/></carplay>\n'
+            )
+            wl_fw = bytearray(0x3F3B0 + wl_delta + 64)
+            wl_fw_bytes = bytes(wl_fw)
+            wl_fw_exp = bytearray(wl_fw_bytes)
+            for off, rep in (
+                (0x3F372, b"\x03"),
+                (0x3F37C, b"\x64\x24"),
+                (0x3F380, b"\x03"),
+                (0x3F382, b"\x03"),
+                (0x3F386, b"\x03"),
+                (0x3F388, b"\x03"),
+                (0x3F395, b"\x30"),
+                (0x3F3A1, b"\x30"),
+            ):
+                wl_fw_exp[off + wl_delta : off + wl_delta + len(rep)] = rep
+            ap_xml_bytes = (
+                b"<AP_PROFILES><AP_SETTINGS_WPA>\n"
+                b"<wpa_pairwise>2</wpa_pairwise>\n"
+                b"<logger_syslog_level>2</logger_syslog_level>\n"
+                b"<logger_stdout_level>2</logger_stdout_level>\n"
+                b"<beacon_int>100</beacon_int>\n"
+                b"<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+                b"</AP_SETTINGS_WPA></AP_PROFILES>\n"
+            )
+            ap_xml_exp = (
+                b"<AP_PROFILES><AP_SETTINGS_WPA>\n"
+                b"<wpa_pairwise>4</wpa_pairwise>\n"
+                b"<logger_syslog_level>4</logger_syslog_level>\n"
+                b"<logger_stdout_level>4</logger_stdout_level>\n"
+                b"<beacon_int>40</beacon_int>\n"
+                b"<ht_capab>[SHORT-GI-20][RX-STBC1]</ht_capab>\n"
+                b"</AP_SETTINGS_WPA></AP_PROFILES>\n"
+            )
+            start_wifi_bytes = (
+                b"#!/bin/sh\n"
+                b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko\n"
+                b"touch /var/run/start_wifi_ready\n"
+            )
+            start_wifi_exp = (
+                b"#!/bin/sh\n"
+                b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+                b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
+                b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
+                b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
+                b"touch /var/run/start_wifi_ready\n"
+            )
+            bds_xml_bytes = (
+                b'<bds><btRadio enableRoleSwitch="false"/>\n'
+                b"  <serviceConfiguration>\n  </serviceConfiguration>\n</bds>\n"
+            )
+            bds_xml_exp = (
+                b'<bds><btRadio enableRoleSwitch="true"/>\n'
+                b"  <serviceConfiguration>\n"
+                b'       <serialPort id="15" name="Android Auto Wireless" noOfInstances="1"'
+                b' critical="false" enabled="true" uuidServer="4DE17A0052CB11E6BDF40800200C9A66"'
+                b' uuidClient="4DE17A0052CB11E6BDF40800200C9A66" writeDelay="3"/>\n'
+                b"  </serviceConfiguration>\n</bds>\n"
+            )
+            jci_fw_bytes = (
+                b"#!/bin/sh\n"
+                b'echo "No chain for WCP packets"\n'
+                b"$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
+            )
+            jci_fw_exp = (
+                b"#!/bin/sh\n"
+                b'echo "No chain for WCP packets"\n'
+                b"        $IPTABLES -N wcp_packets\n"
+                b"$IPTABLES -A INPUT -p tcp -i wlan0 --dport 53 -m state --state NEW -j ACCEPT\n"
+                b"    $IPTABLES -A INPUT -p tcp -i wlan0 -s 192.168.100.0/24 --dport 5277"
+                b" -m state --state NEW -j ACCEPT\n"
+            )
+            stock_files = {
+                "originals/autostart": ("usr/bin/autostart", autostart_bytes, 0o755),
+                "root/sm.conf": ("jci/sm/sm.conf", sm_normal, 0o644),
+                "root/sm_WCP.conf": ("jci/sm/sm_WCP.conf", sm_wcp, 0o644),
+                "root/board.sh": ("jci/scripts/get_board_type.sh", b"#!/bin/sh\nexit 1\n", 0o755),
+                "root/mmui.so": ("jci/mmui/svcjcimmui.so", mmui_so, 0o755),
+                "root/mmui.xml": ("jci/mmui/mmui_config.xml", mmui_xml, 0o644),
+                "root/uia.so": ("jci/mmui/uia/libjciuiasystem.so", uia_so, 0o755),
+                "root/index.html": ("jci/gui/index.html", index_html, 0o644),
+                "root/system-app.js": ("jci/gui/apps/system/js/systemApp.js", b"// sys\n", 0o644),
+                "root/settings-app.js": (
+                    "jci/gui/apps/syssettings/js/syssettingsApp.js",
+                    b"// set\n",
+                    0o644,
+                ),
+                "root/base-app.js": ("jci/gui/framework/js/BaseApp.js", b"// base\n", 0o644),
+                "root/manager.so": ("jci/lib/libjciuiamgr.so", b"stock manager\n", 0o755),
+                "root/device-master.xml": ("etc/devmgr_config_master.xml", b"<dm/>\n", 0o644),
+                "root/eem.so": ("jci/vbs/modules/libjcimod_eem.so", b"eem\n", 0o755),
+                "root/device-manager.so": (
+                    "jci/devicemanager/libdevicemanager.so",
+                    b"devmgr\n",
+                    0o755,
+                ),
+                "root/rungetty": ("usr/bin/rungetty", b"rungetty\n", 0o755),
+                "root/sshd": ("usr/sbin/sshd", b"#!/bin/sh\nexit 0\n", 0o755),
+                "root/ssh-keygen": ("usr/bin/ssh-keygen", b"#!/bin/sh\nexit 0\n", 0o755),
+                "root/framework.js": ("jci/gui/framework/js/GuiFramework.js", b"// fw\n", 0o644),
+                "root/lvds-service": ("jci/lvds/lvds_service", b"lvds\n", 0o755),
+                "root/runlogin": ("usr/bin/runlogin", b"stock runlogin\n", 0o755),
+                "base/settings.txt": (
+                    "config/common/log/settings.txt",
+                    b"COMMON_LOG_LEVEL=Info\n",
+                    0o644,
+                ),
+                "base/libjcicommon.so": ("jci/lib/libjcicommon.so", b"libjcicommon\n", 0o755),
+                "base/log-defaults.js": ("jci/gui/common/js/logDefaults.js", b"// log\n", 0o644),
+                "base/vui/vui.so": ("jci/vui/svcjcivui.so", vui_so_bytes, 0o755),
+                "base/vui/vui.xml": ("jci/vui/vui_config.xml", vui_xml, 0o644),
+                "touch/devices/svc": (
+                    "jci/devices/svc-com-jci-cpp-devices.so",
+                    b"devices svc\n",
+                    0o755,
+                ),
+                "touch/devices/lib": ("jci/lib/libjcidevices.so", b"devices lib\n", 0o755),
+                "carplay/blmjcicarplay.so": ("jci/carplay/blmjcicarplay.so", cp_so_bytes, 0o755),
+                "carplay/carplayd": ("usr/bin/carplayd", b"carplayd\n", 0o755),
+                "carplay/carplay.xml": (
+                    "jci/carplay/carplay_config_create.xml",
+                    cp_xml_bytes,
+                    0o644,
+                ),
+                "wireless/wl128x-fw-4-sr.bin": (
+                    "lib/firmware/ti-connectivity/wl128x-fw-4-sr.bin",
+                    wl_fw_bytes,
+                    0o644,
+                ),
+                "wireless/ap_profiles.xml": ("jci/nms/ap_profiles.xml", ap_xml_bytes, 0o644),
+                "wireless/start_wifi.sh": ("jci/scripts/start_wifi.sh", start_wifi_bytes, 0o755),
+                "wireless/BdsConfiguration.xml": (
+                    "jci/bds/BdsConfiguration.xml",
+                    bds_xml_bytes,
+                    0o644,
+                ),
+                "wireless/jci-fw.sh": ("jci/scripts/jci-fw.sh", jci_fw_bytes, 0o755),
+            }
+            pin_lines = []
+            for pin_key, (rel, content, mode) in stock_files.items():
+                p = chroot / rel
+                p.write_bytes(content)
+                p.chmod(mode)
+                pin_lines.append(f"{pin_key}={sha(content)}\n")
+            (chroot / "config-mfg").mkdir(parents=True, exist_ok=True)
+            (chroot / "config-mfg/passwd").write_text("cmu:x:0:0:CMU:/home/cmu:/bin/sh\n")
+            (chroot / "etc/passwd").symlink_to("/config-mfg/passwd")
+            (chroot / "etc/ssh/sshd_config").write_text(
+                "Port 36000\nAuthorizedKeysFile /config-mfg/authorized_keys /owner/keys.%u\n"
+                "PasswordAuthentication no\n"
+            )
+            pin_lines.extend(
+                [
+                    f"originals/mmui.xml={sha(mmui_xml)}\n",
+                    f"composed/vui.so={sha(bytes(vui_expected))}\n",
+                    f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n",
+                    f"composed/wl128x-fw-4-sr.bin={sha(bytes(wl_fw_exp))}\n",
+                    f"composed/ap_profiles.xml={sha(ap_xml_exp)}\n",
+                    f"composed/start_wifi.sh={sha(start_wifi_exp)}\n",
+                    f"composed/BdsConfiguration.xml={sha(bds_xml_exp)}\n",
+                    f"composed/jci-fw.sh={sha(jci_fw_exp)}\n",
+                ]
+            )
+            (chroot / "etc/oc-test-pins").write_text("".join(pin_lines))
+
+            # EU/ADR rootfs omits vui_plugin_xmaudio.* and vui_plugin_xmdata.* on disk!
+            ui_mod_lines = []
+            for raw_line in (ASSETS / "ui-modules.tsv").read_text().splitlines():
+                if raw_line.startswith("vui\t"):
+                    parts = raw_line.split("\t")
+                    plug_bytes = f"synthetic {parts[1]}\n".encode()
+                    parts[3] = sha(plug_bytes)
+                    if parts[1] not in non_na_absent_vui:
+                        plug_path = chroot / "jci/vui/plugins" / parts[1]
+                        plug_path.write_bytes(plug_bytes)
+                        plug_path.chmod(0o644)
+                    ui_mod_lines.append("\t".join(parts))
+                else:
+                    ui_mod_lines.append(raw_line)
+
+            version = (ASSETS / "VERSION").read_text().strip()
+            usb_src = release_dir / f"usb/open-connect-{version}-usb/open-connect"
+            for p in usb_src.iterdir():
+                if p.name == "files.sha256":
+                    continue
+                shutil.copyfile(p, usb_sess / p.name)
+                (usb_sess / p.name).chmod(p.stat().st_mode & 0o777)
+            for bname, bpath in test_bins.items():
+                shutil.copyfile(bpath, usb_sess / bname)
+                (usb_sess / bname).chmod(0o700)
+            (usb_sess / "ui-modules.tsv").write_text("\n".join(ui_mod_lines) + "\n")
+            (usb_sess / "ui-modules.tsv").chmod(0o600)
+            (usb_sess / "files.sha256").write_text(
+                "".join(
+                    f"{sha(p.read_bytes())}  {p.name}\n"
+                    for p in sorted(usb_sess.iterdir())
+                    if p.name != "files.sha256"
+                )
+            )
+            (usb_sess / "files.sha256").chmod(0o600)
+            for p in usb_sess.iterdir():
+                shutil.copyfile(p, usb_vol / "open-connect" / p.name)
+            (usb_vol / "open-connect.prefs").write_text(
+                "OCPREFS1\nbase=1\nwireless=1\naa-wireless=1\n"
+            )
+
+            # 1) Cold ARMv7 install with base=1 preset on EU/ADR
+            r_inst = chroot_run(
+                chroot,
+                [
+                    "/tmp/open-connect/sessions/session-reg/install",
+                    "/tmp/open-connect/sessions/session-reg",
+                ],
+            )
+            assert r_inst.returncode == 0, (
+                f"{region} install failed: {r_inst.stdout!r} {r_inst.stderr!r}"
+            )
+            rec = (data / "record").read_text().strip().split("|")
+            pkg_id, snap_id = rec[3], rec[5]
+            assert (data / "composed" / pkg_id / "wl128x-fw-4-sr.bin").read_bytes() == bytes(
+                wl_fw_exp
+            )
+
+            snap_dir = data / "snapshots" / snap_id
+            sm_norm = (snap_dir / "sm-normal.conf").read_text()
+            dab_line = next(ln for ln in sm_norm.splitlines() if 'name="jciDAB"' in ln)
+            assert 'autorun="yes"' in dab_line, f"{region} must keep jciDAB enabled"
+            assert 'name="dab"' in (snap_dir / "mmui.xml").read_text()
+            vui_list = (snap_dir / "vui-plugins.list").read_text().splitlines()
+            assert "vui_plugin_dab.so" in vui_list and "vui_plugin_dab.xml" in vui_list
+            for xm in non_na_absent_vui:
+                assert xm not in vui_list, (region, xm)
+            assert "stitcher,dab,tv" not in (snap_dir / "index.html").read_text()
+
+            # 2) ARMv7 boot-select select-gated succeeds and stages valid vui-plugins symlinks
+            shutil.rmtree(ram, ignore_errors=True)
+            (chroot / "proc/self/mounts").write_text(base_mounts)
+            r_boot = chroot_run(
+                chroot,
+                [
+                    "/bin/sh",
+                    "-c",
+                    "/usr/bin/open-connect-boot-select select-gated; rc=$?; exit $rc",
+                ],
+            )
+            assert r_boot.returncode == 0 and r_boot.stdout.strip() == "G", (
+                f"{region} boot-select failed: {r_boot.returncode} {r_boot.stdout!r} {r_boot.stderr!r}"
+            )
+            assert (ram / "selected").read_text().strip() == snap_id
+            for plug in (ram / "feature/vui-plugins").iterdir():
+                assert (chroot / os.readlink(plug).lstrip("/")).is_file(), (region, plug.name)
+
+            # 3) Mismatched version tuple fails closed inside ARMv7 install
+            (chroot / "jci/version.ini").write_text(
+                f'JCI_SW_VER="MAZ_CMU-150_74.00.{"333" if region == "EU" else "324"}"\n'
+                f'JCI_SW_VER_PATCH="A"\nJCI_SW_FLAVOR="{flavor}"\n'
+            )
+            r_bad = chroot_run(
+                chroot,
+                [
+                    f"/tmp/mnt/data_persist/open-connect/packages/{pkg_id}/install",
+                    f"/tmp/mnt/data_persist/open-connect/packages/{pkg_id}",
+                ],
+            )
+            assert (
+                r_bad.returncode != 0
+                and r_bad.stdout.splitlines()[0].strip() == "unsupported_firmware"
+            ), (
+                region,
+                r_bad.returncode,
+                r_bad.stdout,
+            )
+            print(
+                f"  [C] ARMv7 {region} ({ver}A) install + WL128x (+{wl_delta}B) + DAB/VUI + select-gated + mismatch guard OK"
+            )
+        finally:
+            umount_quiet(chroot_tmp)
+
+
 def main() -> int:
     if sys.platform != "linux":
         print("run_arm_qemu.py requires Linux", file=sys.stderr)
@@ -2273,6 +2693,7 @@ def main() -> int:
         part_a_unmodified_release(work, release_dir, busybox)
         test_bins = build_arm_test_bins(work / "arm-test-bins")
         part_b_full_lifecycle(work, release_dir, test_bins, busybox)
+        part_c_region_matrix(work, release_dir, test_bins, busybox)
 
     print("ALL ARMv7 qemu-arm + BusyBox + tmpfs checks PASSED!")
     return 0

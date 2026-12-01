@@ -62,7 +62,7 @@ class PrivateFirmware(unittest.TestCase):
             '  p.svc_ids[1] = "pandora"; p.svc_vals[1] = argv[8];\n'
             '  p.svc_ids[2] = "siriusxm"; p.svc_vals[2] = getenv("OC_SXM");\n'
             "  p.svc_count = 3;\n"
-            "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p) ? 0 : 1;\n"
+            "  return oc_render_index_native(pdir, &pmf, cdir, &cmf, wdir, &p, OC_REGION_NA) ? 0 : 1;\n"
             "}\n"
         )
         core = ROOT / "cmu/installer/core"

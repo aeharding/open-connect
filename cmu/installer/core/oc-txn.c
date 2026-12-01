@@ -498,6 +498,8 @@ int oc_check_preset_pins(int root, int sess_fd, const OcPrefs *chk, const char *
                              oc_pin_digest(oc_base_pins[i].key,oc_base_pins[i].digest)))
             return txn_err(err_out,"base_inputs_changed");
     }
+    OcRegion region=oc_version_region_or_host_default(root,oc_big_buf,sizeof oc_big_buf);
+    if (region==OC_REGION_UNKNOWN) return txn_err(err_out,"unsupported_firmware");
     if (oc_text(sess_fd,"ui-modules.tsv",oc_big_buf,16384,0)<=0)
         return txn_err(err_out,"base_inputs_changed");
     OcVuiChkCtx vc={root,stock.device};
@@ -535,6 +537,11 @@ int oc_check_preset_pins(int root, int sess_fd, const OcPrefs *chk, const char *
         } else if (oc_equal(f[0],"vui")) {
             if (!oc_hex(f[3],64)) return txn_err(err_out,"base_inputs_changed");
             ++vui_n;
+            if (region!=OC_REGION_NA) {
+                if (oc_equal(f[1],"vui_plugin_dab.so") || oc_equal(f[1],"vui_plugin_dab.xml")) en=1;
+                if (oc_equal(f[1],"vui_plugin_xmaudio.so") || oc_equal(f[1],"vui_plugin_xmaudio.xml") ||
+                    oc_equal(f[1],"vui_plugin_xmdata.so") || oc_equal(f[1],"vui_plugin_xmdata.xml")) en=0;
+            }
             if (en) {
                 if (!oc_vui_chk_cb(f[1],f[3],&vc)) return txn_err(err_out,"base_inputs_changed");
                 ++hits;
@@ -801,8 +808,10 @@ int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char 
                 oc_join4(cfg_abs,sizeof cfg_abs,dbase,"/",dleaf,"/config") &&
                 oc_copy_opt(adir,dwfd,0x1cf,0);
             (void)oc_close(adir);
-            if (cok) cok=oc_render_sm_profiles(data_fd,root_path,a->pkg,after_id,cfg_abs,
-                                               oc_length(cfg),a->warning,dwfd) &&
+            OcRegion region=oc_version_region_or_host_default(root,oc_big_buf,sizeof oc_big_buf);
+            if (cok) cok=region!=OC_REGION_UNKNOWN &&
+                oc_render_sm_profiles(data_fd,root_path,a->pkg,after_id,cfg_abs,
+                                      oc_length(cfg),a->warning,region,dwfd) &&
                 oc_snapshot_create(root,data_fd,after_id,a->pkg,a->nvram,a->meta,after_id,
                                    dwfd,cfg,new_after);
             if (dwfd>=0) (void)oc_close(dwfd);

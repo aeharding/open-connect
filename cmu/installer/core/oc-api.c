@@ -885,12 +885,13 @@ static __attribute__((noinline)) int oc_apply_prefs_change(
         return api_err(c,"plan_failed");
     }
 
-    int render_ok=1;
-    if (need_index) {
+    OcRegion region=oc_version_region_or_host_default(c->root,oc_big_buf,sizeof oc_big_buf);
+    int render_ok=(region!=OC_REGION_UNKNOWN);
+    if (render_ok && need_index) {
         OcManifest pmf, cmf; char cmf_buf[4096];
         int pdir=oc_open_pkg_verified(c->data,c->rec[3],api_mem.mf_buf,sizeof api_mem.mf_buf,&pmf);
         int cdir=pdir>=0?oc_open_composed_verified(c->data,c->rec[3],c->rec[5],cmf_buf,&cmf):-1;
-        render_ok=pdir>=0 && cdir>=0 && oc_render_index_native(pdir,&pmf,cdir,&cmf,work_fd,&api_snap_a.prefs);
+        render_ok=pdir>=0 && cdir>=0 && oc_render_index_native(pdir,&pmf,cdir,&cmf,work_fd,&api_snap_a.prefs,region);
         if (cdir>=0) (void)oc_close(cdir);
         if (pdir>=0) (void)oc_close(pdir);
     }
@@ -899,9 +900,9 @@ static __attribute__((noinline)) int oc_apply_prefs_change(
         render_ok=oc_data_base(c->root_path,dbase,sizeof dbase) &&
             oc_join4(cfg_path,sizeof cfg_path,dbase,"/snapshots/",work_leaf,"/config");
         if (render_ok && (need_mmui || need_plugins))
-            render_ok=oc_render_ui_profiles(c->data,c->root_path,c->rec[3],cfg_path,oc_length(new_cfg),need_mmui,need_plugins,work_fd);
+            render_ok=oc_render_ui_profiles(c->data,c->root_path,c->rec[3],cfg_path,oc_length(new_cfg),need_mmui,need_plugins,region,work_fd);
         if (render_ok && need_sm)
-            render_ok=oc_render_sm_profiles(c->data,c->root_path,c->rec[3],c->rec[5],cfg_path,oc_length(new_cfg),api_snap_a.prefs.warning,work_fd);
+            render_ok=oc_render_sm_profiles(c->data,c->root_path,c->rec[3],c->rec[5],cfg_path,oc_length(new_cfg),api_snap_a.prefs.warning,region,work_fd);
     }
     (void)oc_close(work_fd);
     if (!render_ok) { oc_rm_subdir(c->snaps_fd,work_leaf); return api_err(c,"state_changed"); }

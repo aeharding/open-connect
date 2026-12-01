@@ -802,6 +802,20 @@ def _run_lifecycle_suite(
             assert r_stage.returncode == 0 and r_stage.output.strip() == "COMMON_LOG_LEVEL=Warn", (
                 f"Expected early_wireless staging + COMMON_LOG_LEVEL=Warn, got: {r_stage.output!r}"
             )
+            r_reg = cmu.exec(
+                'flavor=$(grep "^JCI_SW_FLAVOR=" /jci/version.ini) && '
+                "dab=$(grep -F 'name=\"jciDAB\"' /tmp/open-connect/feature/sm.conf) && "
+                'case "$flavor" in '
+                '  *cmu150_NA*) echo "$dab" | grep -Fq \'autorun="no"\' ;; '
+                '  *cmu150_EU*|*cmu150_ADR*) echo "$dab" | grep -Fq \'autorun="yes"\' ;; '
+                "  *) exit 1 ;; "
+                "esac && "
+                'for p in /tmp/open-connect/feature/vui-plugins/*; do test -f "$p" || exit 1; done && '
+                "echo REGION_OK"
+            )
+            assert r_reg.returncode == 0 and r_reg.output.strip() == "REGION_OK", (
+                f"Regional DAB/VUI check failed: {r_reg.output!r}"
+            )
 
             # Execute real wireless.sh prepare_devmgr() against real stock OEM SHA-256 pins
             # (/etc/devmgr_config_master.xml, libjcimod_eem.so, libdevicemanager.so) and a

@@ -74,11 +74,11 @@ static int oc_originals_save(int root, int data_fd, const char **err_out) {
     return oc_originals_verify(data_fd) ? 1 : cerr(err_out,"originals_changed");
 }
 
-static int oc_stock_dependencies_ok(int root) {
+static int oc_stock_dependencies_ok(int root, OcRegion region) {
     for (unsigned i=0; i<19; ++i) {
         char k[48], dig[65]; OcMeta m={0};
         if (!oc_join(k,sizeof k,"root/",oc_root_names[i])) return 0;
-        const char *pin=oc_pin_digest(k,oc_root_digests[i]);
+        const char *pin=oc_pin_digest(k,oc_root_digest_for(region,i));
         long fd=oc_beneath(root,oc_root_paths[i]+1,OC_READ,0);
         int hr=fd>=0 ? oc_hash_copy((int)fd,-1,33554432,dig,&m) : OC_COPY_SOURCE;
         int ok=fd>=0 && hr==OC_COPY_OK && oc_equal(dig,pin);
@@ -744,9 +744,9 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
     return ok;
 }
 
-static int oc_open_verified_wl128x(int root, int *fwdir_out) {
+static int oc_open_verified_wl128x(int root, OcRegion region, int *fwdir_out) {
     long fdir=oc_beneath(root,"lib/firmware/ti-connectivity",OC_DIRECTORY,0);
-    const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,oc_wl128x_pin.digest);
+    const char *fw_pin=oc_pin_digest(oc_wl128x_pin.key,oc_wl128x_digest_for(region));
     if (fdir>=0 && oc_verify_file_sha((int)fdir,"wl128x-fw-4-sr.bin",fw_pin,1048576)) {
         *fwdir_out=(int)fdir;
         return 1;
@@ -770,11 +770,13 @@ static int oc_open_verified_wl128x(int root, int *fwdir_out) {
     return 0;
 }
 
-static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
+static int oc_compose_wl128x(int fdir, OcRegion region, int work_fd, const char *fw_pin) {
     /* Cap WL1285Q AP-mode Soft Gemini Table 6 (SG_REQ_MGR_AP_BASED_MODE_TABLE) BT ACL
      * serving time to 3 TU (3.07 ms) and extend WLAN EDR max serving time to 100 TU
      * (102.4 ms) while keeping WLAN EDR min at stock 20 TU so idle AP startup does not
-     * starve initial BT SDP/HFP negotiation (#321), preserving BT HFP eSCO priority natively. */
+     * starve initial BT SDP/HFP negotiation (#321), preserving BT HFP eSCO priority natively.
+     * On 74.00.333A ADR (FRev 7.3.10.0.143) chunk 0 grows by +8 bytes, shifting the
+     * identical Soft Gemini Table 6 Thumb-2 sequence by +0x8 bytes. */
     static const oc_u8 b_03[1]={0x03};
     static const oc_u8 b_wl[2]={0x64,0x24};
     static const oc_u8 b_30[1]={0x30};
@@ -782,6 +784,7 @@ static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
         {0x3f372u,1u,b_03},{0x3f37cu,2u,b_wl},{0x3f380u,1u,b_03},{0x3f382u,1u,b_03},
         {0x3f386u,1u,b_03},{0x3f388u,1u,b_03},{0x3f395u,1u,b_30},{0x3f3a1u,1u,b_30}
     };
+    unsigned delta=(region==OC_REGION_ADR)?8u:0u;
     long sfd=oc_openat(fdir,"wl128x-fw-4-sr.bin",OC_READ,0);
     OcMeta sm={0};
     long ofd=sfd>=0 ? oc_openat(work_fd,"wl128x-fw-4-sr.bin",OC_RW|OC_CREATE|OC_EXCLUSIVE,0600) : -1;
@@ -789,7 +792,7 @@ static int oc_compose_wl128x(int fdir, int work_fd, const char *fw_pin) {
         sm.size<=1048576 && oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size);
     if (sfd>=0 && oc_close((int)sfd)<0) ok=0;
     for (unsigned i=0; ok && i<8; ++i)
-        ok=oc_patch_mem_at((int)ofd,(unsigned)sm.size,fw_p[i].off,fw_p[i].data,fw_p[i].len);
+        ok=oc_patch_mem_at((int)ofd,(unsigned)sm.size,fw_p[i].off+delta,fw_p[i].data,fw_p[i].len);
     if (ok) ok=oc_mode((int)ofd,0600)>=0 && oc_sync((int)ofd)>=0;
     if (ofd>=0 && oc_close((int)ofd)<0) ok=0;
     if (ok) ok=oc_verify_file_sha(work_fd,"wl128x-fw-4-sr.bin",fw_pin,1048576);
@@ -908,6 +911,8 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (wfd<0 || orig<0) { ferr="compose_create_failed"; goto out; }
 
     /* Always verify live OEM /jci/vui, CarPlay, WL128x, and wireless config inputs before composing or reusing. */
+    OcRegion region=oc_version_region_or_host_default(root,cm.io,sizeof cm.io);
+    if (region==OC_REGION_UNKNOWN) { ferr="unsupported_firmware"; goto out; }
     vdir=oc_open_verified_vui(root);
     const char *vout_pin=oc_pin_digest("composed/vui.so",
         "6cc31cd92167624093f95924a15a27536aec2e40cecc170b47cce72d703ba18f");
@@ -915,9 +920,8 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
     if (!oc_open_verified_carplay(root,&cp_cdir)) { ferr="carplay_inputs_changed"; goto out; }
     const char *cp_so_pin=oc_pin_digest("composed/blmjcicarplay.so",
         "fba1cd3d179160f9920b5a1fb398d43aa0d05bb14d913eabb5d3674809aad8c3");
-    if (!oc_open_verified_wl128x(root,&wl_fdir)) { ferr="wl128x_inputs_changed"; goto out; }
-    const char *wl_fw_pin=oc_pin_digest("composed/wl128x-fw-4-sr.bin",
-        "1cb87e0f8635c235f281569b8396569b57f7fc59f5f32cd6a0618a873862b5dc");
+    if (!oc_open_verified_wl128x(root,region,&wl_fdir)) { ferr="wl128x_inputs_changed"; goto out; }
+    const char *wl_fw_pin=oc_pin_digest("composed/wl128x-fw-4-sr.bin",oc_wl128x_composed_for(region));
     for (unsigned k=0; k<4; ++k) {
         if (!oc_open_verified_wireless_cfg(root,k,&wcfg_dirs[k],&wcfg_already[k])) {
             ferr="wireless_inputs_changed"; goto out;
@@ -934,7 +938,7 @@ static int oc_compose_pkg_from(int root, int data_fd, const char *root_path, con
         if (!oc_compose_carplay(cp_cdir,wfd,cp_so_pin)) {
             oc_diag_set("compose","carplay","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
         }
-        if (!oc_compose_wl128x(wl_fdir,wfd,wl_fw_pin)) {
+        if (!oc_compose_wl128x(wl_fdir,region,wfd,wl_fw_pin)) {
             oc_diag_set("compose","wl128x-fw-4-sr.bin","patch_failed",0,0); ferr="compose_patch_failed"; goto out;
         }
         for (unsigned k=0; k<4; ++k) {
@@ -1314,7 +1318,12 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         }
     }
 
-    if (!oc_stock_dependencies_ok(root)) {
+    OcRegion region=oc_version_region_or_host_default(root,cm.io,sizeof cm.io);
+    if (region==OC_REGION_UNKNOWN) {
+        if (data_fd>=0) (void)oc_close(data_fd);
+        return cerr(err_out,"unsupported_firmware");
+    }
+    if (!oc_stock_dependencies_ok(root,region)) {
         if (data_fd>=0) (void)oc_close(data_fd);
         return cerr(err_out,"unsupported_original");
     }
@@ -1333,7 +1342,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         }
         (void)oc_close(cdir);
         int fdir=-1;
-        if (!oc_open_verified_wl128x(root,&fdir)) {
+        if (!oc_open_verified_wl128x(root,region,&fdir)) {
             if (data_fd>=0) (void)oc_close(data_fd);
             return cerr(err_out,"wl128x_inputs_changed");
         }
@@ -1613,7 +1622,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
     char cfg_abs[400];
     if (!oc_new_text(awfd,"config",new_cfg,0600) ||
         !oc_join4(cfg_abs,sizeof cfg_abs,dbase,"/",aw_leaf,"/config") ||
-        !oc_render_all_profiles(data_fd,root_path,pkg_id,cfg_abs,oc_length(new_cfg),&new_prefs,awfd)) {
+        !oc_render_all_profiles(data_fd,root_path,pkg_id,cfg_abs,oc_length(new_cfg),&new_prefs,region,awfd)) {
         ferr="plan_failed"; goto fail;
     }
     if (!oc_dependencies_capture_to(root,data_fd,pkg_id,awfd)) {

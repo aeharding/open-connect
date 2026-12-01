@@ -9,9 +9,17 @@ export LC_ALL
 umask 077
 refuse() { logger -t open-connect "USB refused: $1"; exit 1; }
 test "$(id -u)" = 0 || refuse privileges
-test "$(grep '^JCI_SW_VER=' /jci/version.ini)" = 'JCI_SW_VER="MAZ_CMU-150_74.00.324"' || refuse firmware
-test "$(grep '^JCI_SW_VER_PATCH=' /jci/version.ini)" = 'JCI_SW_VER_PATCH="A"' || refuse patch
-test "$(grep '^JCI_SW_FLAVOR=' /jci/version.ini)" = 'JCI_SW_FLAVOR="cmu150_NA"' || refuse region
+ver=$(grep '^JCI_SW_VER=' /jci/version.ini || true)
+patch=$(grep '^JCI_SW_VER_PATCH=' /jci/version.ini || true)
+flavor=$(grep '^JCI_SW_FLAVOR=' /jci/version.ini || true)
+test "$patch" = 'JCI_SW_VER_PATCH="A"' || refuse patch
+case "$flavor|$ver" in
+    'JCI_SW_FLAVOR="cmu150_NA"|JCI_SW_VER="MAZ_CMU-150_74.00.324"') ;;
+    'JCI_SW_FLAVOR="cmu150_EU"|JCI_SW_VER="MAZ_CMU-150_74.00.324"') ;;
+    'JCI_SW_FLAVOR="cmu150_ADR"|JCI_SW_VER="MAZ_CMU-150_74.00.333"') ;;
+    'JCI_SW_FLAVOR="cmu150_NA"|'*|'JCI_SW_FLAVOR="cmu150_EU"|'*|'JCI_SW_FLAVOR="cmu150_ADR"|'*) refuse firmware;;
+    *) refuse region;;
+esac
 source=$(dirname "$(readlink -f "$0")")
 case "$source" in /tmp/mnt/sd[a-d]1/open-connect) ;; *) refuse location;; esac
 lock=/tmp/open-connect-usb.lock

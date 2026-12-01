@@ -25,7 +25,7 @@ if test "${1:-}" = --diag-body; then
 
     printf '%s\n' '--- procs ---'
     for proc_dir in /proc/[0-9]*; do
-        read -r comm < "$proc_dir/comm" 2>/dev/null || continue
+        read -r comm 2>/dev/null < "$proc_dir/comm" || continue
         case "$comm" in
             carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|L_jciBCA|jcinavi|lvds_service|opera|ignition|hostapd|aap_service|ipoddev_full_auth|dmserver)
                 printf 'pid=%s comm=%s ' "${proc_dir##*/}" "$comm"
@@ -39,7 +39,7 @@ if test "${1:-}" = --diag-body; then
 
     printf '%s\n' '--- top_procs ---'
     for proc_stat in /proc/[0-9]*/stat; do
-        read -r line < "$proc_stat" 2>/dev/null && printf '%s\n' "$line"
+        read -r line 2>/dev/null < "$proc_stat" && printf '%s\n' "$line"
     done | awk '
         {
             p = index($0, "("); q = 0
@@ -69,8 +69,11 @@ if test "${1:-}" = --diag-body; then
     printf '%s\n' '--- wlan_arp ---'
     awk '$NF == "wlan0" && $1 ~ /^192\.168\.100\./' /proc/net/arp 2>/dev/null || :
 
+    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
+
     printf '=== WIRELESS ===\n--- iw_info ---\n'
-    timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null | head -n 20 || :
+    timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null |
+        awk -v d="$redact" 'tolower($0) !~ d' | head -n 20 || :
     printf '%s\n' '--- iw_station_dump ---'
     timeout -t 2 /usr/sbin/iw dev wlan0 station dump 2>/dev/null | head -n 60 || :
     printf '%s\n' '--- iptables_dscp ---'
@@ -88,8 +91,6 @@ if test "${1:-}" = --diag-body; then
         printf '%s\n' '--- wlan_rtt ---'
         timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :
     fi
-
-    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
 
     printf '=== HUD / DEVMGR ===\n'
     if test -f /tmp/open-connect/feature/hud-nav.on && test ! -L /tmp/open-connect/feature/hud-nav.on; then

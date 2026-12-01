@@ -2356,7 +2356,7 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
                 f'JCI_SW_VER="{ver}"',
                 'JCI_SW_VER_PATCH="A"',
                 f'JCI_SW_FLAVOR="{flavor}"',
-                *(f'JCI_PAD_{i:03d}="PADDING_{i:03d}_XXXXXXXX"' for i in range(420)),
+                *(f'JCI_PAD_{i:03d}="PADDING_{i:03d}_XXXXXXXX"' for i in range(460)),
             ]
             (chroot / "jci/version.ini").write_text("\n".join(version_lines) + "\n")
             assert (chroot / "jci/version.ini").stat().st_size >= 15000
@@ -2703,7 +2703,7 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
             # 4) ARMv7 wireless.sh region-specific devmgr_config_master.xml pin check
             openssl_shim = chroot / "usr/bin/openssl"
             openssl_shim.write_text(
-                "#!/bin/sh\nexec /bin/busybox sha256sum | /bin/busybox awk '{print \"(stdin)= \" $1}'\n"
+                "#!/bin/sh\n/bin/busybox sha256sum | /bin/busybox awk '{print \"(stdin)= \" $1}'\n"
             )
             openssl_shim.chmod(0o755)
             wsh = chroot / "tmp/wireless-region-test.sh"

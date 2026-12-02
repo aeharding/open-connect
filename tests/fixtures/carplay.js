@@ -781,16 +781,121 @@ f.connect(true);
 assert.equal(f.count(),1,'non-CarPlay SourceReconnect does not suppress CarPlay autoshow');
 
 // Clicking on-screen Home (Global.IntentHome) during ConnectingDevice on a reconnect
-// (where firstConnection=false) also skips autoshow for that connection.
+// (where firstConnection=false) skips autoshow EVEN IF SendCPSessionState(true) arrives
+// before HomeScreen (isolates the fw.sendEventToMmui wrapper).
 f=fixture();
 f.connect(true);assert.equal(f.count(),1);
 f.session(false);
 f.native('carplay','ConnectingDevice');
 f.fw.sendEventToMmui('common','Global.IntentHome');
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:16});
+f.connect(true);
+assert.equal(f.count(),1,'Global.IntentHome wrapper skips reconnect autoshow before HomeScreen arrives');
+
+// Wireless CarPlay SourceReconnect (audioSource='CarPlayWifi') -> Home also skips autoshow (#379).
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:17,params:{payload:{audioSource:'CarPlayWifi'}}});
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:18});
 f.focus('system');
 f.connect(true);
-assert.equal(f.count(),1,'Global.IntentHome during ConnectingDevice skips reconnect autoshow');
+assert.equal(f.count(),0,'physical Home during system/SourceReconnect(CarPlayWifi) skips autoshow');
+
+// TimedSbn_CarplaySessionFailure clears connectingAlert and any pending skipConnectUntil.
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:19,params:{payload:{audioSource:'CarPlay'}}});
+f.focus('system');
+f.msg('TimedSbn_CarplaySessionFailure',{});
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:20});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),1,'TimedSbn_CarplaySessionFailure clears connectingAlert so subsequent HomeScreen does not suppress');
+
+// skipConnectUntil expires cleanly after 60 s so a much-later connection still autoshows.
+f=fixture();
+f.native('carplay','ConnectingDevice');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:21});
+f.focus('system');
+f.advance(60001);
+f.connect(true);
+assert.equal(f.count(),1,'skipConnectUntil expires after 60 s');
+
+// B1-1: Reverse camera during ConnectingDevice + CarPlay connects in reverse -> exiting reverse to HomeScreen
+// must NOT destroy the valid deferred reverse edge.
+f=fixture();
+f.native('carplay','ConnectingDevice');
+f.native('backupparking','TVMCameraDisplay');
+f.connect(true);
+assert.equal(f.count(),0,'deferred while in reverse camera');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:22});
+f.focus('system');
+f.advance();
+assert.equal(f.count(),1,'exiting reverse camera to HomeScreen fires deferred CarPlay autoshow (B1-1)');
+
+// B1-2: SourceReconnect(CarPlay) -> reverse camera -> exit reverse directly to HomeScreen -> CarPlay connects 3 s later
+// must NOT be falsely suppressed as a Home press on SourceReconnect.
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:23,params:{payload:{audioSource:'CarPlay'}}});
+f.focus('system');
+f.native('backupparking','TVMCameraDisplay');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:24});
+f.focus('system');
+f.advance(3000);
+f.connect(true);
+assert.equal(f.count(),1,'exiting reverse camera straight to HomeScreen does not falsely suppress autoshow (B1-2)');
+
+// B1-bonus: Reverse camera during ConnectingDevice that genuinely returns to ConnectingDevice
+// re-arms connectingAlert, so pressing Home afterwards still skips autoshow.
+f=fixture();
+f.native('carplay','ConnectingDevice');
+f.native('backupparking','TVMCameraDisplay');
+f.focus('carplay');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:25});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),0,'returning from reverse camera back to ConnectingDevice re-arms Home skip');
+
+// B2-1: Opening CarPlay from system/Applications -> ConnectingDevice -> physical Home delivers focusStack([system])
+// BEFORE ctxtChg(system/HomeScreen) (exposing stale cached Applications) -> must still suppress autoshow.
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'Applications',contextSeq:26});
+f.focus('system');
+f.native('carplay','ConnectingDevice');
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:27});
+f.connect(true);
+assert.equal(f.count(),0,'focusStack([system]) with stale cached Applications before HomeScreen still suppresses (B2-1)');
+
+// B2-2: Boot with system/SourceReconnect(CarPlay) -> normal CarPlayUI session -> disconnect ->
+// focusStack([system]) arrives BEFORE ctxtChg(HomeScreen) exposing old cached SourceReconnect(CarPlay) ->
+// must NOT re-arm connectingAlert or suppress reconnect 5 s later.
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:28,params:{payload:{audioSource:'CarPlay'}}});
+f.focus('system');
+f.connect(true);
+f.native('carplay','CarPlayUI');
+f.advance(600000);
+f.session(false);
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:29});
+f.advance(5000);
+f.connect(true);
+assert.equal(f.count(),1,'stale cached SourceReconnect(CarPlay) on post-disconnect focusStack does not suppress reconnect (B2-2)');
+
+// Lazy-loaded carplay/ConnectingDevice: ctxtChg queued before focusStack([carplay]) and delivered via _handleMessage
+// after carplayApp loads -> pressing Home still skips autoshow.
+f=fixture();
+const lazyMsg={msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:30};
+f.background('carplay','ConnectingDevice',30);
+f.fw.routeMmuiMsg(lazyMsg);
+f.apps.carplay._currentContext=null;
+f.focus('carplay');
+f.apps.carplay._currentContext=lazyMsg;
+f.fw._currTmpltInstance.contextInfo=lazyMsg;
+f.fw._handleMessage('carplay',lazyMsg);
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:31});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),0,'lazy-loaded carplay/ConnectingDevice delivered via _handleMessage still suppresses on Home');
 
 }
 backgroundReplay();

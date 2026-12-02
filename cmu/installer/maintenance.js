@@ -763,9 +763,21 @@ var OpenConnectMaintenanceStart = function (entry) {
     if (!activeJob() || !fw || typeof fw.sendEventToMmui !== "function") {
       return false;
     }
-    var app = typeof fw.getCurrentApp === "function" ? fw.getCurrentApp() : "";
+    var app = "";
+    try {
+      app = typeof fw.getCurrentApp === "function" ? fw.getCurrentApp() : "";
+    } catch (e) {
+      return false;
+    }
     var top = fw._focusStack && fw._focusStack[0] && fw._focusStack[0].id;
-    if (app === "backupparking" || top === "backupparking" || app === "phone" || top === "phone") {
+    if (
+      app === "backupparking" ||
+      top === "backupparking" ||
+      app === "phone" ||
+      top === "phone" ||
+      app === "mobile911" ||
+      top === "mobile911"
+    ) {
       return false;
     }
     if (app === "carplay" || top === "carplay" || app === "androidauto" || top === "androidauto") {
@@ -775,7 +787,11 @@ var OpenConnectMaintenanceStart = function (entry) {
       var now = Date.now();
       if (lastReclaim === null || now - lastReclaim >= 1000) {
         lastReclaim = now;
-        fw.sendEventToMmui("common", "Global.IntentHome");
+        try {
+          fw.sendEventToMmui("common", "Global.IntentHome");
+        } catch (e) {
+          return false;
+        }
       }
       return true;
     }
@@ -823,6 +839,7 @@ var OpenConnectMaintenanceStart = function (entry) {
     } else {
       job = null;
       busy = false;
+      lastReclaim = null;
       release();
     }
     message(

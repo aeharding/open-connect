@@ -115,6 +115,7 @@
                             usb_seen=0
                             boot_tries=0
                             acc_on=0
+                            acc_low=0
                             acc_off_sent=0
                             ticks=0
                             while [ -L /tmp/open-connect/boot-id ]; do
@@ -127,13 +128,22 @@
                                 done
                                 acc=
                                 read -r acc < /sys/class/gpio/ACC_Sense/value 2>/dev/null || :
+                                if [ "$acc" = 0 ] && [ "$acc_on" = 1 ]; then
+                                    if [ "$acc_low" -lt 2 ]; then
+                                        acc_low=$((acc_low + 1))
+                                    fi
+                                else
+                                    acc_low=0
+                                fi
                                 if [ "$has_usb" = 1 ]; then
                                     if [ "$acc" = 0 ] && [ "$acc_on" = 1 ] && [ "$acc_off_sent" = 0 ]; then
-                                        acc_off_sent=1
-                                        ticks=0
-                                        oc_diag_run acc_off || :
+                                        if [ "$acc_low" -ge 2 ]; then
+                                            acc_off_sent=1
+                                            ticks=0
+                                            oc_diag_run acc_off || :
+                                        fi
                                     else
-                                        if [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
+                                        if [ "$acc_off_sent" = 0 ] && [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
                                             boot_tries=$((boot_tries + 1))
                                             ticks=0
                                             if oc_diag_run boot; then
@@ -144,7 +154,7 @@
                                             acc_on=1
                                             acc_off_sent=0
                                             ticks=$((ticks + 1))
-                                            if [ "$ticks" -ge 12 ]; then
+                                            if [ "$ticks" -ge 30 ]; then
                                                 ticks=0
                                                 oc_diag_run periodic || :
                                             fi
@@ -159,7 +169,7 @@
                                         acc_off_sent=0
                                     fi
                                 fi
-                                sleep 5
+                                sleep 2
                             done
                         ) </dev/null >/dev/null 2>&1 &
                     fi

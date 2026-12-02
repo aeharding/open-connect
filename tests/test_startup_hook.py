@@ -570,7 +570,7 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 )
                 fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
                 # Standalone BusyBox runs built-in sleep without searching PATH.
-                fn_src = fn_src.replace("sleep 5", shlex.quote(str(self._sleep_shim)))
+                fn_src = fn_src.replace("sleep 2", shlex.quote(str(self._sleep_shim)))
                 fn_src = fn_src.replace(
                     "done\n                        ) </dev/null >/dev/null 2>&1 &",
                     f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
@@ -667,7 +667,7 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 )
                 fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
                 fn_src = fn_src.replace(
-                    "sleep 5",
+                    "sleep 2",
                     f"{shlex.quote(str(self._sleep_shim))} {shlex.quote(str(ticks_log))}",
                 )
                 fn_src = fn_src.replace(
@@ -775,7 +775,7 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 )
                 fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
                 fn_src = fn_src.replace(
-                    "sleep 5",
+                    "sleep 2",
                     f"{shlex.quote(str(self._sleep_shim))} {shlex.quote(str(ticks_log))}",
                 )
                 fn_src = fn_src.replace(
@@ -828,10 +828,20 @@ class StartupHookAndJoinTests(unittest.TestCase):
                             break
                         time.sleep(0.01)
                     if mode == "after_failed_boot":
-                        self.assertEqual(events[:2], ["boot", "acc_off"])
+                        # Verify post-acc_off ticks with acc=0 and usb_seen=0 do not trigger a slow boot retry.
+                        post_tick = tick_count()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and tick_count() < post_tick + 3:
+                            time.sleep(0.01)
+                        events = events_log.read_text().splitlines() if events_log.exists() else []
+                        self.assertEqual(events, ["boot", "acc_off"])
                     else:
-                        self.assertGreaterEqual(len(events), 1)
-                        self.assertEqual(events[0], "acc_off")
+                        post_tick = tick_count()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and tick_count() < post_tick + 3:
+                            time.sleep(0.01)
+                        events = events_log.read_text().splitlines() if events_log.exists() else []
+                        self.assertEqual(events, ["acc_off"])
                     (ram / "boot-id").unlink()
                     deadline = time.monotonic() + 3.0
                     while time.monotonic() < deadline:
@@ -845,6 +855,103 @@ class StartupHookAndJoinTests(unittest.TestCase):
                         os.kill(wpid, 9)
                     except ProcessLookupError:
                         pass
+
+    def test_diag_watcher_debounces_acc_dip_and_runs_periodic_at_30_ticks(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        hook_src = (ASSETS / "startup-hook.sh").read_text()
+        self.assertIn("sleep 2", hook_src)
+        self.assertNotIn("sleep 5", hook_src)
+        self.assertIn('"$ticks" -ge 30', hook_src)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram = root / "ram"
+            (ram / "ignition").mkdir(parents=True)
+            (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+            mnt_sda1 = root / "mnt/sda1"
+            mnt_sda1.mkdir(parents=True)
+            (mnt_sda1 / "open-connect-log").write_text("")
+            acc_val = root / "acc_value"
+            acc_val.write_text("1\n")
+            events_log = root / "events.log"
+            step_file = root / "step.count"
+            step_file.write_text("0\n")
+            pid_file = root / "watcher.pid"
+
+            # Deterministic step-driven sleep shim: advances ACC state at exact poll boundaries
+            # without wall-clock races:
+            #   step 2 -> drop ACC to 0 for a single poll (starter-crank dip)
+            #   step 3 -> restore ACC to 1 (must reset acc_low and NOT emit acc_off)
+            #   steps 4..32 -> ACC stays 1 until ticks reaches 30 -> emits periodic once
+            #   step 33 -> drop ACC to 0 and keep it 0 for 3 polls -> emits acc_off on 2nd 0 only
+            #   step 36 -> unlink boot-id so watcher exits cleanly
+            step_sleep = root / "step-sleep"
+            step_sleep.write_text(
+                "#!/bin/sh\n"
+                f"read -r s < {shlex.quote(str(step_file))}\n"
+                "s=$((s + 1))\n"
+                f'printf "%s\\n" "$s" > {shlex.quote(str(step_file))}\n'
+                'if [ "$s" -eq 2 ]; then\n'
+                f'  printf "0\\n" > {shlex.quote(str(acc_val))}\n'
+                'elif [ "$s" -eq 3 ]; then\n'
+                f'  printf "1\\n" > {shlex.quote(str(acc_val))}\n'
+                'elif [ "$s" -eq 33 ]; then\n'
+                f'  printf "0\\n" > {shlex.quote(str(acc_val))}\n'
+                'elif [ "$s" -ge 36 ]; then\n'
+                f"  rm -f {shlex.quote(str(ram / 'boot-id'))}\n"
+                "fi\n"
+            )
+            step_sleep.chmod(0o700)
+
+            start = hook_src.index("oc_finish_selection() {")
+            end = hook_src.index('\n        if test "$oc_result" = 95', start)
+            fn_src = hook_src[start:end]
+            fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+            fn_src = fn_src.replace(
+                "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+            )
+            fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+            fn_src = fn_src.replace("sleep 2", shlex.quote(str(step_sleep)))
+            fn_src = fn_src.replace(
+                "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+            )
+            stub = (
+                "oc_diag_run() {\n"
+                f"  read -r s < {shlex.quote(str(step_file))}\n"
+                f'  printf "%s@%s\\n" "$1" "$s" >> {shlex.quote(str(events_log))}\n'
+                "  return 0\n"
+                "}\n"
+            )
+            driver = root / "watch.sh"
+            driver.write_text(stub + "oc_result=0\n" + fn_src + "\noc_finish_selection\n")
+            res = subprocess.run([*shell, str(driver)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            wpid = int(pid_file.read_text().strip())
+            try:
+                deadline = time.monotonic() + 5.0
+                exited = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(wpid, 0)
+                    except ProcessLookupError:
+                        exited = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(exited, f"watcher pid {wpid} did not exit cleanly")
+                events = events_log.read_text().splitlines()
+                # Step 0: boot (ticks=1); step 1: ticks=2; step 2: single acc=0 ignored;
+                # steps 3..30: 28 more acc=1 ticks -> ticks=30 on step 30 -> periodic;
+                # step 33: 1st acc=0 (acc_low=1, no acc_off); step 34: 2nd acc=0 -> acc_off;
+                # step 35: 3rd acc=0 -> acc_off_sent=1, no duplicate acc_off.
+                self.assertEqual(events, ["boot@0", "periodic@30", "acc_off@34"])
+            finally:
+                try:
+                    os.kill(wpid, 9)
+                except ProcessLookupError:
+                    pass
 
 
 if __name__ == "__main__":

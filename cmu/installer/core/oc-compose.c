@@ -1898,7 +1898,7 @@ static __attribute__((noinline)) void dg_file(OcLogBuf *o, int dir, const char *
 }
 #define OC_DIAG_RING_SLOTS 720u /* 12 hours at 60 s periodic cadence. */
 
-static __attribute__((noinline)) void dg_ring_name(unsigned idx, char out[24]) {
+static __attribute__((noinline)) void dg_slot_name(const char *pfx, unsigned idx, char out[24]) {
     unsigned n=idx;
     if (n>=OC_DIAG_RING_SLOTS) n=0;
     char raw[24], d[4]={'0','0','0',0};
@@ -1906,7 +1906,7 @@ static __attribute__((noinline)) void dg_ring_name(unsigned idx, char out[24]) {
     unsigned len=oc_length(raw);
     if (len>3u) len=3u;
     for (unsigned i=0; i<len; ++i) d[3u-len+i]=raw[i];
-    (void)oc_join4(out,24,"diag-",d,".txt",0);
+    (void)oc_join4(out,24,pfx,d,".txt",0);
 }
 
 static int dg_reg_or_absent(int dfd, const char *name) {
@@ -1939,7 +1939,11 @@ static int dg_find_usb_vol(int root, int manual, char mnt_path[32], int *was_ro,
     *was_ro=0;
     long mnt=oc_beneath(root,"tmp/mnt",OC_DIRECTORY,0);
     if (mnt<0) { if (err_out) *err_out="usb_not_found"; return -1; }
-    int vfd=-1, dup=0;
+    int all_vfd=-1, trig_vfd=-1;
+    unsigned all_cnt=0, trig_cnt=0;
+    int all_ro=0, trig_ro=0;
+    char all_path[32], trig_path[32];
+    all_path[0]=0; trig_path[0]=0;
     for (unsigned i=0; i<4; ++i) {
         char vabs[32]; OcMeta tm={0};
         if (oc_absent_at((int)mnt,vnames[i]) || !oc_join(vabs,sizeof vabs,"/tmp/mnt/",vnames[i])) continue;
@@ -1947,15 +1951,60 @@ static int dg_find_usb_vol(int root, int manual, char mnt_path[32], int *was_ro,
         if (!mode) continue;
         long vd=oc_openat((int)mnt,vnames[i],OC_DIRECTORY,0);
         if (vd<0) continue;
-        if (!manual && (oc_metadata((int)vd,"open-connect-log",&tm)<0 || (tm.mode&OC_TYPE)!=OC_REGULAR)) {
-            (void)oc_close((int)vd); continue;
+        int has_trig=(oc_metadata((int)vd,"open-connect-log",&tm)>=0 && (tm.mode&OC_TYPE)==OC_REGULAR);
+        if (!manual) {
+            if (!has_trig) { (void)oc_close((int)vd); continue; }
+            ++trig_cnt;
+            if (trig_cnt==1u) {
+                trig_vfd=(int)vd; trig_ro=(mode==2); (void)oc_join(trig_path,sizeof trig_path,vabs,"");
+            } else {
+                (void)oc_close((int)vd);
+                if (trig_vfd>=0) { (void)oc_close(trig_vfd); trig_vfd=-1; }
+            }
+            continue;
         }
-        if (vfd>=0 || dup) { (void)oc_close((int)vd); if (vfd>=0) { (void)oc_close(vfd); vfd=-1; } dup=1; continue; }
-        vfd=(int)vd; *was_ro=(mode==2); (void)oc_join(mnt_path,32,vabs,"");
+        ++all_cnt;
+        int keep=0;
+        if (all_cnt==1u) {
+            all_vfd=(int)vd; all_ro=(mode==2); (void)oc_join(all_path,sizeof all_path,vabs,"");
+            keep=1;
+        } else if (all_vfd>=0) {
+            if (all_vfd!=trig_vfd) (void)oc_close(all_vfd);
+            all_vfd=-1;
+        }
+        if (has_trig) {
+            ++trig_cnt;
+            if (trig_cnt==1u) {
+                trig_vfd=(int)vd; trig_ro=(mode==2); (void)oc_join(trig_path,sizeof trig_path,vabs,"");
+                keep=1;
+            } else if (trig_vfd>=0) {
+                if (trig_vfd!=all_vfd) (void)oc_close(trig_vfd);
+                trig_vfd=-1;
+            }
+        }
+        if (!keep) (void)oc_close((int)vd);
     }
     (void)oc_close((int)mnt);
-    if (vfd<0 && err_out) *err_out=dup?"multiple_usb_volumes":"usb_not_found";
-    return vfd;
+    if (!manual) {
+        if (trig_cnt==1u && trig_vfd>=0) {
+            *was_ro=trig_ro; (void)oc_join(mnt_path,32,trig_path,"");
+            return trig_vfd;
+        }
+        if (err_out) *err_out=(trig_cnt>1u)?"multiple_usb_volumes":"usb_not_found";
+        return -1;
+    }
+    if (all_cnt==1u && all_vfd>=0) {
+        *was_ro=all_ro; (void)oc_join(mnt_path,32,all_path,"");
+        return all_vfd;
+    }
+    if (all_vfd>=0 && all_vfd!=trig_vfd) (void)oc_close(all_vfd);
+    if (all_cnt>1u && trig_cnt==1u && trig_vfd>=0) {
+        *was_ro=trig_ro; (void)oc_join(mnt_path,32,trig_path,"");
+        return trig_vfd;
+    }
+    if (trig_vfd>=0) (void)oc_close(trig_vfd);
+    if (err_out) *err_out=(all_cnt>1u)?"multiple_usb_volumes":"usb_not_found";
+    return -1;
 }
 
 int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
@@ -2068,8 +2117,10 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     }
 
     /* Validate target paths and resolve ring slot/seq under diag.lock BEFORE remounting RW. */
-    if (!dg_reg_or_absent(vfd,"open-connect-diagnostics.txt") ||
-        !dg_reg_or_absent(vfd,"open-connect-diagnostics.txt.tmp")) {
+    int write_root=manual || (is_boot && oc_absent_at(vfd,"open-connect-diagnostics.txt"));
+    if (write_root &&
+        (!dg_reg_or_absent(vfd,"open-connect-diagnostics.txt") ||
+         !dg_reg_or_absent(vfd,"open-connect-diagnostics.txt.tmp"))) {
         if (dlfd>=0) (void)oc_close(dlfd);
         if (ram>=0) (void)oc_close(ram);
         (void)oc_close(vfd); return 0;
@@ -2095,7 +2146,8 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             !dg_reg_or_absent(lfd,"index.txt.tmp") ||
             !dg_reg_or_absent(lfd,"diag.tmp") ||
             (is_boot && (!dg_reg_or_absent(lfd,"boot.txt") || !dg_reg_or_absent(lfd,"boot.tmp"))) ||
-            (is_fallback_boot && (!dg_reg_or_absent(lfd,"fallback-boot.txt") || !dg_reg_or_absent(lfd,"fallback-boot.tmp")))) {
+            (is_fallback_boot && (!dg_reg_or_absent(lfd,"fallback-boot.txt") || !dg_reg_or_absent(lfd,"fallback-boot.tmp"))) ||
+            (manual && !dg_reg_or_absent(lfd,"manual.tmp"))) {
             (void)oc_close(lfd);
             if (dlfd>=0) (void)oc_close(dlfd);
             if (ram>=0) (void)oc_close(ram);
@@ -2129,8 +2181,10 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
                 }
             }
         }
-        char rname[24]; dg_ring_name(slot,rname);
-        if (!dg_reg_or_absent(lfd,rname)) {
+        char rname[24], mname[24];
+        dg_slot_name("diag-",slot,rname);
+        dg_slot_name("manual-",slot,mname);
+        if (!dg_reg_or_absent(lfd,rname) || (manual && !dg_reg_or_absent(lfd,mname))) {
             (void)oc_close(lfd);
             if (dlfd>=0) (void)oc_close(dlfd);
             if (ram>=0) (void)oc_close(ram);
@@ -2167,7 +2221,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     dg_nl(&out);
     if (truncated) oc_log_str(&out,kTrunc);
 
-    int remounted=0, blocked=0, ok=0, wrote_root=0;
+    int remounted=0, blocked=0, ok=0, sync_vfd=0;
     oc_cut("diag_before_remount");
     if (oc_block()<0) goto done;
     blocked=1;
@@ -2177,20 +2231,24 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     }
     oc_cut("diag_rw");
     {
-        wrote_root=dg_write_atomic(vfd,"open-connect-diagnostics.txt.tmp",
-                                   "open-connect-diagnostics.txt",out.buf,out.used);
-        ok=wrote_root;
+        ok=1;
+        if (write_root) {
+            ok=dg_write_atomic(vfd,"open-connect-diagnostics.txt.tmp",
+                               "open-connect-diagnostics.txt",out.buf,out.used);
+            if (ok) sync_vfd=1;
+        }
         if (ok) {
             if (lfd<0) {
                 if (oc_mkdir(vfd,"open-connect-logs",0755)<0) ok=0;
                 else {
+                    sync_vfd=1;
                     long fd=oc_openat(vfd,"open-connect-logs",OC_DIRECTORY,0);
                     if (fd>=0) lfd=(int)fd; else ok=0;
                 }
             }
             if (ok && lfd>=0) {
                 char rname[24], next_s[24], seq_s[24], next_line[64];
-                dg_ring_name(slot,rname);
+                dg_slot_name("diag-",slot,rname);
                 unsigned next_slot=(slot+1u>=OC_DIAG_RING_SLOTS)?0u:(slot+1u);
                 oc_u64 next_seq=(seq<~0ULL)?(seq+1ULL):seq;
                 oc_u64_dec(next_slot,next_s);
@@ -2206,11 +2264,16 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
                 if (rok && is_fallback_boot) {
                     (void)dg_write_atomic(lfd,"fallback-boot.tmp","fallback-boot.txt",out.buf,out.used);
                 }
+                if (rok && manual) {
+                    char mname[24];
+                    dg_slot_name("manual-",slot,mname);
+                    (void)dg_write_atomic(lfd,"manual.tmp",mname,out.buf,out.used);
+                }
                 if (rok && oc_sync(lfd)<0) rok=0;
                 if (!rok) ok=0;
             }
         }
-        if (wrote_root && oc_sync(vfd)<0) ok=0;
+        if (sync_vfd && oc_sync(vfd)<0) ok=0;
     }
 done:
     if (lfd>=0 && oc_close(lfd)<0) ok=0;

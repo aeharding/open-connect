@@ -2662,12 +2662,68 @@ class NativeInstall(unittest.TestCase):
             self.assertNotEqual(p_usb_dg.returncode, 0)
             self.assertEqual(r_usb_dg["error"], "invalid_request")
 
-            # Successful manual export without open-connect-log sentinel on RO vfat.
+            # Successful manual export without open-connect-log sentinel on RO vfat
+            # writes root open-connect-diagnostics.txt, ring diag-000.txt, and pinned manual-000.txt.
             p_dg, r_dg = self._call_api(api_bin, set_sess, snap2, "export", "diag", env=env_wl)
             self.assertEqual(p_dg.returncode, 0, (r_dg, p_dg.stderr))
             self.assertTrue(r_dg["ok"] and r_dg["revision"] == snap2)
-            self.assertIn("reason=manual\n", (vol / "open-connect-diagnostics.txt").read_text())
+            root_dg_txt = (vol / "open-connect-diagnostics.txt").read_text()
+            self.assertIn("reason=manual\n", root_dg_txt)
+            self.assertEqual((vol / "open-connect-logs/diag-000.txt").read_text(), root_dg_txt)
+            self.assertEqual((vol / "open-connect-logs/manual-000.txt").read_text(), root_dg_txt)
+            self.assertEqual((vol / "open-connect-logs/index.txt").read_text(), "1 1\n")
+            self.assertFalse((vol / "open-connect-logs/manual.tmp").exists())
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", (root / "proc/self/mounts").read_text())
+
+            # Dual-USB manual export tie-breaker via API (oc-api.c pre-check + oc-compose.c):
+            # 2 vfat volumes with 0 or 2 triggers -> multiple_usb_volumes;
+            # 2 vfat volumes with 1 regular open-connect-log trigger -> exports to that volume.
+            vol2_dg = root / "tmp/mnt/sdb1"
+            vol2_dg.mkdir(mode=0o700, exist_ok=True)
+            saved_mounts_dg = (root / "proc/self/mounts").read_text()
+            (root / "proc/self/mounts").write_text(
+                base_mounts
+                + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+                + "/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime 0 0\n"
+            )
+            p_dg_m0, r_dg_m0 = self._call_api(
+                api_bin, set_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertNotEqual(p_dg_m0.returncode, 0)
+            self.assertEqual(r_dg_m0["error"], "multiple_usb_volumes")
+
+            # Symlink open-connect-log does NOT break the tie.
+            (vol2_dg / "open-connect-log").symlink_to(target)
+            p_dg_ms, r_dg_ms = self._call_api(
+                api_bin, set_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertNotEqual(p_dg_ms.returncode, 0)
+            self.assertEqual(r_dg_ms["error"], "multiple_usb_volumes")
+            (vol2_dg / "open-connect-log").unlink()
+
+            # Unique regular open-connect-log on sdb1 breaks the tie and exports to sdb1 only.
+            (vol2_dg / "open-connect-log").write_text("")
+            p_dg_tb, r_dg_tb = self._call_api(
+                api_bin, set_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertEqual(p_dg_tb.returncode, 0, (r_dg_tb, p_dg_tb.stderr))
+            self.assertIn("reason=manual\n", (vol2_dg / "open-connect-diagnostics.txt").read_text())
+            self.assertIn(
+                "reason=manual\n", (vol2_dg / "open-connect-logs/manual-000.txt").read_text()
+            )
+            self.assertEqual((vol / "open-connect-logs/index.txt").read_text(), "1 1\n")
+            self.assertIn("/tmp/mnt/sdb1 vfat ro,noatime", (root / "proc/self/mounts").read_text())
+
+            # Both volumes carrying open-connect-log -> multiple_usb_volumes.
+            (vol / "open-connect-log").write_text("")
+            p_dg_m2, r_dg_m2 = self._call_api(
+                api_bin, set_sess, snap2, "export", "diag", env=env_wl
+            )
+            self.assertNotEqual(p_dg_m2.returncode, 0)
+            self.assertEqual(r_dg_m2["error"], "multiple_usb_volumes")
+            (vol / "open-connect-log").unlink()
+            shutil.rmtree(vol2_dg)
+            (root / "proc/self/mounts").write_text(saved_mounts_dg)
 
             # Unbooted package mismatch (ram/selected points to older pkg) -> restart_required.
             alt_cfg = (
@@ -3088,33 +3144,39 @@ class NativeInstall(unittest.TestCase):
                 self.assertNotIn(absent_hdr, text)
 
             # 4) OC_STOCK fallback (ram/selected absent, budget=0, NVRAM absent) still captures!
+            #    acc_off writes ONLY to open-connect-logs/diag-001.txt (no root double-write).
             (ram / "selected").unlink()
             nv_key.unlink()
             rec[9] = "0"
             (data / "record").write_text("|".join(rec) + "\n")
             r_fb = run_diag("acc_off", "fallback-body\n")
             self.assertEqual(r_fb.returncode, 0, r_fb.stderr)
-            fb_text = diag_p.read_text()
+            # Root open-connect-diagnostics.txt MUST remain untouched (still initial boot).
+            self.assertEqual(diag_p.read_text(), text)
+            # Previous boot capture preserved in open-connect-logs/diag-000.txt AND pinned boot.txt!
+            log_dir = vol / "open-connect-logs"
+            self.assertTrue(log_dir.is_dir() and not log_dir.is_symlink())
+            self.assertIn("reason=boot\n", (log_dir / "diag-000.txt").read_text())
+            self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
+            fb_text = (log_dir / "diag-001.txt").read_text()
             self.assertIn("reason=acc_off\n", fb_text)
             self.assertIn("selected=0\n", fb_text)
             self.assertIn("budget:0", fb_text)
             self.assertIn("nvram=absent\n", fb_text)
             self.assertIn("ring_slot=1\n", fb_text)
             self.assertIn("ring_seq=1\n", fb_text)
-            # Previous boot capture preserved in open-connect-logs/diag-000.txt AND pinned boot.txt!
-            log_dir = vol / "open-connect-logs"
-            self.assertTrue(log_dir.is_dir() and not log_dir.is_symlink())
-            self.assertIn("reason=boot\n", (log_dir / "diag-000.txt").read_text())
-            self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
-            self.assertIn("reason=acc_off\n", (log_dir / "diag-001.txt").read_text())
+            self.assertIn("fallback-body\n", fb_text)
             self.assertEqual((log_dir / "index.txt").read_text(), "2 2\n")
             # Neither normal boot (selected=1) nor acc_off (selected=0) pins fallback-boot.txt.
             self.assertFalse((log_dir / "fallback-boot.txt").exists())
+            self.assertEqual(list(log_dir.glob("manual-*.txt")), [])
 
             # 4b) Fallback boot (reason=boot && selected=0) pins open-connect-logs/fallback-boot.txt,
-            #     and a subsequent normal boot (selected=1) updates boot.txt without overwriting it!
+            #     does NOT clobber existing root open-connect-diagnostics.txt, and a subsequent
+            #     normal boot (selected=1) updates boot.txt without overwriting fallback-boot.txt!
             r_fb_boot = run_diag("boot", "budget0-fallback-boot\n")
             self.assertEqual(r_fb_boot.returncode, 0, r_fb_boot.stderr)
+            self.assertEqual(diag_p.read_text(), text)
             fb_boot_p = log_dir / "fallback-boot.txt"
             self.assertTrue(fb_boot_p.is_file() and not fb_boot_p.is_symlink())
             self.assertFalse((log_dir / "fallback-boot.tmp").exists())
@@ -3194,7 +3256,9 @@ class NativeInstall(unittest.TestCase):
                 self.assertIn(f"seq={seq_idx}\n", slot_text)
                 self.assertIn(f"ring_slot={expect_ring_slot}\n", slot_text)
                 self.assertIn(f"ring_seq={expect_ring_seq}\n", slot_text)
-            self.assertIn("seq=2\n", diag_p.read_text())
+            # Periodic ticks MUST NOT double-write or overwrite root open-connect-diagnostics.txt.
+            self.assertEqual(diag_p.read_text(), text)
+            self.assertNotIn("seq=2\n", diag_p.read_text())
             self.assertEqual((log_dir / "index.txt").read_text(), "1 721\n")
             self.assertFalse((log_dir / "diag-720.txt").exists())
             self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
@@ -3323,11 +3387,12 @@ class NativeInstall(unittest.TestCase):
                 if proc_pipe.poll() is None:
                     proc_pipe.kill()
                     proc_pipe.wait(timeout=5)
-            pipe_text = diag_p.read_text()
+            pipe_text = (log_dir / "diag-001.txt").read_text()
             self.assertIn("part1\npart2\n", pipe_text)
             self.assertIn("mt=1 gen=2 post_stdin=1\n", pipe_text)
             self.assertNotIn("pre_stdin=1", pipe_text)
             self.assertNotIn("[TRUNCATED]", pipe_text)
+            self.assertEqual(diag_p.read_text(), text)
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
 
             # 8a2) SIGTERM before remount kills cleanly (USB stays ro); SIGTERM mid-write
@@ -3344,7 +3409,7 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(r_term_pre.returncode, -signal.SIGTERM)
             self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
-            self.assertNotIn("before-remount-body", diag_p.read_text())
+            self.assertNotIn("before-remount-body", (log_dir / "diag-002.txt").read_text())
 
             r_term_rw = subprocess.run(
                 [str(inst_bin), "--write-diag", "periodic"],
@@ -3356,8 +3421,8 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(r_term_rw.returncode, -signal.SIGTERM)
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
-            self.assertFalse((vol / "open-connect-diagnostics.txt.tmp").exists())
-            self.assertIn("survived-term-body\n", diag_p.read_text())
+            self.assertFalse((log_dir / "diag.tmp").exists())
+            self.assertIn("survived-term-body\n", (log_dir / "diag-002.txt").read_text())
 
             # Error exit on remount,rw failure unblocks pending SIGTERM cleanly.
             os.utime(mounts_p, (1, 1))
@@ -3376,7 +3441,7 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_term_rw_fail.returncode, -signal.SIGTERM)
             self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
-            self.assertNotIn("remount-fail-body", diag_p.read_text())
+            self.assertNotIn("remount-fail-body", (log_dir / "diag-003.txt").read_text())
 
             # Late-failing remount,rw (flipped mount rw before returning failure) still
             # remounts back to ro on cleanup before unblocking pending signals.
@@ -3390,7 +3455,7 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertNotEqual(r_rw_late.returncode, 0)
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
-            self.assertNotIn("rw-late-body", diag_p.read_text())
+            self.assertNotIn("rw-late-body", (log_dir / "diag-003.txt").read_text())
 
             r_rw_late_term = subprocess.run(
                 [str(inst_bin), "--write-diag", "periodic"],
@@ -3406,15 +3471,15 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(r_rw_late_term.returncode, -signal.SIGTERM)
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
-            self.assertNotIn("rw-late-term-body", diag_p.read_text())
+            self.assertNotIn("rw-late-term-body", (log_dir / "diag-003.txt").read_text())
 
             # 8a3) Hitting the 128 KiB oc_diag_out cap (either raw stdin > 128 KiB or
             #      header + stdin > 128 KiB) appends an explicit [TRUNCATED] marker.
-            for big_len in (140_000, 130_500):
+            for idx_big, big_len in enumerate((140_000, 130_500), start=3):
                 with self.subTest(big_len=big_len):
                     r_big = run_diag("periodic", ("X" * 99 + "\n") * (big_len // 100))
                     self.assertEqual(r_big.returncode, 0, r_big.stderr)
-                    raw_bytes = diag_p.read_bytes()
+                    raw_bytes = (log_dir / f"diag-{idx_big:03d}.txt").read_bytes()
                     self.assertLessEqual(len(raw_bytes), 131072)
                     big_text = raw_bytes.decode()
                     self.assertTrue(
@@ -3475,9 +3540,72 @@ class NativeInstall(unittest.TestCase):
                 man_text,
             )
             self.assertIn("manual-body\n", man_text)
-            # Manual export also archives into open-connect-logs/ and upgrades index.txt to dual-int.
-            self.assertIn("reason=manual\n", (log_dir / "diag-001.txt").read_text())
+            # Manual export also archives into open-connect-logs/, pins manual-001.txt,
+            # and upgrades index.txt to dual-int.
+            self.assertEqual((log_dir / "diag-001.txt").read_text(), man_text)
+            self.assertEqual((log_dir / "manual-001.txt").read_text(), man_text)
+            self.assertFalse((log_dir / "manual.tmp").exists())
             self.assertEqual((log_dir / "index.txt").read_text(), "2 2\n")
+
+            # Symlinked manual-NNN.txt and manual.tmp are refused BEFORE RW remount.
+            man2_p = log_dir / "manual-002.txt"
+            man2_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_man = run_diag("manual", "nope-man\n")
+            self.assertNotEqual(r_sym_man.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            man2_p.unlink()
+
+            man_tmp_p = log_dir / "manual.tmp"
+            man_tmp_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_man_tmp = run_diag("manual", "nope-man-tmp\n")
+            self.assertNotEqual(r_sym_man_tmp.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            man_tmp_p.unlink()
+
+            # Symlinked root open-connect-diagnostics.txt and .tmp are refused on manual
+            # BEFORE RW remount.
+            diag_saved = diag_p.read_text()
+            diag_p.unlink()
+            diag_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_root = run_diag("manual", "nope-root\n")
+            self.assertNotEqual(r_sym_root.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            diag_p.unlink()
+            diag_p.write_text(diag_saved)
+
+            diag_tmp_p = vol / "open-connect-diagnostics.txt.tmp"
+            diag_tmp_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_root_tmp = run_diag("manual", "nope-root-tmp\n")
+            self.assertNotEqual(r_sym_root_tmp.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            diag_tmp_p.unlink()
+
+            # Tight-space failure while pinning manual-002.txt is best-effort: cleans up
+            # manual.tmp, still updates root open-connect-diagnostics.txt, diag-002.txt,
+            # and index.txt, and restores RO cleanly.
+            r_man_nospace = subprocess.run(
+                [str(inst_bin), "--write-diag", "manual"],
+                input="manual-nospace-body\n",
+                env={**env, "OC_HOST_DIAG_WRITE_FAIL": "manual-002.txt"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_man_nospace.returncode, 0, r_man_nospace.stderr)
+            self.assertFalse(man_tmp_p.exists())
+            self.assertFalse(man2_p.exists())
+            self.assertIn("manual-nospace-body\n", diag_p.read_text())
+            self.assertIn("manual-nospace-body\n", (log_dir / "diag-002.txt").read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "3 3\n")
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
 
             # Symlinked devmgr-status and touch-aa.diag are omitted via oc_beneath without aborting export.
             outside_dm = root / "outside-devmgr-status"
@@ -3497,19 +3625,59 @@ class NativeInstall(unittest.TestCase):
             self.assertNotIn("SYMLINK_TOUCH_AA_SECRET", man_sym_text)
             self.assertIn("--- usbmgr_diag ---", man_sym_text)
             self.assertIn("symlink-omit-body\n", man_sym_text)
+            self.assertEqual((log_dir / "manual-003.txt").read_text(), man_sym_text)
             (ram / "devmgr-status").unlink()
             (ram / "touch-aa.diag").unlink()
 
-            (vol / "open-connect-log").write_text("")
+            # Dual-USB manual export tie-breaker in oc-compose.c:
+            # With sda1 + sdb1 mounted, unique open-connect-log on sdb1 selects sdb1 (and leaves sda1 alone);
+            # unique open-connect-log on sda1 selects sda1; both carrying it -> multiple_usb_volumes;
+            # symlink open-connect-log -> multiple_usb_volumes.
             mounts_p.write_text(
                 base_mounts
                 + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
                 + "/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime 0 0\n"
             )
+            (vol2 / "open-connect-log").symlink_to(outside)
+            r_sym_tb = run_diag("manual", "sym-tiebreak\n")
+            self.assertNotEqual(r_sym_tb.returncode, 0)
+            self.assertEqual(r_sym_tb.stdout.strip(), "multiple_usb_volumes")
+            (vol2 / "open-connect-log").unlink()
+
+            (vol2 / "open-connect-log").write_text("")
+            r_tb_b = run_diag("manual", "tiebreak-sdb1\n")
+            self.assertEqual(r_tb_b.returncode, 0, r_tb_b.stderr)
+            self.assertIn("tiebreak-sdb1\n", (vol2 / "open-connect-diagnostics.txt").read_text())
+            self.assertIn(
+                "tiebreak-sdb1\n", (vol2 / "open-connect-logs/manual-000.txt").read_text()
+            )
+            self.assertEqual(diag_p.read_text(), man_sym_text)
+            self.assertIn("/tmp/mnt/sdb1 vfat ro,noatime", mounts_p.read_text())
+
+            (vol / "open-connect-log").write_text("")
+            r_tb_both = run_diag("manual", "tiebreak-both\n")
+            self.assertNotEqual(r_tb_both.returncode, 0)
+            self.assertEqual(r_tb_both.stdout.strip(), "multiple_usb_volumes")
+            (vol2 / "open-connect-log").unlink()
+
+            r_tb_a = run_diag("manual", "tiebreak-sda1\n")
+            self.assertEqual(r_tb_a.returncode, 0, r_tb_a.stderr)
+            man_sda1_text = diag_p.read_text()
+            self.assertIn("tiebreak-sda1\n", man_sda1_text)
+            self.assertEqual((log_dir / "manual-004.txt").read_text(), man_sda1_text)
+
+            # Subsequent periodic snapshot MUST NOT clobber root open-connect-diagnostics.txt
+            # or pinned manual-004.txt.
+            r_post_man_per = run_diag("periodic", "post-manual-periodic\n")
+            self.assertEqual(r_post_man_per.returncode, 0, r_post_man_per.stderr)
+            self.assertEqual(diag_p.read_text(), man_sda1_text)
+            self.assertEqual((log_dir / "manual-004.txt").read_text(), man_sda1_text)
+            self.assertIn("post-manual-periodic\n", (log_dir / "diag-005.txt").read_text())
 
             # 9) Actual session.sh reason=usb snippet (no stdin clobbering!) writes --diag-body output
-            #    into open-connect-diagnostics.txt, and case-insensitive syslog filter drops
-            #    OCUSB|<token>|start, token=, lowercase ssid=/psk=, SerialNumber, PhoneBook, GPS.
+            #    into the ring slot (without overwriting root open-connect-diagnostics.txt), and
+            #    case-insensitive syslog filter drops OCUSB|<token>|start, token=, lowercase
+            #    ssid=/psk=, SerialNumber, PhoneBook, GPS.
             import shlex
             import sys
 
@@ -3535,6 +3703,7 @@ class NativeInstall(unittest.TestCase):
                 "/tmp/mnt/$v/open-connect-log", f"{vol.parent}/$v/open-connect-log"
             )
             s_env = {**env, "PATH": str(shim_dir) + os.pathsep + env.get("PATH", "")}
+            usb_slot = int((log_dir / "index.txt").read_text().split()[0])
             s_res = subprocess.run(
                 ["sh", "-c", f"set -eu; work={shlex.quote(str(sess_work))}\n{usb_snip}"],
                 env=s_env,
@@ -3543,9 +3712,11 @@ class NativeInstall(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(s_res.returncode, 0, s_res.stderr)
-            usb_text = diag_p.read_text()
+            usb_text = (log_dir / f"diag-{usb_slot:03d}.txt").read_text()
             self.assertIn("reason=usb\n", usb_text)
             self.assertIn("=== SYSTEM ===\n", usb_text)
+            # Root open-connect-diagnostics.txt stays pinned to the manual export.
+            self.assertEqual(diag_p.read_text(), man_sda1_text)
 
             # Execute the real session.sh --diag-body syslog, net_tcp, netstat_tcpext,
             # interrupts, d_state_procs, usb_role_mode, devmgr_debug redaction, dmesg redaction,
@@ -3589,7 +3760,20 @@ class NativeInstall(unittest.TestCase):
                 "PowerSource state=ACC_ON\n"
                 "ChargingThreshold updated=101\n"
                 "usbroleswitch mode=0 host\n"
-                "carplayd [PlatformAudio] AudioQueue write 4096 bytes\n"
+                "00:36:50.246 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0\n"
+                "00:36:50.246 Std[] Info (: ) 1970-01-01 12:32:32.006552 AM [PlatformAudio] ### CarPlayAudioStop called me->audioType=0, me->audio=2, me->input=0\n"
+                "00:36:50.249 Std[] Info (: ) 1970-01-01 12:32:32.118740 AM [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Successr\n"
+                "00:36:50.249 Std[] Info (: ) 1970-01-01 12:32:39.215415 AM [PlatformAudio] ### CarPlayAudioPrepare - audioType=0, audio=2, inStream->input=0\n"
+                "00:46:00.228 Std[] Info (: )  TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0\n"
+                "00:46:01.000 Std[] Error (: ) [PlatformAudio] ### CarPlayAudioStart failed rc=-1\n"
+                "BLM_CARPLAY Warn Ignore this event. because the same entityType.\n"
+                "BLM_CARPLAY Warn (ScreenResourceState.cpp:432 SelectDevice) State:[CarPlayHoldingScreen] This event is not support.\n"
+                "L_jciBTHF HFP SCO audio link up\n"
+                "L_jciBTAUDIO A2DP AVRCP stream ready\n"
+                "AudioManagement audio_manager audioMgr AudioFocus granted\n"
+                "ALSA pcm xrun underrun recovered\n"
+                "PowerMgr Shutdown Watchdog check\n"
+                "kernel Out of memory OOM killer SIGSEGV segfault sm_svclauncher\n"
                 "GUI_CARPLAY LimitedUI not change (mask=0)\n"
                 "L_jciCARPLAY AudioFocusChangeNotify mode 3 not supported\n"
                 'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1457)"UnderSpeed"\n'
@@ -3640,21 +3824,68 @@ class NativeInstall(unittest.TestCase):
                 "    print('[   12.39] usb 1-1: SerialID=DMESG_SID_1')\n"
                 "    print('[   12.40] car: VIN: JM1DMESGCOLON001')\n"
                 "    print('[   12.41] wlcore: FrameInfo ok TimeInfo ok')\n"
+                "    print('[   12.42] Attention: Writing register 0x0E internally.')\n"
+                "    print('[   12.43] GpioChip.c: Failed to find a pin named: Reverse')\n"
             )
             fake_bb.chmod(0o700)
             fake_proc = root / "fake-proc"
-            (fake_proc / "101").mkdir(parents=True)
+            (fake_proc / "101/fd").mkdir(parents=True)
+            (fake_proc / "102/fd").mkdir(parents=True)
             (fake_proc / "202").mkdir(parents=True)
             (fake_proc / "303").mkdir(parents=True)
+            (fake_proc / "101/comm").write_text("carplayd\n")
             (fake_proc / "101/stat").write_text(
-                "101 (carplayd) S 1 1 1 0 -1 0 0 0 0 0 300 100 0 0 5 -15 1 0 10\n"
+                "101 (carplayd) S 1 1 1 0 -1 0 0 0 0 0 300 100 50 25 5 -15 4 0 10\n"
+            )
+            (fake_proc / "101/status").write_text(
+                "Name:\tcarplayd\nThreads:\t4\nVmSize:\t  123456 kB\nVmRSS:\t   11992 kB\n"
+            )
+            for fd_i in range(3):
+                (fake_proc / f"101/fd/{fd_i}").write_text("")
+            (fake_proc / "102/comm").write_text("ipoddev_full_au\n")
+            (fake_proc / "102/stat").write_text(
+                "102 (ipoddev_full_au) S 1 1 1 0 -1 0 0 0 0 0 10 5 0 0 20 0 2 0 15\n"
+            )
+            (fake_proc / "102/status").write_text(
+                "Name:\tipoddev_full_au\nThreads:\t2\nVmSize:\t   40960 kB\nVmRSS:\t    4096 kB\n"
             )
             (fake_proc / "202/stat").write_text(
-                "202 (jcinavi (nav)) S 1 1 1 0 -1 0 0 0 0 0 800 400 0 0 20 0 1 0 20\n"
+                "202 (jcinavi (nav)) S 1 1 1 0 -1 0 0 0 0 0 800 400 10 20 20 0 6 0 20\n"
             )
             (fake_proc / "303/stat").write_text(
                 "303 (idle) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 30\n"
             )
+            fake_meminfo = fake_proc / "meminfo"
+            fake_meminfo.write_text(
+                "MemTotal:         782336 kB\n"
+                "MemFree:          281180 kB\n"
+                "Buffers:           12340 kB\n"
+                "Cached:           152000 kB\n"
+                "AnonPages:        232692 kB\n"
+                "Shmem:              4096 kB\n"
+                "Slab:              28000 kB\n"
+                "SReclaimable:      10000 kB\n"
+                "SUnreclaim:        18000 kB\n"
+                "PageTables:         3200 kB\n"
+                "VmallocTotal:     524288 kB\n"
+            )
+            fake_stat = fake_proc / "stat"
+            fake_stat.write_text(
+                "cpu  1000 10 500 5000 0 12 34 0 0 0\n"
+                "cpu0 600 5 300 2000 0 10 30 0 0 0\n"
+                "cpu1 400 5 200 3000 0 2 4 0 0 0\n"
+                "intr 987654" + (" 0" * 400) + "\n"
+                "ctxt 1234567\n"
+                "btime 1700000000\n"
+                "processes 350165\n"
+                "procs_running 2\n"
+                "procs_blocked 5\n"
+                "softirq 88888 0 1000 0 0 0 0 0 0 0 0\n"
+            )
+            fake_cpu_khz = fake_proc / "scaling_cur_freq"
+            fake_cpu_khz.write_text("792000\n")
+            fake_cpu_gov = fake_proc / "scaling_governor"
+            fake_cpu_gov.write_text("interactive\n")
             fake_interrupts = fake_proc / "interrupts"
             fake_interrupts.write_text(
                 "           CPU0       CPU1       \n"
@@ -3698,11 +3929,21 @@ class NativeInstall(unittest.TestCase):
                 .replace("/tmp/devmgr_debug.txt", str(fake_devmgr_debug))
                 .replace("/usr/sbin/iw", str(fake_iw))
                 .replace("/bin/busybox", str(fake_bb))
-                .replace("/proc/[0-9]*/stat", f"{fake_proc}/[0-9]*/stat")
+                .replace("/proc/[0-9]*", f"{fake_proc}/[0-9]*")
+                .replace("/proc/meminfo", str(fake_meminfo))
+                .replace("/proc/stat", str(fake_stat))
                 .replace("/proc/interrupts", str(fake_interrupts))
                 .replace("/proc/net/netstat", str(fake_netstat))
                 .replace("/proc/net/tcp", str(fake_tcp))
                 .replace("/proc/net/arp", str(fake_arp))
+                .replace(
+                    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq",
+                    str(fake_cpu_khz),
+                )
+                .replace(
+                    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+                    str(fake_cpu_gov),
+                )
                 .replace("/proc/sys/net/ipv4/tcp_low_latency", str(fake_ll))
                 .replace("/proc/sys/net/ipv4/tcp_rmem", str(fake_rmem))
                 .replace("/proc/driver/usbroleswitch/0/mode", str(fake_usb_role))
@@ -3720,10 +3961,22 @@ class NativeInstall(unittest.TestCase):
                 timeout=15,
                 check=True,
             )
+            self.assertIn("cpu0_khz=792000\n", flt.stdout)
+            self.assertIn("cpu0_gov=interactive\n", flt.stdout)
             self.assertIn("tcp_low_latency=1\n", flt.stdout)
             self.assertIn("tcp_rmem=4096 87380 4194304\n", flt.stdout)
             self.assertIn("usb_role_mode=0\n", flt.stdout)
             self.assertIn("ap_ch_is_dominant=<unavailable>\n", flt.stdout)
+            self.assertIn("--- df ---\n", flt.stdout)
+            mem_block = flt.stdout.split("--- meminfo ---\n", 1)[1].split("--- stat ---", 1)[0]
+            for mk in ("Shmem:", "Slab:", "SReclaimable:", "SUnreclaim:", "PageTables:"):
+                self.assertIn(mk, mem_block)
+            self.assertNotIn("VmallocTotal:", mem_block)
+            stat_block = flt.stdout.split("--- stat ---\n", 1)[1].split("--- interrupts ---", 1)[0]
+            self.assertIn("intr 987654\n", stat_block)
+            self.assertIn("procs_blocked 5\n", stat_block)
+            self.assertIn("softirq 88888", stat_block)
+            self.assertNotIn("intr 987654 0", stat_block)
             irq_block = flt.stdout.split("--- interrupts ---\n", 1)[1].split("--- procs ---", 1)[0]
             self.assertIn("CPU0", irq_block)
             self.assertIn("ehci_hcd:usb1", irq_block)
@@ -3732,6 +3985,17 @@ class NativeInstall(unittest.TestCase):
             self.assertNotIn("sdma", irq_block)
             self.assertNotIn("Timer broadcast", irq_block)
             self.assertNotIn("Err:", irq_block)
+            procs_block = flt.stdout.split("--- procs ---\n", 1)[1].split(
+                "--- d_state_procs ---", 1
+            )[0]
+            self.assertIn(
+                "pid=101 comm=carplayd nice=-15 utime=300 stime=100 threads=4 vsize=123456 kB rss=11992 kB fds=3\n",
+                procs_block,
+            )
+            self.assertIn(
+                "pid=102 comm=ipoddev_full_au nice=0 utime=10 stime=5 threads=2 vsize=40960 kB rss=4096 kB fds=0\n",
+                procs_block,
+            )
             # With no D-state tasks, --- d_state_procs --- is gracefully empty.
             dstate_empty = flt.stdout.split("--- d_state_procs ---\n", 1)[1].split(
                 "--- top_procs ---", 1
@@ -3761,8 +4025,14 @@ class NativeInstall(unittest.TestCase):
             top_block = flt.stdout.split("--- top_procs ---\n", 1)[1].split("\n===", 1)[0]
             top_lines = [ln for ln in top_block.splitlines() if ln.startswith("pid=")]
             self.assertGreaterEqual(len(top_lines), 2)
-            self.assertIn("pid=202 comm=jcinavi (nav) nice=0 utime=800 stime=400", top_lines[0])
-            self.assertIn("pid=101 comm=carplayd nice=-15 utime=300 stime=100", top_lines[1])
+            self.assertIn(
+                "pid=202 comm=jcinavi (nav) nice=0 utime=800 stime=400 cutime=10 cstime=20 threads=6",
+                top_lines[0],
+            )
+            self.assertIn(
+                "pid=101 comm=carplayd nice=-15 utime=300 stime=100 cutime=50 cstime=25 threads=4",
+                top_lines[1],
+            )
             self.assertNotIn("pid=303", top_block)
             devmgr_dbg_block = flt.stdout.split("--- devmgr_debug (non-ping tail) ---\n", 1)[
                 1
@@ -3800,6 +4070,8 @@ class NativeInstall(unittest.TestCase):
                 "SecretBTPhone",
                 "JM1DMESG00000002",
                 "JM1DMESGCOLON001",
+                "Attention: Writing register 0x0E internally.",
+                "Failed to find a pin named: Reverse",
             ):
                 self.assertNotIn(dmesg_forbid, dmesg_block)
             self.assertIn("=== SYSTEM LOG (filtered) ===\n", flt.stdout)
@@ -3809,6 +4081,14 @@ class NativeInstall(unittest.TestCase):
                 "wlcore tx_retries=42 ok",
                 "TouchScreen event rate=50Hz",
                 "TUI reader thread: errno = 2",
+                "TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioStart called",
+                "Error (: ) [PlatformAudio] ### CarPlayAudioStart failed rc=-1",
+                "L_jciBTHF HFP SCO audio link up",
+                "L_jciBTAUDIO A2DP AVRCP stream ready",
+                "AudioManagement audio_manager audioMgr AudioFocus granted",
+                "ALSA pcm xrun underrun recovered",
+                "PowerMgr Shutdown Watchdog check",
+                "kernel Out of memory OOM killer SIGSEGV segfault sm_svclauncher",
                 "AirPlay Late frame #315 (196 ms)",
                 "L_jciUSBMGR port 1 device attached",
                 "usbmgr role check ok",
@@ -3829,7 +4109,12 @@ class NativeInstall(unittest.TestCase):
                 "UnderSpeed",
                 "ExceedSpeed",
                 "Unknown context CarPlayUI",
-                "[PlatformAudio]",
+                "12:32:27.867962 AM [PlatformAudio]",
+                "CarPlayAudioStop called",
+                "CarPlayAudioConnectionStatus Notify Successr",
+                "CarPlayAudioPrepare - audioType=0",
+                "Ignore this event. because the same entityType.",
+                "ScreenResourceState.cpp:432 SelectDevice",
                 "LimitedUI not change",
                 "AudioFocusChangeNotify",
                 "OCUSB|",
@@ -3855,18 +4140,22 @@ class NativeInstall(unittest.TestCase):
             ):
                 self.assertNotIn(forbidden, sys_log_out)
 
-            # Adding a D-state task, malformed stat (p < 3), and removing usb_role_mode verifies
-            # D-state capture (including comm with spaces/parens), guard rejection, and <unavailable>.
+            # Adding a D-state task (with wchan), malformed stat (p < 3), and removing usb_role_mode
+            # verifies D-state capture (including comm with spaces/parens and wchan), guard rejection,
+            # <unavailable>, and fast-path acc_off skipping interrupts/input_devices/wireless/devmgr_debug.
             (fake_proc / "404").mkdir(parents=True)
             (fake_proc / "404/stat").write_text(
                 "404 (kworker/u:0 (usb)) D 2 0 0 0 -1 0 0 0 0 0 15 5 0 0 20 0 1 0 40\n"
             )
+            (fake_proc / "404/wchan").write_text("usb_kill_urb\n")
             (fake_proc / "505").mkdir(parents=True)
             (fake_proc / "505/stat").write_text(
                 "(malformed) D 2 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 40\n"
             )
             fake_usb_role.unlink()
-            # reason=acc_off MUST skip the 4 s wlan_rtt ping even when wlan0 ARP has an entry.
+            # reason=acc_off MUST skip heavy sections (interrupts, input_devices, WIRELESS,
+            # devmgr_debug) and wlan_rtt ping while keeping meminfo, stat, procs, d_state_procs,
+            # top_procs, NETWORK, DMESG, and SYSTEM LOG.
             ping_marker.unlink()
             flt_acc = subprocess.run(
                 ["sh", str(sess_log_test), "--diag-body", "acc_off"],
@@ -3881,14 +4170,27 @@ class NativeInstall(unittest.TestCase):
                 "--- top_procs ---", 1
             )[0]
             self.assertIn(
-                "pid=404 ppid=2 comm=kworker/u:0 (usb) state=D nice=0 utime=15 stime=5\n",
+                "pid=404 ppid=2 comm=kworker/u:0 (usb) state=D nice=0 utime=15 stime=5 wchan=usb_kill_urb\n",
                 dstate_block,
             )
             self.assertNotIn("malformed", dstate_block)
             self.assertNotIn("pid=101", dstate_block)
             self.assertNotIn("pid=202", dstate_block)
-            self.assertNotIn("--- wlan_rtt ---", flt_acc.stdout)
+            for skipped_sec in (
+                "--- interrupts ---",
+                "--- input_devices ---",
+                "=== WIRELESS ===",
+                "--- iw_info ---",
+                "--- iw_station_dump ---",
+                "--- iptables_dscp ---",
+                "--- wlan_rtt ---",
+                "--- devmgr_debug (non-ping tail) ---",
+            ):
+                self.assertNotIn(skipped_sec, flt_acc.stdout)
             self.assertFalse(ping_marker.exists())
+            self.assertIn("=== NETWORK ===\n", flt_acc.stdout)
+            self.assertIn("=== DMESG (tail) ===\n", flt_acc.stdout)
+            self.assertIn("=== SYSTEM LOG (filtered) ===\n", flt_acc.stdout)
 
     def test_fresh_install_preflight_console_and_startup_refusals(self):
         with tempfile.TemporaryDirectory() as td:

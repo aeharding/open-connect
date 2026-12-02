@@ -85,8 +85,8 @@
                     chmod 700 "$tmp/$f"
                     [ "$("$F" h "$tmp/$f")" = "$exp" ]
                 done
-                (sh "$tmp/session.sh" --diag-body || :) | timeout -t 20 "$tmp/install" --write-diag "$1"
-            ' _ "$1" </dev/null >/dev/null 2>&1 || :
+                (timeout -t 15 sh "$tmp/session.sh" --diag-body "$1" || :) | timeout -t 30 "$tmp/install" --write-diag "$1"
+            ' _ "$1" </dev/null >/dev/null 2>&1
         }
 
         oc_finish_selection() {
@@ -113,6 +113,7 @@
                             export PATH
                             exec 7>&- 8>&- 9>&-
                             usb_seen=0
+                            boot_tries=0
                             acc_on=0
                             acc_off_sent=0
                             ticks=0
@@ -127,10 +128,12 @@
                                 acc=
                                 read -r acc < /sys/class/gpio/ACC_Sense/value 2>/dev/null || :
                                 if [ "$has_usb" = 1 ]; then
-                                    if [ "$usb_seen" = 0 ]; then
-                                        usb_seen=1
+                                    if [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
+                                        boot_tries=$((boot_tries + 1))
                                         ticks=0
-                                        oc_diag_run boot
+                                        if oc_diag_run boot; then
+                                            usb_seen=1
+                                        fi
                                     fi
                                     if [ "$acc" = 1 ]; then
                                         acc_on=1
@@ -138,15 +141,16 @@
                                         ticks=$((ticks + 1))
                                         if [ "$ticks" -ge 12 ]; then
                                             ticks=0
-                                            oc_diag_run periodic
+                                            oc_diag_run periodic || :
                                         fi
                                     elif [ "$acc" = 0 ] && [ "$acc_on" = 1 ] && [ "$acc_off_sent" = 0 ]; then
                                         acc_off_sent=1
                                         ticks=0
-                                        oc_diag_run acc_off
+                                        oc_diag_run acc_off || :
                                     fi
                                 else
                                     usb_seen=0
+                                    boot_tries=0
                                     ticks=0
                                     if [ "$acc" = 1 ]; then
                                         acc_on=1

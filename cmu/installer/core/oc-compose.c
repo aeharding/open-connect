@@ -1845,12 +1845,17 @@ static char oc_diag_out[131072];
 static int dg_hex(char c) {
     return (c>='0'&&c<='9')||(c>='a'&&c<='f')||(c>='A'&&c<='F');
 }
-static void dg_san(OcLogBuf *o, const char *s, unsigned n) {
-    for (unsigned i=0; i<n && o->used+1<o->cap; ++i) {
+static int dg_san(OcLogBuf *o, const char *s, unsigned n) {
+    int trunc=0;
+    for (unsigned i=0; i<n; ++i) {
         unsigned char c=(unsigned char)s[i];
-        if (c=='\n' || c=='\t' || (c>=0x20 && c<0x7f)) o->buf[o->used++]=(char)c;
+        if (c=='\n' || c=='\t' || (c>=0x20 && c<0x7f)) {
+            if (o->used+1<o->cap) o->buf[o->used++]=(char)c;
+            else trunc=1;
+        }
     }
     o->buf[o->used]=0;
+    return trunc;
 }
 static void dg_nl(OcLogBuf *o) {
     if (o->used>0 && o->buf[o->used-1]!='\n' && o->used+1<o->cap) { o->buf[o->used++]='\n'; o->buf[o->used]=0; }
@@ -1883,9 +1888,9 @@ static __attribute__((noinline)) void dg_file(OcLogBuf *o, int dir, const char *
         unsigned take=(unsigned)r;
         if (one_line) {
             unsigned i=0; while (i<take && cm.line[i]!='\n' && cm.line[i]) ++i;
-            dg_san(o,cm.line,i);
+            (void)dg_san(o,cm.line,i);
             if (i<take) break;
-        } else dg_san(o,cm.line,take);
+        } else (void)dg_san(o,cm.line,take);
         got+=take;
     }
     (void)oc_close((int)fd);
@@ -1922,15 +1927,13 @@ static int dg_write_atomic(int dfd, const char *tmp_name, const char *dst_name,
     return ok;
 }
 
-int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
-    if (err_out) *err_out="export_failed";
-    if (root<0 || !reason || !*reason) return 0;
-    int manual=oc_equal(reason,"manual");
-    int is_boot=oc_equal(reason,"boot");
+static int dg_find_usb_vol(int root, int manual, char mnt_path[32], int *was_ro, const char **err_out) {
     static const char *const vnames[4]={"sda1","sdb1","sdc1","sdd1"};
+    mnt_path[0]=0;
+    *was_ro=0;
     long mnt=oc_beneath(root,"tmp/mnt",OC_DIRECTORY,0);
-    if (mnt<0) { if (err_out) *err_out="usb_not_found"; return 0; }
-    int vfd=-1, was_ro=0, dup=0; char mnt_path[32]; mnt_path[0]=0;
+    if (mnt<0) { if (err_out) *err_out="usb_not_found"; return -1; }
+    int vfd=-1, dup=0;
     for (unsigned i=0; i<4; ++i) {
         char vabs[32]; OcMeta tm={0};
         if (oc_absent_at((int)mnt,vnames[i]) || !oc_join(vabs,sizeof vabs,"/tmp/mnt/",vnames[i])) continue;
@@ -1942,22 +1945,134 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             (void)oc_close((int)vd); continue;
         }
         if (vfd>=0 || dup) { (void)oc_close((int)vd); if (vfd>=0) { (void)oc_close(vfd); vfd=-1; } dup=1; continue; }
-        vfd=(int)vd; was_ro=(mode==2); (void)oc_join(mnt_path,sizeof mnt_path,vabs,"");
+        vfd=(int)vd; *was_ro=(mode==2); (void)oc_join(mnt_path,32,vabs,"");
     }
     (void)oc_close((int)mnt);
-    if (vfd<0) {
-        if (err_out) *err_out=dup?"multiple_usb_volumes":"usb_not_found";
-        return 0;
+    if (vfd<0 && err_out) *err_out=dup?"multiple_usb_volumes":"usb_not_found";
+    return vfd;
+}
+
+int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
+    if (err_out) *err_out="export_failed";
+    if (root<0 || !reason || !*reason) return 0;
+    int manual=oc_equal(reason,"manual");
+    int is_boot=oc_equal(reason,"boot");
+
+    /* Fail fast if no qualifying FAT32 USB target is mounted before draining stdin. */
+    char mnt_path[32]; int was_ro=0;
+    int pre_vfd=dg_find_usb_vol(root,manual,mnt_path,&was_ro,err_out);
+    if (pre_vfd<0) return 0;
+    (void)oc_close(pre_vfd);
+
+    /* Read stdin into oc_diag_out BEFORE acquiring diag.lock so lock hold only covers
+     * USB validation + write (~0.3 s instead of ~3.6 s) and header/body timestamps align. */
+    OcLogBuf body={oc_diag_out,sizeof oc_diag_out,0};
+    body.buf[0]=0;
+    int truncated=0;
+    for (;;) {
+        long r=oc_read(0,cm.line,sizeof cm.line);
+        if (r==-4) continue;
+        if (r<=0) break;
+        if (dg_san(&body,cm.line,(unsigned)r)) truncated=1;
     }
 
     long owner=oc_owner(), group=oc_group();
-    int ram=oc_open_ram_dir(root), dlfd=-1;
+    int ram=oc_open_ram_dir(root);
+
+    OcLogBuf hdr={oc_big_buf,sizeof oc_big_buf,0};
+    hdr.buf[0]=0;
+    oc_log_str(&hdr,"=== OPEN CONNECT DIAGNOSTICS (OCDIAG1) ===\n");
+    oc_log_kv(&hdr,"reason",reason);
+    oc_log_kv(&hdr,"selected",(ram>=0 && !oc_absent_at(ram,"selected"))?"1":"0");
+    {
+        int dfd=oc_open_data_dir(root);
+        if (dfd>=0) {
+            char rbuf[1024], *rf[13], vp[128];
+            if (oc_record_read_any(dfd,owner,group,rbuf,sizeof rbuf,rf)) {
+                if (oc_join4(vp,sizeof vp,"packages/",rf[3],"/VERSION",0)) dg_file(&hdr,dfd,vp,"version",0,0,1);
+                oc_log_kv(&hdr,"package",rf[3]);
+                oc_log_str(&hdr,"record=phase:"); oc_log_str(&hdr,rf[1]);
+                oc_log_str(&hdr," budget:"); oc_log_str(&hdr,rf[9]);
+                oc_log_str(&hdr," acc_off:"); oc_log_str(&hdr,rf[10]);
+                oc_log_str(&hdr," last_boot:"); oc_log_str(&hdr,rf[11]);
+                oc_log_str(&hdr," notice:"); oc_log_str(&hdr,rf[12]); dg_nl(&hdr);
+                if (oc_join4(vp,sizeof vp,"snapshots/",rf[5],"/config",0)) dg_file(&hdr,dfd,vp,"config",1024,0,0);
+            }
+            (void)oc_close(dfd);
+        }
+    }
+    {
+        char bid[40], nv[16];
+        if (ram>=0 && oc_read_boot_id(ram,owner,group,bid)) oc_log_kv(&hdr,"boot_id",bid);
+        else dg_file(&hdr,root,"proc/sys/kernel/random/boot_id","boot_id",0,1,1);
+        static const struct { const char *rel, *hdr; unsigned max_b; unsigned char flags; } items[]={
+            {"proc/uptime","uptime",0,3},
+            {"sys/class/gpio/ACC_Sense/value","acc_sense",0,3},
+            {"feature/wireless-applied","wireless_applied",0,5},
+            {"startup-times","startup_times",1024,4},
+            {"feature/carplay.xml","carplay_xml",4096,4},
+            {"hud-cp.diag","hud_cp_diag",512,4},
+            {"hud-aa.diag","hud_aa_diag",512,4},
+            {"touch-cp.diag","touch_cp_diag",512,4},
+        };
+        for (unsigned i=0; i<sizeof items/sizeof *items; ++i) {
+            int fd=(items[i].flags&4)?ram:root;
+            if (fd>=0) dg_file(&hdr,fd,items[i].rel,items[i].hdr,items[i].max_b,items[i].flags&2,items[i].flags&1);
+        }
+        if (oc_nvram_at(root,nv)) oc_log_kv(&hdr,"nvram",nv);
+    }
+    if (hdr.used+1>=hdr.cap) truncated=1;
+
+    dg_redact_macs(hdr.buf,hdr.used);
+    dg_redact_macs(body.buf,body.used);
+    static const char kTrunc[]="[TRUNCATED]\n";
+    const unsigned kTruncLen=(unsigned)(sizeof kTrunc-1u);
+    const unsigned max_len=(unsigned)(sizeof oc_diag_out-1u);
+    int need_nl=body.used>0 ? (body.buf[body.used-1u]!='\n') : (hdr.used>0 && hdr.buf[hdr.used-1u]!='\n');
+    if (hdr.used+body.used+(need_nl?1u:0u)>max_len) truncated=1;
+    unsigned body_keep=body.used;
+    if (truncated) {
+        unsigned limit=max_len-(kTruncLen+1u);
+        if (hdr.used>limit) hdr.used=limit;
+        unsigned avail=limit-hdr.used;
+        if (body_keep>avail) body_keep=avail;
+    }
+    for (unsigned i=body_keep; i>0; --i)
+        oc_diag_out[hdr.used+i-1u]=oc_diag_out[i-1u];
+    for (unsigned i=0; i<hdr.used; ++i)
+        oc_diag_out[i]=hdr.buf[i];
+    OcLogBuf out={oc_diag_out,sizeof oc_diag_out,hdr.used+body_keep};
+    out.buf[out.used]=0;
+    dg_nl(&out);
+    if (truncated) oc_log_str(&out,kTrunc);
+
+    /* Acquire diag.lock with a bounded ~3 s retry so manual exportDiag does not fail
+     * spuriously during a ~0.3 s periodic USB write. */
+    int dlfd=-1;
     if (ram>=0) {
         dlfd=oc_open_owned_lock(ram,"diag.lock",OC_RW|OC_CREATE,owner,group);
-        if (dlfd<0 || oc_lock(dlfd)<0) {
-            if (dlfd>=0) (void)oc_close(dlfd);
-            (void)oc_close(ram); (void)oc_close(vfd); return 0;
+        if (dlfd<0) {
+            (void)oc_close(ram); return 0;
         }
+        long lr=-1;
+        for (unsigned tries=0; tries<=60u; ++tries) {
+            lr=oc_lock(dlfd);
+            if (lr>=0) break;
+            if (!oc_is_wouldblock(lr) && lr!=-4) break;
+            if (tries<60u) oc_sleep_ms(50u);
+        }
+        if (lr<0) {
+            (void)oc_close(dlfd);
+            (void)oc_close(ram); return 0;
+        }
+    }
+
+    /* Re-validate USB volume and mount mode (was_ro) under diag.lock BEFORE remounting RW. */
+    int vfd=dg_find_usb_vol(root,manual,mnt_path,&was_ro,err_out);
+    if (vfd<0) {
+        if (dlfd>=0) (void)oc_close(dlfd);
+        if (ram>=0) (void)oc_close(ram);
+        return 0;
     }
 
     /* Validate target paths and resolve ring slot under diag.lock BEFORE remounting RW. */
@@ -2008,60 +2123,11 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         }
     }
 
-    OcLogBuf out={oc_diag_out,sizeof oc_diag_out,0};
-    out.buf[0]=0;
-    oc_log_str(&out,"=== OPEN CONNECT DIAGNOSTICS (OCDIAG1) ===\n");
-    oc_log_kv(&out,"reason",reason);
-    oc_log_kv(&out,"selected",(ram>=0 && !oc_absent_at(ram,"selected"))?"1":"0");
-    {
-        int dfd=oc_open_data_dir(root);
-        if (dfd>=0) {
-            char rbuf[1024], *rf[13], vp[128];
-            if (oc_record_read_any(dfd,owner,group,rbuf,sizeof rbuf,rf)) {
-                if (oc_join4(vp,sizeof vp,"packages/",rf[3],"/VERSION",0)) dg_file(&out,dfd,vp,"version",0,0,1);
-                oc_log_kv(&out,"package",rf[3]);
-                oc_log_str(&out,"record=phase:"); oc_log_str(&out,rf[1]);
-                oc_log_str(&out," budget:"); oc_log_str(&out,rf[9]);
-                oc_log_str(&out," acc_off:"); oc_log_str(&out,rf[10]);
-                oc_log_str(&out," last_boot:"); oc_log_str(&out,rf[11]);
-                oc_log_str(&out," notice:"); oc_log_str(&out,rf[12]); dg_nl(&out);
-                if (oc_join4(vp,sizeof vp,"snapshots/",rf[5],"/config",0)) dg_file(&out,dfd,vp,"config",1024,0,0);
-            }
-            (void)oc_close(dfd);
-        }
-    }
-    {
-        char bid[40], nv[16];
-        if (ram>=0 && oc_read_boot_id(ram,owner,group,bid)) oc_log_kv(&out,"boot_id",bid);
-        else dg_file(&out,root,"proc/sys/kernel/random/boot_id","boot_id",0,1,1);
-        static const struct { const char *rel, *hdr; unsigned max_b; unsigned char flags; } items[]={
-            {"proc/uptime","uptime",0,3},
-            {"sys/class/gpio/ACC_Sense/value","acc_sense",0,3},
-            {"feature/wireless-applied","wireless_applied",0,5},
-            {"startup-times","startup_times",1024,4},
-            {"feature/carplay.xml","carplay_xml",4096,4},
-            {"hud-cp.diag","hud_cp_diag",512,4},
-            {"hud-aa.diag","hud_aa_diag",512,4},
-            {"touch-cp.diag","touch_cp_diag",512,4},
-        };
-        for (unsigned i=0; i<sizeof items/sizeof *items; ++i) {
-            int fd=(items[i].flags&4)?ram:root;
-            if (fd>=0) dg_file(&out,fd,items[i].rel,items[i].hdr,items[i].max_b,items[i].flags&2,items[i].flags&1);
-        }
-        if (oc_nvram_at(root,nv)) oc_log_kv(&out,"nvram",nv);
-    }
-
-    for (;;) {
-        long r=oc_read(0,cm.line,sizeof cm.line);
-        if (r==-4) continue;
-        if (r<=0) break;
-        if (out.used+1<out.cap) dg_san(&out,cm.line,(unsigned)r);
-    }
-    dg_nl(&out);
-    dg_redact_macs(out.buf,out.used);
-
     int remounted=0, ok=0, wrote_root=0;
+    oc_cut("diag_before_remount");
+    if (oc_block()<0) goto done;
     if (was_ro) { if (!oc_usb_remount(root,mnt_path,1)) goto done; remounted=1; }
+    oc_cut("diag_rw");
     {
         wrote_root=dg_write_atomic(vfd,"open-connect-diagnostics.txt.tmp",
                                    "open-connect-diagnostics.txt",out.buf,out.used);

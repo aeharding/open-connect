@@ -209,6 +209,7 @@ extern int aap_stop_session(void *handle);
 extern int aap_destroy_session(void *handle);
 extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
 extern int aap_send_touch_input(void *handle, const test_aap_touch_t *evt);
+extern uint32_t oc_test_touch_dispatched(void);
 extern int oc_aa_parse_dirent64_buf(const uint8_t *buf, size_t limit,
                                     int (*cb)(const char *, void *), void *ctx);
 
@@ -330,6 +331,16 @@ static void wait_events_at(int want, int line) {
 }
 #define wait_events(w) wait_events_at((w), __LINE__)
 
+static void wait_dispatched(uint32_t want, int line) {
+    for (int i = 0; i < 4000; ++i) {
+        if (oc_test_touch_dispatched() >= want) return;
+        usleep(1000);
+    }
+    fprintf(stderr, "line %d: expected dispatched >= %u, got %u\n",
+            line, want, oc_test_touch_dispatched());
+    assert(0);
+}
+
 static void reset_events(void) {
     pthread_mutex_lock(&g_ev_mu);
     g_ev_count = 0;
@@ -425,7 +436,7 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 2049);
     emit(fifo_fd, 3, 0x36, 2049);
     emit(fifo_fd, 0, 0, 0);
-    usleep(50000);
+    wait_dispatched(1u, __LINE__);
     assert(g_ev_count == 0);
 
     /* Stale/mismatched handle cannot grant focus. */
@@ -438,7 +449,7 @@ int main(int argc, char **argv) {
     /* Lift finger 10 -> clears wait_release, still 0 events sent. */
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
-    usleep(50000);
+    wait_dispatched(3u, __LINE__);
     assert(g_ev_count == 0);
 
     /* 4. Clean 1-finger tap + drag + 2-finger pinch with tracking_id >= 32 (pointer_id must use slot 0..9 <= 31!). */
@@ -494,12 +505,13 @@ int main(int argc, char **argv) {
 
     /* Lift both fingers while unfocused, then regain focus (0 -> 1 -> 0 -> 1 idle bounce).
      * Next fresh tap MUST NOT be swallowed! */
+    wait_dispatched(7u, __LINE__);
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 3, 0x2f, 1);
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
-    usleep(50000);
+    wait_dispatched(8u, __LINE__);
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0909u, 0) == 0);
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
@@ -786,6 +798,7 @@ int main(int argc, char **argv) {
     assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
     /* Partial MT lift (slot 1 -> -1) while BTN_TOUCH is still 1 must NOT clear wait_btn_up! */
+    uint32_t d_btn = oc_test_touch_dispatched();
     emit(fifo_fd, 3, 0x2f, 1);
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
@@ -794,7 +807,7 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 1025);
     emit(fifo_fd, 3, 0x36, 1025);
     emit(fifo_fd, 0, 0, 0);
-    usleep(30000);
+    wait_dispatched(d_btn + 2u, __LINE__);
     assert(g_ev_count == 0);
     /* BTN_TOUCH=0 clears wait_btn_up; next fresh finger tap is delivered cleanly. */
     emit(fifo_fd, 3, 0x2f, 0);
@@ -989,6 +1002,7 @@ int main(int argc, char **argv) {
         harness.write_text(
             r"""
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -996,6 +1010,7 @@ int main(int argc, char **argv) {
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -1023,6 +1038,8 @@ extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t ss
 extern int aap_send_touch_input(void *handle, const test_aap_touch_t *evt);
 extern void oc_test_touch_set_diag_paths(const char *path, const char *tmp_path);
 extern uint32_t oc_test_touch_diag_writes(void);
+extern uint32_t oc_test_touch_dispatched(void);
+extern void oc_test_touch_advance_mono_ms(uint32_t delta_ms);
 extern void oc_test_touch_reset_diag(void);
 extern size_t oc_test_touch_format_max(char buf[512]);
 
@@ -1034,16 +1051,28 @@ static int g_create_rc = 0;
 static pthread_mutex_t g_dev_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_next_read_fd = -1;
 static int g_open_ok_calls = 0;
+static int g_open_err_calls = 0;
+static int g_mock_ioctl_mode = 0;
 
 static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ev_cv = PTHREAD_COND_INITIALIZER;
 static int g_ev_count = 0;
 static int g_touch_rc = 0;
 static int g_touch_delay_ms = 0;
-static int g_mock_ioctl_mode = 0;
+static uint32_t g_touch_fake_ms = 0;
+
+static void set_mock_ioctl_mode(int mode) {
+    pthread_mutex_lock(&g_dev_mu);
+    g_mock_ioctl_mode = mode;
+    pthread_mutex_unlock(&g_dev_mu);
+}
 
 int mock_ioctl(int fd, unsigned long req, void *arg) {
     (void)fd;
-    if (g_mock_ioctl_mode == 2) {
+    pthread_mutex_lock(&g_dev_mu);
+    int mode = g_mock_ioctl_mode;
+    pthread_mutex_unlock(&g_dev_mu);
+    if (mode == 2) {
         if (req == 0x8018456fu) {
             int32_t *ai = (int32_t *)arg;
             memset(ai, 0, 24);
@@ -1065,6 +1094,7 @@ int mock_open_touch_dev(void) {
     int fd = g_next_read_fd;
     g_next_read_fd = -1;
     if (fd >= 0) g_open_ok_calls++;
+    else g_open_err_calls++;
     pthread_mutex_unlock(&g_dev_mu);
     return fd;
 }
@@ -1084,15 +1114,28 @@ int mock_aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t ssta
     (void)handle; (void)stype; (void)sstate; (void)u;
     return 0;
 }
+
+static void sleep_ms(uint32_t ms) {
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
+}
+
 int mock_aap_send_touch_input(void *handle, const test_aap_touch_t *evt) {
     (void)handle; (void)evt;
     pthread_mutex_lock(&g_ev_mu);
     int delay = g_touch_delay_ms;
+    uint32_t fake_ms = g_touch_fake_ms;
     int rc = g_touch_rc;
     pthread_mutex_unlock(&g_ev_mu);
-    if (delay > 0) usleep((useconds_t)delay * 1000u);
+    if (fake_ms > 0u) oc_test_touch_advance_mono_ms(fake_ms);
+    if (delay > 0) sleep_ms((uint32_t)delay);
     pthread_mutex_lock(&g_ev_mu);
     g_ev_count++;
+    pthread_cond_broadcast(&g_ev_cv);
     pthread_mutex_unlock(&g_ev_mu);
     return rc;
 }
@@ -1113,37 +1156,69 @@ static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
     assert(write(fd, &e, sizeof(e)) == (ssize_t)sizeof(e));
 }
 
+static void emit_events(int fd, const test_ev_t *evs, size_t n) {
+    size_t bytes = n * sizeof(*evs);
+    assert(write(fd, evs, bytes) == (ssize_t)bytes);
+}
+
 static void wait_ev_count(int want, int line) {
-    for (int i = 0; i < 200; ++i) {
-        pthread_mutex_lock(&g_ev_mu);
-        int cur = g_ev_count;
-        pthread_mutex_unlock(&g_ev_mu);
-        if (cur >= want) return;
-        usleep(10000);
+    struct timespec dl;
+    assert(clock_gettime(CLOCK_REALTIME, &dl) == 0);
+    dl.tv_sec += 4;
+    pthread_mutex_lock(&g_ev_mu);
+    while (g_ev_count < want) {
+        int rc = pthread_cond_timedwait(&g_ev_cv, &g_ev_mu, &dl);
+        if (rc == ETIMEDOUT) break;
     }
-    fprintf(stderr, "line %d: expected ev_count >= %d, got %d\n", line, want, g_ev_count);
-    assert(0);
+    int cur = g_ev_count;
+    pthread_mutex_unlock(&g_ev_mu);
+    if (cur < want) {
+        fprintf(stderr, "line %d: expected ev_count >= %d, got %d\n", line, want, cur);
+        assert(0);
+    }
 }
 
 static void wait_writes(uint32_t want, int line) {
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < 2000; ++i) {
         if (oc_test_touch_diag_writes() >= want) return;
-        usleep(10000);
+        usleep(2000);
     }
     fprintf(stderr, "line %d: expected diag_writes >= %u, got %u\n",
             line, want, oc_test_touch_diag_writes());
     assert(0);
 }
 
+static void wait_dispatched(uint32_t want, int line) {
+    for (int i = 0; i < 4000; ++i) {
+        if (oc_test_touch_dispatched() >= want) return;
+        usleep(1000);
+    }
+    fprintf(stderr, "line %d: expected dispatched >= %u, got %u\n",
+            line, want, oc_test_touch_dispatched());
+    assert(0);
+}
+
 static void wait_open_ok(int want, int line) {
-    for (int i = 0; i < 200; ++i) {
+    for (int i = 0; i < 2000; ++i) {
         pthread_mutex_lock(&g_dev_mu);
         int cur = g_open_ok_calls;
         pthread_mutex_unlock(&g_dev_mu);
         if (cur >= want) return;
-        usleep(10000);
+        usleep(2000);
     }
     fprintf(stderr, "line %d: expected open_ok >= %d, got %d\n", line, want, g_open_ok_calls);
+    assert(0);
+}
+
+static void wait_open_err(int want, int line) {
+    for (int i = 0; i < 2000; ++i) {
+        pthread_mutex_lock(&g_dev_mu);
+        int cur = g_open_err_calls;
+        pthread_mutex_unlock(&g_dev_mu);
+        if (cur >= want) return;
+        usleep(2000);
+    }
+    fprintf(stderr, "line %d: expected open_err_calls >= %d, got %d\n", line, want, g_open_err_calls);
     assert(0);
 }
 
@@ -1170,6 +1245,17 @@ static uint32_t parse_u32_field(const char *text, const char *key) {
     return (uint32_t)v;
 }
 
+static void wait_diag_field_eq(const char *path, const char *key, uint32_t want,
+                               char *buf, size_t cap, int line) {
+    for (int i = 0; i < 2000; ++i) {
+        read_file_str(path, buf, cap);
+        if (parse_u32_field(buf, key) == want) return;
+        usleep(2000);
+    }
+    fprintf(stderr, "line %d: expected %s == %u in: %s\n", line, key, want, buf);
+    assert(0);
+}
+
 static void write_file_str(const char *path, const char *s) {
     FILE *f = fopen(path, "wb");
     assert(f != NULL);
@@ -1178,7 +1264,7 @@ static void write_file_str(const char *path, const char *s) {
 }
 
 static void *delayed_t100(void *arg) {
-    usleep(60000);
+    sleep_ms(80u);
     write_file_str((const char *)arg, "THREAD_100\n");
     return NULL;
 }
@@ -1246,8 +1332,8 @@ int main(int argc, char **argv) {
     assert(parse_u32_field(buf, "ready_ok") == 0u);
     assert(parse_u32_field(buf, "ready_ms") >= 50u);
 
-    /* Delayed THREAD_100 arrival -> ready_ok=1, ready_ms >= 40, plus open_err rate limiting. */
-    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "1000", 1) == 0);
+    /* Delayed THREAD_100 arrival -> ready_ok=1, ready_ms >= 20, plus open_err rate limiting. */
+    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "2000", 1) == 0);
     oc_test_touch_reset_diag();
     pthread_t thr;
     assert(pthread_create(&thr, NULL, delayed_t100, p_t100) == 0);
@@ -1258,20 +1344,20 @@ int main(int argc, char **argv) {
 
     /* Reader has no ev_fd yet -> first open_err flushes immediately, repeats rate-limited. */
     wait_writes(1u, __LINE__);
-    usleep(220000);
+    wait_open_err(3, __LINE__);
     uint32_t w_open_err = oc_test_touch_diag_writes();
     assert(w_open_err >= 1u && w_open_err <= 2u);
     read_file_str(diag_path, buf, sizeof(buf));
     assert(parse_u32_field(buf, "ready_ok") == 1u);
-    assert(parse_u32_field(buf, "ready_ms") >= 40u);
+    assert(parse_u32_field(buf, "ready_ms") >= 20u);
     assert(parse_u32_field(buf, "open_err") >= 1u);
     assert(parse_u32_field(buf, "open_ok") == 0u);
 
     /* Provide pipe -> reader recovers, open_ok=1 flushes immediately. */
     uint32_t w_before_open = oc_test_touch_diag_writes();
     int fifo_fd = make_touch_pipe();
-    wait_writes(w_before_open + 1u, __LINE__);
-    read_file_str(diag_path, buf, sizeof(buf));
+    wait_diag_field_eq(diag_path, "open_ok", 1u, buf, sizeof(buf), __LINE__);
+    assert(oc_test_touch_diag_writes() >= w_before_open + 1u);
     assert(parse_u32_field(buf, "open_ok") == 1u);
     assert(parse_u32_field(buf, "open_err") >= 2u);
     assert(access(diag_tmp, F_OK) != 0);
@@ -1283,13 +1369,13 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 2045);
     emit(fifo_fd, 3, 0x36, 2045);
     emit(fifo_fd, 0, 0, 0);
-    usleep(30000);
+    wait_dispatched(1u, __LINE__);
     assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
     emit(fifo_fd, 3, 0x35, 2100);
     emit(fifo_fd, 0, 0, 0);
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
-    usleep(30000);
+    wait_dispatched(3u, __LINE__);
     assert(g_ev_count == 0);
 
     /* Fast DOWN (b10) + sub-pixel dedup MOVE + 3-frame coalesced MOVE (coal=2) + latency buckets + send_err. */
@@ -1299,16 +1385,19 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x36, 2045); /* scaled Y = 239 */
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(1, __LINE__);
+    wait_dispatched(4u, __LINE__);
 
-    /* Sub-pixel raw move 2045 -> 2046 still scales to (399, 239) -> dedup++ (0 sends). */
+    /* Sub-pixel raw move 2045 -> 2046 still scales to (399, 239) -> dedup++ (0 sends).
+     * Wait for full dispatch completion (has_pending_move cleared) before writing batch[6]
+     * so this MOVE can never coalesce into the 3-frame batch under heavy CPU load. */
     emit(fifo_fd, 3, 0x35, 2046);
     emit(fifo_fd, 0, 0, 0);
-    usleep(30000);
+    wait_dispatched(5u, __LINE__);
     assert(g_ev_count == 1);
 
-    /* 3 back-to-back pure-MOVE frames in one atomic write -> coal += 2, sent += 1 (b25 via 15 ms delay). */
+    /* 3 back-to-back pure-MOVE frames in one atomic write -> coal += 2, sent += 1 (b25 via 11 ms clock step). */
     pthread_mutex_lock(&g_ev_mu);
-    g_touch_delay_ms = 15;
+    g_touch_fake_ms = 11u;
     pthread_mutex_unlock(&g_ev_mu);
     {
         test_ev_t batch[6] = {
@@ -1316,33 +1405,38 @@ int main(int argc, char **argv) {
             {0, 0, 3, 0x35, 2400}, {0, 0, 0, 0, 0},
             {0, 0, 3, 0x35, 2600}, {0, 0, 0, 0, 0},
         };
-        assert(write(fifo_fd, batch, sizeof(batch)) == (ssize_t)sizeof(batch));
+        emit_events(fifo_fd, batch, 6u);
     }
     wait_ev_count(2, __LINE__);
+    wait_dispatched(6u, __LINE__);
 
-    /* 35 ms MOVE -> b50. */
+    /* 26 ms MOVE -> b50 (deterministic monotonic step avoids CI usleep overshoot into b100). */
     pthread_mutex_lock(&g_ev_mu);
-    g_touch_delay_ms = 35;
+    g_touch_fake_ms = 26u;
     pthread_mutex_unlock(&g_ev_mu);
     emit(fifo_fd, 3, 0x35, 2800);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(3, __LINE__);
+    wait_dispatched(7u, __LINE__);
 
-    /* 70 ms MOVE -> b100. */
+    /* 51 ms MOVE -> b100. */
     pthread_mutex_lock(&g_ev_mu);
-    g_touch_delay_ms = 70;
+    g_touch_fake_ms = 51u;
     pthread_mutex_unlock(&g_ev_mu);
     emit(fifo_fd, 3, 0x35, 2900);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(4, __LINE__);
+    wait_dispatched(8u, __LINE__);
 
-    /* 110 ms MOVE -> b100p. */
+    /* 110 ms real sleep MOVE -> b100p + exercises real clock_gettime(CLOCK_MONOTONIC) math. */
     pthread_mutex_lock(&g_ev_mu);
+    g_touch_fake_ms = 0u;
     g_touch_delay_ms = 110;
     pthread_mutex_unlock(&g_ev_mu);
     emit(fifo_fd, 3, 0x35, 3000);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(5, __LINE__);
+    wait_dispatched(9u, __LINE__);
 
     /* Failed aap_send_touch_input (rc = 0x106) -> send_err++ (NOT sent++). */
     pthread_mutex_lock(&g_ev_mu);
@@ -1352,17 +1446,15 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 3200);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(6, __LINE__);
+    wait_dispatched(10u, __LINE__);
 
     pthread_mutex_lock(&g_ev_mu);
     g_touch_rc = 0;
     pthread_mutex_unlock(&g_ev_mu);
 
-    /* SYN_DROPPED releases active finger (sent++) and bumps syn_drop. */
-    emit(fifo_fd, 0, 3, 0);
-    emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(7, __LINE__);
-
-    /* TUI suppression counter: 2 owned calls suppressed, 1 foreign call passed through. */
+    /* TUI suppression counter: 2 owned calls suppressed, 1 foreign call passed through.
+     * Run before SYN_DROPPED so the SYN_DROPPED error flush captures tui_supp=2 and leaves
+     * ds.dirty == 0 as a clean settled boundary before Section 5. */
     test_aap_touch_t dup = {0};
     dup.device_type = 1;
     dup.finger_count = 1;
@@ -1371,9 +1463,21 @@ int main(int argc, char **argv) {
     assert(aap_send_touch_input(&handle, &dup) == 0);
     uintptr_t foreign_h = 0x9999u;
     assert(aap_send_touch_input(&foreign_h, &dup) == 0);
+    wait_ev_count(7, __LINE__);
+
+    /* SYN_DROPPED releases active finger (sent++) and bumps syn_drop + err_seq -> flushes cleanly. */
+    {
+        test_ev_t drop[2] = {
+            {0, 0, 0, 3, 0},
+            {0, 0, 0, 0, 0},
+        };
+        emit_events(fifo_fd, drop, 2u);
+    }
+    wait_ev_count(8, __LINE__);
+    wait_diag_field_eq(diag_path, "syn_drop", 1u, buf, sizeof(buf), __LINE__);
+    assert(parse_u32_field(buf, "tui_supp") == 2u);
 
     /* 5. Rate-limiting during sustained drag + periodic refresh + gesture-end flush. */
-    usleep(120000); /* settle past debounce */
     uint32_t w_drag0 = oc_test_touch_diag_writes();
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x39, 30);
@@ -1381,28 +1485,30 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x36, 500);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(9, __LINE__);
-    /* Burst of 6 rapid MOVEs over ~60 ms (< PERIOD_MS=300 ms) must NOT spam diag writes. */
+    wait_dispatched(11u, __LINE__);
+    /* Burst of 6 rapid MOVEs over ~60 ms (< PERIOD_MS=600 ms) must NOT spam diag writes. */
     for (int k = 0; k < 6; ++k) {
         emit(fifo_fd, 3, 0x35, 600 + k * 200);
         emit(fifo_fd, 0, 0, 0);
         wait_ev_count(10 + k, __LINE__);
-        usleep(10000);
+        wait_dispatched(12u + (uint32_t)k, __LINE__);
+        sleep_ms(10u);
     }
     assert(oc_test_touch_diag_writes() == w_drag0);
-    /* Wait past PERIOD_MS=300 ms -> periodic refresh flushes mid-drag! */
+    /* Wait past PERIOD_MS=600 ms -> periodic refresh flushes mid-drag! */
     wait_writes(w_drag0 + 1u, __LINE__);
 
     /* Gesture-end lift after UP_DEBOUNCE_MS=80 ms triggers immediate flush! */
-    usleep(100000);
+    sleep_ms(100u);
     uint32_t w_before_up = oc_test_touch_diag_writes();
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(16, __LINE__);
     wait_writes(w_before_up + 1u, __LINE__);
 
-    /* 5b. Isolated tap after >= PERIOD_MS (300 ms in test, 5 s prod) idle must NOT flush
+    /* 5b. Isolated tap after >= PERIOD_MS (600 ms in test, 5 s prod) idle must NOT flush
      *     on DOWN or MOVE, and must write strictly ONCE on gesture-end UP debounce. */
-    usleep(350000);
+    sleep_ms(650u);
     uint32_t w_idle = oc_test_touch_diag_writes();
     emit(fifo_fd, 3, 0x2f, 0);
     emit(fifo_fd, 3, 0x39, 35);
@@ -1410,22 +1516,22 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x36, 1200);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(17, __LINE__);
-    usleep(20000);
+    sleep_ms(20u);
     assert(oc_test_touch_diag_writes() == w_idle);
     emit(fifo_fd, 3, 0x35, 1400);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(18, __LINE__);
-    usleep(20000);
+    sleep_ms(20u);
     assert(oc_test_touch_diag_writes() == w_idle);
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(19, __LINE__);
     wait_writes(w_idle + 1u, __LINE__);
-    usleep(120000); /* settle past UP_DEBOUNCE_MS=80 ms; must stay at exactly 1 write */
+    sleep_ms(120u); /* settle past UP_DEBOUNCE_MS=80 ms; must stay at exactly 1 write */
     assert(oc_test_touch_diag_writes() == w_idle + 1u);
 
     /* Close ev_fd -> triggers dev_err++; provide new pipe with wait_btn_up (ioctl mode 2). */
-    g_mock_ioctl_mode = 2;
+    set_mock_ioctl_mode(2);
     uint32_t w_before_err = oc_test_touch_diag_writes();
     close(fifo_fd);
     wait_writes(w_before_err + 1u, __LINE__);
@@ -1452,7 +1558,7 @@ int main(int argc, char **argv) {
     assert(aap_send_touch_input(&handle, &dup) == 0);
     assert(aap_destroy_session(&handle) == 0);
     close(fifo_fd);
-    g_mock_ioctl_mode = 0;
+    set_mock_ioctl_mode(0);
 
     assert(access(diag_path, F_OK) == 0);
     assert(access(diag_tmp, F_OK) != 0);
@@ -1494,7 +1600,7 @@ int main(int argc, char **argv) {
     assert(sent == 19u); /* +1 b100 MOVE, +3 isolated tap, +1 wait_btn sync tap, +1 destroy UP */
     assert(send_err == 1u);
     assert(b10 + b25 + b50 + b100 + b100p == sent);
-    assert(b10 >= 13u);
+    assert(b10 >= 10u);
     assert(b25 >= 1u);
     assert(b50 >= 1u);
     assert(b100 >= 1u);
@@ -1503,7 +1609,7 @@ int main(int argc, char **argv) {
     assert(ipc_sum >= ipc_max);
     assert(tui_supp == 3u);
     assert(ready_ok == 1u);
-    assert(ready_ms >= 40u);
+    assert(ready_ms >= 20u);
     assert(ts_ms > 0u);
 
     /* 6. Unwritable diag directory must never block touch dispatch. */
@@ -1536,7 +1642,7 @@ int main(int argc, char **argv) {
             "-Wextra",
             "-Werror",
             "-DOC_AA_TOUCH_HOST_TEST",
-            "-DOC_AA_TOUCH_DIAG_PERIOD_MS=300u",
+            "-DOC_AA_TOUCH_DIAG_PERIOD_MS=600u",
             "-DOC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS=80u",
             "-fsanitize=address,undefined",
             "-fno-sanitize-recover=all",

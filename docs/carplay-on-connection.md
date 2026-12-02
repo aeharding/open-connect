@@ -1,6 +1,6 @@
 # Show CarPlay on connection
 
-Open CarPlay when your iPhone connects, including after startup and reconnection.
+Automatically open Apple CarPlay when your iPhone connects, including after startup and reconnection.
 
 <dl class="oc-spec">
   <div>
@@ -28,23 +28,14 @@ Open CarPlay when your iPhone connects, including after startup and reconnection
 
 ## Notes
 
-<p>CarPlay may replace your current screen when your phone connects. Active input, phone calls, voice control, Settings and maintenance dialogs take priority, and Mazda keeps screen and reverse-camera control.</p>
-
-<p>Not measured separately in startup or memory benchmarks (see <a href="performance.md">Performance evidence</a>). Wireless bench checks on <strong>74.00.324A NA</strong> worked from Mazda’s main screen and Navigation; one intermittent miss occurred with Startup optimizations on, and wired auto-selection, live call/Siri/reverse interactions, live EU/ADR hardware checks, and real-car driving remain unqualified.</p>
-
-<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away.</p>
+- **Behavior:** Works with wired CarPlay and an already configured [Wireless CarPlay](wireless-carplay.md) setup. CarPlay may replace your current screen when your phone connects, while active input, calls, voice control, Siri, Settings, maintenance dialogs, and the reverse camera keep priority. You can return to Mazda Connect anytime — Open Connect sends at most one switch request per connection (expiring after 15 s) so it won’t keep pulling you back.
+- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Not measured separately ([Performance evidence](performance.md)). Wireless bench tests on **74.00.324A NA** worked from the main screen and Navigation (with one intermittent miss when Startup optimizations was on); **74.00.324A EU** and **74.00.333A ADR** are offline and emulator-verified. Wired auto-show, live call/Siri/reverse interactions, and real-car testing remain pending.
 
 ## Options
 
 | Choice | List label | Behavior |
 | --- | --- | --- |
-| **Factory behavior** | Factory | Uses Mazda’s original screen-selection behavior. |
-| **Automatically show** | Auto | Requests CarPlay when your iPhone connects. |
-
-Select **Automatically show**, confirm **Enable**, then restart Mazda Connect (or wait for the next full startup). Select **Factory behavior** and restart to restore Mazda’s original behavior. Updates keep your choice.
-
-This supports wired CarPlay and an already configured wireless connection. Use [Wireless CarPlay](wireless-carplay.md) to enable wireless availability.
-
-You can return to Mazda Connect at any time. Open Connect makes at most one request per connection (expiring after 15 seconds) so it won’t repeatedly pull you back into CarPlay.
+| **Factory behavior** (default) | Factory | Keeps Mazda’s original screen-switching behavior. |
+| **Automatically show** | Auto | Switches to CarPlay when your iPhone connects. |
 
 [Back to Settings](settings.md)

@@ -1,18 +1,18 @@
 # Services
 
-The former Services controls now have individual pages. Start with [Settings](settings.md) for all fresh-install defaults and restart guidance. Current Settings screenshots reflect the updated Audio sources menu (including [Source order](source-order.md) and no separate DVD row); the retained dev.20 MP4 walkthroughs predate those layout changes.
+Each service setting now has its own page — start with [Settings](settings.md) for the full menu, defaults, and restart guidance.
 
 <span id="base-optimizations"></span>
 
 ## Startup optimizations
 
-[Startup optimizations](startup-optimizations.md), previously **Base optimizations**, reduces background logging and unused services. It defaults to **Off**. Your saved choice is kept; Android Auto and the audio-source choices stay independent.
+[Startup optimizations](startup-optimizations.md) (previously **Base optimizations**, default **Off**) reduces background logging and stops unused services. Android Auto, Pandora, and SiriusXM remain separate toggles.
 
 <span id="phone-and-entertainment"></span>
 
 ## Apple CarPlay & Android Auto
 
-Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Settings → System → Open Connect → Apple CarPlay</span>** for CarPlay options and **Open Connect → Android Auto** for Android Auto options:
+Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Settings → System → Open Connect → Apple CarPlay</span>** for CarPlay options, or **Open Connect → Android Auto** for Android Auto:
 
 - [Wireless CarPlay](wireless-carplay.md)
 - [Prefer wireless over USB](prefer-wireless.md)
@@ -23,22 +23,20 @@ Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Sett
 
 ### Android Auto
 
-[Android Auto](android-auto.md) controls built-in Android Auto support, Wireless Android Auto, Prefer wireless over USB, Touchscreen, and HUD navigation. Built-in Android Auto defaults to **On**.
+[Android Auto](android-auto.md) (default **On**) manages built-in Android Auto, Wireless Android Auto, Prefer wireless over USB, Touchscreen, and HUD navigation.
 
 ## Audio sources
 
-Open **<span class="oc-nav-path" data-walkthrough="audio-sources">Mazda Settings → System → Open Connect → Audio sources</span>** for [Source order](source-order.md), **Pandora** and **SiriusXM**. Disabled integrations disappear from Mazda’s Sources list after restart. [DVD](dvd.md) is folded into Startup optimizations; older configurations migrate automatically. The earlier dev.20 release had a separate DVD toggle. Audio CDs still work.
+Open **<span class="oc-nav-path" data-walkthrough="audio-sources">Mazda Settings → System → Open Connect → Audio sources</span>** for [Source order](source-order.md), **Pandora**, and **SiriusXM**. Disabled apps disappear from Mazda’s **Sources** list after restart. [DVD](dvd.md) is now managed by Startup optimizations (older configs migrate automatically; audio CDs still work).
 
 ### Pandora
 
-[Pandora](pandora.md) controls Mazda’s built-in Pandora integration. It defaults to **On**; CarPlay and Bluetooth audio stay independent.
+[Pandora](pandora.md) (default **On**) controls Mazda’s built-in Pandora integration; CarPlay and Bluetooth audio stay independent.
 
 ### SiriusXM
 
-[SiriusXM](siriusxm.md) controls satellite radio and SiriusXM data. It defaults to **On**.
+[SiriusXM](siriusxm.md) (default **On**) controls satellite radio and SiriusXM data.
 
 ## Testing
 
-These are development controls for **74.00.324A NA**, **74.00.324A EU** and **74.00.333A ADR**. Published **0.3.0-dev.20** has [matched cold ACC-off Stock/Base cohorts and a separate n=1 toggle sweep](performance.md#published-dev20-cold-acc-off-comparison-2026-11-25), and **0.3.0-dev.26** adds a separate [matched software-reboot Stock/Base cohort](performance.md#published-dev26-software-reboot-resource-comparison-2026-11-28). Later NA bench checks covered same-version Reinstall, DVD policy/migration, Source order, Wireless Android Auto, Enhanced/HD CarPlay, and Settings Uninstall without a new cold ACC-off toggle sweep; EU and ADR are verified offline against exact OEM firmwares and in ARMv7 QEMU. Real-car driving and equipped SiriusXM/DAB playback remain unqualified.
-
-Each setting page links its evidence and limits. Total Home gains versus Stock Show include disclaimer Skip; they do not establish zero boot/CPU/RAM overhead.
+Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR**. See [Performance evidence](performance.md) for cold-boot and resource benchmarks on NA (EU and ADR are offline and emulator-verified; real-car driving and live SiriusXM/DAB playback remain pending). Startup gains vs Stock (**Show**) include disclaimer **Skip** and do not establish zero overhead.

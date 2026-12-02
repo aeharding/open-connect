@@ -1,6 +1,6 @@
 # About
 
-See which version of Open Connect is installed.
+Check which version of Open Connect is installed on your car.
 
 <dl class="oc-spec">
   <div>
@@ -28,12 +28,8 @@ See which version of Open Connect is installed.
 
 ## Notes
 
-<p>Read-only view that opens immediately and needs no restart. Open Connect is currently a development prerelease supporting Mazda Connect <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> (NA bench-verified; EU/ADR verified offline and in ARMv7 QEMU; real-car qualification remains pending).</p>
-
-## Check the version
-
-Select **About** to see the installed Open Connect version.
-
-To check Mazda’s firmware version instead, open **<span class="oc-nav-path" data-walkthrough="version-info">Mazda Settings → System → About → Version Information</span>**.
+- Read-only screen that opens immediately and needs no restart.
+- To check Mazda’s firmware version instead, open **<span class="oc-nav-path" data-walkthrough="version-info">Mazda Settings → System → About → Version Information</span>**.
+- Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR** (bench-tested on NA; offline and emulator-verified on EU and ADR; real-car testing pending).
 
 [Back to Settings](settings.md)

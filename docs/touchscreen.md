@@ -1,6 +1,6 @@
 # Touchscreen
 
-Choose how Mazda Connect handles touch input. The Commander knob and normal Mazda controls remain available in every mode.
+Choose how Mazda Connect responds to touch while parked or driving. The Commander knob and normal controls stay available in every mode.
 
 <dl class="oc-spec">
   <div>
@@ -13,7 +13,7 @@ Choose how Mazda Connect handles touch input. The Commander knob and normal Mazd
   </div>
   <div>
     <dt>Impact</dt>
-    <dd>+4 KiB tmpfs, +8 KiB PSS (mode 2); timing unmeasured</dd>
+    <dd>+4 KiB tmpfs, +8 KiB mem (disabled); timing unmeasured</dd>
   </div>
   <div>
     <dt>Applies</dt>
@@ -32,29 +32,22 @@ Choose how Mazda Connect handles touch input. The Commander knob and normal Mazd
 
 ## Notes
 
-<p>Choices save automatically and take effect on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away.</p>
-
-<p><strong>Always disabled</strong> stops Mazda Connect from reading the touchscreen while keeping the Commander knob working, which is intended for panels with phantom (“ghost”) touches. On bench tests of the PR #205 build that became <strong>0.3.0-dev.24</strong>, it used +4 KiB of temporary runtime storage and +8 KiB of <code>devices</code> memory versus a matched <strong>Always enabled</strong> boot (+28 KiB versus the post-install boot) only when selected, with no extra installed runtime storage in <strong>Always enabled</strong> (USB maintenance stages one extra 4 KiB page in every mode). See <a href="reverse-engineering.md#boot-scoped-touchscreen-disable-on-v74">implementation notes</a> for details.</p>
-
-<p><strong>Always disabled</strong> requires the exact supported input libraries (identical across <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong>, and <strong>74.00.333A ADR</strong>). If those inputs change during an interrupted switch to <strong>Always disabled</strong>, recovery returns to the previous choice so maintenance can continue. To switch off <strong>Always disabled</strong>, use the Commander knob to return to <strong>Touchscreen</strong> and pick another option, then run <a href="apply-changes.md">Apply changes</a>.</p>
-
-<p><strong>Always enabled (menus &amp; nav)</strong> combines the touchscreen speed-lock bypass with Mazda UI speed-restriction unlocking and a RAM-only bind-mount on Mazda Navigation’s debug configuration so greyed-out menus, keyboards, and built-in navigation stay accessible while moving.</p>
-
-<p><strong>Qualification limits:</strong> live bench tests verified <strong>Always enabled</strong> and <strong>Always disabled</strong>, software touch suppression, and Commander-only recovery back to working touch on <strong>74.00.324A NA</strong> (<strong>Factory behavior</strong> and <strong>Always enabled (menus &amp; nav)</strong> are covered by host/simulator checks and earlier bench runs; EU and ADR are verified via offline firmware checks and ARMv7 QEMU). Matched mode-2/mode-3 boot timing, real-car driving, physical ghost-touch panels, and physical Commander hardware remain unqualified.</p>
+- **Applies:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup.
+- **Ghost-touch panels:** **Always disabled** turns off touch input while keeping the Commander knob active. To re-enable touch later, use the Commander knob to pick another mode and run [Apply changes](apply-changes.md). On NA bench tests, it adds +4 KiB of temporary runtime storage and +8 KiB of input-service memory (PSS) vs a matched **Always enabled** boot (+28 KiB vs a post-install boot) only while selected; boot timing is unmeasured (see [Performance evidence](performance.md) and [implementation notes](reverse-engineering.md#boot-scoped-touchscreen-disable-on-v74)). If expected input libraries differ during an interrupted switch, Open Connect reverts to your previous choice.
+- **Menus & nav while moving:** **Always enabled (menus & nav)** unlocks speed-restricted Mazda Connect menus, keyboards, and built-in navigation in memory without modifying navigation files on storage.
+- **Status:** Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR**. Live NA bench tests verified **Always enabled**, **Always disabled**, and Commander-only recovery; **Factory behavior**, **Always enabled (menus & nav)**, and EU/ADR are verified via simulator, offline, and emulator checks. Real-car driving, physical ghost-touch panels, and physical Commander hardware remain pending.
 
 ## Options
 
 | Choice | Behavior |
 | --- | --- |
-| **Factory behavior** | Uses the touchscreen setting saved before installation. |
+| **Factory behavior** | Uses Mazda’s original speed-lock touchscreen setting. |
 | **Always enabled** (default) | Keeps touch enabled while moving. |
-| **Always disabled** | Blocks touchscreen input while keeping Commander navigation working. |
-| **Always enabled (menus & nav)** | Keeps touch enabled while moving and unlocks speed-restricted Mazda Connect menus, keyboards and built-in navigation (shown as **Unrestricted** on the main Open Connect screen). |
+| **Always disabled** | Blocks touchscreen input while keeping the Commander knob working. |
+| **Always enabled (menus & nav)** | Keeps touch enabled while moving and unlocks speed-restricted menus, keyboards, and built-in navigation (shown as **Unrestricted** in the main list). |
 
-## Upgrading from or using older USB drives
+## Upgrading or using older USB drives
 
-Earlier prereleases (such as **0.3.0-dev.23**) called this setting **Touchscreen While Driving** with only **Allow** and **Factory Default**. Your saved choice migrates automatically when you update to a newer release.
-
-To remove or update Open Connect while **Always disabled** is saved, use the installed **Uninstall** menu or a **0.3.0-dev.24** (or newer) USB drive. **Always enabled (menus & nav)** requires **0.3.0-dev.32** or newer — older USB drives (**0.3.0-dev.31** and earlier) refuse maintenance while it is saved. Switch to **Factory behavior** or **Always enabled** first if you need to use an older USB drive.
+Earlier versions called this **Touchscreen While Driving** (**Allow** / **Factory Default**); updates migrate your saved choice automatically. While **Always disabled** is saved, update or uninstall via the in-car **Uninstall** menu or a **0.3.0-dev.24** or newer USB drive. While **Always enabled (menus & nav)** is saved, USB maintenance requires **0.3.0-dev.32** or newer — switch to **Factory behavior** or **Always enabled** first if using an older USB drive.
 
 [Back to Settings](settings.md)

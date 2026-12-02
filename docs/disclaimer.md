@@ -1,6 +1,6 @@
 # Startup disclaimer
 
-Skip Mazda’s startup warning and CarPlay / Android Auto connection disclaimers, and continue straight to your usual screen.
+Skip Mazda’s startup warning and first-time CarPlay / Android Auto prompts so Mazda Connect opens straight to your usual screen.
 
 <dl class="oc-spec">
   <div>
@@ -28,11 +28,9 @@ Skip Mazda’s startup warning and CarPlay / Android Auto connection disclaimers
 
 ## Notes
 
-<p>The startup warning is skipped; the screen may briefly go black during startup. Mazda’s normal resume behavior stays intact, including audio, display-off and Fuel Economy Monitor. When <strong>Skip</strong> is active, Mazda’s first-time Apple CarPlay (wired and wireless) and Android Auto safety/data-transfer disclaimer prompts are also bypassed natively inside Mazda’s CarPlay and Android Auto services (<code>carplay-dialog.so</code> and <code>aa.so</code>) before reaching the Opera UI, eliminating the transient disclaimer flash.</p>
-
-<p>In cold-boot bench tests (dev.20), the main screen appeared at <strong>35.6 s</strong> with Open Connect defaults (Skip) versus <strong>39.9 s</strong> on Stock (Show), a 4.3 s difference that reflects both skipping the disclaimer and the rest of the default install rather than an isolated disclaimer-only trial. See <a href="performance.md#published-dev20-cold-acc-off-comparison-2026-11-25">Performance evidence</a> for details.</p>
-
-<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Supported on <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong>, and <strong>74.00.333A ADR</strong> (live bench checks cover NA; EU and ADR are verified via offline firmware checks and ARMv7 QEMU; real-car qualification remains pending).</p>
+- **What changes:** With **Skip**, the screen may briefly go black at startup while normal resume behavior (audio, display-off, Fuel Economy Monitor) stays intact. First-time wired CarPlay, wireless CarPlay, and Android Auto connection prompts are auto-accepted before they appear, avoiding a brief disclaimer flash.
+- **Bench context:** On NA cold-boot bench tests (`n=3`), Open Connect defaults (**Skip**) reached the main screen at **35.6 s** vs **39.9 s** on Stock (**Show**) — a 4.3 s difference reflecting the full default install rather than an isolated disclaimer trial (see [Performance evidence](performance.md#published-dev20-cold-acc-off-comparison-2026-11-25)).
+- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR** (bench-tested on NA; offline and emulator-verified on EU and ADR; real-car testing pending).
 
 <span id="change-the-setting"></span>
 
@@ -40,9 +38,7 @@ Skip Mazda’s startup warning and CarPlay / Android Auto connection disclaimers
 
 | Choice | Behavior |
 | --- | --- |
-| **Skip** | Bypasses the startup warning and auto-accepts Mazda’s CarPlay / Android Auto connection disclaimers. |
-| **Show** | Displays Mazda’s original warnings. |
-
-Select **Show** to bring the warnings back after the next full startup.
+| **Skip** (default) | Bypasses the startup warning and auto-accepts CarPlay / Android Auto connection prompts. |
+| **Show** | Restores Mazda’s original warnings. |
 
 [Back to Settings](settings.md)

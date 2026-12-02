@@ -75,7 +75,7 @@ if test "${1:-}" = --diag-body; then
         fi
         fds=-
         case "$comm" in
-            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|L_jciBCA|jci-linux_imx6_|lvds_service|opera|ignition|hostapd|aap_service|ipoddev_full_au|dmserver|bds|BdsMainThread|L_jciBTHF|L_jciBTAUDIO|audio_manager|devicemanager|L_jciCDRP|L_blm_nms_svc|udhcpd|syslog-ng)
+            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jcinavi|L_jciMMUI|L_jciBCA|jci-linux_imx6_|lvds_service|L_jcilvds_blm|opera|ignition|hostapd|aap_service|ipoddev_full_au|dmserver|bds|BdsMainThread|L_jciBTHF|L_jciBTAUDIO|L_jciBTMUSIC|L_jcibteca|audio_manager|L_jciAudioPlaye|L_jciaudiosetti|L_jciRM|devicemanager|L_devicemanager|L_jciCDRP|L_blm_nms_svc|L_NMS_svc|mdnsd|mfid|irq/378-wl12xx|wl12xx_wq|udhcpd|syslog-ng)
                 if test -d "$proc_dir/fd" && test -r "$proc_dir/fd"; then
                     set -- "$proc_dir"/fd/*
                     if test "$#" -gt 1 || test -e "$1" || test -L "$1"; then
@@ -86,10 +86,10 @@ if test "${1:-}" = --diag-body; then
                 fi
                 ;;
         esac
-        printf '%s\t%s\n' "$proc_dir" "$fds"
-    done | awk -F '\t' '
+        printf '%s %s\n' "$proc_dir" "$fds"
+    done | awk '
         BEGIN {
-            n_t = split("carplayd L_jciCARPLAY L_jciAAPA L_jciUSBMGR L_jciVBS L_jciNAVI L_jciMMUI L_jciBCA jci-linux_imx6_ lvds_service opera ignition hostapd aap_service ipoddev_full_au dmserver bds BdsMainThread L_jciBTHF L_jciBTAUDIO audio_manager devicemanager L_jciCDRP L_blm_nms_svc udhcpd syslog-ng", t_arr, " ")
+            n_t = split("carplayd L_jciCARPLAY L_jciAAPA L_jciUSBMGR L_jciVBS L_jciNAVI L_jcinavi L_jciMMUI L_jciBCA jci-linux_imx6_ lvds_service L_jcilvds_blm opera ignition hostapd aap_service ipoddev_full_au dmserver bds BdsMainThread L_jciBTHF L_jciBTAUDIO L_jciBTMUSIC L_jcibteca audio_manager L_jciAudioPlaye L_jciaudiosetti L_jciRM devicemanager L_devicemanager L_jciCDRP L_blm_nms_svc L_NMS_svc mdnsd mfid irq/378-wl12xx wl12xx_wq udhcpd syslog-ng", t_arr, " ")
             for (i = 1; i <= n_t; i++) tracked[t_arr[i]] = 1
         }
         {

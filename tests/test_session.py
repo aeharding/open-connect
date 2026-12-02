@@ -586,10 +586,23 @@ class SessionDiagBodyTests(unittest.TestCase):
                 ("BdsMainThread", 1, "62000 kB", "11000 kB", None),
                 ("L_jciBTHF", 2, "30000 kB", "5000 kB", 1),
                 ("L_jciBTAUDIO", 2, "31000 kB", "5100 kB", 1),
+                ("L_jciBTMUSIC", 2, "31000 kB", "5100 kB", 1),
+                ("L_jcibteca", 2, "18000 kB", "4000 kB", 1),
                 ("audio_manager", 4, "48000 kB", "7200 kB", 3),
+                ("L_jciAudioPlaye", 4, "24000 kB", "6000 kB", 2),
+                ("L_jciaudiosetti", 2, "14000 kB", "3200 kB", 1),
+                ("L_jciRM", 3, "16000 kB", "3600 kB", 2),
                 ("devicemanager", 6, "55000 kB", "9500 kB", 5),
+                ("L_devicemanager", 6, "55000 kB", "9500 kB", 5),
+                ("L_jcinavi", 4, "22000 kB", "5500 kB", 2),
+                ("L_jcilvds_blm", 3, "19000 kB", "4200 kB", 2),
                 ("L_jciCDRP", 2, "25000 kB", "4100 kB", 1),
                 ("L_blm_nms_svc", 3, "29000 kB", "4800 kB", 2),
+                ("L_NMS_svc", 3, "28000 kB", "4700 kB", 2),
+                ("mdnsd", 1, "3200 kB", "800 kB", 3),
+                ("mfid", 2, "4200 kB", "900 kB", 2),
+                ("irq/378-wl12xx", 1, "0 kB", "0 kB", None),
+                ("wl12xx_wq", 1, "0 kB", "0 kB", None),
                 ("udhcpd", 1, "2400 kB", "600 kB", 2),
                 ("syslog-ng", 2, "12000 kB", "2200 kB", 6),
             ]
@@ -651,6 +664,11 @@ class SessionDiagBodyTests(unittest.TestCase):
                 },
                 reason="periodic",
             )
+
+            # BusyBox 1.19.2 awk on Mazda v74 does not unescape backslash sequences in -F
+            # (e.g. `-F '\t'` sets FS to literal "\t", breaking field splitting).
+            script_src = (ROOT / "cmu/installer/session.sh").read_text(encoding="utf-8")
+            self.assertNotRegex(script_src, r"awk\s+-F\s*['\"]?\\")
 
             procs_block = out.split("--- procs ---\n", 1)[1].split("--- d_state_procs ---", 1)[0]
             for name, thr, vsz, rss, n_fds in daemons:

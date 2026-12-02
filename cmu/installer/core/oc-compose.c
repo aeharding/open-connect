@@ -1921,6 +1921,12 @@ static int dg_write_atomic(int dfd, const char *tmp_name, const char *dst_name,
     OcMeta m={0};
     int ok=fd>=0 && oc_stat((int)fd,&m)>=0 && (m.mode&OC_TYPE)==OC_REGULAR &&
         oc_write_all((int)fd,buf,len) && oc_sync((int)fd)>=0;
+#ifdef OC_HOST
+    {
+        const char *wf=getenv("OC_HOST_DIAG_WRITE_FAIL");
+        if (ok && wf && oc_equal(wf,dst_name)) ok=0;
+    }
+#endif
     if (fd>=0 && oc_close((int)fd)<0) ok=0;
     if (ok && oc_rename(dfd,tmp_name,dst_name)<0) ok=0;
     if (!ok && fd>=0) (void)oc_unlink(dfd,tmp_name);
@@ -1978,12 +1984,14 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
 
     long owner=oc_owner(), group=oc_group();
     int ram=oc_open_ram_dir(root);
+    int selected=(ram>=0 && !oc_absent_at(ram,"selected"));
+    int is_fallback_boot=is_boot && !selected;
 
     OcLogBuf hdr={oc_big_buf,sizeof oc_big_buf,0};
     hdr.buf[0]=0;
     oc_log_str(&hdr,"=== OPEN CONNECT DIAGNOSTICS (OCDIAG1) ===\n");
     oc_log_kv(&hdr,"reason",reason);
-    oc_log_kv(&hdr,"selected",(ram>=0 && !oc_absent_at(ram,"selected"))?"1":"0");
+    oc_log_kv(&hdr,"selected",selected?"1":"0");
     {
         int dfd=oc_open_data_dir(root);
         if (dfd>=0) {
@@ -2014,6 +2022,10 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             {"hud-cp.diag","hud_cp_diag",512,4},
             {"hud-aa.diag","hud_aa_diag",512,4},
             {"touch-cp.diag","touch_cp_diag",512,4},
+            {"touch-aa.diag","touch_aa_diag",512,4},
+            {"usbmgr.diag","usbmgr_diag",512,4},
+            {"aa-wireless.diag","aa_wireless_diag",512,4},
+            {"devmgr-status","devmgr_status",512,4},
         };
         for (unsigned i=0; i<sizeof items/sizeof *items; ++i) {
             int fd=(items[i].flags&4)?ram:root;
@@ -2025,26 +2037,6 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
 
     dg_redact_macs(hdr.buf,hdr.used);
     dg_redact_macs(body.buf,body.used);
-    static const char kTrunc[]="[TRUNCATED]\n";
-    const unsigned kTruncLen=(unsigned)(sizeof kTrunc-1u);
-    const unsigned max_len=(unsigned)(sizeof oc_diag_out-1u);
-    int need_nl=body.used>0 ? (body.buf[body.used-1u]!='\n') : (hdr.used>0 && hdr.buf[hdr.used-1u]!='\n');
-    if (hdr.used+body.used+(need_nl?1u:0u)>max_len) truncated=1;
-    unsigned body_keep=body.used;
-    if (truncated) {
-        unsigned limit=max_len-(kTruncLen+1u);
-        if (hdr.used>limit) hdr.used=limit;
-        unsigned avail=limit-hdr.used;
-        if (body_keep>avail) body_keep=avail;
-    }
-    for (unsigned i=body_keep; i>0; --i)
-        oc_diag_out[hdr.used+i-1u]=oc_diag_out[i-1u];
-    for (unsigned i=0; i<hdr.used; ++i)
-        oc_diag_out[i]=hdr.buf[i];
-    OcLogBuf out={oc_diag_out,sizeof oc_diag_out,hdr.used+body_keep};
-    out.buf[out.used]=0;
-    dg_nl(&out);
-    if (truncated) oc_log_str(&out,kTrunc);
 
     /* Acquire diag.lock with a bounded ~3 s retry so manual exportDiag does not fail
      * spuriously during a ~0.3 s periodic USB write. */
@@ -2075,7 +2067,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         return 0;
     }
 
-    /* Validate target paths and resolve ring slot under diag.lock BEFORE remounting RW. */
+    /* Validate target paths and resolve ring slot/seq under diag.lock BEFORE remounting RW. */
     if (!dg_reg_or_absent(vfd,"open-connect-diagnostics.txt") ||
         !dg_reg_or_absent(vfd,"open-connect-diagnostics.txt.tmp")) {
         if (dlfd>=0) (void)oc_close(dlfd);
@@ -2083,6 +2075,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         (void)oc_close(vfd); return 0;
     }
     unsigned slot=0;
+    oc_u64 seq=0;
     int lfd=-1;
     if (!oc_absent_at(vfd,"open-connect-logs")) {
         OcMeta dm={0};
@@ -2101,18 +2094,40 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         if (!dg_reg_or_absent(lfd,"index.txt") ||
             !dg_reg_or_absent(lfd,"index.txt.tmp") ||
             !dg_reg_or_absent(lfd,"diag.tmp") ||
-            (is_boot && (!dg_reg_or_absent(lfd,"boot.txt") || !dg_reg_or_absent(lfd,"boot.tmp")))) {
+            (is_boot && (!dg_reg_or_absent(lfd,"boot.txt") || !dg_reg_or_absent(lfd,"boot.tmp"))) ||
+            (is_fallback_boot && (!dg_reg_or_absent(lfd,"fallback-boot.txt") || !dg_reg_or_absent(lfd,"fallback-boot.tmp")))) {
             (void)oc_close(lfd);
             if (dlfd>=0) (void)oc_close(dlfd);
             if (ram>=0) (void)oc_close(ram);
             (void)oc_close(vfd); return 0;
         }
-        char ibuf[32]; oc_u64 parsed=0;
+        char ibuf[64];
         if (!oc_absent_at(lfd,"index.txt") && oc_text(lfd,"index.txt",ibuf,sizeof ibuf,1)>0) {
             unsigned n=0;
             while (ibuf[n] && ibuf[n]!='\n' && ibuf[n]!='\r') ++n;
             ibuf[n]=0;
-            if (oc_decimal(ibuf,&parsed) && parsed<OC_DIAG_RING_SLOTS) slot=(unsigned)parsed;
+            char *p=ibuf;
+            while (*p==' ' || *p=='\t') ++p;
+            char *s1=p;
+            while (*p && *p!=' ' && *p!='\t') ++p;
+            if (*p) *p++=0;
+            while (*p==' ' || *p=='\t') ++p;
+            char *s2=*p ? p : 0;
+            if (s2) {
+                while (*p && *p!=' ' && *p!='\t') ++p;
+                if (*p) *p++=0;
+                while (*p==' ' || *p=='\t') ++p;
+            }
+            oc_u64 parsed_slot=0, parsed_seq=0;
+            if (!*p && oc_decimal(s1,&parsed_slot) && parsed_slot<OC_DIAG_RING_SLOTS) {
+                if (!s2) {
+                    slot=(unsigned)parsed_slot;
+                    seq=parsed_slot;
+                } else if (oc_decimal(s2,&parsed_seq)) {
+                    slot=(unsigned)parsed_slot;
+                    seq=parsed_seq;
+                }
+            }
         }
         char rname[24]; dg_ring_name(slot,rname);
         if (!dg_reg_or_absent(lfd,rname)) {
@@ -2122,6 +2137,35 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             (void)oc_close(vfd); return 0;
         }
     }
+
+    {
+        char slot_s[24], seq_s[24];
+        oc_u64_dec(slot,slot_s);
+        oc_u64_dec(seq,seq_s);
+        oc_log_kv(&hdr,"ring_slot",slot_s);
+        oc_log_kv(&hdr,"ring_seq",seq_s);
+        if (hdr.used+1>=hdr.cap) truncated=1;
+    }
+    static const char kTrunc[]="[TRUNCATED]\n";
+    const unsigned kTruncLen=(unsigned)(sizeof kTrunc-1u);
+    const unsigned max_len=(unsigned)(sizeof oc_diag_out-1u);
+    int need_nl=body.used>0 ? (body.buf[body.used-1u]!='\n') : (hdr.used>0 && hdr.buf[hdr.used-1u]!='\n');
+    if (hdr.used+body.used+(need_nl?1u:0u)>max_len) truncated=1;
+    unsigned body_keep=body.used;
+    if (truncated) {
+        unsigned limit=max_len-(kTruncLen+1u);
+        if (hdr.used>limit) hdr.used=limit;
+        unsigned avail=limit-hdr.used;
+        if (body_keep>avail) body_keep=avail;
+    }
+    for (unsigned i=body_keep; i>0; --i)
+        oc_diag_out[hdr.used+i-1u]=oc_diag_out[i-1u];
+    for (unsigned i=0; i<hdr.used; ++i)
+        oc_diag_out[i]=hdr.buf[i];
+    OcLogBuf out={oc_diag_out,sizeof oc_diag_out,hdr.used+body_keep};
+    out.buf[out.used]=0;
+    dg_nl(&out);
+    if (truncated) oc_log_str(&out,kTrunc);
 
     int remounted=0, blocked=0, ok=0, wrote_root=0;
     oc_cut("diag_before_remount");
@@ -2145,17 +2189,22 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
                 }
             }
             if (ok && lfd>=0) {
-                char rname[24], next_s[24], next_line[28];
+                char rname[24], next_s[24], seq_s[24], next_line[64];
                 dg_ring_name(slot,rname);
                 unsigned next_slot=(slot+1u>=OC_DIAG_RING_SLOTS)?0u:(slot+1u);
+                oc_u64 next_seq=(seq<~0ULL)?(seq+1ULL):seq;
                 oc_u64_dec(next_slot,next_s);
+                oc_u64_dec(next_seq,seq_s);
                 int rok=dg_write_atomic(lfd,"diag.tmp",rname,out.buf,out.used);
-                if (rok && oc_join(next_line,sizeof next_line,next_s,"\n")) {
+                if (rok && oc_join4(next_line,sizeof next_line,next_s," ",seq_s,"\n")) {
                     rok=dg_write_atomic(lfd,"index.txt.tmp","index.txt",
                                         next_line,oc_length(next_line));
                 } else rok=0;
                 if (rok && is_boot) {
                     rok=dg_write_atomic(lfd,"boot.tmp","boot.txt",out.buf,out.used);
+                }
+                if (rok && is_fallback_boot) {
+                    (void)dg_write_atomic(lfd,"fallback-boot.tmp","fallback-boot.txt",out.buf,out.used);
                 }
                 if (rok && oc_sync(lfd)<0) rok=0;
                 if (!rok) ok=0;

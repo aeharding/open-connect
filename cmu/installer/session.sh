@@ -11,7 +11,8 @@ if test "${1:-}" = --diag-body; then
         ap_ch_is_dominant:/sys/module/wl12xx/parameters/ap_ch_is_dominant \
         bt_coex_state:/sys/devices/platform/sdhci-esdhc-imx.1/mmc_host/mmc0/mmc0:0001/mmc0:0001:2/wl12xx/bt_coex_state \
         tcp_low_latency:/proc/sys/net/ipv4/tcp_low_latency \
-        tcp_rmem:/proc/sys/net/ipv4/tcp_rmem; do
+        tcp_rmem:/proc/sys/net/ipv4/tcp_rmem \
+        usb_role_mode:/proc/driver/usbroleswitch/0/mode; do
         p=${kv#*:}
         val=
         if test -r "$p" && { read -r val < "$p" || test -n "$val"; } 2>/dev/null; then
@@ -27,6 +28,18 @@ if test "${1:-}" = --diag-body; then
     head -n 18 /proc/meminfo 2>/dev/null || :
     printf '%s\n' '--- stat ---'
     head -n 8 /proc/stat 2>/dev/null || :
+    printf '%s\n' '--- interrupts ---'
+    awk '
+        NR == 1 { ncpu = NF; print; next }
+        {
+            s = 0
+            for (i = 2; i <= NF && i <= ncpu + 1; i++) {
+                if ($i ~ /^[0-9]+$/) s += $i
+                else break
+            }
+            if (s > 0) print
+        }
+    ' /proc/interrupts 2>/dev/null | head -n 60 || :
 
     printf '%s\n' '--- procs ---'
     for proc_dir in /proc/[0-9]*; do
@@ -41,6 +54,25 @@ if test "${1:-}" = --diag-body; then
                 ;;
         esac
     done
+
+    printf '%s\n' '--- d_state_procs ---'
+    for proc_stat in /proc/[0-9]*/stat; do
+        read -r line 2>/dev/null < "$proc_stat" && printf '%s\n' "$line"
+    done | awk '
+        {
+            p = index($0, "("); q = 0
+            for (i = length($0); i > p; i--) if (substr($0, i, 1) == ")") { q = i; break }
+            if (p < 3 || !q) next
+            pid = substr($0, 1, p - 2)
+            comm = substr($0, p + 1, q - p - 1)
+            rest = substr($0, q + 2)
+            n = split(rest, f, " ")
+            if (n < 2 || f[1] != "D") next
+            printf "pid=%s ppid=%s comm=%s state=%s", pid, f[2], comm, f[1]
+            if (n >= 17) printf " nice=%s utime=%s stime=%s", f[17], f[12], f[13]
+            printf "\n"
+        }
+    ' 2>/dev/null | head -n 24 || :
 
     printf '%s\n' '--- top_procs ---'
     for proc_stat in /proc/[0-9]*/stat; do
@@ -69,12 +101,14 @@ if test "${1:-}" = --diag-body; then
     head -n 20 /proc/net/dev 2>/dev/null || :
     printf '%s\n' '--- snmp_tcp ---'
     awk '/^Tcp:/' /proc/net/snmp 2>/dev/null || :
+    printf '%s\n' '--- netstat_tcpext ---'
+    awk '/^TcpExt:/' /proc/net/netstat 2>/dev/null || :
     printf '%s\n' '--- net_tcp ---'
     awk 'NR==1 || ($2 !~ /^0100007F:/ && $3 != "00000000:0000")' /proc/net/tcp 2>/dev/null | head -n 40 || :
     printf '%s\n' '--- wlan_arp ---'
     awk '$NF == "wlan0" && $1 ~ /^192\.168\.100\./' /proc/net/arp 2>/dev/null || :
 
-    redact='serialnumber|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token'
+    redact='serialnumber|serial[=:]|serialid|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token|devicename|friendlyname|btname|vin[=:]|(^|[^a-z])imei|udid'
 
     printf '=== WIRELESS ===\n--- iw_info ---\n'
     timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null |
@@ -113,8 +147,7 @@ if test "${1:-}" = --diag-body; then
     if test -f /tmp/devmgr_debug.txt && test ! -L /tmp/devmgr_debug.txt; then
         printf '%s\n' '--- devmgr_debug (non-ping tail) ---'
         tail -n 1000 /tmp/devmgr_debug.txt 2>/dev/null |
-            grep -v 'Ping handler Called' |
-            awk -v d="$redact" 'tolower($0) !~ d' | tail -n 80 || :
+            awk -v d="$redact" '!/Ping handler Called/ && tolower($0) !~ d' | tail -n 80 || :
     fi
 
     printf '=== DMESG (tail) ===\n'
@@ -125,7 +158,7 @@ if test "${1:-}" = --diag-body; then
         printf '=== SYSTEM LOG (filtered) ===\n'
         tail -n 6000 /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
-                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource/ &&
+                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch/ &&
                 !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|\[PlatformAudio\]|LimitedUI not change|AudioFocusChangeNotify.*not support/ &&
                 tolower($0) !~ d
             ' | tail -n 400 || :

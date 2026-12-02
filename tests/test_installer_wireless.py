@@ -323,13 +323,56 @@ class InstallerWireless(unittest.TestCase):
 
     def test_truncated_process_stat_does_not_bypass_set_e(self):
         lines = self.script.read_text().splitlines(keepends=True)
-        idx = next(i for i, line in enumerate(lines) if 'test "$acknowledged" = "$worker"' in line)
-        lines[idx + 1] = 'process_stat="$worker (worker) S $$"\n'
+        matches = [
+            i
+            for i, line in enumerate(lines)
+            if line.startswith(("read -r process_stat", "process_stat=$("))
+        ]
+        self.assertEqual(len(matches), 1)
+        lines[matches[0]] = 'process_stat="$worker (worker) S $$"\n'
         self.script.write_text("".join(lines))
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.target.read_bytes(), XML)
         self.assert_released(0)
+
+    def test_forged_or_missing_worker_ack_fails_closed(self):
+        saved_script = self.script.read_text()
+        try:
+            for label, patch in (
+                (
+                    "forged_ack",
+                    lambda s: s.replace("printf '%s\\n' \"$$\" >&3", "printf '999999\\n' >&3", 1),
+                ),
+                (
+                    "missing_ack",
+                    lambda s: s.replace("printf '%s\\n' \"$$\" >&3", ":", 1).replace(
+                        'while test "$a" -lt 10;', 'while test "$a" -lt 1;', 1
+                    ),
+                ),
+            ):
+                with self.subTest(case=label):
+                    self._reset_wireless_run()
+                    (self.feature / "wireless.on").write_text("1\n")
+                    patched = patch(saved_script)
+                    self.assertNotEqual(patched, saved_script)
+                    self.script.write_text(patched)
+                    result = self.run_helper()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(self.target.read_bytes(), XML)
+                    self.assert_released(0)
+                    st = self.read_devmgr_status()
+                    self.assertEqual(st["status"], "fail_open")
+                    self.assertEqual(st["reason"], "setup_error")
+                    self.assertEqual(st["wireless"], "1")
+                    self.assertEqual(st["applied"], "0")
+                    self.assertEqual(st["step"], "worker_ack")
+                    self.assertEqual(st["devmgr"], "skipped")
+                    self.assertEqual(st["aa_prep"], "0")
+                    self.assertEqual(st["tune"], "0")
+        finally:
+            self.script.write_text(saved_script)
 
     def replace_awk(self, after):
         script = self.tools / "awk"
@@ -446,6 +489,12 @@ class InstallerWireless(unittest.TestCase):
         marker = self.root / "waiting"
         self.replace_awk("touch " + shlex.quote(str(marker)) + "\nsleep 10\n")
         self.assertEqual(self.interrupt_at(marker, 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_run")
+        self.assertEqual(st["devmgr"], "incomplete")
 
     def pause_launcher(self, after_session):
         marker = self.root / "launcher-waiting"
@@ -458,9 +507,21 @@ class InstallerWireless(unittest.TestCase):
 
     def test_positive_pid_termination_before_session_does_not_authorize_preparation(self):
         self.assertEqual(self.interrupt_at(self.pause_launcher(False), 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_ack")
+        self.assertEqual(st["devmgr"], "skipped")
 
     def test_positive_pid_termination_after_session_before_ack_does_not_authorize_preparation(self):
         self.assertEqual(self.interrupt_at(self.pause_launcher(True), 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_ack")
+        self.assertEqual(st["devmgr"], "skipped")
 
     def test_positive_pid_termination_before_xml_rename_cannot_publish_later(self):
         marker = self.root / "before-rename"
@@ -475,6 +536,12 @@ class InstallerWireless(unittest.TestCase):
         )
         wrapper.chmod(0o700)
         self.assertEqual(self.interrupt_at(marker, 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_run")
+        self.assertEqual(st["devmgr"], "incomplete")
 
     def test_positive_pid_termination_after_xml_rename_reports_applied_policy(self):
         marker = self.root / "after-rename"
@@ -501,6 +568,12 @@ class InstallerWireless(unittest.TestCase):
                 b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
             ),
         )
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["reason"], "interrupted_after_apply")
+        self.assertEqual(st["applied"], "1")
+        self.assertEqual(st["step"], "worker_run")
+        self.assertEqual(st["devmgr"], "incomplete")
 
     def test_early_failure_before_worker_launch_releases_device_manager_without_unbound_var(self):
         # Pre-existing wireless-ack triggers EXIT trap before background worker launches ($! unset).
@@ -1342,3 +1415,339 @@ class InstallerWireless(unittest.TestCase):
             (self.feature / fn).unlink(missing_ok=True)
         self.assertEqual(self.run_helper().returncode, 0)
         self.assert_released(0)
+
+    def read_devmgr_status(self) -> dict[str, str]:
+        status_path = self.root / "devmgr-status"
+        tmp_path = self.root / "devmgr-status.tmp"
+        self.assertTrue(status_path.is_file() and not status_path.is_symlink())
+        self.assertFalse(tmp_path.exists() or tmp_path.is_symlink())
+        self.assertEqual(status_path.stat().st_mode & 0o777, 0o600)
+        raw = status_path.read_text()
+        self.assertTrue(raw.endswith("\n"))
+        lines = raw.splitlines()
+        self.assertEqual(len(lines), 1, raw)
+        self.assertLess(len(raw.encode()), 512)
+        return dict(tok.split("=", 1) for tok in lines[0].split())
+
+    def _reset_wireless_run(self) -> None:
+        self.target.write_bytes(XML)
+        for fn in (
+            "wireless-ready",
+            "wireless-applied",
+            "wireless-applied.next",
+            "wireless-original.xml",
+            "wireless-new.xml",
+            "wireless-ack",
+            "wireless-go",
+            "ap_profiles.xml",
+            "start_wifi.sh",
+            "BdsConfiguration.xml",
+            "jci-fw.sh",
+            "wl128x-fw-4-sr.bin",
+            "wireless.on",
+            "aa-wireless.on",
+            "hud-nav.on",
+        ):
+            p = self.feature / fn
+            if p.exists() or p.is_symlink():
+                p.unlink()
+        if self.orig_dir.is_symlink():
+            self.orig_dir.unlink()
+        elif self.orig_dir.exists():
+            shutil.rmtree(self.orig_dir)
+        for p in (self.mount_log, self.umount_log, self.tcp_ll, self.tcp_rm):
+            p.unlink(missing_ok=True)
+        (self.feature / "wireless-applied").write_text("0\n")
+
+    def test_devmgr_status_normal_and_wireless_off_paths(self):
+        # 1) Normal wireless=1 with composed bind-mounts succeeding.
+        pkg_dir = self.composed_root / ("e" * 64)
+        pkg_dir.mkdir(mode=0o700)
+        comp_ap = pkg_dir / "ap_profiles.xml"
+        comp_sw = pkg_dir / "start_wifi.sh"
+        comp_ap.write_text("<AP_PROFILES/>\n")
+        comp_ap.chmod(0o600)
+        comp_sw.write_text("#!/bin/sh\n")
+        comp_sw.chmod(0o700)
+        self.ap_path.write_text("<AP_PROFILES>stock</AP_PROFILES>\n")
+        self.sw_path.write_text("#!/bin/sh\n")
+        (self.feature / "ap_profiles.xml").symlink_to(comp_ap)
+        (self.feature / "start_wifi.sh").symlink_to(comp_sw)
+
+        res = self.run_helper()
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stderr, "")
+        self.assert_released(1)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "ok")
+        self.assertEqual(st["reason"], "ok")
+        self.assertEqual(st["wireless"], "1")
+        self.assertEqual(st["aa_wireless"], "0")
+        self.assertEqual(st["hud_nav"], "0")
+        self.assertEqual(st["applied"], "1")
+        self.assertEqual(st["step"], "done")
+        self.assertEqual(st["devmgr"], "ok")
+        self.assertEqual(st["aa_prep"], "0")
+        self.assertEqual(st["tune"], "1")
+        self.assertEqual(st["bind_ok"], "ap_profiles.xml,start_wifi.sh")
+        self.assertEqual(st["bind_fail"], "none")
+
+        # 2) Normal wireless=0 (wired-only, hud-nav=1): succeeds with reason=wireless_off.
+        self._reset_wireless_run()
+        (self.feature / "hud-nav.on").write_text("1\n")
+        res_off = self.run_helper()
+        self.assertEqual(res_off.returncode, 0, res_off.stderr)
+        self.assertEqual(res_off.stderr, "")
+        self.assert_released(0)
+        st_off = self.read_devmgr_status()
+        self.assertEqual(st_off["status"], "ok")
+        self.assertEqual(st_off["reason"], "wireless_off")
+        self.assertEqual(st_off["wireless"], "0")
+        self.assertEqual(st_off["hud_nav"], "1")
+        self.assertEqual(st_off["applied"], "0")
+        self.assertEqual(st_off["step"], "done")
+        self.assertEqual(st_off["devmgr"], "ok")
+        self.assertEqual(st_off["tune"], "0")
+        self.assertEqual(st_off["bind_ok"], "none")
+        self.assertEqual(st_off["bind_fail"], "none")
+
+    def test_devmgr_status_fail_open_paths_and_symlink_safety(self):
+        # 1) wireless=0 fail-open when prepare_devmgr fails (awk_rewrite), while aa_wireless continues.
+        pkg_dir = self.composed_root / ("f" * 64)
+        pkg_dir.mkdir(mode=0o700)
+        comp_bds = pkg_dir / "BdsConfiguration.xml"
+        comp_bds.write_text("<bds/>\n")
+        comp_bds.chmod(0o600)
+        self.bds_path.write_text("<bds>stock</bds>\n")
+        self._reset_wireless_run()
+        (self.feature / "aa-wireless.on").write_text("1\n")
+        (self.feature / "BdsConfiguration.xml").symlink_to(comp_bds)
+        self.target.write_bytes(XML.replace(b"<value>90</value>", b"<value>bad</value>"))
+        r_w0 = self.run_helper()
+        self.assertEqual(r_w0.returncode, 0, r_w0.stderr)
+        self.assert_released(0)
+        st_w0 = self.read_devmgr_status()
+        self.assertEqual(st_w0["status"], "fail_open")
+        self.assertEqual(st_w0["reason"], "wireless_off_devmgr_fail")
+        self.assertEqual(st_w0["wireless"], "0")
+        self.assertEqual(st_w0["aa_wireless"], "1")
+        self.assertEqual(st_w0["applied"], "0")
+        self.assertEqual(st_w0["step"], "done")
+        self.assertEqual(st_w0["devmgr"], "fail:awk_rewrite")
+        self.assertEqual(st_w0["aa_prep"], "1")
+        self.assertEqual(st_w0["tune"], "1")
+        self.assertEqual(st_w0["bind_ok"], "BdsConfiguration.xml")
+        self.assertEqual(st_w0["bind_fail"], "none")
+
+        # 2) wireless=1 fail-open when prepare_devmgr pin_master fails (skips aa_prep/tune).
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        master_path, master_orig = self.originals[0]
+        try:
+            master_path.write_text("tampered\n")
+            r_w1 = self.run_helper()
+            self.assertEqual(r_w1.returncode, 0, r_w1.stderr)
+            self.assert_released(0)
+            st_w1 = self.read_devmgr_status()
+            self.assertEqual(st_w1["status"], "fail_open")
+            self.assertEqual(st_w1["reason"], "devmgr_fail")
+            self.assertEqual(st_w1["wireless"], "1")
+            self.assertEqual(st_w1["applied"], "0")
+            self.assertEqual(st_w1["step"], "done")
+            self.assertEqual(st_w1["devmgr"], "fail:pin_master")
+            self.assertEqual(st_w1["aa_prep"], "0")
+            self.assertEqual(st_w1["tune"], "0")
+        finally:
+            master_path.write_bytes(master_orig)
+
+        # 3) Early setup error fail-open before worker launch (pre-existing wireless-ack).
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        (self.feature / "wireless-ack").write_text("stale\n")
+        r_setup = self.run_helper()
+        self.assertEqual(r_setup.returncode, 0, r_setup.stderr)
+        self.assert_released(0)
+        st_setup = self.read_devmgr_status()
+        self.assertEqual(st_setup["status"], "fail_open")
+        self.assertEqual(st_setup["reason"], "setup_error")
+        self.assertEqual(st_setup["applied"], "0")
+        self.assertEqual(st_setup["step"], "fifo_check")
+        self.assertEqual(st_setup["devmgr"], "skipped")
+
+        # 4) Truncated /proc/$worker/stat setup error records step=worker_stat.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        saved_script = self.script.read_text()
+        try:
+            lines = saved_script.splitlines(keepends=True)
+            matches = [
+                i
+                for i, line in enumerate(lines)
+                if line.startswith(("read -r process_stat", "process_stat=$("))
+            ]
+            self.assertEqual(len(matches), 1)
+            lines[matches[0]] = 'process_stat="$worker (worker) S $$"\n'
+            self.script.write_text("".join(lines))
+            r_stat = self.run_helper()
+            self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
+            self.assert_released(0)
+            st_stat = self.read_devmgr_status()
+            self.assertEqual(st_stat["status"], "fail_open")
+            self.assertEqual(st_stat["reason"], "setup_error")
+            self.assertEqual(st_stat["step"], "worker_stat")
+            self.assertEqual(st_stat["devmgr"], "skipped")
+        finally:
+            self.script.write_text(saved_script)
+
+        # 5) Symlinked devmgr-status is never overwritten, and wireless.sh still releases cleanly.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        outside = self.root / "outside-keep"
+        outside.write_text("keep\n")
+        status_path = self.root / "devmgr-status"
+        status_tmp = self.root / "devmgr-status.tmp"
+        status_path.unlink(missing_ok=True)
+        status_path.symlink_to(outside)
+        r_sym = self.run_helper()
+        self.assertEqual(r_sym.returncode, 0, r_sym.stderr)
+        self.assert_released(1)
+        self.assertTrue(status_path.is_symlink())
+        self.assertEqual(outside.read_text(), "keep\n")
+        status_path.unlink()
+
+        # 6) Symlinked devmgr-status.tmp is never overwritten or followed, and wireless.sh releases.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        outside_tmp = self.root / "outside-tmp-keep"
+        outside_tmp.write_text("keep-tmp\n")
+        status_tmp.unlink(missing_ok=True)
+        status_tmp.symlink_to(outside_tmp)
+        r_sym_tmp = self.run_helper()
+        self.assertEqual(r_sym_tmp.returncode, 0, r_sym_tmp.stderr)
+        self.assert_released(1)
+        self.assertTrue(status_tmp.is_symlink())
+        self.assertEqual(outside_tmp.read_text(), "keep-tmp\n")
+        self.assertFalse(status_path.exists() or status_path.is_symlink())
+        status_tmp.unlink()
+
+        # 7) Pre-existing directory devmgr-status is preserved without leaking devmgr-status.tmp.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        status_path.mkdir(mode=0o700)
+        (status_path / "keep").write_text("dir-keep\n")
+        r_dir = self.run_helper()
+        self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
+        self.assert_released(1)
+        self.assertTrue(status_path.is_dir() and not status_path.is_symlink())
+        self.assertEqual((status_path / "keep").read_text(), "dir-keep\n")
+        self.assertFalse(status_tmp.exists() or status_tmp.is_symlink())
+        shutil.rmtree(status_path)
+
+        # 8) Failed printf inside write_status() cleans up devmgr-status.tmp and releases cleanly.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        try:
+            patched = saved_script.replace(
+                'printf \'%s\\n\' "$1" > "$S.tmp"',
+                '{ printf \'%s\\n\' "$1"; false; } > "$S.tmp"',
+                1,
+            )
+            self.assertNotEqual(patched, saved_script)
+            self.script.write_text(patched)
+            r_wfail = self.run_helper()
+            self.assertEqual(r_wfail.returncode, 0, r_wfail.stderr)
+            self.assert_released(1)
+            self.assertFalse(status_tmp.exists() or status_tmp.is_symlink())
+            self.assertFalse(status_path.exists() or status_path.is_symlink())
+        finally:
+            self.script.write_text(saved_script)
+
+    def test_devmgr_status_records_bind_composed_mount_and_validation_failures(self):
+        pkg_dir = self.composed_root / ("1" * 64)
+        pkg_dir.mkdir(mode=0o700)
+        comp_ap = pkg_dir / "ap_profiles.xml"
+        comp_sw = pkg_dir / "start_wifi.sh"
+        comp_fw = pkg_dir / "wl128x-fw-4-sr.bin"
+        comp_ap.write_text("<AP_PROFILES/>\n")
+        comp_ap.chmod(0o600)
+        comp_sw.write_text("#!/bin/sh\n")
+        comp_sw.chmod(0o700)
+        comp_fw.write_bytes(b"\xaa" * 64)
+        comp_fw.chmod(0o600)
+        self.ap_path.write_text("<AP_PROFILES>stock</AP_PROFILES>\n")
+        self.sw_path.write_text("#!/bin/sh\n")
+        self.wf_path.write_bytes(b"\x55" * 64)
+
+        # 1) First bind-mount failure (orig_mount) on tune_wireless targets.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        (self.feature / "ap_profiles.xml").symlink_to(comp_ap)
+        (self.feature / "start_wifi.sh").symlink_to(comp_sw)
+        self.mount_stub.write_text("#!/bin/sh\nexit 1\n")
+        self.mount_stub.chmod(0o700)
+        r_orig = self.run_helper()
+        self.assertEqual(r_orig.returncode, 0, r_orig.stderr)
+        self.assert_released(1)
+        st_orig = self.read_devmgr_status()
+        self.assertEqual(st_orig["status"], "degraded")
+        self.assertEqual(st_orig["reason"], "bind_fail")
+        self.assertEqual(st_orig["devmgr"], "ok")
+        self.assertEqual(st_orig["applied"], "1")
+        self.assertEqual(st_orig["bind_ok"], "none")
+        self.assertEqual(
+            st_orig["bind_fail"], "ap_profiles.xml:orig_mount,start_wifi.sh:orig_mount"
+        )
+
+        # 2) Second bind-mount failure (dst_mount) with clean umount rollback.
+        self._reset_wireless_run()
+        (self.feature / "aa-wireless.on").write_text("1\n")
+        (self.feature / "wl128x-fw-4-sr.bin").symlink_to(comp_fw)
+        orig_alias = self.orig_dir / "wl128x-fw-4-sr.bin"
+        self.mount_stub.write_text(
+            f'#!/bin/sh\ncase "$*" in *{shlex.quote(str(orig_alias))}) exit 0;; esac\nexit 1\n'
+        )
+        self.mount_stub.chmod(0o700)
+        r_dst = self.run_helper()
+        self.assertEqual(r_dst.returncode, 0, r_dst.stderr)
+        self.assert_released(0)
+        st_dst = self.read_devmgr_status()
+        self.assertEqual(st_dst["status"], "degraded")
+        self.assertEqual(st_dst["reason"], "bind_fail")
+        self.assertEqual(st_dst["bind_ok"], "none")
+        self.assertEqual(st_dst["bind_fail"], "wl128x-fw-4-sr.bin:dst_mount")
+
+        # 3) Second bind-mount AND umount rollback failure (dst_mount_rollback).
+        self._reset_wireless_run()
+        (self.feature / "aa-wireless.on").write_text("1\n")
+        (self.feature / "wl128x-fw-4-sr.bin").symlink_to(comp_fw)
+        self.umount_stub.write_text("#!/bin/sh\nexit 1\n")
+        self.umount_stub.chmod(0o700)
+        r_rb = self.run_helper()
+        self.assertEqual(r_rb.returncode, 0, r_rb.stderr)
+        self.assert_released(0)
+        st_rb = self.read_devmgr_status()
+        self.assertEqual(st_rb["status"], "degraded")
+        self.assertEqual(st_rb["reason"], "bind_fail")
+        self.assertEqual(st_rb["bind_fail"], "wl128x-fw-4-sr.bin:dst_mount_rollback")
+
+        # 4) Partial bind success + validation refusal (wrong composed mode on start_wifi.sh).
+        self._reset_wireless_run()
+        self.mount_stub.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "$*" >> {shlex.quote(str(self.mount_log))}\n'
+        )
+        self.mount_stub.chmod(0o700)
+        (self.feature / "wireless.on").write_text("1\n")
+        (self.feature / "ap_profiles.xml").symlink_to(comp_ap)
+        (self.feature / "start_wifi.sh").symlink_to(comp_sw)
+        comp_sw.chmod(0o600)
+        try:
+            r_part = self.run_helper()
+            self.assertEqual(r_part.returncode, 0, r_part.stderr)
+            self.assert_released(1)
+            st_part = self.read_devmgr_status()
+            self.assertEqual(st_part["status"], "degraded")
+            self.assertEqual(st_part["reason"], "bind_fail")
+            self.assertEqual(st_part["bind_ok"], "ap_profiles.xml")
+            self.assertEqual(st_part["bind_fail"], "start_wifi.sh:src_mode")
+        finally:
+            comp_sw.chmod(0o700)

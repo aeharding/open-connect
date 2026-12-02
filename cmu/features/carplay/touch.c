@@ -127,10 +127,17 @@ static uint8_t g_prev_tip_mask;
 static uint8_t g_has_pending;
 static uint8_t g_pending_len;
 static uint8_t g_pending_report[12];
+static uint8_t g_has_last_sent;
+static uint8_t g_last_sent_len;
+static uint8_t g_last_sent_report[12];
 static int g_flusher_started;
 
 static int g_posting_active;
 static oc_thread_t g_posting_tid;
+static uint32_t g_posting_gen;
+static uint8_t g_posting_record_last;
+static uint8_t g_posting_len;
+static uint8_t g_posting_report[12];
 
 /* Runtime touch-pipeline telemetry: counters update under g_lock; file I/O runs only in flusher_main. */
 typedef struct {
@@ -141,6 +148,7 @@ typedef struct {
     uint32_t calls;
     uint32_t sent;
     uint32_t coalesced;
+    uint32_t dedup;
     uint32_t flushes;
     uint32_t downs;
     uint32_t ups;
@@ -151,6 +159,9 @@ typedef struct {
     uint32_t rtt_sum_ms;
     uint32_t rtt_max_ms;
     uint32_t rtt_last_ms;
+    uint32_t rtt1_cnt;
+    uint32_t rtt1_sum_ms;
+    uint32_t rtt1_max_ms;
     uint32_t b_lt10;
     uint32_t b_10_25;
     uint32_t b_25_50;
@@ -167,6 +178,7 @@ typedef struct {
 
 static oc_touch_diag_t g_diag;
 static uint32_t g_send_ts[OC_SEND_TS_CAP];
+static uint8_t g_send_unqueued[OC_SEND_TS_CAP];
 static uint32_t g_ts_head;
 static uint32_t g_ts_tail;
 static uint32_t g_last_in_ms;
@@ -182,6 +194,13 @@ static void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
 
 static void zero_bytes(uint8_t *dst, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] = 0;
+}
+
+static int bytes_equal(const uint8_t *a, const uint8_t *b, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) return 0;
+    }
+    return 1;
 }
 
 #if defined(__arm__) && defined(__ARM_EABI__) && !defined(__thumb__) && !defined(OC_CARPLAY_TOUCH_HOST_TEST)
@@ -307,38 +326,86 @@ static size_t diag_append_kv(char *dst, size_t cap, size_t pos, const char *k, u
     return diag_append_u32(dst, cap, pos, v);
 }
 
+static size_t format_touch_diag(char *buf, size_t cap, const oc_touch_diag_t *d) {
+    size_t pos = 0;
+    pos = diag_append_kv(buf, cap, pos, "mt", d->is_mt ? 1u : 0u);
+    pos = diag_append_kv(buf, cap, pos, "gen", d->gen);
+    pos = diag_append_kv(buf, cap, pos, "in", d->inflight);
+    pos = diag_append_kv(buf, cap, pos, "max_in", d->max_inflight);
+    pos = diag_append_kv(buf, cap, pos, "calls", d->calls);
+    pos = diag_append_kv(buf, cap, pos, "sent", d->sent);
+    pos = diag_append_kv(buf, cap, pos, "coal", d->coalesced);
+    pos = diag_append_kv(buf, cap, pos, "dedup", d->dedup);
+    pos = diag_append_kv(buf, cap, pos, "flush", d->flushes);
+    pos = diag_append_kv(buf, cap, pos, "down", d->downs);
+    pos = diag_append_kv(buf, cap, pos, "up", d->ups);
+    pos = diag_append_kv(buf, cap, pos, "serr", d->send_errs);
+    pos = diag_append_kv(buf, cap, pos, "derr", d->done_errs);
+    pos = diag_append_kv(buf, cap, pos, "done", d->done_cnt);
+    pos = diag_append_kv(buf, cap, pos, "rtt_cnt", d->rtt_cnt);
+    pos = diag_append_kv(buf, cap, pos, "rtt_sum", d->rtt_sum_ms);
+    pos = diag_append_kv(buf, cap, pos, "rtt_max", d->rtt_max_ms);
+    pos = diag_append_kv(buf, cap, pos, "rtt_last", d->rtt_last_ms);
+    pos = diag_append_kv(buf, cap, pos, "rtt1_cnt", d->rtt1_cnt);
+    pos = diag_append_kv(buf, cap, pos, "rtt1_sum", d->rtt1_sum_ms);
+    pos = diag_append_kv(buf, cap, pos, "rtt1_max", d->rtt1_max_ms);
+    pos = diag_append_kv(buf, cap, pos, "b10", d->b_lt10);
+    pos = diag_append_kv(buf, cap, pos, "b25", d->b_10_25);
+    pos = diag_append_kv(buf, cap, pos, "b50", d->b_25_50);
+    pos = diag_append_kv(buf, cap, pos, "b100", d->b_50_100);
+    pos = diag_append_kv(buf, cap, pos, "b250", d->b_100_250);
+    pos = diag_append_kv(buf, cap, pos, "b250p", d->b_gt250);
+    pos = diag_append_kv(buf, cap, pos, "gap_max", d->in_gap_max_ms);
+    pos = diag_append_kv(buf, cap, pos, "gap50", d->in_gap_gt50);
+    pos = diag_append_kv(buf, cap, pos, "ts_ms", d->ts_ms);
+    if (pos + 1u < cap) buf[pos++] = '\n';
+    if (cap > 0u) buf[pos] = '\0';
+    return pos;
+}
+
 static void write_touch_diag_snapshot(const oc_touch_diag_t *d) {
     char buf[512];
-    size_t pos = 0;
-    pos = diag_append_kv(buf, sizeof(buf), pos, "mt", d->is_mt ? 1u : 0u);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "gen", d->gen);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "in", d->inflight);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "max_in", d->max_inflight);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "calls", d->calls);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "sent", d->sent);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "coal", d->coalesced);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "flush", d->flushes);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "down", d->downs);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "up", d->ups);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "serr", d->send_errs);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "derr", d->done_errs);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "done", d->done_cnt);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_cnt", d->rtt_cnt);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_sum", d->rtt_sum_ms);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_max", d->rtt_max_ms);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_last", d->rtt_last_ms);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b10", d->b_lt10);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b25", d->b_10_25);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b50", d->b_25_50);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b100", d->b_50_100);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b250", d->b_100_250);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b250p", d->b_gt250);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "gap_max", d->in_gap_max_ms);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "gap50", d->in_gap_gt50);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "ts_ms", d->ts_ms);
-    if (pos + 1u < sizeof(buf)) buf[pos++] = '\n';
+    size_t pos = format_touch_diag(buf, sizeof(buf), d);
     touch_write_file(buf, pos);
 }
+
+#ifdef OC_CARPLAY_TOUCH_HOST_TEST
+__attribute__((visibility("default")))
+size_t oc_test_carplay_touch_format_max(char buf[512]) {
+    oc_touch_diag_t d;
+    d.is_mt = 1;
+    d.gen = 0xffffffffu;
+    d.inflight = 0xffffffffu;
+    d.max_inflight = 0xffffffffu;
+    d.calls = 0xffffffffu;
+    d.sent = 0xffffffffu;
+    d.coalesced = 0xffffffffu;
+    d.dedup = 0xffffffffu;
+    d.flushes = 0xffffffffu;
+    d.downs = 0xffffffffu;
+    d.ups = 0xffffffffu;
+    d.send_errs = 0xffffffffu;
+    d.done_errs = 0xffffffffu;
+    d.done_cnt = 0xffffffffu;
+    d.rtt_cnt = 0xffffffffu;
+    d.rtt_sum_ms = 0xffffffffu;
+    d.rtt_max_ms = 0xffffffffu;
+    d.rtt_last_ms = 0xffffffffu;
+    d.rtt1_cnt = 0xffffffffu;
+    d.rtt1_sum_ms = 0xffffffffu;
+    d.rtt1_max_ms = 0xffffffffu;
+    d.b_lt10 = 0xffffffffu;
+    d.b_10_25 = 0xffffffffu;
+    d.b_25_50 = 0xffffffffu;
+    d.b_50_100 = 0xffffffffu;
+    d.b_100_250 = 0xffffffffu;
+    d.b_gt250 = 0xffffffffu;
+    d.in_gap_max_ms = 0xffffffffu;
+    d.in_gap_gt50 = 0xffffffffu;
+    d.ts_ms = 0xffffffffu;
+    return format_touch_diag(buf, 512u, &d);
+}
+#endif
 
 static void *resolve_next(void **slot, const char *name) {
     void *fn = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -414,17 +481,34 @@ static int classify_touch_descriptor(const uint8_t *desc, long len, int *is_mt) 
 
 static int post_touch_report_serialized(hid_post_report_fn post_fn, void *dev,
                                         const uint8_t *buf, size_t len,
-                                        int stamp_move_exit) {
+                                        int stamp_move_exit, int record_last_sent) {
     oc_thread_t self = pthread_self();
     (void)pthread_mutex_lock(&g_lock);
     g_posting_tid = self;
     g_posting_active = 1;
+    g_posting_gen = g_generation;
+    if (record_last_sent && len > 0u && len <= sizeof(g_posting_report)) {
+        g_posting_record_last = 1u;
+        g_posting_len = (uint8_t)len;
+        copy_bytes(g_posting_report, buf, len);
+    } else {
+        g_posting_record_last = 0u;
+        g_posting_len = 0u;
+    }
+    g_has_last_sent = 0u;
+    g_last_sent_len = 0u;
     (void)pthread_mutex_unlock(&g_lock);
 
     int rc = post_fn(dev, buf, len);
 
     (void)pthread_mutex_lock(&g_lock);
     g_posting_active = 0;
+    g_posting_record_last = 0u;
+    g_posting_len = 0u;
+    if (rc != 0) {
+        g_has_last_sent = 0u;
+        g_last_sent_len = 0u;
+    }
     if (stamp_move_exit && g_in_move) {
         g_last_in_ms = touch_now_ms();
     }
@@ -479,7 +563,7 @@ static void *flusher_main(void *arg) {
             if (dev != NULL) {
                 hid_post_report_fn post_fn = (hid_post_report_fn)resolve_next(
                     (void **)&real_hid_post_report, "HIDDevicePostReport");
-                (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len, 0);
+                (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len, 0, 1);
             }
             (void)pthread_mutex_unlock(&g_post_lock);
         } else if (want_diag) {
@@ -508,8 +592,11 @@ static void on_touch_command_done(int status, void *resp, void *ctx) {
         if (g_inflight > 0u) g_inflight--;
         int have_ts = 0;
         uint32_t send_ms = 0u;
+        uint8_t unqueued = 0u;
         if (g_ts_head != g_ts_tail) {
-            send_ms = g_send_ts[g_ts_head & OC_SEND_TS_MASK];
+            uint32_t slot = g_ts_head & OC_SEND_TS_MASK;
+            send_ms = g_send_ts[slot];
+            unqueued = g_send_unqueued[slot];
             g_ts_head++;
             have_ts = 1;
         }
@@ -522,6 +609,11 @@ static void on_touch_command_done(int status, void *resp, void *ctx) {
                 g_diag.rtt_sum_ms += rtt;
                 g_diag.rtt_last_ms = rtt;
                 if (rtt > g_diag.rtt_max_ms) g_diag.rtt_max_ms = rtt;
+                if (unqueued) {
+                    g_diag.rtt1_cnt++;
+                    g_diag.rtt1_sum_ms += rtt;
+                    if (rtt > g_diag.rtt1_max_ms) g_diag.rtt1_max_ms = rtt;
+                }
                 if (rtt < 10u) g_diag.b_lt10++;
                 else if (rtt < 25u) g_diag.b_10_25++;
                 else if (rtt < 50u) g_diag.b_25_50++;
@@ -548,8 +640,10 @@ static void on_touch_command_done(int status, void *resp, void *ctx) {
                 (void)pthread_cond_signal(&g_cond);
             }
         } else {
-            /* Drop held move on disconnect/error; transitions remain unaffected. */
+            /* Drop held move and last-sent cache on disconnect/error; transitions remain unaffected. */
             g_has_pending = 0;
+            g_has_last_sent = 0u;
+            g_last_sent_len = 0u;
             g_diag.done_errs++;
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
@@ -575,6 +669,8 @@ int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
             g_touch_is_mt = is_mt;
             g_prev_tip_mask = 0;
             g_has_pending = 0;
+            g_has_last_sent = 0u;
+            g_last_sent_len = 0u;
             g_in_move = 0u;
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
@@ -598,6 +694,8 @@ int HIDDeregisterDevice(void *dev) {
             g_touch_is_mt = 0;
             g_prev_tip_mask = 0;
             g_has_pending = 0;
+            g_has_last_sent = 0u;
+            g_last_sent_len = 0u;
             g_generation++;
             g_inflight = 0;
             g_ts_head = 0u;
@@ -622,6 +720,8 @@ void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
     g_inflight = 0;
     g_prev_tip_mask = 0;
     g_has_pending = 0;
+    g_has_last_sent = 0u;
+    g_last_sent_len = 0u;
     g_ts_head = 0u;
     g_ts_tail = 0u;
     g_in_move = 0u;
@@ -652,9 +752,16 @@ int AirPlayReceiverSessionSendCommand(void *session, void *cmd,
              * Once >64 commands are in flight, pause pushing until g_inflight drains to 0.
              */
             if ((uint32_t)(g_ts_tail - g_ts_head) == g_inflight && g_inflight < OC_SEND_TS_CAP) {
-                g_send_ts[g_ts_tail & OC_SEND_TS_MASK] = touch_now_ms();
+                uint32_t slot = g_ts_tail & OC_SEND_TS_MASK;
+                g_send_ts[slot] = touch_now_ms();
+                g_send_unqueued[slot] = (g_inflight == 0u) ? 1u : 0u;
                 g_ts_tail++;
                 pushed_ts = 1;
+            }
+            if (g_posting_record_last && g_generation == g_posting_gen) {
+                copy_bytes(g_last_sent_report, g_posting_report, g_posting_len);
+                g_last_sent_len = g_posting_len;
+                g_has_last_sent = 1u;
             }
             g_inflight++;
             if (g_inflight > g_diag.max_inflight) g_diag.max_inflight = g_inflight;
@@ -668,6 +775,8 @@ int AirPlayReceiverSessionSendCommand(void *session, void *cmd,
                 if (g_generation == gen) {
                     if (g_inflight > 0u) g_inflight--;
                     if (pushed_ts && g_ts_tail != g_ts_head) g_ts_tail--;
+                    g_has_last_sent = 0u;
+                    g_last_sent_len = 0u;
                     g_diag.send_errs++;
                     g_diag_dirty = 1u;
                     (void)pthread_cond_signal(&g_cond);
@@ -738,6 +847,25 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         : (uint8_t)(buf[0] & 1u);
 
     int is_pure_move = (tip_mask != 0u && tip_mask == g_prev_tip_mask);
+
+    /*
+     * Idle stationary pure MOVE bit-identical to the last sent report:
+     * suppress redundant HTTP/1.1 traffic without arming g_in_move or
+     * polluting MOVE -> MOVE gap telemetry, while refreshing g_last_in_ms
+     * if already mid-drag so resumed movement sees only the real gap.
+     */
+    if (is_pure_move && g_inflight == 0u && !g_has_pending &&
+        g_has_last_sent && g_last_sent_len == out_len &&
+        bytes_equal(buf, g_last_sent_report, out_len)) {
+        g_diag.dedup++;
+        if (g_in_move) {
+            g_last_in_ms = touch_now_ms();
+        }
+        (void)pthread_mutex_unlock(&g_lock);
+        (void)pthread_mutex_unlock(&g_post_lock);
+        return 0;
+    }
+
     if (is_pure_move) {
         if (g_in_move) {
             int32_t diff = (int32_t)(enter_ms - g_last_in_ms);
@@ -792,9 +920,10 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
     (void)pthread_mutex_unlock(&g_lock);
 
     if (do_flush) {
-        (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len, 0);
+        (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len, 0, 1);
     }
-    int rc = post_touch_report_serialized(post_fn, dev, buf, out_len, is_pure_move);
+    int rc = post_touch_report_serialized(post_fn, dev, buf, out_len, is_pure_move,
+                                          tip_mask != 0u);
     (void)pthread_mutex_unlock(&g_post_lock);
     return rc;
 }

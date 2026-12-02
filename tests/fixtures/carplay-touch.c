@@ -15,6 +15,7 @@ typedef int (*hid_post_report_fn)(void *, const void *, size_t);
 typedef void (*ap_cmd_completion_fn)(int, void *, void *);
 typedef int (*ap_send_cmd_fn)(void *, void *, ap_cmd_completion_fn, void *);
 typedef void (*ap_set_delegate_fn)(void *, const void *);
+typedef size_t (*format_max_fn)(char buf[512]);
 
 /* Exported mock CoreFoundation Data helpers resolved by carplay-touch.so */
 struct MockCFData {
@@ -46,12 +47,14 @@ static ap_send_cmd_fn g_sym_send_cmd;
 static hid_set_prop_fn g_sym_set_prop;
 static hid_deregister_fn g_sym_dereg;
 static ap_set_delegate_fn g_sym_set_del;
+static format_max_fn g_sym_format_max;
 
 static int g_set_prop_calls;
 static int g_dereg_calls;
 static int g_set_del_calls;
 static int g_send_cmd_rc;
 static int g_auto_complete; /* 1 = complete synchronously; 0 = hold completion */
+static int g_auto_comp_status;
 
 struct PostedReport {
     void *dev;
@@ -98,6 +101,15 @@ static void set_send_mode(int rc, int auto_comp) {
     pthread_mutex_lock(&g_m);
     g_send_cmd_rc = rc;
     g_auto_complete = auto_comp;
+    g_auto_comp_status = 0;
+    pthread_mutex_unlock(&g_m);
+}
+
+static void set_send_mode_status(int rc, int auto_comp, int auto_status) {
+    pthread_mutex_lock(&g_m);
+    g_send_cmd_rc = rc;
+    g_auto_complete = auto_comp;
+    g_auto_comp_status = auto_status;
     pthread_mutex_unlock(&g_m);
 }
 
@@ -129,6 +141,7 @@ static int mock_ap_send_cmd(void *session, void *cmd, ap_cmd_completion_fn done,
     pthread_mutex_lock(&g_m);
     int rc = g_send_cmd_rc;
     int auto_comp = g_auto_complete;
+    int auto_status = g_auto_comp_status;
     if (rc == 0 && done != NULL && !auto_comp) {
         assert(g_ncomps < 128);
         g_comps[g_ncomps].fn = done;
@@ -138,7 +151,7 @@ static int mock_ap_send_cmd(void *session, void *cmd, ap_cmd_completion_fn done,
     pthread_mutex_unlock(&g_m);
     if (rc != 0) return rc;
     if (done != NULL && auto_comp) {
-        done(0, NULL, ctx);
+        done(auto_status, NULL, ctx);
     }
     return 0;
 }
@@ -263,6 +276,7 @@ static uint32_t must_diag_u32(const char *buf, const char *key) {
 static void wait_diag_kv(const char *diag_path, const char *diag_tmp,
                          const char *key, uint32_t want, int timeout_ms,
                          char *buf, size_t cap) {
+    buf[0] = '\0';
     for (int i = 0; i < timeout_ms / 5; ++i) {
         if (read_diag_text(diag_path, diag_tmp, buf, cap)) {
             uint32_t v = 0;
@@ -270,6 +284,7 @@ static void wait_diag_kv(const char *diag_path, const char *diag_tmp,
         }
         usleep(5000);
     }
+    fprintf(stderr, "wait_diag_kv timeout waiting for %s=%u, got: %s\n", key, want, buf);
     assert(0 && "timed out waiting for diag kv");
 }
 
@@ -282,6 +297,311 @@ static void register_st_device(void *dev) {
     };
     struct MockCFData cf_st = { MOCK_CFDATA_TYPE, st_desc, sizeof(st_desc) };
     assert(g_sym_set_prop(dev, (void *)0xB001, NULL, &cf_st) == 0);
+}
+
+static void register_mt_device(void *dev) {
+    static const uint8_t mt_desc[24] = {
+        0x05,0x0d,0x09,0x04,0xa1,0x01,0x05,0x0d,0x09,0x22,0xa1,0x02,
+        0x05,0x0d,0x09,0x38,0x75,0x08,0x95,0x01,0x81,0x02,0x09,0x33
+    };
+    struct MockCFData cf_mt = { MOCK_CFDATA_TYPE, mt_desc, sizeof(mt_desc) };
+    assert(g_sym_set_prop(dev, (void *)0xB001, NULL, &cf_mt) == 0);
+}
+
+static void assert_diag_max_len_fits(void) {
+    char max_buf[512];
+    memset(max_buf, 0x5A, sizeof(max_buf));
+    size_t max_len = g_sym_format_max(max_buf);
+    assert(max_len > 0u && max_len <= 511u);
+    assert(max_buf[max_len - 1u] == '\n');
+    assert(max_buf[max_len] == '\0');
+    assert(strlen(max_buf) == max_len);
+    assert(strstr(max_buf, "mt=1 ") != NULL);
+    assert(strstr(max_buf, " dedup=4294967295 ") != NULL);
+    assert(strstr(max_buf, " rtt1_cnt=4294967295 rtt1_sum=4294967295 rtt1_max=4294967295 ") != NULL);
+    assert(strstr(max_buf, " ts_ms=4294967295\n") != NULL);
+}
+
+static void run_rtt1_separation(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA105;
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t m1[5] = { 1, 20, 0, 20, 0 };
+    uint8_t up[5] = { 0, 30, 0, 20, 0 };
+    char buf[512];
+
+    assert_diag_max_len_fits();
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+
+    /* Phase 1: Unqueued DOWN (~25ms) + queued transition flush (MOVE1 + UP, ~110ms).
+     * Queued completions must increment rtt_cnt/rtt_max/rtt_sum but NOT rtt1_cnt/rtt1_max/rtt1_sum. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0); /* in_at_send == 0 -> unqueued (comp[0]) */
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* coalesced while DOWN is in flight */
+    usleep(25000);
+    assert(g_sym_post(st_dev, up, 5) == 0);   /* flushes m1 (in==1) then sends up (in==2) */
+    assert(get_nposted() == 3 && get_ncomps() == 3);
+    complete_one(0, 0);                       /* unqueued DOWN completes (~25ms) */
+    usleep(110000);
+    complete_one(1, 0);                       /* queued flushed MOVE1 completes (~110ms) */
+    complete_one(2, 0);                       /* queued UP completes (~110ms) */
+    wait_diag_kv(diag_path, diag_tmp, "up", 1u, 1000, buf, sizeof(buf));
+    uint32_t rtt_cnt1 = must_diag_u32(buf, "rtt_cnt");
+    uint32_t rtt_sum1 = must_diag_u32(buf, "rtt_sum");
+    uint32_t rtt_max1 = must_diag_u32(buf, "rtt_max");
+    uint32_t rtt1_cnt1 = must_diag_u32(buf, "rtt1_cnt");
+    uint32_t rtt1_sum1 = must_diag_u32(buf, "rtt1_sum");
+    uint32_t rtt1_max1 = must_diag_u32(buf, "rtt1_max");
+    assert(must_diag_u32(buf, "done") == 3u);
+    assert(rtt_cnt1 == 3u);
+    assert(rtt1_cnt1 == 1u);
+    assert(rtt_max1 >= 100u);
+    assert(rtt1_max1 >= 18u && rtt1_max1 < 90u);
+    assert(rtt1_sum1 == rtt1_max1);
+    assert(rtt_sum1 > rtt1_sum1);
+
+    /* Phase 2: Unqueued flusher-driven MOVE (~60ms) + unqueued UP update rtt1_cnt and rtt1_max. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0); /* unqueued (comp[0]) */
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* coalesced */
+    complete_one(0, 0);                       /* fast unqueued DOWN -> wakes flusher_main */
+    wait_posted_and_comps(2, 2, 500);         /* flusher sends m1 with in_at_send == 0 (comp[1]) */
+    usleep(60000);
+    complete_one(1, 0);                       /* unqueued flushed MOVE1 (~60ms) */
+    assert(g_sym_post(st_dev, up, 5) == 0);   /* unqueued UP (comp[2]) */
+    complete_one(2, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 2u, 1000, buf, sizeof(buf));
+    uint32_t rtt_cnt2 = must_diag_u32(buf, "rtt_cnt");
+    uint32_t rtt_sum2 = must_diag_u32(buf, "rtt_sum");
+    uint32_t rtt_max2 = must_diag_u32(buf, "rtt_max");
+    uint32_t rtt1_cnt2 = must_diag_u32(buf, "rtt1_cnt");
+    uint32_t rtt1_sum2 = must_diag_u32(buf, "rtt1_sum");
+    uint32_t rtt1_max2 = must_diag_u32(buf, "rtt1_max");
+    assert(must_diag_u32(buf, "done") == 6u);
+    assert(rtt_cnt2 == 6u);
+    assert(rtt1_cnt2 == 4u);
+    assert(rtt1_max2 >= 50u && rtt1_max2 < rtt_max2);
+    assert(rtt1_sum2 > rtt1_sum1);
+    assert(rtt_sum2 > rtt1_sum2);
+
+    /* Phase 3: Immediate send error and non-OK async completion on unqueued sends must NOT
+     * increment rtt1_cnt/rtt1_sum/rtt1_max, and subsequent unqueued sends resume cleanly. */
+    usleep(260000);
+    reset_counts();
+    set_send_mode(-6700, 0);
+    assert(g_sym_post(st_dev, down, 5) == -6700);
+    set_send_mode(0, 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);   /* unqueued (comp[0]) */
+    usleep(120000);
+    complete_one(0, -6722);                   /* non-OK completion must not touch rtt1 */
+    wait_diag_kv(diag_path, diag_tmp, "derr", 1u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "serr") == 1u);
+    assert(must_diag_u32(buf, "done") == 6u);
+    assert(must_diag_u32(buf, "rtt_cnt") == 6u);
+    assert(must_diag_u32(buf, "rtt1_cnt") == 4u);
+    assert(must_diag_u32(buf, "rtt1_sum") == rtt1_sum2);
+    assert(must_diag_u32(buf, "rtt1_max") == rtt1_max2);
+
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    complete_one(0, 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "done", 8u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "in") == 0u);
+    assert(must_diag_u32(buf, "rtt_cnt") == 8u);
+    assert(must_diag_u32(buf, "rtt1_cnt") == 6u);
+
+    printf("rtt1_separation passed\n");
+}
+
+static void run_idle_dedup(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA106;
+    void *mt_dev = (void *)0xA107;
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t m1[5] = { 1, 20, 0, 20, 0 };
+    uint8_t m2[5] = { 1, 30, 0, 20, 0 };
+    uint8_t m3[5] = { 1, 25, 0, 20, 0 };
+    uint8_t up_m2[5] = { 0, 30, 0, 20, 0 };
+    uint8_t up_down[5] = { 0, 10, 0, 20, 0 };
+    char buf[512];
+
+    assert_diag_max_len_fits();
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+
+    /* Phase 1: Idle stationary MOVEs are suppressed without distorting MOVE gaps;
+     * non-identical MOVEs, DOWNs, and UPs are never suppressed. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    complete_one(0, 0);
+    assert(get_nposted() == 1);
+    usleep(70000);
+    assert(g_sym_post(st_dev, down, 5) == 0); /* stationary pure MOVE -> dedup #1 */
+    usleep(70000);
+    assert(g_sym_post(st_dev, down, 5) == 0); /* stationary pure MOVE -> dedup #2 */
+    assert(get_nposted() == 1 && get_ncomps() == 1);
+
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* non-identical MOVE -> sent */
+    complete_one(1, 0);
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    usleep(70000);
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* stationary mid-drag MOVE -> dedup #3 */
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    assert(g_sym_post(st_dev, m2, 5) == 0);   /* resumed non-identical MOVE -> sent */
+    complete_one(2, 0);
+    assert(get_nposted() == 3 && get_ncomps() == 3);
+
+    assert(g_sym_post(st_dev, up_m2, 5) == 0); /* UP -> sent */
+    complete_one(3, 0);
+    wait_diag_kv(diag_path, diag_tmp, "done", 4u, 1000, buf, sizeof(buf));
+    assert(g_sym_post(st_dev, up_m2, 5) == 0); /* consecutive UP -> NEVER suppressed */
+    complete_one(4, 0);
+    assert(g_sym_post(st_dev, down, 5) == 0);  /* fresh DOWN at same coords -> NEVER suppressed */
+    complete_one(5, 0);
+    assert(g_sym_post(st_dev, up_down, 5) == 0);
+    complete_one(6, 0);
+    assert(g_sym_post(st_dev, down, 5) == 0);  /* second fresh DOWN -> NEVER suppressed */
+    complete_one(7, 0);
+    usleep(260000);
+    assert(g_sym_post(st_dev, up_down, 5) == 0);
+    complete_one(8, 0);
+    assert(get_nposted() == 9 && get_ncomps() == 9);
+    wait_diag_kv(diag_path, diag_tmp, "done", 9u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "dedup") == 3u);
+    assert(must_diag_u32(buf, "sent") == 9u);
+    assert(must_diag_u32(buf, "calls") == 12u);
+    assert(must_diag_u32(buf, "gap50") == 0u);
+    assert(must_diag_u32(buf, "gap_max") < 50u);
+    assert(must_diag_u32(buf, "in") == 0u);
+
+    /* Phase 2: Coalesced MOVE while busy does NOT dedup; once flusher sends and completes it,
+     * an idle stationary MOVE matching the flushed report IS deduplicated. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0); /* inflight=1 */
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* coalesced */
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* coalesced (busy, not dedup) */
+    assert(get_nposted() == 1);
+    complete_one(0, 0);                       /* flusher sends m1 */
+    wait_posted_and_comps(2, 2, 500);
+    complete_one(1, 0);                       /* link idle, last_sent == m1 */
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* idle stationary MOVE -> dedup #4 */
+    assert(get_nposted() == 2);
+    assert(g_sym_post(st_dev, up_m2, 5) == 0);
+    complete_one(2, 0);
+    wait_diag_kv(diag_path, diag_tmp, "dedup", 4u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "coal") == 2u);
+
+    /* Phase 3: Immediate send error, async non-OK completion, and synchronous non-OK completion
+     * must invalidate last-sent cache so subsequent identical MOVEs are NEVER suppressed. */
+    usleep(260000);
+    reset_counts();
+    set_send_mode(-6700, 0);
+    assert(g_sym_post(st_dev, down, 5) == -6700);
+    assert(get_nposted() == 1 && get_ncomps() == 0);
+    set_send_mode(0, 0);
+    assert(g_sym_post(st_dev, down, 5) == 0); /* identical to failed DOWN -> MUST send! */
+    assert(get_nposted() == 2 && get_ncomps() == 1);
+    complete_one(0, -6722);                   /* async non-OK completion invalidates cache */
+    assert(g_sym_post(st_dev, down, 5) == 0); /* identical to failed report -> MUST send! */
+    assert(get_nposted() == 3 && get_ncomps() == 2);
+    complete_one(1, 0);                       /* succeeds -> cache now valid */
+    assert(g_sym_post(st_dev, down, 5) == 0); /* now dedup #5 */
+    assert(get_nposted() == 3 && get_ncomps() == 2);
+
+    /* Synchronous non-OK completion inside AirPlayReceiverSessionSendCommand must also clear cache. */
+    set_send_mode_status(0, 1, -6722);
+    assert(g_sym_post(st_dev, m3, 5) == 0);
+    assert(get_nposted() == 4);
+    wait_diag_kv(diag_path, diag_tmp, "derr", 2u, 1000, buf, sizeof(buf));
+    set_send_mode(0, 0);
+    assert(g_sym_post(st_dev, m3, 5) == 0);   /* identical to sync-failed MOVE -> MUST send! */
+    assert(get_nposted() == 5 && get_ncomps() == 3);
+    complete_one(2, 0);
+    usleep(260000);
+    assert(g_sym_post(st_dev, up_down, 5) == 0);
+    complete_one(3, 0);
+    wait_diag_kv(diag_path, diag_tmp, "done", 15u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "dedup") == 5u);
+    assert(must_diag_u32(buf, "serr") == 1u);
+    assert(must_diag_u32(buf, "derr") == 2u);
+
+    /* Phase 4: Session reset (AirPlayReceiverSessionSetDelegate) invalidates cache. */
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    complete_one(0, 0);
+    g_sym_set_del(g_session_ptr, (const void *)0xD099);
+    wait_diag_kv(diag_path, diag_tmp, "gen", 1u, 1000, buf, sizeof(buf));
+    usleep(260000);
+    assert(g_sym_post(st_dev, down, 5) == 0); /* fresh session -> MUST send */
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    complete_one(1, 0);
+    assert(g_sym_post(st_dev, down, 5) == 0); /* dedup #6 in new session */
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    assert(g_sym_post(st_dev, up_down, 5) == 0);
+    complete_one(2, 0);
+    wait_diag_kv(diag_path, diag_tmp, "dedup", 6u, 1000, buf, sizeof(buf));
+
+    /* Phase 5: Multi-touch 12B mode — 5B-to-12B normalized dedup, 2-finger stationary dedup,
+     * and finger-count transitions are NEVER suppressed. */
+    register_mt_device(mt_dev);
+    wait_diag_kv(diag_path, diag_tmp, "mt", 1u, 1000, buf, sizeof(buf));
+    usleep(260000);
+    reset_counts();
+    uint8_t f1_5b[5] = { 1, 100, 0, 200, 0 };
+    uint8_t f1_12b_norm[12] = { 0, 1, 100, 0, 200, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t f2_12b[12] = { 0, 1, 100, 0, 200, 0, 1, 1, 44, 1, 200, 0 };
+    uint8_t f2_12b_move[12] = { 0, 1, 100, 0, 200, 0, 1, 1, 45, 1, 200, 0 };
+    uint8_t f1_up[5] = { 0, 100, 0, 200, 0 };
+    assert(g_sym_post(mt_dev, f1_5b, 5) == 0); /* expands to 12B with buf[6]=1 */
+    complete_one(0, 0);
+    assert(g_sym_post(mt_dev, f1_5b, 5) == 0);       /* identical 5B -> dedup #7 */
+    assert(g_sym_post(mt_dev, f1_12b_norm, 12) == 0); /* normalized 12B matches -> dedup #8 */
+    assert(get_nposted() == 1 && get_ncomps() == 1);
+    assert(g_sym_post(mt_dev, f2_12b, 12) == 0);      /* 1 -> 2 finger transition -> MUST send */
+    complete_one(1, 0);
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    assert(g_sym_post(mt_dev, f2_12b, 12) == 0);      /* identical 2-finger MOVE -> dedup #9 */
+    assert(get_nposted() == 2 && get_ncomps() == 2);
+    assert(g_sym_post(mt_dev, f2_12b_move, 12) == 0); /* changed 2-finger MOVE -> MUST send */
+    complete_one(2, 0);
+    assert(g_sym_post(mt_dev, f1_5b, 5) == 0);        /* 2 -> 1 finger transition -> MUST send */
+    complete_one(3, 0);
+    assert(g_sym_post(mt_dev, f1_up, 5) == 0);        /* 1 -> 0 UP -> MUST send */
+    complete_one(4, 0);
+    assert(get_nposted() == 5 && get_ncomps() == 5);
+    wait_diag_kv(diag_path, diag_tmp, "dedup", 9u, 1000, buf, sizeof(buf));
+    uint32_t ts_before_hold = must_diag_u32(buf, "ts_ms");
+
+    /* Phase 6: Idle stationary MOVEs past OC_TOUCH_DIAG_STALL_MS (200ms in this scenario)
+     * must NOT falsely trigger a live stall diag write while in == 0. */
+    reset_counts();
+    assert(g_sym_post(mt_dev, f1_5b, 5) == 0);
+    complete_one(0, 0);
+    usleep(260000);
+    for (int i = 0; i < 5; ++i) {
+        assert(g_sym_post(mt_dev, f1_5b, 5) == 0); /* dedup #10..#14 */
+    }
+    assert(get_nposted() == 1 && get_ncomps() == 1);
+    usleep(50000);
+    assert(read_diag_text(diag_path, diag_tmp, buf, sizeof(buf)));
+    assert(must_diag_u32(buf, "in") == 0u);
+    assert(must_diag_u32(buf, "ts_ms") == ts_before_hold);
+
+    assert(g_sym_post(mt_dev, f1_up, 5) == 0);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "dedup", 14u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "in") == 0u);
+    assert(must_diag_u32(buf, "gap50") == 0u);
+
+    printf("idle_dedup passed\n");
 }
 
 static void run_move_gap(const char *diag_path, const char *diag_tmp) {
@@ -609,7 +929,9 @@ int main(int argc, char **argv) {
     g_sym_post = (hid_post_report_fn)dlsym(so, "HIDDevicePostReport");
     g_sym_send_cmd = (ap_send_cmd_fn)dlsym(so, "AirPlayReceiverSessionSendCommand");
     g_sym_set_del = (ap_set_delegate_fn)dlsym(so, "AirPlayReceiverSessionSetDelegate");
-    assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del);
+    g_sym_format_max = (format_max_fn)dlsym(so, "oc_test_carplay_touch_format_max");
+    assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del &&
+           g_sym_format_max);
 
     if (argc == 5 && strcmp(argv[4], "all") != 0) {
         if (strcmp(argv[4], "move_gap") == 0) {
@@ -628,8 +950,18 @@ int main(int argc, char **argv) {
             run_sustained_drag(argv[2], argv[3]);
             return 0;
         }
+        if (strcmp(argv[4], "rtt1_separation") == 0) {
+            run_rtt1_separation(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "idle_dedup") == 0) {
+            run_idle_dedup(argv[2], argv[3]);
+            return 0;
+        }
         assert(0 && "unknown scenario mode");
     }
+
+    assert_diag_max_len_fits();
 
     void *knob_dev = (void *)0xA001;
     void *pad_dev = (void *)0xA002;

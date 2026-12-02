@@ -357,7 +357,7 @@ choose("sources"); assert.deepEqual(keys(), ["pandora", "siriusxm"]);
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.value), [1, 1]);
 back(); assert.equal(pages.at(-1).ctrl.focussedItem, 5);
 choose("developer");
-assert.equal(pages.at(-1).ctrl.dataList.items[2].hasCaret, true);
+assert.equal(pages.at(-1).ctrl.dataList.items[2].hasCaret, false);
 back(); assert.equal(pages.at(-1).ctrl.focussedItem, 6);
 
 // Each toggle has a cancel-first native dialog, saves the same backend key and
@@ -758,6 +758,7 @@ settings.open(fw, backupStore);
 choose("backup");
 assert.equal(pages.at(-1).ctrl.title.text1, "Backup & restore");
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.appData), ["exportPrefs", "importPrefs"]);
+assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.hasCaret), [false, false]);
 pick(0);
 assert.equal(modal.props.title, "Export preferences?");
 assert.equal(modal.props.initialFocus, 0);
@@ -1194,12 +1195,38 @@ idle();
     ...store,
     read: () => ({...store.read(), developer: true, uart: 0, uartCurrent: 0, ssh: 0, sshCurrent: 0, key: "-", fingerprint: "-"}),
     importKey: () => {},
-    exportDiag: cb => { exportDiagReply = cb; }
+    exportDiag: cb => { exportDiagReply = cb; },
+    exportPrefs: () => {},
+    importPrefs: () => {},
+    restart: () => {},
+    uninstall: () => {}
   };
   settings.open(fw, devDiagStore);
+  // Root menu: submenu entries carry carets; toggles and modal actions do not (#380).
+  const rootCaretMap = Object.fromEntries(
+    Array.from(pages.at(-1).ctrl.dataList.items, r => [String(r.appData), !!r.hasCaret])
+  );
+  assert.deepEqual(rootCaretMap, {
+    "0": true,
+    "1": true,
+    base: false,
+    carplay: true,
+    androidAuto: true,
+    sources: true,
+    dial: true,
+    backup: true,
+    developer: true,
+    restart: false,
+    uninstall: false,
+    about: false
+  });
   choose("developer");
   assert.equal(pages.at(-1).ctrl.title.text1, "Developer options");
   assert.ok(pages.at(-1).ctrl.dataList.items.some(r => r.appData === "exportDiag" && r.text1 === "Export diagnostic log"));
+  assert.deepEqual(
+    Array.from(pages.at(-1).ctrl.dataList.items.filter(r => r.appData === "import" || r.appData === "exportDiag"), r => r.hasCaret),
+    [false, false]
+  );
   choose("exportDiag");
   assert.equal(modal.props.title, "Export diagnostic log?");
   assert.equal(modal.props.initialFocus, 0);

@@ -724,16 +724,16 @@ var OpenConnectSettings = (function () {
         addToggle("Faster hold-scroll", "holdScroll");
       } else if (index === "backup") {
         title = "Backup & restore";
-        addAction("Export preferences", "exportPrefs", true, !isFn(store.exportPrefs));
-        addAction("Import preferences", "importPrefs", true, !isFn(store.importPrefs));
+        addAction("Export preferences", "exportPrefs", false, !isFn(store.exportPrefs));
+        addAction("Import preferences", "importPrefs", false, !isFn(store.importPrefs));
       } else if (index === "developer") {
         title = "Developer options";
         rows.push(toggleItem("UART", values.uart, "uart"));
         row = toggleItem("SSH", values.ssh, "ssh");
         row.disabled = values.key === "-";
         rows.push(row);
-        addAction("Import public key", "import", true, !isFn(store.importKey));
-        addAction("Export diagnostic log", "exportDiag", true, !isFn(store.exportDiag));
+        addAction("Import public key", "import", false, !isFn(store.importKey));
+        addAction("Export diagnostic log", "exportDiag", false, !isFn(store.exportDiag));
       } else {
         row = entries[index];
         title = row.title;

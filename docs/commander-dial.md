@@ -1,6 +1,6 @@
 # Commander Dial
 
-Adjust how Mazda Connect’s Commander knob scrolls through menus and lists.
+Make scrolling through Mazda Connect menus and lists faster and smoother with the Commander knob.
 
 <dl class="oc-spec">
   <div>
@@ -28,24 +28,17 @@ Adjust how Mazda Connect’s Commander knob scrolls through menus and lists.
 
 ## Notes
 
-<p>Both options default to <span class="oc-default oc-default--off">Off</span> so fresh installations keep Mazda’s factory Commander Dial behavior. Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away).</p>
-
-<p>When both options are off, no extra navigation hook code is loaded into Mazda’s UI. Not measured separately in startup or memory benchmarks (see <a href="performance.md">Performance evidence</a>). Bench tests verified setting persistence, UI hook injection and restart on <strong>74.00.324A NA</strong> (offline and ARMv7 QEMU checks also cover <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong>); physical Commander knob feel and real-car driving remain unqualified.</p>
+- **Behavior:** Both options default to <span class="oc-default oc-default--off">Off</span>, leaving Mazda’s Commander Dial completely unmodified on fresh installs.
+- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Not measured separately ([Performance evidence](performance.md)). Bench-tested on **74.00.324A NA**; offline and emulator-verified on **74.00.324A EU** and **74.00.333A ADR**; physical Commander knob feel and real-car testing remain pending.
 
 ## Options
 
 ### Wrap-around menus & lists
 
-Wraps Commander Dial focus across the top and bottom ends of standard Mazda Connect menus and lists instead of stopping at the first or last item.
-
-- Applies to standard lists and menus across Mazda Connect.
-- Skips disabled items and leaves paginated (lazy-loaded) lists and reorderable lists in Mazda’s normal behavior so pages still load as expected.
-- Turning it off restores factory stop-at-ends navigation after restart.
+Loops Commander Dial focus from the bottom of standard menus and lists back to the top (and vice versa) instead of stopping at the ends. Skips disabled rows and leaves multi-page and reorderable lists in Mazda’s normal behavior so pages load as expected.
 
 ### Faster hold-scroll
 
-Reduces the delay before holding the Commander Dial begins fast-scrolling through long lists, from Mazda’s factory **1.5 seconds** down to **1.0 second**.
-
-- Turning it off restores the factory 1.5-second hold-scroll delay after restart.
+Shortens the pause before holding the Commander Dial begins fast-scrolling through long lists, from Mazda’s factory **1.5 seconds** to **1.0 second**.
 
 [Back to Settings](settings.md)

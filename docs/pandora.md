@@ -1,6 +1,6 @@
 # Pandora
 
-Control Mazda’s built-in Pandora integration.
+Hide Mazda’s built-in Pandora app from Entertainment **Sources** if you don’t use it.
 
 <dl class="oc-spec">
   <div>
@@ -28,16 +28,8 @@ Control Mazda’s built-in Pandora integration.
 
 ## Notes
 
-<p><strong>Bench results (dev.20, n=1 cold boot with Pandora off):</strong> <strong>+1.9 MiB available RAM proxy</strong> versus Stock (+1.2 MiB vs Open Connect defaults), with no repeatable startup-time improvement established (36.0 s main screen, +2.4 pp boot CPU vs Stock). See <a href="performance.md#stage-2b-isolated-toggle-sweep-n1">Performance evidence</a> for memory definitions and single-trial limits.</p>
-
-<p>Turning it off hides Mazda’s built-in Pandora app from <strong>Sources</strong>. Streaming Pandora through CarPlay or Bluetooth, as well as audio CDs, still work.</p>
-
-<p>Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Supported on <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong>, and <strong>74.00.333A ADR</strong> (live bench checks cover NA; EU and ADR are verified via offline firmware checks and ARMv7 QEMU; real-car qualification remains pending).</p>
-
-## Change the setting
-
-Turn **Pandora** off and confirm **Disable** to remove Mazda’s built-in integration after a full restart. Turn it on and confirm **Enable** to restore it.
-
-Enabled sources keep Mazda’s normal hardware and connection requirements. This choice is independent of [Startup optimizations](startup-optimizations.md).
+- **What changes:** Turning it off removes Mazda’s built-in Pandora integration from **Sources**; streaming Pandora through CarPlay or Bluetooth, as well as audio CDs, still work. Independent of [Startup optimizations](startup-optimizations.md).
+- **Bench results (NA, `n=1` cold boot with Pandora off):** **+1.9 MiB available RAM proxy** vs Stock (+1.2 MiB vs defaults), with no repeatable startup-time gain established (36.0 s main screen, +2.4 pp boot CPU vs Stock; see [Performance evidence](performance.md#stage-2b-isolated-toggle-sweep-n1)).
+- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR** (bench-tested on NA; offline and emulator-verified on EU and ADR; real-car testing pending).
 
 [Back to Settings](settings.md)

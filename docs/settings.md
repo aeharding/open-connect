@@ -1,6 +1,6 @@
 # Settings
 
-Change your preferences in Mazda’s own menus. Choices save automatically; use [Apply changes](apply-changes.md) to restart Mazda Connect when you’re ready.
+Change your preferences directly in Mazda’s menus. Choices save automatically; use [Apply changes](apply-changes.md) to restart Mazda Connect when you’re ready.
 
 <dl class="oc-spec">
   <div>
@@ -28,11 +28,8 @@ Change your preferences in Mazda’s own menus. Choices save automatically; use 
 
 ## Notes
 
-<p>Fresh installations use the defaults below; updates keep your saved choices.</p>
-
-<p>Choices save automatically. Use <a href="apply-changes.md">Apply changes</a> to restart Mazda Connect and activate them, or let them take effect on the next full startup.</p>
-
-<p>Open Connect development prereleases support Mazda Connect <strong>74.00.324A NA</strong>, <strong>74.00.324A EU</strong>, and <strong>74.00.333A ADR</strong>. Live bench checks cover NA installation, Settings, Apply changes and Uninstall; EU and ADR are verified via offline firmware checks and ARMv7 QEMU end-to-end tests. Real-car qualification remains pending.</p>
+- **Defaults & updates:** Fresh installs start with the defaults below; updates keep your saved choices. Changes take effect after [Apply changes](apply-changes.md) or on the next full Mazda Connect startup.
+- **Status:** Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR** (bench-tested on NA; offline and emulator-verified on EU and ADR; real-car testing pending).
 
 <span id="change-a-preference"></span>
 
@@ -40,55 +37,54 @@ Change your preferences in Mazda’s own menus. Choices save automatically; use 
 
 Open Connect sits just above **About** in Mazda’s System menu:
 
-1. [**Touchscreen**](touchscreen.md): <span class="oc-default oc-default--on">Always enabled</span> by default; choose **Factory behavior**, **Always disabled**, or **Always enabled (menus & nav)** (**Unrestricted**).
-2. [**Startup disclaimer**](disclaimer.md): <span class="oc-default oc-default--on">Skip</span> by default (also auto-accepts CarPlay and Android Auto connection disclaimers); **Show** restores Mazda’s warnings.
-3. [**Startup optimizations**](startup-optimizations.md): <span class="oc-default oc-default--off">Off</span> by default (stops Aha, Stitcher, TV, and [DVD](dvd.md); preserves DAB digital radio on EU and ADR units while disabling it on NA).
+1. [**Touchscreen**](touchscreen.md) — <span class="oc-default oc-default--on">Always enabled</span> by default; also offers **Factory behavior**, **Always disabled**, and **Always enabled (menus & nav)** (**Unrestricted**).
+2. [**Startup disclaimer**](disclaimer.md) — <span class="oc-default oc-default--on">Skip</span> by default (skips startup and CarPlay / Android Auto prompts); **Show** restores them.
+3. [**Startup optimizations**](startup-optimizations.md) — <span class="oc-default oc-default--off">Off</span> by default; reduces background logging and stops unused services (Aha, Stitcher, TV, [DVD](dvd.md), and DAB on NA; DAB stays on for EU and ADR).
 4. **Apple CarPlay**:
-    - [Wireless CarPlay](wireless-carplay.md): <span class="oc-default oc-default--off">Off</span>, unless factory enabled.
-    - [Prefer wireless over USB](prefer-wireless.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Android Auto**). Keeps USB charge-only for paired Wireless CarPlay iPhones and Android phones while wireless is active; guest iPhones still work over wired CarPlay, and USB flash drives pass through normally.
-    - [Show CarPlay on connection](carplay-on-connection.md): <span class="oc-default oc-default--off">Factory behavior</span> by default (**Factory** in the list); choose **Automatically show** (**Auto**).
-    - [Enhanced CarPlay](enhanced-carplay.md): <span class="oc-default oc-default--on">On</span> by default. Direct touch drag, 2-finger pinch-to-zoom, lower CarPlay CPU use, and higher scheduling priority on both wired and wireless CarPlay.
-    - [High-resolution CarPlay](high-resolution-carplay.md): <span class="oc-default oc-default--off">Off</span> by default. Renders CarPlay at `1024×608` hardware-scaled to `800×480` on both wired and wireless CarPlay.
-    - [HUD navigation](hud-navigation.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Android Auto**). Forwards CarPlay and Android Auto turn-by-turn directions to Mazda’s Active Driving Display (HUD).
+    - [Wireless CarPlay](wireless-carplay.md) — <span class="oc-default oc-default--off">Off</span> (unless factory enabled).
+    - [Prefer wireless over USB](prefer-wireless.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Android Auto**); keeps USB charge-only for paired wireless phones while allowing guest wired CarPlay and USB drives.
+    - [Show CarPlay on connection](carplay-on-connection.md) — <span class="oc-default oc-default--off">Factory</span> (**Factory behavior**); choose **Automatically show** (**Auto**).
+    - [Enhanced CarPlay](enhanced-carplay.md) — <span class="oc-default oc-default--on">On</span>; smooth drag, pinch-to-zoom, lower CPU use, and higher priority over wired and wireless CarPlay.
+    - [High-resolution CarPlay](high-resolution-carplay.md) — <span class="oc-default oc-default--off">Off</span>; renders CarPlay at `1024×608`, hardware-scaled to `800×480`.
+    - [HUD navigation](hud-navigation.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Android Auto**); sends turn-by-turn directions to Mazda’s Active Driving Display (HUD).
 5. **Android Auto**:
-    - [Android Auto](android-auto.md): <span class="oc-default oc-default--on">On</span> by default.
-    - [Wireless Android Auto](android-auto.md#wireless-android-auto): <span class="oc-default oc-default--off">Off</span> by default (disabled when **Android Auto** is off). Enables Wireless Android Auto over Mazda’s built-in Bluetooth and Wi-Fi, with CarPlay-style device pickers in **Applications → Android Auto** and **Settings → Devices → Android Auto**.
-    - [Prefer wireless over USB](prefer-wireless.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Apple CarPlay**; disabled here when **Android Auto** is off).
-    - [Touchscreen](android-auto.md#android-auto-touchscreen): <span class="oc-default oc-default--on">On</span> by default (disabled when **Android Auto** is off). Enables capacitive single- and multi-touch input inside Android Auto, following your Touchscreen speed-lock setting.
-    - [HUD navigation](hud-navigation.md): <span class="oc-default oc-default--off">Off</span> by default (shared with **Apple CarPlay**; disabled here when **Android Auto** is off).
+    - [Android Auto](android-auto.md) — <span class="oc-default oc-default--on">On</span>.
+    - [Wireless Android Auto](android-auto.md#wireless-android-auto) — <span class="oc-default oc-default--off">Off</span>; connects over Mazda’s built-in Bluetooth and Wi-Fi.
+    - [Prefer wireless over USB](prefer-wireless.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Apple CarPlay**).
+    - [Touchscreen](android-auto.md#android-auto-touchscreen) — <span class="oc-default oc-default--on">On</span>; enables multi-touch inside Android Auto.
+    - [HUD navigation](hud-navigation.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Apple CarPlay**).
+    - *(Sub-options here are disabled while **Android Auto** is off.)*
 6. **Audio sources**:
-    - [Source order](source-order.md): <span class="oc-default oc-default--off">Factory order</span> by default (**Factory** in the list); choose **Phone &amp; media first** (**Phone first**).
-    - [Pandora](pandora.md): <span class="oc-default oc-default--on">On</span> by default.
-    - [SiriusXM](siriusxm.md): <span class="oc-default oc-default--on">On</span> by default.
-7. [**Commander Dial**](commander-dial.md): <span class="oc-default oc-default--off">Both Off</span> (**Wrap-around menus &amp; lists** and **Faster hold-scroll**).
-8. [**Backup &amp; restore**](backup-restore.md): export or import `open-connect.prefs` on a FAT32 USB drive.
-9. [**Developer options**](developer-options.md): <span class="oc-default oc-default--off">UART Off; SSH Off</span>; import SSH public key; [Export diagnostic log](developer-options.md#diagnostic-logs) (and automatic 12-hour USB logging via `open-connect-log`).
-10. [**Apply changes**](apply-changes.md): restart to activate saved choices; disabled when nothing is pending.
-11. [**Uninstall**](uninstall.md)
-12. [**About**](about.md)
+    - [Source order](source-order.md) — <span class="oc-default oc-default--off">Factory</span> (**Factory order**); choose **Phone & media first** (**Phone first**).
+    - [Pandora](pandora.md) — <span class="oc-default oc-default--on">On</span>.
+    - [SiriusXM](siriusxm.md) — <span class="oc-default oc-default--on">On</span>.
+7. [**Commander Dial**](commander-dial.md) — <span class="oc-default oc-default--off">Both Off</span> (**Wrap-around menus & lists** and **Faster hold-scroll**).
+8. [**Backup & restore**](backup-restore.md) — export or import `open-connect.prefs` on a FAT32 USB drive.
+9. [**Developer options**](developer-options.md) — <span class="oc-default oc-default--off">UART/SSH Off</span>; import an SSH key or [export diagnostic logs](developer-options.md#diagnostic-logs).
+10. [**Apply changes**](apply-changes.md) — restart Mazda Connect to activate pending choices.
+11. [**Uninstall**](uninstall.md) — restore your saved pre-install configuration.
+12. [**About**](about.md) — check the installed Open Connect version.
 
 ## Impact at a glance
 
-Cold-boot bench measurements below compare **v0.3.0-dev.20** against Stock on **74.00.324A NA** (**Stock Show** vs installed **Skip**; primary **Startup optimizations** cohorts are `n=3`, isolated individual toggles are a separate `n=1` sweep), except the **Touchscreen** note, which cites a separate PR #205 pre-dev.24 CI bundle comparison (`touch=2` vs installed `touch=1`). Newer toggles added after dev.20 (**Always enabled (menus & nav)**, **Enhanced CarPlay**, **High-resolution CarPlay**, **Prefer wireless over USB**, **Wireless Android Auto**, **Android Auto Touchscreen**, **HUD navigation**, **Source order**, and **Commander Dial**) do not have separate cold-boot rows in this table yet. Do not add differences across rows; combined presets need their own measurements.
+Cold-boot NA bench measurements on **74.00.324A NA** compare Stock (**Show**) against installed Open Connect (**Skip**); primary defaults and **Startup optimizations** cohorts are `n=3`, while isolated toggles are a separate `n=1` sweep. Settings added later do not have separate cold-boot rows yet. Do not add differences across rows; combined setups need their own measurements.
 
 | Setting / configuration | Main screen vs Stock | Available RAM proxy vs Stock | Boot CPU vs Stock | Trade-off / notes |
 | --- | --- | --- | --- | --- |
-| Open Connect defaults (`Base=0`, Skip, `n=3`) | ~4.3 s earlier (vs Stock Show) | +0.6 MiB | +0.7 pp | Uses 396 KiB own allocated tmpfs vs none on Stock; does not establish zero overhead. |
-| [Touchscreen](touchscreen.md) | Not measured separately | Not measured separately | Not measured separately | Separate PR #205 CI build (`touch=2` vs installed `touch=1`): +4 KiB feature tmpfs and +8 KiB `devices` PSS vs matched boot (+28 KiB vs post-install boot); physical panels remain unqualified. |
+| Open Connect defaults (`Base=0`, Skip, `n=3`) | ~4.3 s earlier (vs Stock Show) | +0.6 MiB | +0.7 pp | Uses 396 KiB own tmpfs vs none on Stock; does not establish zero overhead. |
+| [Touchscreen](touchscreen.md) | Not measured separately | Not measured separately | Not measured separately | **Always disabled** adds +4 KiB tmpfs and +8 KiB input-service memory vs matched **Always enabled** (+28 KiB vs post-install boot); physical panels untested. |
 | [Startup disclaimer Skip](disclaimer.md) | Included in defaults above | Not isolated | Not isolated | Restoring **Show** returns Mazda’s warnings. |
-| [Startup optimizations on](startup-optimizations.md) (`n=3`) | ~7.7 s earlier (~3.4 s beyond defaults) | +21.2 MiB (−17.8 MiB AnonPages) | −4.8 pp | Stops unused services (500 KiB own allocated tmpfs); ~20 s Navigation delay only with Open Connect Wireless override on. |
-| [Wireless CarPlay on](wireless-carplay.md) (`n=1`) | ~5.1 s earlier (~0.8 s vs defaults) | ~0 MiB (+0.1 observed) | +2.2 pp (+3.4 pp settled) | Connected iPhone; compatible hardware and pairing required. |
-| [Show CarPlay on connection](carplay-on-connection.md) | Not measured separately | Not measured separately | Not measured separately | CarPlay may replace your current screen on connection. |
+| [Startup optimizations on](startup-optimizations.md) (`Base=1`, `n=3`) | ~7.7 s earlier (~3.4 s vs defaults) | +21.2 MiB (−17.8 MiB AnonPages) | −4.8 pp | Stops unused services (500 KiB own tmpfs); ~20 s Navigation delay only when Open Connect’s Wireless CarPlay override is also on. |
+| [Wireless CarPlay on](wireless-carplay.md) (`n=1`) | ~5.1 s earlier (~0.8 s vs defaults) | ~0 MiB (+0.1 observed) | +2.2 pp (+3.4 pp settled) | iPhone connected; requires compatible hardware and pairing. |
+| [Show CarPlay on connection](carplay-on-connection.md) | Not measured separately | Not measured separately | Not measured separately | CarPlay may replace your current screen when your phone connects. |
 | [Android Auto off](android-auto.md) (`n=1`) | ~4.7 s earlier (~0.4 s vs defaults) | +4.6 MiB | +0.9 pp | Built-in Android Auto becomes unavailable. |
 | [Pandora off](pandora.md) (`n=1`) | ~3.9 s earlier (0.4 s later vs defaults) | +1.9 MiB | +2.4 pp | Hides Mazda’s Pandora; CarPlay and Bluetooth audio still work. |
 | [SiriusXM off](siriusxm.md) (`n=1`) | ~5.5 s earlier (~1.2 s vs defaults) | +7.4 MiB | −0.6 pp | Satellite radio and SiriusXM data become unavailable. |
-| Max-off combined preset (`n=1`) | **29.0 s** (~10.9 s earlier vs Stock 39.9 s) | **+36.7 MiB** | **−4.3 pp** | Startup optimizations on; Android Auto, Pandora, SiriusXM and Wireless off. |
-| [Developer options](developer-options.md) | Not measured separately | Not measured separately | Not measured separately | Direct access; enabled SSH can start a daemon. |
+| Max-off combined preset (`n=1`) | **29.0 s** (~10.9 s earlier vs Stock 39.9 s) | **+36.7 MiB** | **−4.3 pp** | Startup optimizations on; Android Auto, Pandora, SiriusXM, and Wireless off. |
+| [Developer options](developer-options.md) | Not measured separately | Not measured separately | Not measured separately | Direct access; enabling SSH can start a background daemon. |
 
-“Available RAM proxy” is `MemFree + Buffers + Cached + SReclaimable − Shmem` (Linux 3.0.35 has no kernel `MemAvailable`; this proxy is not guaranteed allocatable RAM). Small `n=1` timing or CPU differences can reflect run variation or background phone/Navigation activity. See [Performance evidence](performance.md) for full methodology, raw cohorts, CPU percentage points (`pp`) and trial limits.
+“Available RAM proxy” is `MemFree + Buffers + Cached + SReclaimable − Shmem`, distinct from raw `MemFree`, `AnonPages`, and `Committed_AS` (Linux 3.0.35 has no kernel `MemAvailable`; this proxy is not guaranteed allocatable RAM). Small `n=1` differences may reflect normal run variation. See [Performance evidence](performance.md) for methods, full cohorts, and limits.
 
 ## Apply changes
 
-Select [**Apply changes**](apply-changes.md) above **Uninstall**, then confirm **Restart**. Keep the car on until Mazda Connect restarts. You don’t need a USB drive or computer.
-
-**restart needed** means a choice is saved but not active yet. You can change several settings before applying them together. Saved choices also take effect on the next full startup; a quick ignition off/on may resume the same session.
+Select [**Apply changes**](apply-changes.md) above **Uninstall**, confirm **Restart**, and **keep the car on** until Mazda Connect restarts — no USB drive or computer needed. **restart needed** means a choice is saved but not active yet; you can change several settings and apply them together, or wait for the next full startup (a quick ignition off/on may resume the same session).

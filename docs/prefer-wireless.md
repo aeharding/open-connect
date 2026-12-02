@@ -1,6 +1,6 @@
 # Prefer wireless over USB
 
-Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and Android phones so plugging in to charge never interrupts an active wireless session.
+Keep the car’s USB ports charge-only for paired wireless phones so plugging in to charge never interrupts Wireless CarPlay or Wireless Android Auto.
 
 <dl class="oc-spec">
   <div>
@@ -28,19 +28,18 @@ Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and A
 
 ## Notes
 
-<p>This is a single shared preference (<code>prefer-wireless</code>) shown under both <strong>Apple CarPlay</strong> and <strong>Android Auto</strong> — toggling it in either submenu updates both. On the <strong>Android Auto</strong> submenu it is disabled while Android Auto itself is turned off, but remains accessible under <strong>Apple CarPlay</strong>.</p>
-
-<p>Choices save automatically and take effect on the <strong>next full Mazda Connect startup</strong>. Use <a href="apply-changes.md">Apply changes</a> to restart right away. Bench checks verified selective USB filtering on <strong>74.00.324A NA</strong>; for <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong>, offline and ARMv7 QEMU checks verify installer composition, Service Manager wiring, regional guards, and lifecycle flows. Real-car and live EU/ADR hardware qualification remain pending.</p>
+- **Shared setting:** Shown under both **Apple CarPlay** and **Android Auto** — toggling either updates both. Disabled on the **Android Auto** page while Android Auto is off, but still available under **Apple CarPlay**.
+- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Not measured separately ([Performance evidence](performance.md)). Bench-tested on **74.00.324A NA**; offline and emulator-verified on **74.00.324A EU** and **74.00.333A ADR**; real-car testing pending.
 
 ## How it behaves
 
-When **Prefer wireless over USB** is **On** and a wireless mode is active:
+When **On** and a wireless mode is active:
 
-- **Paired Wireless CarPlay iPhones:** when [Wireless CarPlay](wireless-carplay.md) is enabled (either via Open Connect or factory enabled), iPhones already paired for Wireless CarPlay stay charge-only on USB so plugging in never tears down Wireless CarPlay.
-- **Unpaired guest iPhones:** iPhones that are **not** paired for Wireless CarPlay still connect normally over wired USB CarPlay.
-- **Android phones:** when [Wireless Android Auto](android-auto.md#wireless-android-auto) is enabled, Android phones stay charge-only on USB so plugging in never interrupts Wireless Android Auto.
-- **USB flash drives and hubs:** USB storage (music, Open Connect installer drives, preference/diagnostic drives) passes through untouched.
+- **Paired Wireless CarPlay iPhones:** stay charge-only on USB while [Wireless CarPlay](wireless-carplay.md) is enabled (Open Connect or factory enabled).
+- **Guest iPhones:** iPhones not paired for Wireless CarPlay still connect normally over wired USB CarPlay.
+- **Android phones:** stay charge-only on USB while [Wireless Android Auto](android-auto.md#wireless-android-auto) is enabled.
+- **USB flash drives:** music, installer, preference, and diagnostic drives continue working normally.
 
-When **Prefer wireless over USB** is **Off** (the default), plugging a phone into the CarPlay/Android Auto USB port switches to a wired USB session as usual.
+When **Off** (default), plugging a phone into the CarPlay/Android Auto USB port switches to wired USB as usual.
 
 [Back to Settings](settings.md)

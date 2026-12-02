@@ -1195,9 +1195,31 @@ idle();
     ...store,
     read: () => ({...store.read(), developer: true, uart: 0, uartCurrent: 0, ssh: 0, sshCurrent: 0, key: "-", fingerprint: "-"}),
     importKey: () => {},
-    exportDiag: cb => { exportDiagReply = cb; }
+    exportDiag: cb => { exportDiagReply = cb; },
+    exportPrefs: () => {},
+    importPrefs: () => {},
+    restart: () => {},
+    uninstall: () => {}
   };
   settings.open(fw, devDiagStore);
+  // Root menu: submenu entries carry carets; toggles and modal actions do not (#380).
+  const rootCaretMap = Object.fromEntries(
+    Array.from(pages.at(-1).ctrl.dataList.items, r => [String(r.appData), !!r.hasCaret])
+  );
+  assert.deepEqual(rootCaretMap, {
+    "0": true,
+    "1": true,
+    base: false,
+    carplay: true,
+    androidAuto: true,
+    sources: true,
+    dial: true,
+    backup: true,
+    developer: true,
+    restart: false,
+    uninstall: false,
+    about: false
+  });
   choose("developer");
   assert.equal(pages.at(-1).ctrl.title.text1, "Developer options");
   assert.ok(pages.at(-1).ctrl.dataList.items.some(r => r.appData === "exportDiag" && r.text1 === "Export diagnostic log"));

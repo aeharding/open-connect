@@ -1677,89 +1677,56 @@ def _run_features_suite(
             # Row 7: Backup & restore (cw x1 from row 6)
             # Install a temporary Opera 12 List2Tmplt observer to verify submenu vs modal-action
             # hasCaret flags across Backup & restore, Developer options, and root Settings (#380).
-            caret_spy = _eval_opera_probe(
-                cmu,
-                "var fw=window.framework;"
-                "if(!window.__ocOrigInst){window.__ocOrigInst=fw.instantiateTemplate;}"
-                "window.__ocLastListItems=null;"
-                "fw.instantiateTemplate=function(a,c,t,p){"
-                "if(t==='List2Tmplt'&&p&&p.List2Ctrl&&p.List2Ctrl.dataList&&p.List2Ctrl.dataList.items){"
-                "window.__ocLastListItems=p.List2Ctrl.dataList.items;"
-                "}"
-                "return window.__ocOrigInst.apply(this,arguments);"
-                "};"
-                "return 'armed=1';",
-                timeout=15.0,
-            )
-            assert caret_spy.get("armed") == "1", (
-                f"Failed to arm List2Tmplt caret spy: {caret_spy!r}"
-            )
-            cmu.insert_usb(None, slot="sda1", preset="empty")
-            _step_keys(cmu, "cw", 1, delay=0.25)
-            _open_submenu(cmu, poll_frame)
-            backup_carets = _eval_opera_probe(
-                cmu,
-                "var it=window.__ocLastListItems||[];"
-                "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
-                "return 'n='+it.length+';exp='+(m.exportPrefs===undefined?'x':m.exportPrefs)+"
-                "';imp='+(m.importPrefs===undefined?'x':m.importPrefs);",
-                timeout=15.0,
-            )
-            assert backup_carets.get("exp") == "0" and backup_carets.get("imp") == "0", (
-                f"Backup & restore modal actions must not show submenu carets (#380): {backup_carets!r}"
-            )
-            # Row 0: Export preferences -> confirm -> wait for open-connect.prefs + lock release
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            h_exp_prog = _body_hash(cmu, poll_frame)
-            deadline = time.monotonic() + 20.0
-            prefs_txt = ""
-            while time.monotonic() < deadline:
-                r_pf = cmu.exec("cat /tmp/mnt/sda1/open-connect.prefs")
-                if r_pf.returncode == 0 and r_pf.output.strip():
-                    prefs_txt = r_pf.output
-                    break
-                time.sleep(0.4)
-            assert prefs_txt, "Export preferences did not write /tmp/mnt/sda1/open-connect.prefs"
-            for expected_pref in (
-                "touch=3",
-                "wireless=0",
-                "carplay-autoshow=1",
-                "carplay-enhanced=1",
-                "carplay-hd=1",
-                "aa-touch=1",
-                "aa-wireless=1",
-                "hud-nav=1",
-                "prefer-wireless=1",
-                "source-order=1",
-                "service.pandora=0",
-                "service.siriusxm=0",
-                "menu-loop=1",
-                "hold-scroll=1",
-                "base=0",
-            ):
-                assert expected_pref in prefs_txt.splitlines(), (
-                    f"Missing {expected_pref!r} in exported open-connect.prefs: {prefs_txt!r}"
+            try:
+                caret_spy = _eval_opera_probe(
+                    cmu,
+                    "var fw=window.framework;"
+                    "if(!window.__ocOrigInst){"
+                    "window.__ocOrigInstOwn=Object.prototype.hasOwnProperty.call(fw,'instantiateTemplate');"
+                    "window.__ocOrigInst=fw.instantiateTemplate;"
+                    "}"
+                    "window.__ocLastListItems=null;"
+                    "fw.instantiateTemplate=function(a,c,t,p){"
+                    "if(t==='List2Tmplt'&&p&&p.List2Ctrl&&p.List2Ctrl.dataList&&p.List2Ctrl.dataList.items){"
+                    "window.__ocLastListItems=p.List2Ctrl.dataList.items;"
+                    "}"
+                    "return window.__ocOrigInst.apply(this,arguments);"
+                    "};"
+                    "return 'armed=1';",
+                    timeout=15.0,
                 )
-            _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_exp_prog)
-            _leave_submenu(cmu, poll_frame)
-
-            # Mutate Row 2 ("Startup optimizations", ccw x5 from row 7) to base=1, then restore via Import!
-            _step_keys(cmu, "ccw", 5, delay=0.25)
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            rec_t, _ = _wait_snapshot_config(cmu, ("base=1",), prev_snap=cur_snap, timeout=20.0)
-            cur_snap = rec_t[5]
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-
-            # Return to Row 7 ("Backup & restore", cw x5 from row 2) -> Row 1 ("Import preferences")
-            _step_keys(cmu, "cw", 5, delay=0.25)
-            _open_submenu(cmu, poll_frame)
-            _step_keys(cmu, "cw", 1, delay=0.25)
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            h_imp_prog = _body_hash(cmu, poll_frame)
-            rec_t, _ = _wait_snapshot_config(
-                cmu,
-                (
-                    "base=0",
+                assert caret_spy.get("armed") == "1", (
+                    f"Failed to arm List2Tmplt caret spy: {caret_spy!r}"
+                )
+                cmu.insert_usb(None, slot="sda1", preset="empty")
+                _step_keys(cmu, "cw", 1, delay=0.25)
+                _open_submenu(cmu, poll_frame)
+                backup_carets = _eval_opera_probe(
+                    cmu,
+                    "var it=window.__ocLastListItems||[];"
+                    "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
+                    "return 'n='+it.length+';exp='+(m.exportPrefs===undefined?'x':m.exportPrefs)+"
+                    "';imp='+(m.importPrefs===undefined?'x':m.importPrefs);",
+                    timeout=15.0,
+                )
+                assert backup_carets.get("exp") == "0" and backup_carets.get("imp") == "0", (
+                    f"Backup & restore modal actions must not show submenu carets (#380): {backup_carets!r}"
+                )
+                # Row 0: Export preferences -> confirm -> wait for open-connect.prefs + lock release
+                _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+                h_exp_prog = _body_hash(cmu, poll_frame)
+                deadline = time.monotonic() + 20.0
+                prefs_txt = ""
+                while time.monotonic() < deadline:
+                    r_pf = cmu.exec("cat /tmp/mnt/sda1/open-connect.prefs")
+                    if r_pf.returncode == 0 and r_pf.output.strip():
+                        prefs_txt = r_pf.output
+                        break
+                    time.sleep(0.4)
+                assert prefs_txt, (
+                    "Export preferences did not write /tmp/mnt/sda1/open-connect.prefs"
+                )
+                for expected_pref in (
                     "touch=3",
                     "wireless=0",
                     "carplay-autoshow=1",
@@ -1774,96 +1741,156 @@ def _run_features_suite(
                     "service.siriusxm=0",
                     "menu-loop=1",
                     "hold-scroll=1",
-                ),
-                prev_snap=cur_snap,
-                timeout=20.0,
-            )
-            cur_snap = rec_t[5]
-            _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_imp_prog)
-            cmu.eject_usb("sda1")
-            _leave_submenu(cmu, poll_frame)
+                    "base=0",
+                ):
+                    assert expected_pref in prefs_txt.splitlines(), (
+                        f"Missing {expected_pref!r} in exported open-connect.prefs: {prefs_txt!r}"
+                    )
+                _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_exp_prog)
+                _leave_submenu(cmu, poll_frame)
 
-            # Row 8: Developer options (cw x1 from row 7) -> Import public key + SSH + UART (#274)
-            key_usb_dir = Path(poll_td) / "usb-key"
-            key_usb_dir.mkdir()
-            _generate_ephemeral_ecdsa_pub(key_usb_dir / "open-connect.pub")
-            cmu.insert_usb(key_usb_dir, slot="sda1")
+                # Mutate Row 2 ("Startup optimizations", ccw x5 from row 7) to base=1, then restore via Import!
+                _step_keys(cmu, "ccw", 5, delay=0.25)
+                _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+                rec_t, _ = _wait_snapshot_config(cmu, ("base=1",), prev_snap=cur_snap, timeout=20.0)
+                cur_snap = rec_t[5]
+                cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
 
-            _step_keys(cmu, "cw", 1, delay=0.25)
-            _open_submenu(cmu, poll_frame)
-            dev_carets = _eval_opera_probe(
-                cmu,
-                "var it=window.__ocLastListItems||[];"
-                "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
-                "return 'n='+it.length+"
-                "';uart='+(m.uart===undefined?'x':m.uart)+"
-                "';ssh='+(m.ssh===undefined?'x':m.ssh)+"
-                "';key='+(m['import']===undefined?'x':m['import'])+"
-                "';diag='+(m.exportDiag===undefined?'x':m.exportDiag);",
-                timeout=15.0,
-            )
-            assert (
-                dev_carets.get("uart") == "0"
-                and dev_carets.get("ssh") == "0"
-                and dev_carets.get("key") == "0"
-                and dev_carets.get("diag") == "0"
-            ), (
-                f"Developer options modal actions must not show submenu carets (#380): {dev_carets!r}"
-            )
-            # Row 0=UART, Row 1=SSH (disabled until key imported), Row 2=Import public key.
-            # Mazda List2Ctrl skips disabled items, so 1 cw from row 0 lands on row 2.
-            _step_keys(cmu, "cw", 1, delay=0.25)
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            h_key_prog = _body_hash(cmu, poll_frame)
-            _wait_snapshot_access(cmu, key_present=True, timeout=25.0)
-            _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_key_prog)
+                # Return to Row 7 ("Backup & restore", cw x5 from row 2) -> Row 1 ("Import preferences")
+                _step_keys(cmu, "cw", 5, delay=0.25)
+                _open_submenu(cmu, poll_frame)
+                _step_keys(cmu, "cw", 1, delay=0.25)
+                _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+                h_imp_prog = _body_hash(cmu, poll_frame)
+                rec_t, _ = _wait_snapshot_config(
+                    cmu,
+                    (
+                        "base=0",
+                        "touch=3",
+                        "wireless=0",
+                        "carplay-autoshow=1",
+                        "carplay-enhanced=1",
+                        "carplay-hd=1",
+                        "aa-touch=1",
+                        "aa-wireless=1",
+                        "hud-nav=1",
+                        "prefer-wireless=1",
+                        "source-order=1",
+                        "service.pandora=0",
+                        "service.siriusxm=0",
+                        "menu-loop=1",
+                        "hold-scroll=1",
+                    ),
+                    prev_snap=cur_snap,
+                    timeout=20.0,
+                )
+                cur_snap = rec_t[5]
+                _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_imp_prog)
+                cmu.eject_usb("sda1")
+                _leave_submenu(cmu, poll_frame)
 
-            # Now SSH (row 1) is enabled! ccw x1 from row 2 -> row 1 (SSH)
-            _step_keys(cmu, "ccw", 1, delay=0.25)
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_access(cmu, key_present=True, ssh="1", timeout=25.0)
-            # Check /config-mfg/passwd before reboot resets ephemeral tmpfs
-            assert (
-                _hash_guest_files(cmu, ("/config-mfg/passwd",))["/config-mfg/passwd"]
-                == stock_hashes["/config-mfg/passwd"]
-            ), "SSH enablement unexpectedly altered /config-mfg/passwd"
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+                # Row 8: Developer options (cw x1 from row 7) -> Import public key + SSH + UART (#274)
+                key_usb_dir = Path(poll_td) / "usb-key"
+                key_usb_dir.mkdir()
+                _generate_ephemeral_ecdsa_pub(key_usb_dir / "open-connect.pub")
+                cmu.insert_usb(key_usb_dir, slot="sda1")
 
-            # ccw x1 from row 1 -> row 0 (UART)
-            _step_keys(cmu, "ccw", 1, delay=0.25)
-            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
-            _wait_snapshot_access(cmu, key_present=True, ssh="1", uart="1", timeout=25.0)
-            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            cmu.eject_usb("sda1")
-            _leave_submenu(cmu, poll_frame)
-            root_carets = _eval_opera_probe(
-                cmu,
-                "var fw=window.framework,it=window.__ocLastListItems||[];"
-                "if(window.__ocOrigInst){fw.instantiateTemplate=window.__ocOrigInst;delete window.__ocOrigInst;}"
-                "delete window.__ocLastListItems;"
-                "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
-                "return 'cp='+(m.carplay===undefined?'x':m.carplay)+"
-                "';aa='+(m.androidAuto===undefined?'x':m.androidAuto)+"
-                "';src='+(m.sources===undefined?'x':m.sources)+"
-                "';dial='+(m.dial===undefined?'x':m.dial)+"
-                "';bak='+(m.backup===undefined?'x':m.backup)+"
-                "';dev='+(m.developer===undefined?'x':m.developer)+"
-                "';rst='+(m.restart===undefined?'x':m.restart)+"
-                "';uni='+(m.uninstall===undefined?'x':m.uninstall)+"
-                "';abt='+(m.about===undefined?'x':m.about);",
-                timeout=15.0,
-            )
-            assert (
-                root_carets.get("cp") == "1"
-                and root_carets.get("aa") == "1"
-                and root_carets.get("src") == "1"
-                and root_carets.get("dial") == "1"
-                and root_carets.get("bak") == "1"
-                and root_carets.get("dev") == "1"
-                and root_carets.get("rst") == "0"
-                and root_carets.get("uni") == "0"
-                and root_carets.get("abt") == "0"
-            ), f"Root Settings submenu vs modal action carets mismatch (#380): {root_carets!r}"
+                _step_keys(cmu, "cw", 1, delay=0.25)
+                _open_submenu(cmu, poll_frame)
+                dev_carets = _eval_opera_probe(
+                    cmu,
+                    "var it=window.__ocLastListItems||[];"
+                    "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
+                    "return 'n='+it.length+"
+                    "';uart='+(m.uart===undefined?'x':m.uart)+"
+                    "';ssh='+(m.ssh===undefined?'x':m.ssh)+"
+                    "';key='+(m['import']===undefined?'x':m['import'])+"
+                    "';diag='+(m.exportDiag===undefined?'x':m.exportDiag);",
+                    timeout=15.0,
+                )
+                assert (
+                    dev_carets.get("uart") == "0"
+                    and dev_carets.get("ssh") == "0"
+                    and dev_carets.get("key") == "0"
+                    and dev_carets.get("diag") == "0"
+                ), (
+                    f"Developer options modal actions must not show submenu carets (#380): {dev_carets!r}"
+                )
+                # Row 0=UART, Row 1=SSH (disabled until key imported), Row 2=Import public key.
+                # Mazda List2Ctrl skips disabled items, so 1 cw from row 0 lands on row 2.
+                _step_keys(cmu, "cw", 1, delay=0.25)
+                _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+                h_key_prog = _body_hash(cmu, poll_frame)
+                _wait_snapshot_access(cmu, key_present=True, timeout=25.0)
+                _dismiss_ok_dialog_after_usb_task(cmu, poll_frame, h_key_prog)
+
+                # Now SSH (row 1) is enabled! ccw x1 from row 2 -> row 1 (SSH)
+                _step_keys(cmu, "ccw", 1, delay=0.25)
+                _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+                _wait_snapshot_access(cmu, key_present=True, ssh="1", timeout=25.0)
+                # Check /config-mfg/passwd before reboot resets ephemeral tmpfs
+                assert (
+                    _hash_guest_files(cmu, ("/config-mfg/passwd",))["/config-mfg/passwd"]
+                    == stock_hashes["/config-mfg/passwd"]
+                ), "SSH enablement unexpectedly altered /config-mfg/passwd"
+                cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+
+                # ccw x1 from row 1 -> row 0 (UART)
+                _step_keys(cmu, "ccw", 1, delay=0.25)
+                _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+                _wait_snapshot_access(cmu, key_present=True, ssh="1", uart="1", timeout=25.0)
+                cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+                cmu.eject_usb("sda1")
+                _leave_submenu(cmu, poll_frame)
+                root_carets = _eval_opera_probe(
+                    cmu,
+                    "var it=window.__ocLastListItems||[];"
+                    "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
+                    "return 't0='+(m['0']===undefined?'x':m['0'])+"
+                    "';t1='+(m['1']===undefined?'x':m['1'])+"
+                    "';base='+(m.base===undefined?'x':m.base)+"
+                    "';cp='+(m.carplay===undefined?'x':m.carplay)+"
+                    "';aa='+(m.androidAuto===undefined?'x':m.androidAuto)+"
+                    "';src='+(m.sources===undefined?'x':m.sources)+"
+                    "';dial='+(m.dial===undefined?'x':m.dial)+"
+                    "';bak='+(m.backup===undefined?'x':m.backup)+"
+                    "';dev='+(m.developer===undefined?'x':m.developer)+"
+                    "';rst='+(m.restart===undefined?'x':m.restart)+"
+                    "';uni='+(m.uninstall===undefined?'x':m.uninstall)+"
+                    "';abt='+(m.about===undefined?'x':m.about);",
+                    timeout=15.0,
+                )
+                assert (
+                    root_carets.get("t0") == "1"
+                    and root_carets.get("t1") == "1"
+                    and root_carets.get("base") == "0"
+                    and root_carets.get("cp") == "1"
+                    and root_carets.get("aa") == "1"
+                    and root_carets.get("src") == "1"
+                    and root_carets.get("dial") == "1"
+                    and root_carets.get("bak") == "1"
+                    and root_carets.get("dev") == "1"
+                    and root_carets.get("rst") == "0"
+                    and root_carets.get("uni") == "0"
+                    and root_carets.get("abt") == "0"
+                ), f"Root Settings submenu vs modal action carets mismatch (#380): {root_carets!r}"
+            finally:
+                try:
+                    _eval_opera_probe(
+                        cmu,
+                        "var fw=window.framework;"
+                        "if(window.__ocOrigInst){"
+                        "if(window.__ocOrigInstOwn){fw.instantiateTemplate=window.__ocOrigInst;}"
+                        "else{delete fw.instantiateTemplate;}"
+                        "delete window.__ocOrigInst;"
+                        "delete window.__ocOrigInstOwn;"
+                        "}"
+                        "delete window.__ocLastListItems;"
+                        "return 'cleaned=1';",
+                        timeout=10.0,
+                    )
+                except Exception:
+                    pass
 
             # Row 11: About dialog (cw x3 from row 8 -> row 11) -> open & dismiss OK -> back to 9
             _step_keys(cmu, "cw", 3, delay=0.25)

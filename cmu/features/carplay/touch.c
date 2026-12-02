@@ -54,6 +54,15 @@
 #ifndef OC_TOUCH_DIAG_TMP_PATH
 #define OC_TOUCH_DIAG_TMP_PATH "/tmp/open-connect/touch-cp.diag.tmp"
 #endif
+#ifndef OC_TOUCH_DIAG_PERIOD_MS
+#define OC_TOUCH_DIAG_PERIOD_MS 5000
+#endif
+#ifndef OC_TOUCH_DIAG_STALL_MS
+#define OC_TOUCH_DIAG_STALL_MS 1000
+#endif
+#ifndef OC_TOUCH_DIAG_UP_DEBOUNCE_MS
+#define OC_TOUCH_DIAG_UP_DEBOUNCE_MS 250
+#endif
 
 #define RTLD_NEXT ((void *)-1)
 
@@ -138,6 +147,7 @@ typedef struct {
     uint32_t send_errs;
     uint32_t done_errs;
     uint32_t done_cnt;
+    uint32_t rtt_cnt;
     uint32_t rtt_sum_ms;
     uint32_t rtt_max_ms;
     uint32_t rtt_last_ms;
@@ -145,19 +155,26 @@ typedef struct {
     uint32_t b_10_25;
     uint32_t b_25_50;
     uint32_t b_50_100;
-    uint32_t b_gt100;
+    uint32_t b_100_250;
+    uint32_t b_gt250;
     uint32_t in_gap_max_ms;
     uint32_t in_gap_gt50;
+    uint32_t ts_ms;
 } oc_touch_diag_t;
 
+#define OC_SEND_TS_CAP 64u
+#define OC_SEND_TS_MASK (OC_SEND_TS_CAP - 1u)
+
 static oc_touch_diag_t g_diag;
-static uint32_t g_send_ts[16];
+static uint32_t g_send_ts[OC_SEND_TS_CAP];
 static uint32_t g_ts_head;
 static uint32_t g_ts_tail;
 static uint32_t g_last_in_ms;
-static uint8_t g_in_gesture;
+static uint8_t g_in_move;
 static uint8_t g_diag_dirty;
+static uint8_t g_diag_written;
 static uint32_t g_diag_last_ms;
+static uint32_t g_diag_last_in;
 
 static void copy_bytes(uint8_t *dst, const uint8_t *src, size_t n) {
     for (size_t i = 0; i < n; ++i) dst[i] = src[i];
@@ -291,7 +308,7 @@ static size_t diag_append_kv(char *dst, size_t cap, size_t pos, const char *k, u
 }
 
 static void write_touch_diag_snapshot(const oc_touch_diag_t *d) {
-    char buf[384];
+    char buf[512];
     size_t pos = 0;
     pos = diag_append_kv(buf, sizeof(buf), pos, "mt", d->is_mt ? 1u : 0u);
     pos = diag_append_kv(buf, sizeof(buf), pos, "gen", d->gen);
@@ -306,6 +323,7 @@ static void write_touch_diag_snapshot(const oc_touch_diag_t *d) {
     pos = diag_append_kv(buf, sizeof(buf), pos, "serr", d->send_errs);
     pos = diag_append_kv(buf, sizeof(buf), pos, "derr", d->done_errs);
     pos = diag_append_kv(buf, sizeof(buf), pos, "done", d->done_cnt);
+    pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_cnt", d->rtt_cnt);
     pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_sum", d->rtt_sum_ms);
     pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_max", d->rtt_max_ms);
     pos = diag_append_kv(buf, sizeof(buf), pos, "rtt_last", d->rtt_last_ms);
@@ -313,9 +331,11 @@ static void write_touch_diag_snapshot(const oc_touch_diag_t *d) {
     pos = diag_append_kv(buf, sizeof(buf), pos, "b25", d->b_10_25);
     pos = diag_append_kv(buf, sizeof(buf), pos, "b50", d->b_25_50);
     pos = diag_append_kv(buf, sizeof(buf), pos, "b100", d->b_50_100);
-    pos = diag_append_kv(buf, sizeof(buf), pos, "b100p", d->b_gt100);
+    pos = diag_append_kv(buf, sizeof(buf), pos, "b250", d->b_100_250);
+    pos = diag_append_kv(buf, sizeof(buf), pos, "b250p", d->b_gt250);
     pos = diag_append_kv(buf, sizeof(buf), pos, "gap_max", d->in_gap_max_ms);
     pos = diag_append_kv(buf, sizeof(buf), pos, "gap50", d->in_gap_gt50);
+    pos = diag_append_kv(buf, sizeof(buf), pos, "ts_ms", d->ts_ms);
     if (pos + 1u < sizeof(buf)) buf[pos++] = '\n';
     touch_write_file(buf, pos);
 }
@@ -413,12 +433,27 @@ static void *flusher_main(void *arg) {
     for (;;) {
         int do_flush = 0;
         int want_diag = 0;
+        oc_touch_diag_t snap;
         (void)pthread_mutex_lock(&g_lock);
         while (!((g_has_pending && g_inflight == 0u && g_touch_dev != NULL) || g_diag_dirty)) {
             (void)pthread_cond_wait(&g_cond, &g_lock);
         }
-        do_flush = (g_has_pending && g_inflight == 0u && g_touch_dev != NULL);
-        want_diag = (g_diag_dirty != 0u);
+        /* Always prioritize flushing a held MOVE ahead of diag file I/O. */
+        if (g_has_pending && g_inflight == 0u && g_touch_dev != NULL) {
+            do_flush = 1;
+        } else if (g_diag_dirty != 0u) {
+            uint32_t now = touch_now_ms();
+            copy_bytes((uint8_t *)&snap, (const uint8_t *)&g_diag, sizeof(snap));
+            snap.is_mt = g_touch_is_mt;
+            snap.gen = g_generation;
+            snap.inflight = g_inflight;
+            snap.ts_ms = now;
+            g_diag_dirty = 0u;
+            g_diag_last_ms = now;
+            g_diag_last_in = g_inflight;
+            g_diag_written = 1u;
+            want_diag = 1;
+        }
         (void)pthread_mutex_unlock(&g_lock);
 
         if (do_flush) {
@@ -435,7 +470,6 @@ static void *flusher_main(void *arg) {
                 g_has_pending = 0;
                 g_diag.flushes++;
             }
-            if (g_diag_dirty) want_diag = 1;
             (void)pthread_mutex_unlock(&g_lock);
 
             if (dev != NULL) {
@@ -444,26 +478,8 @@ static void *flusher_main(void *arg) {
                 (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len);
             }
             (void)pthread_mutex_unlock(&g_post_lock);
-        }
-
-        if (want_diag) {
-            int do_diag = 0;
-            oc_touch_diag_t snap;
-            (void)pthread_mutex_lock(&g_lock);
-            if (g_diag_dirty) {
-                copy_bytes((uint8_t *)&snap, (const uint8_t *)&g_diag, sizeof(snap));
-                snap.is_mt = g_touch_is_mt;
-                snap.gen = g_generation;
-                snap.inflight = g_inflight;
-                g_diag_dirty = 0u;
-                g_diag_last_ms = touch_now_ms();
-                do_diag = 1;
-            }
-            (void)pthread_mutex_unlock(&g_lock);
-
-            if (do_diag) {
-                write_touch_diag_snapshot(&snap);
-            }
+        } else if (want_diag) {
+            write_touch_diag_snapshot(&snap);
         }
     }
     return NULL;
@@ -486,13 +502,19 @@ static void on_touch_command_done(int status, void *resp, void *ctx) {
     if (gen == g_generation) {
         uint32_t now = touch_now_ms();
         if (g_inflight > 0u) g_inflight--;
+        int have_ts = 0;
+        uint32_t send_ms = 0u;
         if (g_ts_head != g_ts_tail) {
-            uint32_t send_ms = g_send_ts[g_ts_head & 15u];
+            send_ms = g_send_ts[g_ts_head & OC_SEND_TS_MASK];
             g_ts_head++;
-            if (status == 0) {
+            have_ts = 1;
+        }
+        if (status == 0) {
+            g_diag.done_cnt++;
+            if (have_ts) {
                 int32_t diff = (int32_t)(now - send_ms);
                 uint32_t rtt = (diff > 0) ? (uint32_t)diff : 0u;
-                g_diag.done_cnt++;
+                g_diag.rtt_cnt++;
                 g_diag.rtt_sum_ms += rtt;
                 g_diag.rtt_last_ms = rtt;
                 if (rtt > g_diag.rtt_max_ms) g_diag.rtt_max_ms = rtt;
@@ -500,22 +522,32 @@ static void on_touch_command_done(int status, void *resp, void *ctx) {
                 else if (rtt < 25u) g_diag.b_10_25++;
                 else if (rtt < 50u) g_diag.b_25_50++;
                 else if (rtt < 100u) g_diag.b_50_100++;
-                else g_diag.b_gt100++;
+                else if (rtt < 250u) g_diag.b_100_250++;
+                else g_diag.b_gt250++;
             }
-        }
-        if (status != 0) {
+            int signal_flusher = 0;
+            if (g_inflight == 0u && g_has_pending && g_touch_dev != NULL) {
+                signal_flusher = 1;
+            }
+            int32_t since_diag = (int32_t)(now - g_diag_last_ms);
+            int periodic_due = (!g_diag_written || since_diag >= OC_TOUCH_DIAG_PERIOD_MS);
+            int gesture_end_due = (g_inflight == 0u && !g_has_pending &&
+                                   g_prev_tip_mask == 0u &&
+                                   (!g_diag_written || g_diag_last_in > 0u ||
+                                    since_diag >= OC_TOUCH_DIAG_UP_DEBOUNCE_MS));
+            if ((periodic_due || gesture_end_due) && !g_diag_dirty) {
+                g_diag_dirty = 1u;
+                signal_flusher = 1;
+            }
+            if (signal_flusher) {
+                (void)pthread_cond_signal(&g_cond);
+            }
+        } else {
             /* Drop held move on disconnect/error; transitions remain unaffected. */
             g_has_pending = 0;
             g_diag.done_errs++;
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
-        } else if (g_inflight == 0u) {
-            if (g_has_pending && g_touch_dev != NULL) {
-                (void)pthread_cond_signal(&g_cond);
-            } else if (g_prev_tip_mask == 0u || (int32_t)(now - g_diag_last_ms) >= 5000) {
-                g_diag_dirty = 1u;
-                (void)pthread_cond_signal(&g_cond);
-            }
         }
     }
     (void)pthread_mutex_unlock(&g_lock);
@@ -538,7 +570,7 @@ int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
             g_touch_is_mt = is_mt;
             g_prev_tip_mask = 0;
             g_has_pending = 0;
-            g_in_gesture = 0u;
+            g_in_move = 0u;
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
             (void)pthread_mutex_unlock(&g_lock);
@@ -565,7 +597,7 @@ int HIDDeregisterDevice(void *dev) {
             g_inflight = 0;
             g_ts_head = 0u;
             g_ts_tail = 0u;
-            g_in_gesture = 0u;
+            g_in_move = 0u;
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
         }
@@ -587,7 +619,7 @@ void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
     g_has_pending = 0;
     g_ts_head = 0u;
     g_ts_tail = 0u;
-    g_in_gesture = 0u;
+    g_in_move = 0u;
     g_diag_dirty = 1u;
     (void)pthread_cond_signal(&g_cond);
     (void)pthread_mutex_unlock(&g_lock);
@@ -612,10 +644,10 @@ int AirPlayReceiverSessionSendCommand(void *session, void *cmd,
             /*
              * Maintain strict FIFO-prefix invariant on g_send_ts: push only when every
              * currently in-flight command already has a timestamp and a slot is free.
-             * Once >16 commands are in flight, pause pushing until g_inflight drains to 0.
+             * Once >64 commands are in flight, pause pushing until g_inflight drains to 0.
              */
-            if ((uint32_t)(g_ts_tail - g_ts_head) == g_inflight && g_inflight < 16u) {
-                g_send_ts[g_ts_tail & 15u] = touch_now_ms();
+            if ((uint32_t)(g_ts_tail - g_ts_head) == g_inflight && g_inflight < OC_SEND_TS_CAP) {
+                g_send_ts[g_ts_tail & OC_SEND_TS_MASK] = touch_now_ms();
                 g_ts_tail++;
                 pushed_ts = 1;
             }
@@ -643,6 +675,14 @@ int AirPlayReceiverSessionSendCommand(void *session, void *cmd,
     return fn(session, cmd, done, ctx);
 }
 
+static void maybe_dirty_stall_diag_locked(uint32_t now) {
+    if (g_inflight > 0u && !g_diag_dirty &&
+        (!g_diag_written || (int32_t)(now - g_diag_last_ms) >= OC_TOUCH_DIAG_STALL_MS)) {
+        g_diag_dirty = 1u;
+        (void)pthread_cond_signal(&g_cond);
+    }
+}
+
 __attribute__((visibility("default")))
 int HIDDevicePostReport(void *dev, const void *report, size_t len) {
     oc_carplay_touch_init();
@@ -654,8 +694,8 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         return post_fn(dev, report, len);
     }
 
-    (void)pthread_mutex_lock(&g_post_lock);
     uint32_t now = touch_now_ms();
+    (void)pthread_mutex_lock(&g_post_lock);
     (void)pthread_mutex_lock(&g_lock);
     if (dev != g_touch_dev) {
         (void)pthread_mutex_unlock(&g_lock);
@@ -691,20 +731,23 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         ? (uint8_t)((buf[1] & 1u) | ((buf[7] & 1u) << 1))
         : (uint8_t)(buf[0] & 1u);
 
-    if (g_in_gesture) {
-        int32_t diff = (int32_t)(now - g_last_in_ms);
-        if (diff > 0) {
-            uint32_t gap = (uint32_t)diff;
-            if (gap > g_diag.in_gap_max_ms) g_diag.in_gap_max_ms = gap;
-            if (gap >= 50u) g_diag.in_gap_gt50++;
-        }
-    }
-    if (!g_in_gesture || (int32_t)(now - g_last_in_ms) >= 0) {
-        g_last_in_ms = now;
-    }
-    g_in_gesture = (tip_mask != 0u) ? 1u : 0u;
-
     int is_pure_move = (tip_mask != 0u && tip_mask == g_prev_tip_mask);
+    if (is_pure_move) {
+        if (g_in_move) {
+            int32_t diff = (int32_t)(now - g_last_in_ms);
+            if (diff > 0) {
+                uint32_t gap = (uint32_t)diff;
+                if (gap > g_diag.in_gap_max_ms) g_diag.in_gap_max_ms = gap;
+                if (gap >= 50u) g_diag.in_gap_gt50++;
+            }
+        }
+        if (!g_in_move || (int32_t)(now - g_last_in_ms) >= 0) {
+            g_last_in_ms = now;
+        }
+        g_in_move = 1u;
+    } else {
+        g_in_move = 0u;
+    }
 
     /* Pure MOVE while an earlier touch report is in flight -> coalesce to latest. */
     if (is_pure_move && g_inflight > 0u) {
@@ -712,6 +755,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         g_pending_len = (uint8_t)out_len;
         g_has_pending = 1u;
         g_diag.coalesced++;
+        maybe_dirty_stall_diag_locked(now);
         (void)pthread_mutex_unlock(&g_lock);
         (void)pthread_mutex_unlock(&g_post_lock);
         return 0;
@@ -739,6 +783,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
     if (g_prev_tip_mask == 0u && tip_mask != 0u) g_diag.downs++;
     else if (g_prev_tip_mask != 0u && tip_mask == 0u) g_diag.ups++;
     g_prev_tip_mask = tip_mask;
+    maybe_dirty_stall_diag_locked(now);
     (void)pthread_mutex_unlock(&g_lock);
 
     if (do_flush) {

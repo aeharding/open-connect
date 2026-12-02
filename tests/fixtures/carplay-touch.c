@@ -58,16 +58,20 @@ struct PostedReport {
     size_t len;
     uint8_t data[12];
 };
-static struct PostedReport g_posted[64];
+static struct PostedReport g_posted[128];
 static int g_nposted;
 
 struct PendingComp {
     ap_cmd_completion_fn fn;
     void *ctx;
 };
-static struct PendingComp g_comps[32];
+static struct PendingComp g_comps[128];
 static int g_ncomps;
 static int g_non_touch_done_preserved;
+
+static pthread_cond_t g_post_cond = PTHREAD_COND_INITIALIZER;
+static int g_post_delay_ms;
+static int g_post_entered;
 
 static void reset_counts(void) {
     pthread_mutex_lock(&g_m);
@@ -126,7 +130,7 @@ static int mock_ap_send_cmd(void *session, void *cmd, ap_cmd_completion_fn done,
     int rc = g_send_cmd_rc;
     int auto_comp = g_auto_complete;
     if (rc == 0 && done != NULL && !auto_comp) {
-        assert(g_ncomps < 32);
+        assert(g_ncomps < 128);
         g_comps[g_ncomps].fn = done;
         g_comps[g_ncomps].ctx = ctx;
         g_ncomps++;
@@ -142,9 +146,21 @@ static int mock_ap_send_cmd(void *session, void *cmd, ap_cmd_completion_fn done,
 /* Mirrors real libCoreUtils.so::HIDDevicePostReport -> AirPlayReceiverSessionSendCommand.
  * Record g_posted AFTER g_sym_send_cmd returns so g_ncomps is always visible once g_nposted advances. */
 static int mock_hid_post_report(void *dev, const void *report, size_t len) {
+    int delay_ms = 0;
+    pthread_mutex_lock(&g_m);
+    if (g_post_delay_ms > 0) {
+        delay_ms = g_post_delay_ms;
+        g_post_delay_ms = 0;
+        g_post_entered = 1;
+        pthread_cond_broadcast(&g_post_cond);
+    }
+    pthread_mutex_unlock(&g_m);
+    if (delay_ms > 0) {
+        usleep((useconds_t)delay_ms * 1000u);
+    }
     int rc = g_sym_send_cmd(g_session_ptr, (void *)0x2000, NULL, NULL);
     pthread_mutex_lock(&g_m);
-    assert(g_nposted < 64);
+    assert(g_nposted < 128);
     g_posted[g_nposted].dev = dev;
     g_posted[g_nposted].len = len;
     memset(g_posted[g_nposted].data, 0, 12);
@@ -209,8 +225,336 @@ static void wait_posted_and_comps(int want_posted, int want_comps, int timeout_m
     assert(np >= want_posted && nc >= want_comps);
 }
 
+static int read_diag_text(const char *diag_path, const char *diag_tmp, char *buf, size_t cap) {
+    if (access(diag_tmp, F_OK) == 0) return 0;
+    FILE *fp = fopen(diag_path, "r");
+    if (!fp) return 0;
+    size_t n = fread(buf, 1, cap - 1, fp);
+    buf[n] = '\0';
+    fclose(fp);
+    return n > 0;
+}
+
+static int parse_diag_u32(const char *buf, const char *key, uint32_t *out) {
+    size_t klen = strlen(key);
+    const char *p = buf;
+    while (*p) {
+        while (*p == ' ' || *p == '\n') p++;
+        if (!*p) break;
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            char *end = NULL;
+            unsigned long v = strtoul(p + klen + 1, &end, 10);
+            if (end != p + klen + 1 && (*end == ' ' || *end == '\n' || *end == '\0')) {
+                *out = (uint32_t)v;
+                return 1;
+            }
+        }
+        while (*p && *p != ' ' && *p != '\n') p++;
+    }
+    return 0;
+}
+
+static uint32_t must_diag_u32(const char *buf, const char *key) {
+    uint32_t v = 0;
+    assert(parse_diag_u32(buf, key, &v));
+    return v;
+}
+
+static void wait_diag_kv(const char *diag_path, const char *diag_tmp,
+                         const char *key, uint32_t want, int timeout_ms,
+                         char *buf, size_t cap) {
+    for (int i = 0; i < timeout_ms / 5; ++i) {
+        if (read_diag_text(diag_path, diag_tmp, buf, cap)) {
+            uint32_t v = 0;
+            if (parse_diag_u32(buf, key, &v) && v == want) return;
+        }
+        usleep(5000);
+    }
+    assert(0 && "timed out waiting for diag kv");
+}
+
+static void register_st_device(void *dev) {
+    static const uint8_t st_desc[24] = {
+        0x05,0x0d, 0x09,0x04, 0xa1,0x01,
+        0x05,0x0d, 0x09,0x22, 0xa1,0x02,
+        0x09,0x33, 0x15,0x00, 0x25,0x01,
+        0x75,0x08, 0x95,0x01, 0x81,0x02
+    };
+    struct MockCFData cf_st = { MOCK_CFDATA_TYPE, st_desc, sizeof(st_desc) };
+    assert(g_sym_set_prop(dev, (void *)0xB001, NULL, &cf_st) == 0);
+}
+
+static void run_move_gap(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA101;
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t m1[5] = { 1, 20, 0, 20, 0 };
+    uint8_t m2[5] = { 1, 30, 0, 20, 0 };
+    uint8_t up[5] = { 0, 30, 0, 20, 0 };
+    char buf[512];
+
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+
+    /* Phase A: Normal tap (DOWN -> 70ms dwell -> UP) must NOT pollute gap_max / gap50. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    usleep(70000);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    complete_one(0, 0);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 1u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "gap_max") == 0u);
+    assert(must_diag_u32(buf, "gap50") == 0u);
+
+    /* Phase B: Press-and-hold + single slip (DOWN -> 70ms dwell -> MOVE1 -> UP) must NOT pollute. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    usleep(70000);
+    assert(g_sym_post(st_dev, m1, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_ncomps() == 3);
+    for (int i = 0; i < 3; ++i) complete_one(i, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 2u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "gap_max") == 0u);
+    assert(must_diag_u32(buf, "gap50") == 0u);
+
+    /* Phase C: g_post_lock blocking inside flusher_main must NOT pollute MOVE -> MOVE gap. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, m1, 5) == 0); /* coalesced; arms g_in_move */
+    pthread_mutex_lock(&g_m);
+    g_post_delay_ms = 80;
+    g_post_entered = 0;
+    pthread_mutex_unlock(&g_m);
+    complete_one(0, 0); /* wakes flusher_main to flush m1 with 80ms delay under g_post_lock */
+    pthread_mutex_lock(&g_m);
+    while (!g_post_entered) {
+        pthread_cond_wait(&g_post_cond, &g_m);
+    }
+    pthread_mutex_unlock(&g_m);
+    /* Call m2 immediately while flusher_main holds g_post_lock for ~80ms. */
+    assert(g_sym_post(st_dev, m2, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_ncomps() == 4);
+    for (int i = 1; i < 4; ++i) complete_one(i, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 3u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "gap50") == 0u);
+    assert(must_diag_u32(buf, "gap_max") < 50u);
+
+    /* Phase D: Genuine MOVE -> MOVE stall (>= 50ms) IS recorded in gap_max and gap50. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, m1, 5) == 0);
+    usleep(75000);
+    assert(g_sym_post(st_dev, m2, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_ncomps() == 3);
+    for (int i = 0; i < 3; ++i) complete_one(i, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 4u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "gap_max") >= 65u);
+    assert(must_diag_u32(buf, "gap50") == 1u);
+
+    printf("move_gap passed\n");
+}
+
+static void run_overflow_done(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA102;
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t up[5] = { 0, 10, 0, 20, 0 };
+    char buf[512];
+
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+
+    /* Part 1: Exercise tail RTT buckets b250 ([100, 250)) and b250p (>= 250). */
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    usleep(120000);
+    complete_one(0, 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    usleep(270000);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "done", 2u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "rtt_cnt") == 2u);
+    assert(must_diag_u32(buf, "b250") >= 1u);
+    assert(must_diag_u32(buf, "b250p") >= 1u);
+    assert(must_diag_u32(buf, "rtt_max") >= 250u);
+
+    /* Part 2: Overflow the 64-slot g_send_ts ring (peak 69 in flight) and verify done_cnt
+     * still counts every status == 0 completion while rtt_cnt tracks timestamped samples only. */
+    reset_counts();
+    for (int i = 0; i < 34; ++i) {
+        assert(g_sym_post(st_dev, down, 5) == 0);
+        assert(g_sym_post(st_dev, up, 5) == 0);
+    }
+    assert(get_nposted() == 68 && get_ncomps() == 68);
+    complete_one(0, 0); /* 67 remain in flight; #68/#69 must NOT push into g_send_ts */
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_nposted() == 70 && get_ncomps() == 70);
+    for (int i = 1; i < 68; ++i) complete_one(i, 0);
+    complete_one(68, -6722);
+    complete_one(69, 0);
+
+    /* Post-drain fresh tap: timestamping must resume cleanly after full drain. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    complete_one(0, 0);
+    complete_one(1, 0);
+
+    wait_diag_kv(diag_path, diag_tmp, "done", 73u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "in") == 0u);
+    assert(must_diag_u32(buf, "max_in") == 69u);
+    assert(must_diag_u32(buf, "sent") == 74u);
+    assert(must_diag_u32(buf, "serr") == 0u);
+    assert(must_diag_u32(buf, "derr") == 1u);
+    assert(must_diag_u32(buf, "done") == 73u);
+    assert(must_diag_u32(buf, "rtt_cnt") == 68u);
+    uint32_t buckets = must_diag_u32(buf, "b10") + must_diag_u32(buf, "b25") +
+                       must_diag_u32(buf, "b50") + must_diag_u32(buf, "b100") +
+                       must_diag_u32(buf, "b250") + must_diag_u32(buf, "b250p");
+    assert(buckets == 68u);
+
+    printf("overflow_done passed\n");
+}
+
+static void run_live_stall(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA103;
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t m1[5] = { 1, 20, 0, 20, 0 };
+    uint8_t m2[5] = { 1, 30, 0, 20, 0 };
+    uint8_t up[5] = { 0, 30, 0, 20, 0 };
+    char buf[512];
+
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+
+    /* Part 1: UP gesture-end diag write is debounced (>= 250ms since last write). */
+    usleep(270000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    complete_one(0, 0);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 1u, 1000, buf, sizeof(buf));
+    uint32_t ts1 = must_diag_u32(buf, "ts_ms");
+
+    /* Rapid second tap within debounce window must NOT trigger a rewrite. */
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    complete_one(0, 0);
+    complete_one(1, 0);
+    usleep(70000);
+    assert(read_diag_text(diag_path, diag_tmp, buf, sizeof(buf)));
+    assert(must_diag_u32(buf, "up") == 1u);
+    assert(must_diag_u32(buf, "ts_ms") == ts1);
+
+    /* Third tap after >= 250ms triggers a fresh write. */
+    usleep(210000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    complete_one(0, 0);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 3u, 1000, buf, sizeof(buf));
+    uint32_t ts2 = must_diag_u32(buf, "ts_ms");
+    assert((uint32_t)(ts2 - ts1) >= 250u);
+
+    /* Part 2: Live reverse-HTTP stall (g_inflight > 0, no completions for >= 1000ms)
+     * must publish touch-cp.diag with live in > 0 from HIDDevicePostReport. */
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0); /* stays in flight */
+    assert(g_sym_post(st_dev, m1, 5) == 0);   /* coalesced before 1000ms */
+    usleep(80000);
+    assert(read_diag_text(diag_path, diag_tmp, buf, sizeof(buf)));
+    assert(must_diag_u32(buf, "in") == 0u);
+    assert(must_diag_u32(buf, "ts_ms") == ts2);
+
+    usleep(970000); /* >= 1050ms since ts2 while DOWN is still uncompleted */
+    assert(g_sym_post(st_dev, m2, 5) == 0); /* coalesced; triggers live stall diag write */
+    wait_diag_kv(diag_path, diag_tmp, "in", 1u, 1000, buf, sizeof(buf));
+    uint32_t ts3 = must_diag_u32(buf, "ts_ms");
+    assert((uint32_t)(ts3 - ts2) >= 1000u);
+    assert(must_diag_u32(buf, "coal") >= 2u);
+
+    /* Part 3: Recovering from a live stall clears in back to 0 promptly on UP. */
+    complete_one(0, 0);
+    wait_posted_and_comps(2, 2, 500);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_ncomps() == 3);
+    complete_one(1, 0);
+    complete_one(2, 0);
+    wait_diag_kv(diag_path, diag_tmp, "in", 0u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "up") == 4u);
+
+    printf("live_stall passed\n");
+}
+
+static void run_sustained_drag(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA104;
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t m1[5] = { 1, 20, 0, 20, 0 };
+    uint8_t m2[5] = { 1, 30, 0, 20, 0 };
+    uint8_t up[5] = { 0, 30, 0, 20, 0 };
+    char buf[512];
+
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+    uint32_t ts0 = must_diag_u32(buf, "ts_ms");
+
+    /* Cycle 1: Complete DOWN while g_has_pending == 1 after periodic threshold (200ms in test).
+     * flusher_main must flush MOVE1 AHEAD of writing diag, so diag observes flush=1 sent=2 in=1. */
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, m1, 5) == 0); /* coalesced: g_has_pending == 1 */
+    usleep(240000);
+    complete_one(0, 0);
+    wait_diag_kv(diag_path, diag_tmp, "done", 1u, 1000, buf, sizeof(buf));
+    uint32_t ts1 = must_diag_u32(buf, "ts_ms");
+    assert(get_nposted() == 2);
+    assert((uint32_t)(ts1 - ts0) >= 200u);
+    assert(must_diag_u32(buf, "flush") == 1u);
+    assert(must_diag_u32(buf, "sent") == 2u);
+    assert(must_diag_u32(buf, "in") == 1u);
+    assert(must_diag_u32(buf, "up") == 0u);
+
+    /* Cycle 2: Periodic refresh continues ticking across ongoing coalesced drag. */
+    assert(g_sym_post(st_dev, m2, 5) == 0); /* coalesced while MOVE1 is in flight */
+    usleep(240000);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "done", 2u, 1000, buf, sizeof(buf));
+    uint32_t ts2 = must_diag_u32(buf, "ts_ms");
+    assert(get_nposted() == 3);
+    assert((uint32_t)(ts2 - ts1) >= 200u);
+    assert(must_diag_u32(buf, "flush") == 2u);
+    assert(must_diag_u32(buf, "sent") == 3u);
+    assert(must_diag_u32(buf, "in") == 1u);
+    assert(must_diag_u32(buf, "up") == 0u);
+
+    /* End drag cleanly. */
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_ncomps() == 4);
+    complete_one(2, 0);
+    complete_one(3, 0);
+    wait_diag_kv(diag_path, diag_tmp, "in", 0u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "up") == 1u);
+
+    printf("sustained_drag passed\n");
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2 || argc == 4);
+    assert(argc == 2 || argc == 4 || argc == 5);
     void *so = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
     assert(so != NULL);
 
@@ -220,6 +564,26 @@ int main(int argc, char **argv) {
     g_sym_send_cmd = (ap_send_cmd_fn)dlsym(so, "AirPlayReceiverSessionSendCommand");
     g_sym_set_del = (ap_set_delegate_fn)dlsym(so, "AirPlayReceiverSessionSetDelegate");
     assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del);
+
+    if (argc == 5 && strcmp(argv[4], "all") != 0) {
+        if (strcmp(argv[4], "move_gap") == 0) {
+            run_move_gap(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "overflow_done") == 0) {
+            run_overflow_done(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "live_stall") == 0) {
+            run_live_stall(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "sustained_drag") == 0) {
+            run_sustained_drag(argv[2], argv[3]);
+            return 0;
+        }
+        assert(0 && "unknown scenario mode");
+    }
 
     void *knob_dev = (void *)0xA001;
     void *pad_dev = (void *)0xA002;
@@ -391,7 +755,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < 18; ++i) complete_one(i, 0);
     complete_one(18, -6722);
     complete_one(19, 0);
-    /* Final fresh tap after full drain to verify timestamping resumes cleanly. */
+    /* Final fresh tap after full drain (past 250ms UP debounce) to verify settled diag write. */
+    usleep(260000);
     reset_counts();
     assert(g_sym_post(st_dev, st1, 5) == 0);
     assert(g_sym_post(st_dev, st_up, 5) == 0);
@@ -419,7 +784,7 @@ int main(int argc, char **argv) {
                     fclose(fp);
                     if (strstr(buf, " in=0 ") && strstr(buf, " max_in=19 ") &&
                         strstr(buf, " sent=35 ") && strstr(buf, " derr=2 ") &&
-                        strstr(buf, " done=28 ")) {
+                        strstr(buf, " done=31 ") && strstr(buf, " rtt_cnt=31 ")) {
                         settled = 1;
                         break;
                     }

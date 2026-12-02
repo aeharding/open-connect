@@ -28,8 +28,8 @@ Automatically open Apple CarPlay when your iPhone connects, including after star
 
 ## Notes
 
-- **Behavior:** Works with wired CarPlay and an already configured [Wireless CarPlay](wireless-carplay.md) setup. CarPlay may replace your current screen when your phone connects, while active input, calls, Siri, Settings, maintenance dialogs, and the reverse camera keep priority. You can return to Mazda Connect anytime — Open Connect sends at most one switch request per connection (expiring after 15 s) so it won’t keep pulling you back.
-- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Not measured separately ([Performance evidence](performance.md)). Wireless NA bench tests on **74.00.324A NA** worked from the main screen and Navigation (with one intermittent miss when Startup optimizations was on); **74.00.324A EU** and **74.00.333A ADR** are offline and emulator-verified. Wired auto-show, live call/Siri/reverse interactions, and real-car testing remain pending.
+- **Behavior:** Works with wired CarPlay and an already configured [Wireless CarPlay](wireless-carplay.md) setup. CarPlay may replace your current screen when your phone connects, while active input, calls, voice control, Siri, Settings, maintenance dialogs, and the reverse camera keep priority. You can return to Mazda Connect anytime — Open Connect sends at most one switch request per connection (expiring after 15 s) so it won’t keep pulling you back.
+- **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Not measured separately ([Performance evidence](performance.md)). Wireless bench tests on **74.00.324A NA** worked from the main screen and Navigation (with one intermittent miss when Startup optimizations was on); **74.00.324A EU** and **74.00.333A ADR** are offline and emulator-verified. Wired auto-show, live call/Siri/reverse interactions, and real-car testing remain pending.
 
 ## Options
 

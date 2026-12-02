@@ -1,6 +1,6 @@
 # Prefer wireless over USB
 
-Keep the car’s USB ports charge-only for paired wireless phones so plugging in to charge never interrupts Wireless CarPlay or Wireless Android Auto.
+Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and Android phones so plugging in to charge never interrupts Wireless CarPlay or Wireless Android Auto.
 
 <dl class="oc-spec">
   <div>

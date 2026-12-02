@@ -17,7 +17,7 @@ Plug-and-play USB install.
 
 ## Features
 
-- **[Touchscreen](touchscreen.md)**: keep touch working while moving, unlock speed-restricted menus and navigation, keep Mazda’s default lockout, or choose **Always disabled** for ghost-touch panels.
+- **[Touchscreen](touchscreen.md)**: keep touch working while moving, unlock speed-restricted menus and navigation, use Mazda’s default lockout, or choose **Always disabled** for ghost-touch panels.
 - **[Startup disclaimer](disclaimer.md)**: skip Mazda’s startup warning and auto-accept CarPlay / Android Auto connection prompts.
 - **[Startup optimizations](startup-optimizations.md)**: reduce background logging and stop unused services (Aha, Stitcher, TV, [DVD](dvd.md), and DAB on NA; DAB stays on for EU and ADR).
 - **Apple CarPlay**: [Wireless CarPlay](wireless-carplay.md), [Prefer wireless over USB](prefer-wireless.md), [Show CarPlay on connection](carplay-on-connection.md), [Enhanced CarPlay](enhanced-carplay.md), [High-resolution CarPlay](high-resolution-carplay.md), and [HUD navigation](hud-navigation.md).

@@ -34,6 +34,6 @@ Render Apple CarPlay at `1024×608` (hardware-scaled to Mazda’s `800×480` scr
 ## What to expect
 
 - **Sharper text and maps:** iOS renders CarPlay at `1024×608`, and Mazda’s display hardware scales it cleanly to `800×480`.
-- **Control sizing by iOS version:** Newer iOS versions with **Smart Display Zoom** keep buttons and text comfortably sized; older iOS versions without it may appear smaller.
+- **Control sizing by iOS version:** Newer iOS versions with **Smart Display Zoom** keep buttons and text comfortably sized; on older iOS versions without it, buttons and text may appear smaller.
 
 [Back to Settings](settings.md)

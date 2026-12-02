@@ -29,7 +29,7 @@ Save your Open Connect settings to a USB drive so you can restore them later or 
 ## Notes
 
 - **USB drive:** Preferences save as a plain-text file named `open-connect.prefs` at the root of a single **FAT32** USB drive. Insert only one USB drive while exporting or importing.
-- **Safety:** `open-connect.prefs` stores normal feature toggles only — it never exports or imports [Developer options](developer-options.md) (UART, SSH, or SSH keys). For diagnostic logs, see [Developer options — Diagnostic logs](developer-options.md#diagnostic-logs).
+- <span id="diagnostic-logs"></span>**Safety:** `open-connect.prefs` stores normal feature toggles only — it never exports or imports [Developer options](developer-options.md) (UART, SSH, or SSH keys). For diagnostic logs, see [Developer options — Diagnostic logs](developer-options.md#diagnostic-logs).
 - **Applies & status:** Imported choices apply after [Apply changes](apply-changes.md) or on the next full startup. Verified on **74.00.324A NA** bench hardware; **74.00.324A EU**, **74.00.333A ADR**, and fresh-install presets are offline and emulator-verified; real-car testing remains pending.
 
 ## Export preferences

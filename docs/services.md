@@ -1,6 +1,6 @@
 # Services
 
-The former Services controls now have individual pages. Start with [Settings](settings.md) for all fresh-install defaults and restart guidance. The [Pandora](pandora.md) and [SiriusXM](siriusxm.md) screenshots show an earlier Audio sources menu without a DVD row (predating [Source order](source-order.md)); earlier retained dev.19 screenshots and dev.20 walkthroughs predate both changes.
+The former Services controls now have individual pages. Start with [Settings](settings.md) for all fresh-install defaults and restart guidance. Current Settings screenshots reflect the updated Audio sources menu (including [Source order](source-order.md) and no separate DVD row); the retained dev.20 MP4 walkthroughs predate those layout changes.
 
 <span id="base-optimizations"></span>
 

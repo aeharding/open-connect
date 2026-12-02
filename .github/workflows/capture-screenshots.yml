@@ -64,6 +64,7 @@ jobs:
             --repo "$CMU_FIRMWARE_REPO" \
             --pattern '*.up' \
             --dir "$dl_dir"
+          unset GH_TOKEN
           mapfile -t up_files < <(find "$dl_dir" -maxdepth 1 -type f -name '*.up' | sort)
           if [ "${#up_files[@]}" -ne 1 ]; then
             echo "::error::Expected exactly 1 .up asset in $CMU_FIRMWARE_REPO@$CMU_FIRMWARE_TAG, found ${#up_files[@]}."

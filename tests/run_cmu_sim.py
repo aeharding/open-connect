@@ -7,7 +7,7 @@ firmware (real ARMv7 Opera 12, real ``jciMMUI``, real ``wayland-viv-compositor``
 real ``sm``, real BusyBox ``tcpsvd``, and unmodified freestanding ARMv7 Open Connect
 ELFs) inside the native ``open-connect-sim`` simulator.
 
-Suites (``--suite lifecycle|features|all|screenshots``):
+Suites (``--suite lifecycle|features|all|screenshots``; ``all`` runs ``lifecycle`` + ``features``):
 
   ``lifecycle``:
     Phase 1: Stock boot & cold USB install with ``open-connect.prefs`` preset (#130:
@@ -67,6 +67,12 @@ Suites (``--suite lifecycle|features|all|screenshots``):
               live ``menuLoop=1`` wrap-around + live ``List2Ctrl`` ``holdScroll``/``_ocListLoop``
               Opera probe, and in-UI Settings ``Uninstall`` (no USB) restoring exact stock
               SHA-256s and pristine ``/usr/bin`` & ``/etc/ssh`` listings.
+
+  ``screenshots`` (explicit opt-in; excluded from ``all``):
+    Cold-installs an unmodified release bundle on stock firmware, verifies fresh-install
+    defaults, and walks every Settings row/submenu via Commander Dial events to capture
+    all 23 native 800x480 guide PNGs plus a SHA-256 ``manifest.json`` under
+    ``<artifacts-dir>/guide/``.
 """
 
 from __future__ import annotations
@@ -453,8 +459,10 @@ def _snap_guide_png(
         assert probe.get("ok") == "1", (
             f"Expected DOM slugs {expect_slugs!r} not visible for {filename}: {probe!r}"
         )
-        if expect_dialog:
-            assert probe.get("dlg") == "1", f"Expected dialog open for {filename}: {probe!r}"
+        expected_dlg = "1" if expect_dialog else "0"
+        assert probe.get("dlg") == expected_dlg, (
+            f"Expected dialog={expected_dlg} for {filename}: {probe!r}"
+        )
     out_path = guide_dir / filename
     cmu.screenshot(out_path)
     raw = out_path.read_bytes()
@@ -2445,16 +2453,43 @@ def _run_screenshots_suite(
             cmu.eject_usb("sda1")
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
             _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
-            rec_init, _ = _read_active_snapshot_file(cmu, "config")
+            rec_init, init_cfg = _read_active_snapshot_file(cmu, "config")
+            assert rec_init[1] == "active" and rec_init[12] == "installed", (
+                f"Expected fresh 'installed' record for guide screenshots, got {rec_init!r}"
+            )
+            init_lines = set(init_cfg.splitlines())
+            assert {
+                "warning=1",
+                "touch=1",
+                "base=0",
+                "wireless=0",
+                "carplay-autoshow=0",
+                "carplay-enhanced=1",
+                "carplay-hd=0",
+                "aa-touch=1",
+                "aa-wireless=0",
+                "source-order=0",
+                "service.android-auto=1",
+                "service.pandora=1",
+                "service.siriusxm=1",
+            }.issubset(init_lines), f"Unexpected fresh-install defaults: {init_cfg!r}"
             init_snap = rec_init[5]
 
-            r_meta = cmu.exec(
-                "grep -E '^(JCI_SW_VER|JCI_SW_FLAVOR)=' /jci/version.ini; "
-                f"printf 'OC_VERSION=%s\\n' \"$(cat /tmp/mnt/data_persist/open-connect/packages/{rec_init[3]}/VERSION)\""
+            pkg_version_path = shlex.quote(
+                f"/tmp/mnt/data_persist/open-connect/packages/{rec_init[3]}/VERSION"
             )
+            r_meta = cmu.exec(
+                "grep -E '^(JCI_SW_VER|JCI_SW_FLAVOR)=' /jci/version.ini && "
+                f"v=$(cat {pkg_version_path}) && printf 'OC_VERSION=%s\\n' \"$v\""
+            )
+            assert r_meta.returncode == 0, f"Metadata probe failed: {r_meta.output!r}"
             meta_lines = dict(
                 line.split("=", 1) for line in r_meta.output.splitlines() if "=" in line
             )
+            for key in ("JCI_SW_VER", "JCI_SW_FLAVOR", "OC_VERSION"):
+                assert meta_lines.get(key, "").strip(), (
+                    f"Missing {key} in screenshot metadata: {r_meta.output!r}"
+                )
             phases["fresh_default_boot"] = "ok"
 
             # Open Settings from the post-install completion dialog ("Open settings" = button2)
@@ -2835,7 +2870,10 @@ def main() -> int:
         "--suite",
         choices=("lifecycle", "features", "all", "screenshots"),
         default="all",
-        help="E2E suite shard to run (default: all).",
+        help=(
+            "E2E suite shard to run (default: all; 'all' runs lifecycle + features "
+            "and excludes screenshots)."
+        ),
     )
     parser.add_argument(
         "--sim-dir",

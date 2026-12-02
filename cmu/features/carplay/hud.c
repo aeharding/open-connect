@@ -40,10 +40,15 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <time.h>
 #include <unistd.h>
 #define OC_CHERRNO errno
 #define OC_CHO_RDONLY O_RDONLY
+#define OC_CHO_WRONLY O_WRONLY
+#define OC_CHO_CREAT O_CREAT
+#define OC_CHO_TRUNC O_TRUNC
+#define OC_CHO_NOFOLLOW O_NOFOLLOW
 #define OC_CHO_CLOEXEC O_CLOEXEC
 #define OC_CHF_GETFL F_GETFL
 #define OC_CHF_SETFL F_SETFL
@@ -125,9 +130,12 @@ extern int close(int fd);
 extern int fcntl(int fd, int cmd, ...);
 extern oc_chssize_t read(int fd, void *buf, size_t count);
 extern oc_chssize_t write(int fd, const void *buf, size_t count);
+extern int rename(const char *oldpath, const char *newpath);
+extern int unlink(const char *path);
 extern int pipe(int fds[2]);
 extern int poll(oc_chpollfd_t *fds, unsigned long nfds, int timeout);
 extern int clock_gettime(int clk_id, oc_chtimespec_t *tp);
+#endif
 
 /* Minimal libdbus-1.so.3 ABI declarations (same subset already in carplay-dialog.so). */
 typedef struct DBusConnection DBusConnection;
@@ -146,28 +154,39 @@ typedef struct {
 } oc_chdbus_iter_t;
 
 #define OC_CHDBUS_TYPE_BYTE   ((int)'y')
+#define OC_CHDBUS_TYPE_INT32  ((int)'i')
 #define OC_CHDBUS_TYPE_UINT16 ((int)'q')
 #define OC_CHDBUS_TYPE_UINT32 ((int)'u')
 #define OC_CHDBUS_TYPE_STRING ((int)'s')
 #define OC_CHDBUS_TYPE_STRUCT ((int)'r')
 
+#define OC_CHDBUS_MSG_METHOD_RETURN 2
+#define OC_CHDBUS_MSG_ERROR         3
+#define OC_VBS_OK                   100u
+
+extern uint32_t dbus_connection_get_is_connected(DBusConnection *conn);
+extern uint32_t dbus_connection_has_messages_to_send(DBusConnection *conn);
+extern uint32_t dbus_connection_read_write(DBusConnection *conn, int timeout_ms);
+extern DBusMessage *dbus_connection_pop_message(DBusConnection *conn);
+extern uint32_t dbus_connection_get_unix_fd(DBusConnection *conn, int *fd);
+extern int dbus_message_get_type(DBusMessage *msg);
+extern void dbus_message_unref(DBusMessage *msg);
+extern uint32_t dbus_message_iter_init(DBusMessage *msg, oc_chdbus_iter_t *iter);
+extern int dbus_message_iter_get_arg_type(oc_chdbus_iter_t *iter);
+extern void dbus_message_iter_get_basic(oc_chdbus_iter_t *iter, void *val);
+
+#ifndef OC_CARPLAY_HUD_HOST_TEST
 extern void dbus_error_init(oc_chdbus_error_t *err);
 extern void dbus_error_free(oc_chdbus_error_t *err);
 extern uint32_t dbus_error_is_set(const oc_chdbus_error_t *err);
 extern DBusConnection *dbus_connection_open_private(const char *addr, oc_chdbus_error_t *err);
-extern uint32_t dbus_connection_get_is_connected(DBusConnection *conn);
 extern void dbus_connection_close(DBusConnection *conn);
 extern void dbus_connection_unref(DBusConnection *conn);
 extern uint32_t dbus_connection_send(DBusConnection *conn, DBusMessage *msg, uint32_t *serial);
 extern DBusMessage *dbus_connection_send_with_reply_and_block(
     DBusConnection *conn, DBusMessage *msg, int timeout_ms, oc_chdbus_error_t *err);
-extern uint32_t dbus_connection_has_messages_to_send(DBusConnection *conn);
-extern uint32_t dbus_connection_read_write(DBusConnection *conn, int timeout_ms);
-extern DBusMessage *dbus_connection_pop_message(DBusConnection *conn);
-extern uint32_t dbus_connection_get_unix_fd(DBusConnection *conn, int *fd);
 extern DBusMessage *dbus_message_new_method_call(
     const char *dest, const char *path, const char *iface, const char *method);
-extern void dbus_message_unref(DBusMessage *msg);
 extern void dbus_message_iter_init_append(DBusMessage *msg, oc_chdbus_iter_t *iter);
 extern uint32_t dbus_message_iter_append_basic(oc_chdbus_iter_t *iter, int type, const void *val);
 extern uint32_t dbus_message_iter_open_container(
@@ -179,13 +198,16 @@ extern void dbus_message_iter_abandon_container(oc_chdbus_iter_t *iter, oc_chdbu
 #define OC_CHPOLL_STOP (OC_CHPOLLIN | OC_CHPOLLHUP | OC_CHPOLLERR | OC_CHPOLLNVAL)
 #define OC_CP_MIRROR_CBS_WORDS 13u
 #define OC_CP_NAVI_COMP_ID 0x5555u
-#define OC_CP_MANEUVER_CACHE_CAP 16u
+#define OC_CP_MANEUVER_CACHE_CAP 256u
 
 #ifndef OC_CP_HUD_RECONNECT_MS
 #define OC_CP_HUD_RECONNECT_MS 2000u
 #endif
 #ifndef OC_CP_HUD_COALESCE_MS
 #define OC_CP_HUD_COALESCE_MS 50u
+#endif
+#ifndef OC_CP_HUD_DIAG_THROTTLE_MS
+#define OC_CP_HUD_DIAG_THROTTLE_MS 3000u
 #endif
 
 /* Verified libdevmgr_interface.so / blmjcicarplay.so constants. */
@@ -459,10 +481,13 @@ static void cp_strlcpy(char *dst, const char *src, size_t cap) {
  *   1. g_cp_life_lock — serializes worker thread start/stop/join.
  *   2. g_cp_hud_lock  — strict leaf mutex protecting desired HUD state,
  *                       maneuver cache, active handles, callbacks, and wake pipe.
- *                       NEVER held across D-Bus, DevMgr IPC, or callbacks.
+ *                       NEVER held across D-Bus, DevMgr IPC, file I/O, or callbacks.
+ *   g_cp_diag_lock    — standalone leaf mutex serializing atomic .diag.tmp writes;
+ *                       NEVER acquired while holding g_cp_hud_lock or g_cp_life_lock.
  */
 static oc_chmutex_t g_cp_life_lock;
 static oc_chmutex_t g_cp_hud_lock;
+static oc_chmutex_t g_cp_diag_lock;
 static int g_cp_sync_state;
 static int g_cp_hud_enabled_cache;
 
@@ -490,6 +515,8 @@ typedef struct {
 
 static oc_cp_mn_entry_t g_mn_cache[OC_CP_MANEUVER_CACHE_CAP];
 static uint32_t g_mn_tick;
+static uint16_t g_last_mlist[255];
+static uint16_t g_last_mlist_count;
 
 static int g_nav_active;
 static uint32_t g_route_state;
@@ -505,38 +532,96 @@ static char g_desired_street[OC_HUD_STREET_CAP];
 static char g_dest_name[OC_HUD_STREET_CAP];
 static uint32_t g_desired_seq;
 
+/* Cached iAP2 delta distance fields (protected by g_cp_hud_lock). */
+static int g_have_last_iap2_unit;
+static uint32_t g_last_iap2_unit;
+static int g_have_last_dist_str;
+static char g_last_dist_str[256];
+static uint16_t g_last_dist_str_len;
+static int g_have_last_dist_meters;
+static uint32_t g_last_dist_meters;
+
 /* Lightweight runtime diagnostic counters written to /tmp/open-connect/hud-cp.diag. */
 static uint32_t g_diag_reg_proc;
 static uint32_t g_diag_reg_mirror;
 static uint32_t g_diag_open_ok;
 static uint32_t g_diag_open_miss;
 static int32_t g_diag_start_rc = -999;
+static uint32_t g_diag_detach;
 static uint32_t g_diag_guid_cnt;
 static uint32_t g_diag_guid_drop;
 static uint32_t g_diag_man_cnt;
 static uint32_t g_diag_man_drop;
 static uint32_t g_diag_rg_valid;
 static uint32_t g_diag_rg_state;
+static int32_t g_diag_comp_id = -1;
+static int32_t g_diag_active_idx = -1;
+static uint32_t g_diag_mlcnt;
+static uint32_t g_diag_cache_miss;
 static uint32_t g_diag_mn_valid;
 static uint32_t g_diag_mn_type;
+static int32_t g_diag_raw_units = -1;
+static uint32_t g_diag_parse_fail;
 static uint32_t g_diag_vbs_ok;
 static uint32_t g_diag_vbs_err;
+static uint32_t g_diag_vbs_derr;
+static int32_t g_diag_vbs_rc = -1;
+static uint32_t g_diag_vbs_rc_err;
 static uint32_t g_diag_last_icon;
 static uint32_t g_diag_last_dist;
 static uint32_t g_diag_last_unit;
 static uint32_t g_diag_last_sync;
 static int cp_hud_enabled(void);
+static void cp_ensure_sync(void);
+
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+static char g_test_cp_diag_path[256];
+static char g_test_cp_diag_tmp[256];
+static uint32_t g_test_cp_diag_writes;
+
+void oc_test_cp_hud_set_diag_paths(const char *path, const char *tmp_path) {
+    cp_ensure_sync();
+    pthread_mutex_lock(&g_cp_diag_lock);
+    cp_strlcpy(g_test_cp_diag_path, path ? path : "", sizeof(g_test_cp_diag_path));
+    cp_strlcpy(g_test_cp_diag_tmp, tmp_path ? tmp_path : "", sizeof(g_test_cp_diag_tmp));
+    __atomic_store_n(&g_test_cp_diag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_cp_diag_lock);
+}
+
+uint32_t oc_test_cp_hud_diag_writes(void) {
+    return __atomic_load_n(&g_test_cp_diag_writes, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static int cp_write_atomic_file(const char *tmp_path, const char *dst_path,
+                                const char *buf, size_t len) {
+    int fd = open(tmp_path,
+                  OC_CHO_WRONLY | OC_CHO_CREAT | OC_CHO_TRUNC | OC_CHO_NOFOLLOW | OC_CHO_NONBLOCK |
+                      OC_CHO_CLOEXEC,
+                  0644);
+    if (fd < 0) return 0;
+    size_t off = 0u;
+    int ok = 1;
+    while (off < len) {
+        oc_chssize_t n = write(fd, buf + off, len - off);
+        if (n < 0 && OC_CHERRNO == OC_CHEINTR) continue;
+        if (n <= 0) {
+            ok = 0;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) < 0) ok = 0;
+    if (!ok || rename(tmp_path, dst_path) != 0) {
+        (void)unlink(tmp_path);
+        return 0;
+    }
+    return 1;
+}
 
 static void cp_diag_write(void) {
-#ifdef OC_CARPLAY_HUD_HOST_TEST
-    (void)g_diag_reg_proc; (void)g_diag_reg_mirror; (void)g_diag_open_ok; (void)g_diag_open_miss;
-    (void)g_diag_start_rc; (void)g_diag_guid_cnt; (void)g_diag_guid_drop; (void)g_diag_man_cnt;
-    (void)g_diag_man_drop; (void)g_diag_rg_valid; (void)g_diag_rg_state; (void)g_diag_mn_valid;
-    (void)g_diag_mn_type; (void)g_diag_vbs_ok; (void)g_diag_vbs_err; (void)g_diag_last_icon;
-    (void)g_diag_last_dist; (void)g_diag_last_unit; (void)g_diag_last_sync;
-    return;
-#else
-    char buf[384];
+    cp_ensure_sync();
+    char buf[512];
     size_t pos = 0u;
     oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, cp_hud_enabled() ? 1u : 0u);
@@ -550,6 +635,8 @@ static void cp_diag_write(void) {
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_open_miss, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " start_rc=");
     oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_start_rc, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " detach=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_detach, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\nguid=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_guid_cnt, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " guid_drop=");
@@ -558,6 +645,14 @@ static void cp_diag_write(void) {
     oc_hud_buf_hex(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_rg_valid, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " rg_st=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_rg_state, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " comp_id=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_comp_id, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " active_idx=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_active_idx, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " mlcnt=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_mlcnt, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " cache_miss=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_cache_miss, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\nman=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_man_cnt, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " man_drop=");
@@ -566,10 +661,20 @@ static void cp_diag_write(void) {
     oc_hud_buf_hex(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_mn_valid, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " mn_t=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_mn_type, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " raw_units=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_raw_units, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " parse_fail=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_parse_fail, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\nvbs_ok=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_err=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_derr=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_derr, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_rc=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_rc, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_rc_err=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_rc_err, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " icon=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_icon, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " dist=");
@@ -579,16 +684,20 @@ static void cp_diag_write(void) {
     oc_hud_buf_str(buf, sizeof(buf), &pos, " sync=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
-    static const char kDiag[] = "/tmp/open-connect/hud-cp.diag";
-    int fd = open(kDiag,
-                  OC_CHO_WRONLY | OC_CHO_CREAT | OC_CHO_TRUNC | OC_CHO_NOFOLLOW | OC_CHO_NONBLOCK |
-                      OC_CHO_CLOEXEC,
-                  0644);
-    if (fd >= 0) {
-        (void)write(fd, buf, pos);
-        close(fd);
+
+    pthread_mutex_lock(&g_cp_diag_lock);
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+    if (g_test_cp_diag_path[0] && g_test_cp_diag_tmp[0]) {
+        if (cp_write_atomic_file(g_test_cp_diag_tmp, g_test_cp_diag_path, buf, pos)) {
+            __atomic_add_fetch(&g_test_cp_diag_writes, 1u, __ATOMIC_RELEASE);
+        }
     }
+#else
+    static const char kDiag[] = "/tmp/open-connect/hud-cp.diag";
+    static const char kDiagTmp[] = "/tmp/open-connect/hud-cp.diag.tmp";
+    (void)cp_write_atomic_file(kDiagTmp, kDiag, buf, pos);
 #endif
+    pthread_mutex_unlock(&g_cp_diag_lock);
 }
 
 static void cp_ensure_sync(void) {
@@ -598,6 +707,7 @@ static void cp_ensure_sync(void) {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         pthread_mutex_init(&g_cp_life_lock, NULL);
         pthread_mutex_init(&g_cp_hud_lock, NULL);
+        pthread_mutex_init(&g_cp_diag_lock, NULL);
         __atomic_store_n(&g_cp_sync_state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_cp_sync_state, __ATOMIC_ACQUIRE) != 2) {
@@ -733,21 +843,83 @@ static int cp_is_digit(char c) {
     return c >= '0' && c <= '9';
 }
 
-static int cp_is_space(char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+static size_t cp_ws_len(const char *str, size_t pos, size_t end) {
+    if (pos >= end) return 0u;
+    uint8_t b0 = (uint8_t)str[pos];
+    if (b0 == ' ' || b0 == '\t' || b0 == '\r' || b0 == '\n') return 1u;
+    if (b0 == 0xC2u && pos + 1u < end && (uint8_t)str[pos + 1u] == 0xA0u) return 2u; /* NBSP */
+    if (b0 == 0xE2u && pos + 2u < end && (uint8_t)str[pos + 1u] == 0x80u &&
+        (uint8_t)str[pos + 2u] == 0xAFu) {
+        return 3u; /* NNBSP */
+    }
+    return 0u;
 }
 
-static int cp_has_digit_in(const char *str, size_t start, size_t end) {
+static size_t cp_skip_ws(const char *str, size_t pos, size_t end) {
+    while (pos < end) {
+        size_t w = cp_ws_len(str, pos, end);
+        if (w == 0u) break;
+        pos += w;
+    }
+    return pos;
+}
+
+/* Decode UTF-8 ¼ (C2 BC -> 3 tenths), ½ (C2 BD -> 5), ¾ (C2 BE -> 8). */
+static size_t cp_unicode_frac_tenths(const char *str, size_t pos, size_t end,
+                                     uint32_t *tenths_out) {
+    if (pos + 1u >= end || (uint8_t)str[pos] != 0xC2u) return 0u;
+    uint8_t b1 = (uint8_t)str[pos + 1u];
+    if (b1 == 0xBCu) {
+        *tenths_out = 3u;
+        return 2u;
+    }
+    if (b1 == 0xBDu) {
+        *tenths_out = 5u;
+        return 2u;
+    }
+    if (b1 == 0xBEu) {
+        *tenths_out = 8u;
+        return 2u;
+    }
+    return 0u;
+}
+
+static int cp_has_digit_or_ufrac_in(const char *str, size_t start, size_t end) {
     for (size_t i = start; i < end; ++i) {
-        if (cp_is_digit(str[i])) return 1;
+        uint8_t b0 = (uint8_t)str[i];
+        if (cp_is_digit((char)b0)) return 1;
+        if (b0 == 0xC2u && i + 1u < end) {
+            uint8_t b1 = (uint8_t)str[i + 1u];
+            if ((b1 >= 0xBCu && b1 <= 0xBEu) || b1 == 0xB2u || b1 == 0xB3u || b1 == 0xB9u) {
+                return 1;
+            }
+        } else if (b0 == 0xE2u && i + 2u < end) {
+            uint8_t b1 = (uint8_t)str[i + 1u];
+            uint8_t b2 = (uint8_t)str[i + 2u];
+            if ((b1 == 0x81u && b2 == 0x84u) ||
+                (b1 == 0x85u && b2 >= 0x90u && b2 <= 0x9Fu) ||
+                (b1 == 0x86u && b2 == 0x89u)) {
+                return 1;
+            }
+        }
     }
     return 0;
 }
 
+static int cp_bad_frac_tail(const char *str, size_t fpos, size_t actual) {
+    if (fpos < actual) {
+        char c = str[fpos];
+        if (cp_is_digit(c) || c == '/' || c == '.' || c == ',') return 1;
+        if ((uint8_t)c >= 0x80u && cp_ws_len(str, fpos, actual) == 0u) return 1;
+    }
+    return cp_has_digit_or_ufrac_in(str, fpos, actual);
+}
+
 /*
  * Strictly parse a leading numeric distance token ("0.4", "0.4 mi.", "0.250",
- * "500", "1,200", "0,8", "1.234,5", "1/2", "1/4", "1 1/2") into fixed-point
- * tenths clamped to 65535. Returns 1 on strict match, 0 to fall back to meters.
+ * "500", "1,200", "0,8", "1.234,5", "1/2", "1/4", "1 1/2", "½", "1½", "1 ½")
+ * into fixed-point tenths clamped to 65535. Returns 1 on strict match, 0 to
+ * fall back to meters.
  */
 static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out) {
     if (!str || len == 0u) return 0;
@@ -755,11 +927,21 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
     size_t actual = 0u;
     while (actual < lim && str[actual] != '\0') ++actual;
 
-    size_t pos = 0u;
-    while (pos < actual && cp_is_space(str[pos])) ++pos;
-    if (pos >= actual || !cp_is_digit(str[pos])) return 0;
+    size_t pos = cp_skip_ws(str, 0u, actual);
+    if (pos >= actual) return 0;
 
-    /* Scan pure leading digits to detect imperial fractions ("1/2", "1 1/2"). */
+    /* Standalone UTF-8 Unicode fraction ("¼", "½", "¾", "½ mi"). */
+    uint32_t ufrac = 0u;
+    size_t uflen = cp_unicode_frac_tenths(str, pos, actual, &ufrac);
+    if (uflen > 0u) {
+        if (cp_bad_frac_tail(str, pos + uflen, actual)) return 0;
+        *tenths_out = (uint16_t)ufrac;
+        return 1;
+    }
+
+    if (!cp_is_digit(str[pos])) return 0;
+
+    /* Scan pure leading digits to detect imperial fractions ("1/2", "1 1/2", "1½", "1 ½"). */
     size_t d_end = pos;
     uint32_t lead_val = 0u;
     int lead_ovf = 0;
@@ -779,11 +961,7 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
             den = den * 10u + (uint32_t)(str[fpos] - '0');
             ++fpos;
         }
-        if (den == 0u ||
-            (fpos < actual &&
-             (cp_is_digit(str[fpos]) || str[fpos] == '/' || str[fpos] == '.' ||
-              str[fpos] == ',')) ||
-            cp_has_digit_in(str, fpos, actual)) {
+        if (den == 0u || cp_bad_frac_tail(str, fpos, actual)) {
             return 0;
         }
         if (lead_ovf || lead_val > 6553u) return 0;
@@ -794,9 +972,21 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
         return 1;
     }
 
-    /* Check mixed fraction ("1 1/2 mi"). */
-    size_t sp_end = d_end;
-    while (sp_end < actual && cp_is_space(str[sp_end])) ++sp_end;
+    /* Check mixed Unicode ("1½", "1 ½", "1\u00a0½") and mixed ASCII ("1 1/2", "1\u00a01/2") fractions. */
+    size_t sp_end = cp_skip_ws(str, d_end, actual);
+    uflen = cp_unicode_frac_tenths(str, sp_end, actual, &ufrac);
+    if (uflen > 0u) {
+        if (cp_bad_frac_tail(str, sp_end + uflen, actual)) return 0;
+        if (lead_ovf) {
+            *tenths_out = 65535u;
+            return 1;
+        }
+        uint32_t tenths = lead_val * 10u + ufrac;
+        if (tenths > 65535u) tenths = 65535u;
+        *tenths_out = (uint16_t)tenths;
+        return 1;
+    }
+
     if (sp_end > d_end && sp_end < actual && cp_is_digit(str[sp_end])) {
         size_t npos = sp_end;
         uint32_t num = 0u;
@@ -814,11 +1004,7 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
                 den = den * 10u + (uint32_t)(str[fpos] - '0');
                 ++fpos;
             }
-            if (den == 0u ||
-                (fpos < actual &&
-                 (cp_is_digit(str[fpos]) || str[fpos] == '/' || str[fpos] == '.' ||
-                  str[fpos] == ',')) ||
-                cp_has_digit_in(str, fpos, actual)) {
+            if (den == 0u || cp_bad_frac_tail(str, fpos, actual)) {
                 return 0;
             }
             if (lead_ovf) {
@@ -855,9 +1041,16 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
             break;
         }
     }
-    /* Reject trailing '/' or any remaining ASCII digits (e.g. "1 500 m", "1\xc2\xa0500 m",
-     * "1'500 m", "1..5", "1,.5") so caller falls back cleanly to exact dist_meters. */
-    if ((tok_end < actual && str[tok_end] == '/') || cp_has_digit_in(str, tok_end, actual)) {
+    /* Reject trailing '/', unknown non-ASCII byte immediately trailing digits, or any
+     * remaining ASCII digits / Unicode fractions (e.g. "1 500 m", "1\xc2\xa0500 m",
+     * "1'500 m", "1..5", "1,.5", "1⅓") so caller falls back cleanly to exact dist_meters. */
+    if (tok_end < actual) {
+        if (str[tok_end] == '/' ||
+            ((uint8_t)str[tok_end] >= 0x80u && cp_ws_len(str, tok_end, actual) == 0u)) {
+            return 0;
+        }
+    }
+    if (cp_has_digit_or_ufrac_in(str, tok_end, actual)) {
         return 0;
     }
 
@@ -943,7 +1136,8 @@ static int parse_disp_tenths(const char *str, uint16_t len, uint16_t *tenths_out
 
 static void map_cp_distance(int has_meters, uint32_t dist_meters, int has_str, const char *str,
                             uint16_t str_len, int has_units, uint32_t iap2_unit,
-                            uint16_t *tenths_out, uint8_t *unit_out) {
+                            uint16_t *tenths_out, uint8_t *unit_out, int *parse_failed_out) {
+    if (parse_failed_out) *parse_failed_out = 0;
     uint8_t m_unit = OC_HUD_UNIT_NONE;
     if (has_units) {
         switch (iap2_unit) {
@@ -957,10 +1151,15 @@ static void map_cp_distance(int has_meters, uint32_t dist_meters, int has_str, c
     }
 
     uint16_t parsed = 0u;
-    if (m_unit != OC_HUD_UNIT_NONE && has_str && parse_disp_tenths(str, str_len, &parsed)) {
-        *tenths_out = parsed;
-        *unit_out = m_unit;
-        return;
+    if (m_unit != OC_HUD_UNIT_NONE && has_str) {
+        if (parse_disp_tenths(str, str_len, &parsed)) {
+            *tenths_out = parsed;
+            *unit_out = m_unit;
+            return;
+        }
+        if (parse_failed_out && str && str_len > 0u && str[0] != '\0') {
+            *parse_failed_out = 1;
+        }
     }
 
     if (has_meters && dist_meters != 0xffffffffu) {
@@ -991,7 +1190,7 @@ void oc_test_cp_hud_map_distance(int has_meters, uint32_t dist_meters, int has_s
                                  const char *str, uint16_t str_len, int has_units,
                                  uint32_t iap2_unit, uint16_t *tenths_out, uint8_t *unit_out) {
     map_cp_distance(has_meters, dist_meters, has_str, str, str_len, has_units, iap2_unit,
-                    tenths_out, unit_out);
+                    tenths_out, unit_out, NULL);
 }
 #endif
 
@@ -1012,6 +1211,21 @@ static void cp_clear_cache_locked(void) {
         g_mn_cache[i].street[0] = '\0';
     }
     g_mn_tick = 0u;
+    g_last_mlist_count = 0u;
+}
+
+static void cp_clear_dist_turn_locked(void) {
+    g_have_last_dist_str = 0;
+    g_last_dist_str[0] = '\0';
+    g_last_dist_str_len = 0u;
+    g_have_last_dist_meters = 0;
+    g_last_dist_meters = 0u;
+}
+
+static void cp_clear_dist_all_locked(void) {
+    cp_clear_dist_turn_locked();
+    g_have_last_iap2_unit = 0;
+    g_last_iap2_unit = 0u;
 }
 
 static void cp_clear_state_locked(void) {
@@ -1027,7 +1241,10 @@ static void cp_clear_state_locked(void) {
     g_desired_dist_unit = OC_HUD_UNIT_NONE;
     g_desired_street[0] = '\0';
     g_dest_name[0] = '\0';
+    cp_clear_dist_all_locked();
     cp_clear_cache_locked();
+    __atomic_store_n(&g_diag_active_idx, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mlcnt, 0u, __ATOMIC_RELAXED);
     ++g_desired_seq;
     cp_wake_locked();
 }
@@ -1038,18 +1255,84 @@ static void cp_detach_device(void *proc_h, void *dev_h, int match_any_dev) {
     if (g_hud_proc == proc_h && g_active_dev != NULL &&
         (match_any_dev || g_active_dev == dev_h)) {
         g_active_dev = NULL;
+        __atomic_add_fetch(&g_diag_detach, 1u, __ATOMIC_RELAXED);
         cp_clear_state_locked();
     }
     pthread_mutex_unlock(&g_cp_hud_lock);
 }
 
+static int cp_mlist_pos_locked(uint16_t idx) {
+    for (uint16_t i = 0u; i < g_last_mlist_count; ++i) {
+        if (g_last_mlist[i] == idx) return (int)i;
+    }
+    return -1;
+}
+
 static const oc_cp_mn_entry_t *cp_cache_find_locked(uint16_t idx) {
     for (size_t i = 0u; i < OC_CP_MANEUVER_CACHE_CAP; ++i) {
         if (g_mn_cache[i].used && g_mn_cache[i].index == idx) {
+            g_mn_cache[i].tick = ++g_mn_tick;
             return &g_mn_cache[i];
         }
     }
     return NULL;
+}
+
+/*
+ * Pick the best eviction slot when g_mn_cache is full:
+ *   - Never evict g_active_idx if any other slot exists.
+ *   - Tier 0 (evict first): already passed (< g_active_idx) and absent from g_last_mlist,
+ *     ordered by true LRU (oldest tick).
+ *   - Tier 1: absent from g_last_mlist (or g_last_mlist empty), ordered by largest index
+ *     (protecting earliest upcoming turns), then oldest tick.
+ *   - Tier 2 (evict last): present in g_last_mlist, ordered by largest list position
+ *     (protecting earliest upcoming turns), then oldest tick.
+ */
+static size_t cp_cache_pick_victim_locked(void) {
+    size_t best_slot = 0u;
+    int best_active = 1;
+    int best_tier = 3;
+    int best_pos = -1;
+    uint16_t best_idx = 0u;
+    uint32_t best_tick = 0u;
+    int have_best = 0;
+
+    for (size_t i = 0u; i < OC_CP_MANEUVER_CACHE_CAP; ++i) {
+        if (!g_mn_cache[i].used) return i;
+        uint16_t idx = g_mn_cache[i].index;
+        uint32_t tick = g_mn_cache[i].tick;
+        int is_active = (g_have_active_idx && idx == g_active_idx) ? 1 : 0;
+        int pos = cp_mlist_pos_locked(idx);
+        int tier = (pos >= 0) ? 2 : ((g_have_active_idx && idx < g_active_idx) ? 0 : 1);
+
+        int better = 0;
+        if (!have_best) {
+            better = 1;
+        } else if (is_active != best_active) {
+            better = !is_active;
+        } else if (tier != best_tier) {
+            better = (tier < best_tier);
+        } else if (tier == 0) {
+            better = ((int32_t)(tick - best_tick) < 0);
+        } else if (tier == 2) {
+            if (pos != best_pos) better = (pos > best_pos);
+            else better = ((int32_t)(tick - best_tick) < 0);
+        } else {
+            if (idx != best_idx) better = (idx > best_idx);
+            else better = ((int32_t)(tick - best_tick) < 0);
+        }
+
+        if (better) {
+            have_best = 1;
+            best_slot = i;
+            best_active = is_active;
+            best_tier = tier;
+            best_pos = pos;
+            best_idx = idx;
+            best_tick = tick;
+        }
+    }
+    return best_slot;
 }
 
 static void cp_apply_maneuver_locked(const oc_cp_mn_entry_t *e, int *changed_io) {
@@ -1123,7 +1406,16 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
     uint32_t mc = __atomic_add_fetch(&g_diag_man_cnt, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_diag_mn_valid, m->valid_info, __ATOMIC_RELAXED);
     __atomic_store_n(&g_diag_mn_type, m->maneuver_type, __ATOMIC_RELAXED);
-    if (!(m->valid_info & OC_IAP2_MN_BIT_INDEX)) return;
+    if (m->valid_info & OC_IAP2_MN_BIT_COMP_ID) {
+        __atomic_store_n(&g_diag_comp_id, (int32_t)m->component_id, __ATOMIC_RELAXED);
+    }
+    if (!(m->valid_info & OC_IAP2_MN_BIT_INDEX)) {
+        __atomic_add_fetch(&g_diag_man_drop, 1u, __ATOMIC_RELAXED);
+        pthread_mutex_lock(&g_cp_hud_lock);
+        cp_wake_locked();
+        pthread_mutex_unlock(&g_cp_hud_lock);
+        return;
+    }
 
     uint32_t mtype = (m->valid_info & OC_IAP2_MN_BIT_TYPE) ? m->maneuver_type : 0u;
     uint32_t drive = (m->valid_info & OC_IAP2_MN_BIT_DRIVE_SIDE) ? m->drive_side : 0u;
@@ -1152,8 +1444,6 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
 
     size_t slot = OC_CP_MANEUVER_CACHE_CAP;
     size_t free_slot = OC_CP_MANEUVER_CACHE_CAP;
-    size_t oldest_slot = 0u;
-    uint32_t oldest_tick = 0xffffffffu;
     for (size_t i = 0u; i < OC_CP_MANEUVER_CACHE_CAP; ++i) {
         if (g_mn_cache[i].used && g_mn_cache[i].index == m->index) {
             slot = i;
@@ -1162,13 +1452,9 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
         if (!g_mn_cache[i].used && free_slot == OC_CP_MANEUVER_CACHE_CAP) {
             free_slot = i;
         }
-        if (g_mn_cache[i].used && g_mn_cache[i].tick < oldest_tick) {
-            oldest_tick = g_mn_cache[i].tick;
-            oldest_slot = i;
-        }
     }
     if (slot == OC_CP_MANEUVER_CACHE_CAP) {
-        slot = (free_slot < OC_CP_MANEUVER_CACHE_CAP) ? free_slot : oldest_slot;
+        slot = (free_slot < OC_CP_MANEUVER_CACHE_CAP) ? free_slot : cp_cache_pick_victim_locked();
     }
     g_mn_cache[slot].used = 1;
     g_mn_cache[slot].index = m->index;
@@ -1203,6 +1489,9 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     uint32_t v = g->valid_info;
     uint32_t gc = __atomic_add_fetch(&g_diag_guid_cnt, 1u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_diag_rg_valid, v, __ATOMIC_RELAXED);
+    if (v & OC_IAP2_RG_BIT_COMP_ID) {
+        __atomic_store_n(&g_diag_comp_id, (int32_t)g->component_id, __ATOMIC_RELAXED);
+    }
     if (v & OC_IAP2_RG_BIT_ROUTE_STATE) {
         __atomic_store_n(&g_diag_rg_state, g->route_state, __ATOMIC_RELAXED);
     }
@@ -1219,15 +1508,6 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
                                  OC_IAP2_RG_BIT_DIST_UNITS))
                                ? 1
                                : 0;
-    uint16_t tenths = 0u;
-    uint8_t unit = OC_HUD_UNIT_NONE;
-    if (have_dist_update) {
-        uint16_t slen = (g->dist_to_next_str_len <= 256u) ? g->dist_to_next_str_len : 256u;
-        map_cp_distance((v & OC_IAP2_RG_BIT_DIST_NEXT) ? 1 : 0, g->dist_to_next,
-                        (v & OC_IAP2_RG_BIT_DIST_STR) ? 1 : 0, g->dist_to_next_str, slen,
-                        (v & OC_IAP2_RG_BIT_DIST_UNITS) ? 1 : 0, g->dist_to_next_units,
-                        &tenths, &unit);
-    }
 
     pthread_mutex_lock(&g_cp_hud_lock);
     if (!g_hud_proc || proc_h != g_hud_proc || !g_active_dev || dev_h != g_active_dev) {
@@ -1244,7 +1524,9 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     }
 
     int changed = 0;
+    int reroute_cleared = 0;
     if (v & OC_IAP2_RG_BIT_ROUTE_STATE) {
+        uint32_t prev_state = g_route_state;
         g_route_state = g->route_state;
         if (g->route_state == OC_IAP2_ROUTE_SET || g->route_state == OC_IAP2_ROUTE_ARRIVED ||
             g->route_state == OC_IAP2_ROUTE_PROCEED_TO_ROUTE) {
@@ -1252,8 +1534,16 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
         } else if (g->route_state == OC_IAP2_ROUTE_REROUTING ||
                    g->route_state == OC_IAP2_ROUTE_LOADING ||
                    g->route_state == OC_IAP2_ROUTE_LOCATING) {
+            if (prev_state == OC_IAP2_ROUTE_SET || prev_state == OC_IAP2_ROUTE_ARRIVED ||
+                prev_state == OC_IAP2_ROUTE_PROCEED_TO_ROUTE) {
+                cp_clear_cache_locked();
+            }
             if (!(v & OC_IAP2_RG_BIT_MANEUVER_LST) || g->maneuver_list_count == 0u) {
-                if (g_have_turn || g_mn_coalesce_pending) {
+                reroute_cleared = 1;
+                cp_clear_dist_turn_locked();
+                __atomic_store_n(&g_diag_active_idx, -1, __ATOMIC_RELAXED);
+                __atomic_store_n(&g_diag_mlcnt, 0u, __ATOMIC_RELAXED);
+                if (g_have_turn || g_have_active_idx || g_mn_coalesce_pending) {
                     g_have_turn = 0;
                     g_have_active_idx = 0;
                     g_mn_coalesce_pending = 0;
@@ -1273,22 +1563,36 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     }
 
     if (v & OC_IAP2_RG_BIT_MANEUVER_LST) {
-        if (g->maneuver_list_count > 0u) {
+        uint16_t mlcnt = (g->maneuver_list_count <= 255u) ? g->maneuver_list_count : 255u;
+        for (uint16_t i = 0u; i < mlcnt; ++i) {
+            g_last_mlist[i] = g->maneuver_list[i];
+        }
+        g_last_mlist_count = mlcnt;
+        __atomic_store_n(&g_diag_mlcnt, (uint32_t)mlcnt, __ATOMIC_RELAXED);
+
+        if (mlcnt > 0u) {
             uint16_t idx = g->maneuver_list[0];
             int idx_changed = (!g_have_active_idx || g_active_idx != idx);
             g_nav_active = 1;
             g_have_active_idx = 1;
             g_active_idx = idx;
+            __atomic_store_n(&g_diag_active_idx, (int32_t)idx, __ATOMIC_RELAXED);
+            if (idx_changed) {
+                cp_clear_dist_turn_locked();
+            }
             const oc_cp_mn_entry_t *e = cp_cache_find_locked(idx);
             if (e) {
                 cp_apply_maneuver_locked(e, &changed);
-            } else if (idx_changed) {
-                /* Hold emission briefly for the paired RouteManeuverUpdate instead of
-                 * flashing a blank HUD frame on every uncached maneuver transition. */
-                g_have_turn = 0;
-                g_mn_coalesce_pending = 1;
-                g_mn_coalesce_deadline = cp_now_ms() + OC_CP_HUD_COALESCE_MS;
-                changed = 1;
+            } else {
+                __atomic_add_fetch(&g_diag_cache_miss, 1u, __ATOMIC_RELAXED);
+                if (idx_changed) {
+                    /* Hold emission briefly for the paired RouteManeuverUpdate instead of
+                     * flashing a blank HUD frame on every uncached maneuver transition. */
+                    g_have_turn = 0;
+                    g_mn_coalesce_pending = 1;
+                    g_mn_coalesce_deadline = cp_now_ms() + OC_CP_HUD_COALESCE_MS;
+                    changed = 1;
+                }
             }
             if (idx_changed && !have_dist_update) {
                 g_desired_dist_tenths = 0u;
@@ -1296,6 +1600,8 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
                 changed = 1;
             }
         } else if (g_route_state != OC_IAP2_ROUTE_ARRIVED) {
+            cp_clear_dist_turn_locked();
+            __atomic_store_n(&g_diag_active_idx, -1, __ATOMIC_RELAXED);
             if (g_have_turn || g_have_active_idx || g_mn_coalesce_pending) {
                 g_have_turn = 0;
                 g_have_active_idx = 0;
@@ -1313,11 +1619,49 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
         if (e) cp_apply_maneuver_locked(e, &changed);
     }
 
-    if (have_dist_update && (g_nav_active || g_have_turn)) {
-        if (g_desired_dist_tenths != tenths || g_desired_dist_unit != unit) {
-            g_desired_dist_tenths = tenths;
-            g_desired_dist_unit = unit;
-            changed = 1;
+    if (have_dist_update) {
+        if (v & OC_IAP2_RG_BIT_DIST_UNITS) {
+            g_have_last_iap2_unit = 1;
+            g_last_iap2_unit = g->dist_to_next_units;
+            __atomic_store_n(&g_diag_raw_units, (int32_t)g->dist_to_next_units, __ATOMIC_RELAXED);
+        }
+        if (!reroute_cleared) {
+            if (v & OC_IAP2_RG_BIT_DIST_STR) {
+                uint16_t slen =
+                    (g->dist_to_next_str_len <= 256u) ? g->dist_to_next_str_len : 256u;
+                if (slen > 0u && g->dist_to_next_str[0] != '\0') {
+                    g_have_last_dist_str = 1;
+                    g_last_dist_str_len = slen;
+                    cp_copy(g_last_dist_str, g->dist_to_next_str, slen);
+                    if (slen < 256u) g_last_dist_str[slen] = '\0';
+                } else {
+                    g_have_last_dist_str = 0;
+                    g_last_dist_str[0] = '\0';
+                    g_last_dist_str_len = 0u;
+                }
+            }
+            if (v & OC_IAP2_RG_BIT_DIST_NEXT) {
+                g_have_last_dist_meters = 1;
+                g_last_dist_meters = g->dist_to_next;
+            }
+            if (g_nav_active || g_have_turn) {
+                uint16_t tenths = 0u;
+                uint8_t unit = OC_HUD_UNIT_NONE;
+                int parse_failed = 0;
+                map_cp_distance(g_have_last_dist_meters, g_last_dist_meters,
+                                g_have_last_dist_str, g_last_dist_str, g_last_dist_str_len,
+                                g_have_last_iap2_unit, g_last_iap2_unit, &tenths, &unit,
+                                &parse_failed);
+                if (parse_failed &&
+                    (v & (OC_IAP2_RG_BIT_DIST_STR | OC_IAP2_RG_BIT_DIST_UNITS))) {
+                    __atomic_add_fetch(&g_diag_parse_fail, 1u, __ATOMIC_RELAXED);
+                }
+                if (g_desired_dist_tenths != tenths || g_desired_dist_unit != unit) {
+                    g_desired_dist_tenths = tenths;
+                    g_desired_dist_unit = unit;
+                    changed = 1;
+                }
+            }
         }
     }
 
@@ -1330,7 +1674,6 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     pthread_mutex_unlock(&g_cp_hud_lock);
 }
 
-#ifndef OC_CARPLAY_HUD_HOST_TEST
 static int chdbus_wait_writable(DBusConnection *conn, int timeout_ms) {
     if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
     int fd = -1;
@@ -1355,6 +1698,40 @@ static int chdbus_wait_writable(DBusConnection *conn, int timeout_ms) {
     }
 }
 
+static void chdbus_inspect_msg(DBusMessage *in) {
+    int mtype = dbus_message_get_type(in);
+    if (mtype == OC_CHDBUS_MSG_ERROR) {
+        __atomic_add_fetch(&g_diag_vbs_derr, 1u, __ATOMIC_RELAXED);
+    } else if (mtype == OC_CHDBUS_MSG_METHOD_RETURN) {
+        oc_chdbus_iter_t it;
+        if (dbus_message_iter_init(in, &it)) {
+            int arg_t = dbus_message_iter_get_arg_type(&it);
+            int have_rc = 0;
+            uint8_t rc = 0u;
+            if (arg_t == OC_CHDBUS_TYPE_BYTE) {
+                dbus_message_iter_get_basic(&it, &rc);
+                have_rc = 1;
+            } else if (arg_t == OC_CHDBUS_TYPE_UINT32) {
+                uint32_t rc32 = 0u;
+                dbus_message_iter_get_basic(&it, &rc32);
+                rc = (rc32 <= 255u) ? (uint8_t)rc32 : 255u;
+                have_rc = 1;
+            } else if (arg_t == OC_CHDBUS_TYPE_INT32) {
+                int32_t rci = 0;
+                dbus_message_iter_get_basic(&it, &rci);
+                rc = (rci >= 0 && rci <= 255) ? (uint8_t)rci : 255u;
+                have_rc = 1;
+            }
+            if (have_rc) {
+                __atomic_store_n(&g_diag_vbs_rc, (int32_t)rc, __ATOMIC_RELAXED);
+                if (rc != OC_VBS_OK) {
+                    __atomic_add_fetch(&g_diag_vbs_rc_err, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+}
+
 static int chdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
     if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
     uint32_t deadline = cp_now_ms() + (uint32_t)timeout_ms;
@@ -1369,10 +1746,22 @@ static int chdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
     for (;;) {
         DBusMessage *in = dbus_connection_pop_message(conn);
         if (!in) break;
+        chdbus_inspect_msg(in);
         dbus_message_unref(in);
     }
     return dbus_connection_get_is_connected(conn) ? 1 : 0;
 }
+
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+int oc_test_cp_hud_flush_bounded(DBusConnection *conn, int timeout_ms) {
+    return chdbus_flush_bounded(conn, timeout_ms);
+}
+void oc_test_cp_hud_diag_write(void) {
+    cp_diag_write();
+}
+#endif
+
+#ifndef OC_CARPLAY_HUD_HOST_TEST
 
 static DBusConnection *chdbus_open(void) {
     static const char kAddr[] = "unix:path=/tmp/dbus_service_socket";
@@ -1555,6 +1944,11 @@ static void cp_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retry
         ok2 = mock_cp_hud_send_msg2(street, sync_bit);
     }
     if (ok1 && ok2) {
+        __atomic_add_fetch(&g_diag_vbs_ok, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_icon, maneuver, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_dist, dist_tenths, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_unit, dist_unit, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_sync, sync_bit, __ATOMIC_RELAXED);
         *retry_pending_io = 0;
         *sync_counter = next_sync;
         last_sent->maneuver = maneuver;
@@ -1565,6 +1959,7 @@ static void cp_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retry
         *has_sent_io = is_clear ? 0 : 1;
         *last_valid_io = is_clear ? 0 : 1;
     } else {
+        __atomic_add_fetch(&g_diag_vbs_err, 1u, __ATOMIC_RELAXED);
         if (ok1 && !is_clear) {
             *has_sent_io = 1;
             *last_valid_io = 0;
@@ -1673,6 +2068,22 @@ static void *cp_hud_worker_main(void *arg) {
     cp_zero(&last_sent, sizeof(last_sent));
     uint32_t seen_seq = 0u;
 
+    int diag_written = 0;
+    uint32_t diag_last_ms = 0u;
+    int diag_dirty = 0;
+    int diag_prev_active = 0;
+    int diag_prev_have_turn = 0;
+    int diag_prev_has_sent = 0;
+    uint32_t diag_prev_icon = 0u;
+    char diag_prev_street[OC_HUD_STREET_CAP];
+    diag_prev_street[0] = '\0';
+    uint32_t diag_prev_rg_state = 0u;
+    int32_t diag_prev_start_rc = -999;
+    uint32_t diag_prev_open_ok = 0u;
+    int32_t diag_prev_comp_id = -1;
+    uint32_t diag_prev_err_sum = 0u;
+    uint32_t diag_prev_tick_sum = 0u;
+
     while (!cp_stop_requested(stop_fd)) {
 #ifdef OC_CARPLAY_HUD_HOST_TEST
         __atomic_add_fetch(&g_test_cp_worker_iters, 1u, __ATOMIC_RELEASE);
@@ -1742,8 +2153,63 @@ static void *cp_hud_worker_main(void *arg) {
             }
         }
 
+        {
+            uint32_t cur_rg_state = __atomic_load_n(&g_diag_rg_state, __ATOMIC_RELAXED);
+            int32_t cur_start_rc = __atomic_load_n(&g_diag_start_rc, __ATOMIC_RELAXED);
+            uint32_t cur_open_ok = __atomic_load_n(&g_diag_open_ok, __ATOMIC_RELAXED);
+            int32_t cur_comp_id = __atomic_load_n(&g_diag_comp_id, __ATOMIC_RELAXED);
+            uint32_t cur_err_sum =
+                __atomic_load_n(&g_diag_open_miss, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_guid_drop, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_man_drop, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_derr, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_rc_err, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_cache_miss, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_parse_fail, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_detach, __ATOMIC_RELAXED);
+            uint32_t cur_tick_sum =
+                __atomic_load_n(&g_diag_guid_cnt, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_man_cnt, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED) +
+                (uint32_t)last_sent.dist_tenths + (uint32_t)last_sent.dist_unit;
+            int immediate = (!diag_written || active != diag_prev_active ||
+                             have_turn != diag_prev_have_turn || has_sent != diag_prev_has_sent ||
+                             last_sent.maneuver != diag_prev_icon ||
+                             !cp_streq(last_sent.street, diag_prev_street) ||
+                             cur_rg_state != diag_prev_rg_state ||
+                             cur_start_rc != diag_prev_start_rc ||
+                             cur_open_ok != diag_prev_open_ok ||
+                             cur_comp_id != diag_prev_comp_id ||
+                             cur_err_sum != diag_prev_err_sum);
+            uint32_t now_d = cp_now_ms();
+            if (immediate || (diag_dirty || cur_tick_sum != diag_prev_tick_sum)) {
+                if (immediate ||
+                    (int32_t)(now_d - diag_last_ms) >= (int32_t)OC_CP_HUD_DIAG_THROTTLE_MS) {
+                    cp_diag_write();
+                    diag_written = 1;
+                    diag_dirty = 0;
+                    diag_last_ms = now_d;
+                    diag_prev_active = active;
+                    diag_prev_have_turn = have_turn;
+                    diag_prev_has_sent = has_sent;
+                    diag_prev_icon = last_sent.maneuver;
+                    cp_strlcpy(diag_prev_street, last_sent.street, sizeof(diag_prev_street));
+                    diag_prev_rg_state = cur_rg_state;
+                    diag_prev_start_rc = cur_start_rc;
+                    diag_prev_open_ok = cur_open_ok;
+                    diag_prev_comp_id = cur_comp_id;
+                    diag_prev_err_sum = cur_err_sum;
+                    diag_prev_tick_sum = cur_tick_sum;
+                } else {
+                    diag_dirty = 1;
+                    int32_t rem = (int32_t)(diag_last_ms + OC_CP_HUD_DIAG_THROTTLE_MS - now_d);
+                    timeout_ms = cp_min_timeout(timeout_ms, (rem > 0) ? (int)rem : 1);
+                }
+            }
+        }
+
         oc_chpollfd_t pfds[2];
-        cp_diag_write();
         pfds[0].fd = stop_fd;
         pfds[0].events = OC_CHPOLLIN;
         pfds[0].revents = 0;
@@ -1769,6 +2235,7 @@ static void *cp_hud_worker_main(void *arg) {
                       &last_sent, &sync_counter, OC_HUD_ICON_NONE, 0u,
                       OC_HUD_UNIT_NONE, empty, 1);
     }
+    cp_diag_write();
 #ifndef OC_CARPLAY_HUD_HOST_TEST
     if (conn) {
         dbus_connection_close((DBusConnection *)conn);
@@ -1800,7 +2267,10 @@ static void cp_reset_session_fields_locked(void) {
     g_desired_dist_unit = OC_HUD_UNIT_NONE;
     g_desired_street[0] = '\0';
     g_dest_name[0] = '\0';
+    cp_clear_dist_all_locked();
     cp_clear_cache_locked();
+    __atomic_store_n(&g_diag_active_idx, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mlcnt, 0u, __ATOMIC_RELAXED);
 }
 
 static void cp_stop_worker_locked(void) {
@@ -1848,12 +2318,14 @@ static void cp_start_worker(void *proc_h) {
     int wp[2] = {-1, -1};
     if (pipe(sp) != 0) {
         pthread_mutex_unlock(&g_cp_life_lock);
+        cp_diag_write();
         return;
     }
     if (pipe(wp) != 0) {
         close(sp[0]);
         close(sp[1]);
         pthread_mutex_unlock(&g_cp_life_lock);
+        cp_diag_write();
         return;
     }
     cp_set_pipe_flags(sp);
@@ -1877,9 +2349,11 @@ static void cp_start_worker(void *proc_h) {
     int rc = pthread_create(&g_cp_thread, have_attr ? &attr : NULL, cp_hud_worker_main,
                             &g_cp_worker_arg);
     if (have_attr) (void)pthread_attr_destroy(&attr);
+    int failed = 0;
     if (rc == 0) {
         g_cp_thread_alive = 1;
     } else {
+        failed = 1;
         pthread_mutex_lock(&g_cp_hud_lock);
         close(sp[0]);
         close(sp[1]);
@@ -1894,6 +2368,7 @@ static void cp_start_worker(void *proc_h) {
         pthread_mutex_unlock(&g_cp_hud_lock);
     }
     pthread_mutex_unlock(&g_cp_life_lock);
+    if (failed) cp_diag_write();
 }
 
 __attribute__((visibility("default")))
@@ -1912,12 +2387,17 @@ int eDevMgrRegisterProcess(void **proc_h_out, uint32_t svc_type, const void *svc
     }
 #endif
 
-    if (!cp_hud_enabled() || !(svc_type & OC_DEVMGR_SVC_MIRRORING) || !svc_cbs) {
+    if (!cp_hud_enabled() || !(svc_type & OC_DEVMGR_SVC_MIRRORING)) {
+        return real_fn(proc_h_out, svc_type, svc_cbs, user_ctx);
+    }
+    if (!svc_cbs) {
+        cp_diag_write();
         return real_fn(proc_h_out, svc_type, svc_cbs, user_ctx);
     }
 
     const oc_devmgr_svc_cbs_t *in_svc = (const oc_devmgr_svc_cbs_t *)svc_cbs;
     if (!in_svc->mirroring) {
+        cp_diag_write();
         return real_fn(proc_h_out, svc_type, svc_cbs, user_ctx);
     }
 
@@ -1943,6 +2423,7 @@ int eDevMgrRegisterProcess(void **proc_h_out, uint32_t svc_type, const void *svc
         g_orig_disabled_cb = prev_dis;
         g_orig_notify_cb = prev_ntf;
         pthread_mutex_unlock(&g_cp_hud_lock);
+        cp_diag_write();
         return rc;
     }
 
@@ -1970,7 +2451,11 @@ int eDevMgrRegisterMirroringCallback(void *proc_h, void *cbs, void *user_ctx) {
     }
 #endif
 
-    if (!cbs || !cp_hud_enabled()) {
+    if (!cp_hud_enabled()) {
+        return real_fn(proc_h, cbs, user_ctx);
+    }
+    if (!cbs) {
+        cp_diag_write();
         return real_fn(proc_h, cbs, user_ctx);
     }
 
@@ -1995,6 +2480,7 @@ int eDevMgrRegisterMirroringCallback(void *proc_h, void *cbs, void *user_ctx) {
         g_orig_guidance_cb = prev_g;
         g_orig_maneuver_cb = prev_m;
         pthread_mutex_unlock(&g_cp_hud_lock);
+        cp_diag_write();
         return rc;
     }
 
@@ -2039,6 +2525,7 @@ int eDevMgrOpenDevice(void *proc_h, void *dev_h) {
         __atomic_store_n(&g_diag_start_rc, (int32_t)nav_rc, __ATOMIC_RELAXED);
     } else {
         __atomic_add_fetch(&g_diag_open_miss, 1u, __ATOMIC_RELAXED);
+        cp_diag_write();
     }
     pthread_mutex_lock(&g_cp_hud_lock);
     cp_wake_locked();

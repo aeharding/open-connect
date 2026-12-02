@@ -115,6 +115,7 @@ class AATouchInterposer(unittest.TestCase):
                 "dbus_error_init",
                 "dbus_error_is_set",
                 "dbus_message_get_sender",
+                "dbus_message_get_type",
                 "dbus_message_is_method_call",
                 "dbus_message_is_signal",
                 "dbus_message_iter_abandon_container",

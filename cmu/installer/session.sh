@@ -16,6 +16,11 @@ if test "${1:-}" = --diag-body; then
         bt_coex_state:/sys/devices/platform/sdhci-esdhc-imx.1/mmc_host/mmc0/mmc0:0001/mmc0:0001:2/wl12xx/bt_coex_state \
         tcp_low_latency:/proc/sys/net/ipv4/tcp_low_latency \
         tcp_rmem:/proc/sys/net/ipv4/tcp_rmem \
+        tcp_wmem:/proc/sys/net/ipv4/tcp_wmem \
+        tcp_slow_start_after_idle:/proc/sys/net/ipv4/tcp_slow_start_after_idle \
+        tcp_thin_dupack:/proc/sys/net/ipv4/tcp_thin_dupack \
+        tcp_thin_linear_timeouts:/proc/sys/net/ipv4/tcp_thin_linear_timeouts \
+        wlan0_txqlen:/sys/class/net/wlan0/tx_queue_len \
         usb_role_mode:/proc/driver/usbroleswitch/0/mode; do
         p=${kv#*:}
         val=
@@ -75,7 +80,7 @@ if test "${1:-}" = --diag-body; then
         fi
         fds=-
         case "$comm" in
-            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jcinavi|L_jciMMUI|L_jciBCA|jci-linux_imx6_|lvds_service|L_jcilvds_blm|opera|ignition|hostapd|aap_service|ipoddev_full_au|dmserver|bds|BdsMainThread|L_jciBTHF|L_jciBTAUDIO|L_jciBTMUSIC|L_jcibteca|audio_manager|L_jciAudioPlaye|L_jciaudiosetti|L_jciRM|devicemanager|L_devicemanager|L_jciCDRP|L_blm_nms_svc|L_NMS_svc|mdnsd|mfid|irq/378-wl12xx|wl12xx_wq|udhcpd|syslog-ng)
+            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jcinavi|L_jciMMUI|L_jciBCA|jci-linux_imx6_|lvds_service|L_jcilvds_blm|opera|ignition|hostapd|aap_service|ipoddev_full_au|dmserver|bds|BdsMainThread|L_jciBTHF|L_jciBTAUDIO|L_jciBTMUSIC|L_jcibteca|audio_manager|L_jciAudioPlaye|L_jciaudiosetti|L_jciRM|devicemanager|L_devicemanager|L_jciCDRP|L_blm_nms_svc|L_NMS_svc|mdnsd|mfid|irq/378-wl12xx|wl12xx_wq|udhcpd|syslog-ng|L_jciblmVdt|vim_app|natp|L_jciBLMSetting)
                 if test -d "$proc_dir/fd" && test -r "$proc_dir/fd"; then
                     set -- "$proc_dir"/fd/*
                     if test "$#" -gt 1 || test -e "$1" || test -L "$1"; then
@@ -89,7 +94,7 @@ if test "${1:-}" = --diag-body; then
         printf '%s %s\n' "$proc_dir" "$fds"
     done | awk '
         BEGIN {
-            n_t = split("carplayd L_jciCARPLAY L_jciAAPA L_jciUSBMGR L_jciVBS L_jciNAVI L_jcinavi L_jciMMUI L_jciBCA jci-linux_imx6_ lvds_service L_jcilvds_blm opera ignition hostapd aap_service ipoddev_full_au dmserver bds BdsMainThread L_jciBTHF L_jciBTAUDIO L_jciBTMUSIC L_jcibteca audio_manager L_jciAudioPlaye L_jciaudiosetti L_jciRM devicemanager L_devicemanager L_jciCDRP L_blm_nms_svc L_NMS_svc mdnsd mfid irq/378-wl12xx wl12xx_wq udhcpd syslog-ng", t_arr, " ")
+            n_t = split("carplayd L_jciCARPLAY L_jciAAPA L_jciUSBMGR L_jciVBS L_jciNAVI L_jcinavi L_jciMMUI L_jciBCA jci-linux_imx6_ lvds_service L_jcilvds_blm opera ignition hostapd aap_service ipoddev_full_au dmserver bds BdsMainThread L_jciBTHF L_jciBTAUDIO L_jciBTMUSIC L_jcibteca audio_manager L_jciAudioPlaye L_jciaudiosetti L_jciRM devicemanager L_devicemanager L_jciCDRP L_blm_nms_svc L_NMS_svc mdnsd mfid irq/378-wl12xx wl12xx_wq udhcpd syslog-ng L_jciblmVdt vim_app natp L_jciBLMSetting", t_arr, " ")
             for (i = 1; i <= n_t; i++) tracked[t_arr[i]] = 1
         }
         {
@@ -203,6 +208,11 @@ if test "${1:-}" = --diag-body; then
             awk -v d="$redact" 'tolower($0) !~ d' | head -n 20 || :
         printf '%s\n' '--- iw_station_dump ---'
         timeout -t 2 /usr/sbin/iw dev wlan0 station dump 2>/dev/null | head -n 60 || :
+        if test -f /tmp/hostapd-wlan0.conf && test ! -L /tmp/hostapd-wlan0.conf; then
+            printf '%s\n' '--- hostapd_cfg ---'
+            awk -v d="$redact" '/^(hw_mode|channel|beacon_int|dtim_period|ht_capab|wmm_enabled|ap_max_inactivity|rts_threshold|fragm_threshold)=/ && tolower($0) !~ d' \
+                /tmp/hostapd-wlan0.conf 2>/dev/null | head -n 20 || :
+        fi
         printf '%s\n' '--- iptables_dscp ---'
         timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head -n 30 || :
         ip=$(awk '
@@ -252,8 +262,9 @@ if test "${1:-}" = --diag-body; then
         fi
         tail -n "$log_scan" /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
-                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch|BTHF|BTAUDIO|A2DP|AVRCP|(^|[^A-Z])SCO([^A-Z]|$)|AudioManagement|audio_manager|audioMgr|AudioFocus|ALSA|xrun|underrun|PowerMgr|Shutdown|Watchdog|OOM|Out of memory|SIGSEGV|segfault|sm_svclauncher/ &&
-                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|LimitedUI not change|AudioFocusChangeNotify.*not support|Ignore this event\. because the same entityType\.|ScreenResourceState\.cpp:432 SelectDevice.*not support/ &&
+                (/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch/ ||
+                 /BTHF|BTAUDIO|A2DP|AVRCP|(^|[^A-Z])SCO([^A-Z]|$)|AudioManagement|audio_manager|audioMgr|AudioFocus|xse>AM>|xse>AP>|SourceSelect|VolumeStatus|MuteStatus|LastModeStatus|DipoCheckResult|AudioResource|HoldingAudio|MainHighAudio|PlatformAudio|ALSA|xrun|underrun|PowerMgr|Shutdown|Watchdog|OOM|Out of memory|SIGSEGV|segfault|sm_svclauncher/) &&
+                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|LimitedUI not change|AudioFocusChangeNotify.*not support|Ignore this event\. because the same entityType\.|ScreenResourceState\.cpp:432 SelectDevice.*not support|Received TAU status:0([^0-9xX]|$)/ &&
                 (!/Info .*\[PlatformAudio\] ### CarPlayAudio(Prepare|Start|Stop|ConnectionStatus Notify Success)/ || /TUI|tuireader|errno|Error/) &&
                 tolower($0) !~ d
             ' | tail -n "$log_cap" || :

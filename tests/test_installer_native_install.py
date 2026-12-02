@@ -3771,6 +3771,11 @@ class NativeInstall(unittest.TestCase):
                 "L_jciBTHF HFP SCO audio link up\n"
                 "L_jciBTAUDIO A2DP AVRCP stream ready\n"
                 "AudioManagement audio_manager audioMgr AudioFocus granted\n"
+                "xse>AM> SourceSelect id=14 VolumeStatus vol=20 MuteStatus muted=0\n"
+                "xse>AP> LastModeStatus DipoCheckResult AudioResource HoldingAudio MainHighAudio\n"
+                "Std[] Info (: ) [PlatformAudio] StreamRoute main active\n"
+                "xse>AM> Received TAU status:0\n"
+                "xse>AM> Received TAU status:1\n"
                 "ALSA pcm xrun underrun recovered\n"
                 "PowerMgr Shutdown Watchdog check\n"
                 "kernel Out of memory OOM killer SIGSEGV segfault sm_svclauncher\n"
@@ -3831,6 +3836,7 @@ class NativeInstall(unittest.TestCase):
             fake_proc = root / "fake-proc"
             (fake_proc / "101/fd").mkdir(parents=True)
             (fake_proc / "102/fd").mkdir(parents=True)
+            (fake_proc / "103/fd").mkdir(parents=True)
             (fake_proc / "202").mkdir(parents=True)
             (fake_proc / "303").mkdir(parents=True)
             (fake_proc / "101/comm").write_text("carplayd\n")
@@ -3849,6 +3855,14 @@ class NativeInstall(unittest.TestCase):
             (fake_proc / "102/status").write_text(
                 "Name:\tipoddev_full_au\nThreads:\t2\nVmSize:\t   40960 kB\nVmRSS:\t    4096 kB\n"
             )
+            (fake_proc / "103/comm").write_text("L_jciBLMSetting\n")
+            (fake_proc / "103/stat").write_text(
+                "103 (L_jciBLMSetting) S 1 1 1 0 -1 0 0 0 0 0 5 2 0 0 20 0 3 0 18\n"
+            )
+            (fake_proc / "103/status").write_text(
+                "Name:\tL_jciBLMSetting\nThreads:\t3\nVmSize:\t   28000 kB\nVmRSS:\t    5120 kB\n"
+            )
+            (fake_proc / "103/fd/0").write_text("")
             (fake_proc / "202/stat").write_text(
                 "202 (jcinavi (nav)) S 1 1 1 0 -1 0 0 0 0 0 800 400 10 20 20 0 6 0 20\n"
             )
@@ -3921,12 +3935,35 @@ class NativeInstall(unittest.TestCase):
             fake_rmem = fake_proc / "tcp_rmem"
             # Intentionally omit trailing newline to verify read-without-NL resilience.
             fake_rmem.write_text("4096 87380 4194304")
+            fake_wmem = fake_proc / "tcp_wmem"
+            fake_wmem.write_text("4096 16384 4194304\n")
+            fake_ssai = fake_proc / "tcp_slow_start_after_idle"
+            fake_ssai.write_text("0\n")
+            fake_dupack = fake_proc / "tcp_thin_dupack"
+            fake_dupack.write_text("1\n")
+            fake_lin = fake_proc / "tcp_thin_linear_timeouts"
+            fake_lin.write_text("1\n")
+            fake_txqlen = fake_proc / "wlan0_txqlen"
+            fake_txqlen.write_text("1000\n")
+            fake_hostapd = root / "hostapd-wlan0.conf"
+            fake_hostapd.write_text(
+                "interface=wlan0\n"
+                "ssid=SecretHostapdSSID\n"
+                "wpa_passphrase=SecretHostapdPass\n"
+                "wpa_psk=abcdef0123456789\n"
+                "hw_mode=g\n"
+                "channel=6\n"
+                "beacon_int=100\n"
+                "dtim_period=2\n"
+                "wmm_enabled=1\n"
+            )
             fake_usb_role = fake_proc / "usb_role_mode"
             fake_usb_role.write_text("0\n")
             sess_log_test = sess_work / "session-log-test.sh"
             sess_log_test.write_text(
                 sess_src.replace("/var/log/running_log/log", str(sample_log))
                 .replace("/tmp/devmgr_debug.txt", str(fake_devmgr_debug))
+                .replace("/tmp/hostapd-wlan0.conf", str(fake_hostapd))
                 .replace("/usr/sbin/iw", str(fake_iw))
                 .replace("/bin/busybox", str(fake_bb))
                 .replace("/proc/[0-9]*", f"{fake_proc}/[0-9]*")
@@ -3946,6 +3983,11 @@ class NativeInstall(unittest.TestCase):
                 )
                 .replace("/proc/sys/net/ipv4/tcp_low_latency", str(fake_ll))
                 .replace("/proc/sys/net/ipv4/tcp_rmem", str(fake_rmem))
+                .replace("/proc/sys/net/ipv4/tcp_wmem", str(fake_wmem))
+                .replace("/proc/sys/net/ipv4/tcp_slow_start_after_idle", str(fake_ssai))
+                .replace("/proc/sys/net/ipv4/tcp_thin_dupack", str(fake_dupack))
+                .replace("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", str(fake_lin))
+                .replace("/sys/class/net/wlan0/tx_queue_len", str(fake_txqlen))
                 .replace("/proc/driver/usbroleswitch/0/mode", str(fake_usb_role))
                 .replace(
                     "/sys/module/wl12xx/parameters/ap_ch_is_dominant",
@@ -3965,6 +4007,11 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("cpu0_gov=interactive\n", flt.stdout)
             self.assertIn("tcp_low_latency=1\n", flt.stdout)
             self.assertIn("tcp_rmem=4096 87380 4194304\n", flt.stdout)
+            self.assertIn("tcp_wmem=4096 16384 4194304\n", flt.stdout)
+            self.assertIn("tcp_slow_start_after_idle=0\n", flt.stdout)
+            self.assertIn("tcp_thin_dupack=1\n", flt.stdout)
+            self.assertIn("tcp_thin_linear_timeouts=1\n", flt.stdout)
+            self.assertIn("wlan0_txqlen=1000\n", flt.stdout)
             self.assertIn("usb_role_mode=0\n", flt.stdout)
             self.assertIn("ap_ch_is_dominant=<unavailable>\n", flt.stdout)
             self.assertIn("--- df ---\n", flt.stdout)
@@ -3996,6 +4043,10 @@ class NativeInstall(unittest.TestCase):
                 "pid=102 comm=ipoddev_full_au nice=0 utime=10 stime=5 threads=2 vsize=40960 kB rss=4096 kB fds=0\n",
                 procs_block,
             )
+            self.assertIn(
+                "pid=103 comm=L_jciBLMSetting nice=0 utime=5 stime=2 threads=3 vsize=28000 kB rss=5120 kB fds=1\n",
+                procs_block,
+            )
             # With no D-state tasks, --- d_state_procs --- is gracefully empty.
             dstate_empty = flt.stdout.split("--- d_state_procs ---\n", 1)[1].split(
                 "--- top_procs ---", 1
@@ -4021,6 +4072,12 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("channel 6 (2437 MHz)", flt.stdout)
             self.assertIn("txpower 20.00 dBm", flt.stdout)
             self.assertNotIn("MySecretHomeSSID", flt.stdout)
+            self.assertIn("--- hostapd_cfg ---\n", flt.stdout)
+            self.assertIn("hw_mode=g\n", flt.stdout)
+            self.assertIn("beacon_int=100\n", flt.stdout)
+            self.assertNotIn("SecretHostapdSSID", flt.stdout)
+            self.assertNotIn("SecretHostapdPass", flt.stdout)
+            self.assertNotIn("abcdef0123456789", flt.stdout)
             self.assertIn("--- top_procs ---\n", flt.stdout)
             top_block = flt.stdout.split("--- top_procs ---\n", 1)[1].split("\n===", 1)[0]
             top_lines = [ln for ln in top_block.splitlines() if ln.startswith("pid=")]
@@ -4086,6 +4143,10 @@ class NativeInstall(unittest.TestCase):
                 "L_jciBTHF HFP SCO audio link up",
                 "L_jciBTAUDIO A2DP AVRCP stream ready",
                 "AudioManagement audio_manager audioMgr AudioFocus granted",
+                "xse>AM> SourceSelect id=14 VolumeStatus vol=20 MuteStatus muted=0",
+                "xse>AP> LastModeStatus DipoCheckResult AudioResource HoldingAudio MainHighAudio",
+                "[PlatformAudio] StreamRoute main active",
+                "xse>AM> Received TAU status:1",
                 "ALSA pcm xrun underrun recovered",
                 "PowerMgr Shutdown Watchdog check",
                 "kernel Out of memory OOM killer SIGSEGV segfault sm_svclauncher",
@@ -4117,6 +4178,7 @@ class NativeInstall(unittest.TestCase):
                 "ScreenResourceState.cpp:432 SelectDevice",
                 "LimitedUI not change",
                 "AudioFocusChangeNotify",
+                "Received TAU status:0",
                 "OCUSB|",
                 "0123456789abcdef",
                 "token=",
@@ -4182,6 +4244,7 @@ class NativeInstall(unittest.TestCase):
                 "=== WIRELESS ===",
                 "--- iw_info ---",
                 "--- iw_station_dump ---",
+                "--- hostapd_cfg ---",
                 "--- iptables_dscp ---",
                 "--- wlan_rtt ---",
                 "--- devmgr_debug (non-ping tail) ---",

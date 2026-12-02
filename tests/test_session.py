@@ -529,6 +529,16 @@ class SessionDiagBodyTests(unittest.TestCase):
 
             f_rmem = td / "tcp_rmem"
             f_rmem.write_text("4096\t262144\t1048576\n")
+            f_wmem = td / "tcp_wmem"
+            f_wmem.write_text("4096\t16384\t4194304\n")
+            f_ssai = td / "tcp_slow_start_after_idle"
+            f_ssai.write_text("0\n")
+            f_dupack = td / "tcp_thin_dupack"
+            f_dupack.write_text("1\n")
+            f_lin = td / "tcp_thin_linear_timeouts"
+            f_lin.write_text("1")
+            f_txqlen = td / "wlan0_txqlen"
+            f_txqlen.write_text("1000\n")
             f_ll = td / "tcp_low_latency"
             f_ll.write_text("1")
             f_khz = td / "scaling_cur_freq"
@@ -546,10 +556,16 @@ class SessionDiagBodyTests(unittest.TestCase):
                     "/proc/loadavg": str(f_load),
                     "/proc/sys/net/ipv4/tcp_low_latency": str(f_ll),
                     "/proc/sys/net/ipv4/tcp_rmem": str(f_rmem),
+                    "/proc/sys/net/ipv4/tcp_wmem": str(f_wmem),
+                    "/proc/sys/net/ipv4/tcp_slow_start_after_idle": str(f_ssai),
+                    "/proc/sys/net/ipv4/tcp_thin_dupack": str(f_dupack),
+                    "/proc/sys/net/ipv4/tcp_thin_linear_timeouts": str(f_lin),
+                    "/sys/class/net/wlan0/tx_queue_len": str(f_txqlen),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq": str(f_khz),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": str(f_gov),
                     "/sys/class/thermal/thermal_zone0/temp": str(td / "missing_thermal"),
                     "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                    "/tmp/hostapd-wlan0.conf": str(td / "missing_hostapd"),
                     "/var/log/running_log/log": str(td / "missing_log"),
                     "/tmp/devmgr_debug.txt": str(td / "missing_devmgr"),
                     "/usr/sbin/iw": str(td / "missing_iw"),
@@ -562,13 +578,41 @@ class SessionDiagBodyTests(unittest.TestCase):
             self.assertIn("loadavg=5.28 5.97 6.03 5/1327 1234\n", out)
             self.assertIn("tcp_low_latency=1\n", out)
             self.assertIn("tcp_rmem=4096\t262144\t1048576\n", out)
+            self.assertIn("tcp_wmem=4096\t16384\t4194304\n", out)
+            self.assertIn("tcp_slow_start_after_idle=0\n", out)
+            self.assertIn("tcp_thin_dupack=1\n", out)
+            self.assertIn("tcp_thin_linear_timeouts=1\n", out)
+            self.assertIn("wlan0_txqlen=1000\n", out)
             self.assertIn("cpu0_khz=792000\n", out)
             self.assertNotIn("396000", out)
             self.assertIn("cpu0_gov=<unavailable>\n", out)
             self.assertIn("thermal_c=<unavailable>\n", out)
             cat_calls = cat_log.read_text().splitlines()
-            self.assertIn(str(f_rmem), cat_calls)
-            self.assertIn(str(f_ll), cat_calls)
+            for expected_path in (f_rmem, f_wmem, f_ssai, f_dupack, f_lin, f_txqlen, f_ll):
+                self.assertIn(str(expected_path), cat_calls)
+
+            # Missing new sysctl/net files fall back cleanly to <unavailable>.
+            f_wmem.unlink()
+            f_txqlen.unlink()
+            out_missing = self._run_diag(
+                td,
+                {
+                    "/proc/loadavg": str(f_load),
+                    "/proc/sys/net/ipv4/tcp_wmem": str(f_wmem),
+                    "/sys/class/net/wlan0/tx_queue_len": str(f_txqlen),
+                    "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                    "/tmp/hostapd-wlan0.conf": str(td / "missing_hostapd"),
+                    "/var/log/running_log/log": str(td / "missing_log"),
+                    "/tmp/devmgr_debug.txt": str(td / "missing_devmgr"),
+                    "/usr/sbin/iw": str(td / "missing_iw"),
+                    "/usr/sbin/iptables": str(td / "missing_ipt"),
+                    "/bin/busybox": str(td / "missing_bb"),
+                },
+                reason="periodic",
+                extra_tools=tools,
+            )
+            self.assertIn("tcp_wmem=<unavailable>\n", out_missing)
+            self.assertIn("wlan0_txqlen=<unavailable>\n", out_missing)
 
     def test_single_pass_proc_collection_all_daemons_dstate_wchan_and_top12(self):
         src = self.SESSION_SH.read_text()
@@ -605,6 +649,10 @@ class SessionDiagBodyTests(unittest.TestCase):
                 ("wl12xx_wq", 1, "0 kB", "0 kB", None),
                 ("udhcpd", 1, "2400 kB", "600 kB", 2),
                 ("syslog-ng", 2, "12000 kB", "2200 kB", 6),
+                ("L_jciblmVdt", 3, "21000 kB", "4300 kB", 2),
+                ("vim_app", 2, "19000 kB", "3800 kB", 1),
+                ("natp", 2, "15000 kB", "2900 kB", 2),
+                ("L_jciBLMSetting", 4, "27000 kB", "5200 kB", 3),
             ]
             for idx, (name, thr, vsz, rss, n_fds) in enumerate(daemons, start=100):
                 pdir = fake_proc / str(idx)
@@ -876,6 +924,177 @@ class SessionDiagBodyTests(unittest.TestCase):
             self.assertEqual(len(sys_acc), 150)
             self.assertEqual(sys_acc[0], "CarPlay event #151")
             self.assertIn("Notify Success failed", sys_acc[-1])
+
+    def test_hostapd_cfg_allowlist_symlink_refusal_and_acc_off_skip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp).resolve()
+            fake_proc = td / "proc"
+            fake_proc.mkdir()
+            cfg = td / "hostapd-wlan0.conf"
+            allowlisted = [
+                "hw_mode=g",
+                "channel=6",
+                "beacon_int=100",
+                "dtim_period=2",
+                "ht_capab=[HT20][SHORT-GI-20]",
+                "wmm_enabled=1",
+                "ap_max_inactivity=300",
+                "rts_threshold=2347",
+                "fragm_threshold=2346",
+            ]
+            secrets_and_disallowed = [
+                "interface=wlan0",
+                "driver=nl80211",
+                "ssid=MySecretCarAP",
+                "wpa=2",
+                "wpa_passphrase=TopSecretPassphrase99",
+                "wpa_psk=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "wpa_key_mgmt=WPA-PSK",
+                "ctrl_interface=/var/run/hostapd",
+                "auth_algs=1",
+                "ignore_broadcast_ssid=0",
+                "radius_auth_secret=RadiusSecretValue",
+                "# channel=11",
+                "custom_channel=11",
+                "channel_extra=11",
+                "ht_capab=[HT20] password=LEAKED_PASS",
+            ]
+            cfg.write_text(
+                "\n".join(secrets_and_disallowed[:5] + allowlisted + secrets_and_disallowed[5:])
+                + "\n"
+            )
+
+            base_repl = {
+                "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                "/var/log/running_log/log": str(td / "missing_log"),
+                "/tmp/devmgr_debug.txt": str(td / "missing_devmgr"),
+                "/usr/sbin/iw": str(td / "missing_iw"),
+                "/usr/sbin/iptables": str(td / "missing_ipt"),
+                "/bin/busybox": str(td / "missing_bb"),
+            }
+
+            # 1) Regular non-symlink file: emit only strictly allowlisted non-secret keys.
+            out_reg = self._run_diag(
+                td, {**base_repl, "/tmp/hostapd-wlan0.conf": str(cfg)}, reason="periodic"
+            )
+            self.assertIn("=== WIRELESS ===\n", out_reg)
+            self.assertIn("--- hostapd_cfg ---\n", out_reg)
+            cfg_block = out_reg.split("--- hostapd_cfg ---\n", 1)[1].split(
+                "--- iptables_dscp ---", 1
+            )[0]
+            self.assertEqual(cfg_block.splitlines(), allowlisted)
+            for secret_tok in (
+                "MySecretCarAP",
+                "TopSecretPassphrase99",
+                "0123456789abcdef",
+                "RadiusSecretValue",
+                "LEAKED_PASS",
+                "interface=",
+                "ssid=",
+                "wpa_passphrase=",
+                "wpa_psk=",
+                "ctrl_interface=",
+                "# channel=11",
+                "custom_channel=",
+                "channel_extra=",
+            ):
+                self.assertNotIn(secret_tok, out_reg)
+
+            # 2) Symlink must be refused completely (no header, no lines).
+            sym = td / "hostapd-link.conf"
+            sym.symlink_to(cfg)
+            out_sym = self._run_diag(
+                td, {**base_repl, "/tmp/hostapd-wlan0.conf": str(sym)}, reason="periodic"
+            )
+            self.assertNotIn("--- hostapd_cfg ---", out_sym)
+            self.assertNotIn("hw_mode=g", out_sym)
+
+            # 3) Missing file omits subsection cleanly.
+            out_miss = self._run_diag(
+                td,
+                {**base_repl, "/tmp/hostapd-wlan0.conf": str(td / "absent-hostapd.conf")},
+                reason="periodic",
+            )
+            self.assertNotIn("--- hostapd_cfg ---", out_miss)
+
+            # 4) Fast-path acc_off skips WIRELESS including hostapd_cfg.
+            out_acc = self._run_diag(
+                td, {**base_repl, "/tmp/hostapd-wlan0.conf": str(cfg)}, reason="acc_off"
+            )
+            self.assertNotIn("=== WIRELESS ===", out_acc)
+            self.assertNotIn("--- hostapd_cfg ---", out_acc)
+            self.assertNotIn("hw_mode=g", out_acc)
+
+            # 5) Output is bounded by head -n 20 even on a bloated config.
+            cfg.write_text("\n".join(f"channel={i}" for i in range(1, 35)) + "\n")
+            out_cap = self._run_diag(
+                td, {**base_repl, "/tmp/hostapd-wlan0.conf": str(cfg)}, reason="periodic"
+            )
+            cap_block = out_cap.split("--- hostapd_cfg ---\n", 1)[1].split(
+                "--- iptables_dscp ---", 1
+            )[0]
+            self.assertEqual(len(cap_block.splitlines()), 20)
+
+    def test_syslog_audio_manager_filter_and_tau_spam_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp).resolve()
+            fake_proc = td / "proc"
+            fake_proc.mkdir()
+
+            expected_audio = [
+                "00:10:01.000 xse>AM> RouteChange src=CarPlay",
+                "00:10:01.001 xse>AP> PolicyApply focus=main",
+                "00:10:01.002 AM SourceSelect id=14",
+                "00:10:01.003 AM VolumeStatus vol=22",
+                "00:10:01.004 AM MuteStatus muted=0",
+                "00:10:01.005 AM LastModeStatus mode=CP",
+                "00:10:01.006 AM DipoCheckResult ok=1",
+                "00:10:01.007 RM AudioResource acquired",
+                "00:10:01.008 BLM HoldingAudio active",
+                "00:10:01.009 BLM MainHighAudio granted",
+                "00:10:01.010 Std[] Info (: ) [PlatformAudio] StreamRoute set=main",
+                "00:10:01.011 xse>AM> Received TAU status:1",
+                "00:10:01.012 xse>AM> Received TAU status:0x2",
+            ]
+            benign_spam = [
+                "00:10:01.020 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
+                "00:10:01.021 Std[] Info (: ) 1970-01-01 12:32:32.006552 AM [PlatformAudio] ### CarPlayAudioStop called me->audioType=0",
+                "00:10:01.022 xse>AM> SourceSelect DeviceName=PrivatePhoneName",
+                "00:10:01.023 xse>AP> VolumeStatus VIN=JM1PRIVATE0000001",
+            ]
+            # 250 TAU status:0 spam lines trailing after the real audio events: without
+            # explicit exclusion they would completely evict expected_audio from the
+            # 150-line acc_off and 220-line periodic budgets.
+            tau_spam = [f"00:10:02.{i:03d} xse>AM> Received TAU status:0" for i in range(200)] + [
+                f"00:10:03.{i:03d} xse>AM> Received TAU status:0 ok" for i in range(50)
+            ]
+            fake_log = td / "running.log"
+            fake_log.write_text("\n".join(expected_audio + benign_spam + tau_spam) + "\n")
+
+            repl = {
+                "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                "/tmp/hostapd-wlan0.conf": str(td / "missing_hostapd"),
+                "/var/log/running_log/log": str(fake_log),
+                "/tmp/devmgr_debug.txt": str(td / "missing_devmgr"),
+                "/usr/sbin/iw": str(td / "missing_iw"),
+                "/usr/sbin/iptables": str(td / "missing_ipt"),
+                "/bin/busybox": str(td / "missing_bb"),
+            }
+            for reason in ("periodic", "acc_off"):
+                with self.subTest(reason=reason):
+                    out = self._run_diag(td, repl, reason=reason)
+                    sys_lines = out.split("=== SYSTEM LOG (filtered) ===\n", 1)[1].splitlines()
+                    self.assertEqual(sys_lines, expected_audio)
+                    self.assertFalse(
+                        any(
+                            "Received TAU status:0" in ln and "status:0x" not in ln
+                            for ln in sys_lines
+                        )
+                    )
+                    self.assertFalse(
+                        any("PrivatePhoneName" in ln or "JM1PRIVATE" in ln for ln in sys_lines)
+                    )
+                    self.assertFalse(any("CarPlayAudioStart called" in ln for ln in sys_lines))
 
 
 if __name__ == "__main__":

@@ -188,7 +188,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
     def test_move_only_gap_ignores_tap_hold_and_post_lock_blocking(self):
         stdout, diag_kv = self._run_host_scenario("move_gap")
         self.assertIn("move_gap passed", stdout)
-        self.assertEqual(int(diag_kv["up"]), 4)
+        self.assertEqual(int(diag_kv["up"]), 5)
         self.assertEqual(int(diag_kv["gap50"]), 1)
         self.assertGreaterEqual(int(diag_kv["gap_max"]), 65)
 
@@ -210,7 +210,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
         stdout, diag_kv = self._run_host_scenario("live_stall")
         self.assertIn("live_stall passed", stdout)
         self.assertEqual(int(diag_kv["in"]), 0)
-        self.assertEqual(int(diag_kv["up"]), 4)
+        self.assertEqual(int(diag_kv["up"]), 5)
         self.assertGreaterEqual(int(diag_kv["coal"]), 2)
         self.assertGreater(int(diag_kv["ts_ms"]), 0)
 

@@ -413,7 +413,8 @@ static int classify_touch_descriptor(const uint8_t *desc, long len, int *is_mt) 
 }
 
 static int post_touch_report_serialized(hid_post_report_fn post_fn, void *dev,
-                                        const uint8_t *buf, size_t len) {
+                                        const uint8_t *buf, size_t len,
+                                        int stamp_move_exit) {
     oc_thread_t self = pthread_self();
     (void)pthread_mutex_lock(&g_lock);
     g_posting_tid = self;
@@ -424,6 +425,9 @@ static int post_touch_report_serialized(hid_post_report_fn post_fn, void *dev,
 
     (void)pthread_mutex_lock(&g_lock);
     g_posting_active = 0;
+    if (stamp_move_exit && g_in_move) {
+        g_last_in_ms = touch_now_ms();
+    }
     (void)pthread_mutex_unlock(&g_lock);
     return rc;
 }
@@ -475,7 +479,7 @@ static void *flusher_main(void *arg) {
             if (dev != NULL) {
                 hid_post_report_fn post_fn = (hid_post_report_fn)resolve_next(
                     (void **)&real_hid_post_report, "HIDDevicePostReport");
-                (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len);
+                (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len, 0);
             }
             (void)pthread_mutex_unlock(&g_post_lock);
         } else if (want_diag) {
@@ -530,11 +534,12 @@ static void on_touch_command_done(int status, void *resp, void *ctx) {
                 signal_flusher = 1;
             }
             int32_t since_diag = (int32_t)(now - g_diag_last_ms);
-            int periodic_due = (!g_diag_written || since_diag >= OC_TOUCH_DIAG_PERIOD_MS);
+            int periodic_due = (!g_diag_written ||
+                                since_diag >= (int32_t)(OC_TOUCH_DIAG_PERIOD_MS));
             int gesture_end_due = (g_inflight == 0u && !g_has_pending &&
                                    g_prev_tip_mask == 0u &&
                                    (!g_diag_written || g_diag_last_in > 0u ||
-                                    since_diag >= OC_TOUCH_DIAG_UP_DEBOUNCE_MS));
+                                    since_diag >= (int32_t)(OC_TOUCH_DIAG_UP_DEBOUNCE_MS)));
             if ((periodic_due || gesture_end_due) && !g_diag_dirty) {
                 g_diag_dirty = 1u;
                 signal_flusher = 1;
@@ -677,7 +682,8 @@ int AirPlayReceiverSessionSendCommand(void *session, void *cmd,
 
 static void maybe_dirty_stall_diag_locked(uint32_t now) {
     if (g_inflight > 0u && !g_diag_dirty &&
-        (!g_diag_written || (int32_t)(now - g_diag_last_ms) >= OC_TOUCH_DIAG_STALL_MS)) {
+        (!g_diag_written ||
+         (int32_t)(now - g_diag_last_ms) >= (int32_t)(OC_TOUCH_DIAG_STALL_MS))) {
         g_diag_dirty = 1u;
         (void)pthread_cond_signal(&g_cond);
     }
@@ -694,7 +700,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         return post_fn(dev, report, len);
     }
 
-    uint32_t now = touch_now_ms();
+    uint32_t enter_ms = touch_now_ms();
     (void)pthread_mutex_lock(&g_post_lock);
     (void)pthread_mutex_lock(&g_lock);
     if (dev != g_touch_dev) {
@@ -734,15 +740,12 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
     int is_pure_move = (tip_mask != 0u && tip_mask == g_prev_tip_mask);
     if (is_pure_move) {
         if (g_in_move) {
-            int32_t diff = (int32_t)(now - g_last_in_ms);
+            int32_t diff = (int32_t)(enter_ms - g_last_in_ms);
             if (diff > 0) {
                 uint32_t gap = (uint32_t)diff;
                 if (gap > g_diag.in_gap_max_ms) g_diag.in_gap_max_ms = gap;
                 if (gap >= 50u) g_diag.in_gap_gt50++;
             }
-        }
-        if (!g_in_move || (int32_t)(now - g_last_in_ms) >= 0) {
-            g_last_in_ms = now;
         }
         g_in_move = 1u;
     } else {
@@ -755,7 +758,9 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
         g_pending_len = (uint8_t)out_len;
         g_has_pending = 1u;
         g_diag.coalesced++;
-        maybe_dirty_stall_diag_locked(now);
+        uint32_t done_ms = touch_now_ms();
+        g_last_in_ms = done_ms;
+        maybe_dirty_stall_diag_locked(done_ms);
         (void)pthread_mutex_unlock(&g_lock);
         (void)pthread_mutex_unlock(&g_post_lock);
         return 0;
@@ -783,13 +788,13 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
     if (g_prev_tip_mask == 0u && tip_mask != 0u) g_diag.downs++;
     else if (g_prev_tip_mask != 0u && tip_mask == 0u) g_diag.ups++;
     g_prev_tip_mask = tip_mask;
-    maybe_dirty_stall_diag_locked(now);
+    maybe_dirty_stall_diag_locked(touch_now_ms());
     (void)pthread_mutex_unlock(&g_lock);
 
     if (do_flush) {
-        (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len);
+        (void)post_touch_report_serialized(post_fn, dev, flush_buf, flush_len, 0);
     }
-    int rc = post_touch_report_serialized(post_fn, dev, buf, out_len);
+    int rc = post_touch_report_serialized(post_fn, dev, buf, out_len, is_pure_move);
     (void)pthread_mutex_unlock(&g_post_lock);
     return rc;
 }

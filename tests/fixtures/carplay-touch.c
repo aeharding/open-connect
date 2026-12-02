@@ -289,7 +289,8 @@ static void run_move_gap(const char *diag_path, const char *diag_tmp) {
     uint8_t down[5] = { 1, 10, 0, 20, 0 };
     uint8_t m1[5] = { 1, 20, 0, 20, 0 };
     uint8_t m2[5] = { 1, 30, 0, 20, 0 };
-    uint8_t up[5] = { 0, 30, 0, 20, 0 };
+    uint8_t m3[5] = { 1, 40, 0, 20, 0 };
+    uint8_t up[5] = { 0, 40, 0, 20, 0 };
     char buf[512];
 
     set_send_mode(0, 0);
@@ -336,12 +337,35 @@ static void run_move_gap(const char *diag_path, const char *diag_tmp) {
         pthread_cond_wait(&g_post_cond, &g_m);
     }
     pthread_mutex_unlock(&g_m);
-    /* Call m2 immediately while flusher_main holds g_post_lock for ~80ms. */
+    /* Call m2 immediately while flusher_main holds g_post_lock for ~80ms, then m3 immediately
+     * after m2 returns to verify g_last_in_ms was stamped on exit rather than pre-lock entry. */
     assert(g_sym_post(st_dev, m2, 5) == 0);
+    assert(g_sym_post(st_dev, m3, 5) == 0);
     assert(g_sym_post(st_dev, up, 5) == 0);
     assert(get_ncomps() == 4);
     for (int i = 1; i < 4; ++i) complete_one(i, 0);
     wait_diag_kv(diag_path, diag_tmp, "up", 3u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "gap50") == 0u);
+    assert(must_diag_u32(buf, "gap_max") < 50u);
+
+    /* Phase C2: Uncoalesced MOVE blocking 80ms inside post_fn must NOT pollute next MOVE gap. */
+    usleep(260000);
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    complete_one(0, 0); /* drain to idle (g_inflight == 0) so m1 takes uncoalesced send path */
+    pthread_mutex_lock(&g_m);
+    g_post_delay_ms = 80;
+    g_post_entered = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_post(st_dev, m1, 5) == 0); /* blocks 80ms inside mock_hid_post_report */
+    pthread_mutex_lock(&g_m);
+    assert(g_post_entered == 1);
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_post(st_dev, m2, 5) == 0); /* immediately after m1 returns */
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(get_ncomps() == 4);
+    for (int i = 1; i < 4; ++i) complete_one(i, 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", 4u, 1000, buf, sizeof(buf));
     assert(must_diag_u32(buf, "gap50") == 0u);
     assert(must_diag_u32(buf, "gap_max") < 50u);
 
@@ -355,7 +379,7 @@ static void run_move_gap(const char *diag_path, const char *diag_tmp) {
     assert(g_sym_post(st_dev, up, 5) == 0);
     assert(get_ncomps() == 3);
     for (int i = 0; i < 3; ++i) complete_one(i, 0);
-    wait_diag_kv(diag_path, diag_tmp, "up", 4u, 1000, buf, sizeof(buf));
+    wait_diag_kv(diag_path, diag_tmp, "up", 5u, 1000, buf, sizeof(buf));
     assert(must_diag_u32(buf, "gap_max") >= 65u);
     assert(must_diag_u32(buf, "gap50") == 1u);
 
@@ -401,6 +425,9 @@ static void run_overflow_done(const char *diag_path, const char *diag_tmp) {
     for (int i = 1; i < 68; ++i) complete_one(i, 0);
     complete_one(68, -6722);
     complete_one(69, 0);
+
+    /* Wait for error/drain diag writes to finish before starting the 250ms UP debounce sleep. */
+    wait_diag_kv(diag_path, diag_tmp, "done", 71u, 1000, buf, sizeof(buf));
 
     /* Post-drain fresh tap: timestamping must resume cleanly after full drain. */
     usleep(260000);
@@ -496,6 +523,25 @@ static void run_live_stall(const char *diag_path, const char *diag_tmp) {
     complete_one(2, 0);
     wait_diag_kv(diag_path, diag_tmp, "in", 0u, 1000, buf, sizeof(buf));
     assert(must_diag_u32(buf, "up") == 4u);
+    uint32_t ts4 = must_diag_u32(buf, "ts_ms");
+    uint32_t coal4 = must_diag_u32(buf, "coal");
+
+    /* Part 4: Non-coalesced transition (UP) during a live reverse-HTTP stall
+     * must also publish touch-cp.diag with in > 0 via maybe_dirty_stall_diag_locked. */
+    reset_counts();
+    assert(g_sym_post(st_dev, down, 5) == 0); /* stays in flight; no MOVEs posted */
+    usleep(1050000); /* >= 1000ms since ts4 while DOWN is still uncompleted */
+    assert(g_sym_post(st_dev, up, 5) == 0); /* non-coalesced UP triggers live stall diag write */
+    assert(get_ncomps() == 2);
+    wait_diag_kv(diag_path, diag_tmp, "up", 5u, 1000, buf, sizeof(buf));
+    uint32_t ts5 = must_diag_u32(buf, "ts_ms");
+    assert((uint32_t)(ts5 - ts4) >= 1000u);
+    assert(must_diag_u32(buf, "in") >= 1u);
+    assert(must_diag_u32(buf, "coal") == coal4);
+    complete_one(0, 0);
+    complete_one(1, 0);
+    wait_diag_kv(diag_path, diag_tmp, "in", 0u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "up") == 5u);
 
     printf("live_stall passed\n");
 }
@@ -737,17 +783,18 @@ int main(int argc, char **argv) {
     wait_posted_and_comps(3, 3, 500);
     complete_one(2, 0);
 
-    /* 11. >16 in-flight transitions + error-completion separation + settled diag write.
-     *     Verifies strict FIFO-prefix timestamp ring (no desync/wraparound on overflow)
-     *     and that status != 0 completions increment derr without polluting done/RTT. */
+    /* 11. 19 peak in-flight transitions (within 64-slot g_send_ts capacity; >64 overflow is
+     *     covered by run_overflow_done) + error-completion separation + settled diag write.
+     *     Verifies all 19 in-flight transitions fit in g_send_ts (done=31, rtt_cnt=31) and
+     *     that status != 0 completions increment derr without polluting done/RTT. */
     reset_counts();
     for (int i = 0; i < 9; ++i) {
         assert(g_sym_post(st_dev, st1, 5) == 0);
         assert(g_sym_post(st_dev, st_up, 5) == 0);
     }
     assert(get_nposted() == 18 && get_ncomps() == 18);
-    /* Complete #0 while 17 remain in flight, then enqueue #18 (DOWN) and #19 (UP) so #18/#19
-     * must NOT push into g_send_ts behind un-timestamped #16/#17. */
+    /* Complete #0 while 17 remain in flight, then enqueue #18 (DOWN) and #19 (UP) for
+     * peak 19 in flight (all fitting in the 64-slot g_send_ts ring). */
     complete_one(0, 0);
     assert(g_sym_post(st_dev, st1, 5) == 0);
     assert(g_sym_post(st_dev, st_up, 5) == 0);
@@ -755,6 +802,10 @@ int main(int argc, char **argv) {
     for (int i = 1; i < 18; ++i) complete_one(i, 0);
     complete_one(18, -6722);
     complete_one(19, 0);
+    if (argc >= 4) {
+        char pre_buf[512];
+        wait_diag_kv(argv[2], argv[3], "done", 29u, 1000, pre_buf, sizeof(pre_buf));
+    }
     /* Final fresh tap after full drain (past 250ms UP debounce) to verify settled diag write. */
     usleep(260000);
     reset_counts();

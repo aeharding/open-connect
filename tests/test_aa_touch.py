@@ -25,6 +25,10 @@ OBJDUMP = shutil.which("llvm-objdump") or next(
     ),
     None,
 )
+LLD = shutil.which("ld.lld") or next(
+    (p for p in ("/opt/homebrew/opt/lld/bin/ld.lld",) if Path(p).exists()),
+    None,
+)
 
 
 class AATouchInterposer(unittest.TestCase):
@@ -33,7 +37,7 @@ class AATouchInterposer(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name).resolve()
 
-    @unittest.skipUnless(READELF and shutil.which("ld.lld"), "LLVM tools required")
+    @unittest.skipUnless(READELF and LLD, "LLVM tools required")
     def test_release_elf_layout_and_zero_relcount(self):
         subprocess.run(
             ["make", "release", "OUT=" + str(self.folder / "build")],
@@ -977,3 +981,577 @@ int main(int argc, char **argv) {
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "AA_TOUCH_HOST_OK")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_host_touch_diag_atomic_counters_rate_limit_and_teardown(self):
+        harness = self.folder / "diag_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    uint32_t tv_sec;
+    uint32_t tv_usec;
+    uint16_t type;
+    uint16_t code;
+    int32_t value;
+} test_ev_t;
+
+typedef struct {
+    uint32_t device_type;
+    uint32_t finger_count;
+    uint32_t x[10];
+    uint32_t y[10];
+    uint32_t pointer_id[10];
+    uint32_t action;
+    uint32_t action_index;
+} test_aap_touch_t;
+
+extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
+extern int aap_stop_session(void *handle);
+extern int aap_destroy_session(void *handle);
+extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
+extern int aap_send_touch_input(void *handle, const test_aap_touch_t *evt);
+extern void oc_test_touch_set_diag_paths(const char *path, const char *tmp_path);
+extern uint32_t oc_test_touch_diag_writes(void);
+extern void oc_test_touch_reset_diag(void);
+extern size_t oc_test_touch_format_max(char buf[512]);
+
+static char g_xml_in[256];
+static char g_xml_out[256];
+static char g_xml_tmp[256];
+static int g_create_rc = 0;
+
+static pthread_mutex_t g_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_next_read_fd = -1;
+static int g_open_ok_calls = 0;
+
+static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_ev_count = 0;
+static int g_touch_rc = 0;
+static int g_touch_delay_ms = 0;
+static int g_mock_ioctl_mode = 0;
+
+int mock_ioctl(int fd, unsigned long req, void *arg) {
+    (void)fd;
+    if (g_mock_ioctl_mode == 2) {
+        if (req == 0x8018456fu) {
+            int32_t *ai = (int32_t *)arg;
+            memset(ai, 0, 24);
+            ai[2] = 9;
+            return 0;
+        }
+        if (req == 0x80404518u) {
+            uint8_t *kb = (uint8_t *)arg;
+            memset(kb, 0, 64);
+            kb[0x14a >> 3] = (uint8_t)(1u << (0x14a & 7));
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int mock_open_touch_dev(void) {
+    pthread_mutex_lock(&g_dev_mu);
+    int fd = g_next_read_fd;
+    g_next_read_fd = -1;
+    if (fd >= 0) g_open_ok_calls++;
+    pthread_mutex_unlock(&g_dev_mu);
+    return fd;
+}
+const char *mock_xml_out_path(void) { return g_xml_out; }
+const char *mock_xml_tmp_path(void) { return g_xml_tmp; }
+int mock_xml_in_allowed(const char *path) { return path && strcmp(path, g_xml_in) == 0; }
+
+int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
+    (void)xml; (void)a1; (void)cbs;
+    if (g_create_rc != 0) return g_create_rc;
+    if (handle_out) *(uintptr_t *)handle_out = 0x55aa1234u;
+    return 0;
+}
+int mock_aap_stop_session(void *handle) { (void)handle; return 0; }
+int mock_aap_destroy_session(void *handle) { (void)handle; return 0; }
+int mock_aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u) {
+    (void)handle; (void)stype; (void)sstate; (void)u;
+    return 0;
+}
+int mock_aap_send_touch_input(void *handle, const test_aap_touch_t *evt) {
+    (void)handle; (void)evt;
+    pthread_mutex_lock(&g_ev_mu);
+    int delay = g_touch_delay_ms;
+    int rc = g_touch_rc;
+    pthread_mutex_unlock(&g_ev_mu);
+    if (delay > 0) usleep((useconds_t)delay * 1000u);
+    pthread_mutex_lock(&g_ev_mu);
+    g_ev_count++;
+    pthread_mutex_unlock(&g_ev_mu);
+    return rc;
+}
+
+static int make_touch_pipe(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    pthread_mutex_lock(&g_dev_mu);
+    if (g_next_read_fd >= 0) close(g_next_read_fd);
+    g_next_read_fd = fds[0];
+    pthread_mutex_unlock(&g_dev_mu);
+    return fds[1];
+}
+
+static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
+    test_ev_t e = {0, 0, type, code, val};
+    assert(write(fd, &e, sizeof(e)) == (ssize_t)sizeof(e));
+}
+
+static void wait_ev_count(int want, int line) {
+    for (int i = 0; i < 200; ++i) {
+        pthread_mutex_lock(&g_ev_mu);
+        int cur = g_ev_count;
+        pthread_mutex_unlock(&g_ev_mu);
+        if (cur >= want) return;
+        usleep(10000);
+    }
+    fprintf(stderr, "line %d: expected ev_count >= %d, got %d\n", line, want, g_ev_count);
+    assert(0);
+}
+
+static void wait_writes(uint32_t want, int line) {
+    for (int i = 0; i < 200; ++i) {
+        if (oc_test_touch_diag_writes() >= want) return;
+        usleep(10000);
+    }
+    fprintf(stderr, "line %d: expected diag_writes >= %u, got %u\n",
+            line, want, oc_test_touch_diag_writes());
+    assert(0);
+}
+
+static void wait_open_ok(int want, int line) {
+    for (int i = 0; i < 200; ++i) {
+        pthread_mutex_lock(&g_dev_mu);
+        int cur = g_open_ok_calls;
+        pthread_mutex_unlock(&g_dev_mu);
+        if (cur >= want) return;
+        usleep(10000);
+    }
+    fprintf(stderr, "line %d: expected open_ok >= %d, got %d\n", line, want, g_open_ok_calls);
+    assert(0);
+}
+
+static void read_file_str(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    size_t n = fread(buf, 1, cap - 1, f);
+    buf[n] = '\0';
+    fclose(f);
+}
+
+static uint32_t parse_u32_field(const char *text, const char *key) {
+    char pat[32];
+    snprintf(pat, sizeof(pat), "%s=", key);
+    const char *p = strstr(text, pat);
+    if (!p) {
+        fprintf(stderr, "missing field '%s' in: %s\n", key, text);
+        assert(0);
+    }
+    p += strlen(pat);
+    char *end = NULL;
+    unsigned long v = strtoul(p, &end, 10);
+    assert(end != p);
+    return (uint32_t)v;
+}
+
+static void write_file_str(const char *path, const char *s) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    assert(fwrite(s, 1, strlen(s), f) == strlen(s));
+    fclose(f);
+}
+
+static void *delayed_t100(void *arg) {
+    usleep(60000);
+    write_file_str((const char *)arg, "THREAD_100\n");
+    return NULL;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    snprintf(g_xml_in, sizeof(g_xml_in), "%s/stock.xml", argv[1]);
+    snprintf(g_xml_out, sizeof(g_xml_out), "%s/aa.xml", argv[1]);
+    snprintf(g_xml_tmp, sizeof(g_xml_tmp), "%s/aa.xml.tmp", argv[1]);
+    write_file_str(g_xml_in, "<aap_attributes><input_devices/></aap_attributes>\n");
+
+    char diag_path[256], diag_tmp[256], buf[1024];
+    snprintf(diag_path, sizeof(diag_path), "%s/touch-aa.diag", argv[1]);
+    snprintf(diag_tmp, sizeof(diag_tmp), "%s/touch-aa.diag.tmp", argv[1]);
+
+    /* 1. Worst-case formatted string length must be strictly <= 511 bytes. */
+    char max_buf[512];
+    size_t max_len = oc_test_touch_format_max(max_buf);
+    assert(max_len > 0 && max_len <= 511u);
+    assert(max_buf[max_len - 1u] == '\n');
+    assert(strstr(max_buf, "open_ok=4294967295") != NULL);
+    assert(strstr(max_buf, "b50=4294967295 b100=4294967295 b100p=4294967295") != NULL);
+    assert(strstr(max_buf, "ready_ok=1 ts_ms=4294967295\n") != NULL);
+
+    /* 2. O_NOFOLLOW protection: symlink at .tmp must NEVER overwrite target canary. */
+    char canary_path[256];
+    snprintf(canary_path, sizeof(canary_path), "%s/canary.txt", argv[1]);
+    write_file_str(canary_path, "UNTOUCHED");
+    assert(symlink(canary_path, diag_tmp) == 0);
+    oc_test_touch_set_diag_paths(diag_path, diag_tmp);
+    uintptr_t handle = 0;
+    g_create_rc = 0x101;
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0x101);
+    g_create_rc = 0;
+    assert(oc_test_touch_diag_writes() == 0u);
+    read_file_str(canary_path, buf, sizeof(buf));
+    assert(strcmp(buf, "UNTOUCHED") == 0);
+    assert(unlink(diag_tmp) == 0);
+
+    /* 3. wait_for_aap_service_ready timeout (ready_ok=0) + delayed success (ready_ok=1, ready_ms). */
+    char fake_proc[256], p_aap[256], p_task[256], p_tid[256], p_comm[256], p_t100[256];
+    snprintf(fake_proc, sizeof(fake_proc), "%s/proc", argv[1]);
+    snprintf(p_aap, sizeof(p_aap), "%s/200", fake_proc);
+    snprintf(p_task, sizeof(p_task), "%s/task", p_aap);
+    snprintf(p_tid, sizeof(p_tid), "%s/205", p_task);
+    snprintf(p_comm, sizeof(p_comm), "%s/comm", p_aap);
+    snprintf(p_t100, sizeof(p_t100), "%s/comm", p_tid);
+    assert(mkdir(fake_proc, 0700) == 0);
+    assert(mkdir(p_aap, 0700) == 0);
+    assert(mkdir(p_task, 0700) == 0);
+    assert(mkdir(p_tid, 0700) == 0);
+    write_file_str(p_comm, "aap_service\n");
+
+    oc_test_touch_reset_diag();
+    oc_test_touch_set_diag_paths(diag_path, diag_tmp);
+    assert(setenv("OC_AA_TEST_PROC_ROOT", fake_proc, 1) == 0);
+    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "70", 1) == 0);
+    g_create_rc = 0x106;
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0x106);
+    g_create_rc = 0;
+    assert(access(diag_path, F_OK) == 0);
+    assert(access(diag_tmp, F_OK) != 0);
+    read_file_str(diag_path, buf, sizeof(buf));
+    assert(strlen(buf) <= 511u);
+    assert(parse_u32_field(buf, "ready_ok") == 0u);
+    assert(parse_u32_field(buf, "ready_ms") >= 50u);
+
+    /* Delayed THREAD_100 arrival -> ready_ok=1, ready_ms >= 40, plus open_err rate limiting. */
+    assert(setenv("OC_AA_TEST_AAP_WAIT_MS", "1000", 1) == 0);
+    oc_test_touch_reset_diag();
+    pthread_t thr;
+    assert(pthread_create(&thr, NULL, delayed_t100, p_t100) == 0);
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(pthread_join(thr, NULL) == 0);
+    assert(unsetenv("OC_AA_TEST_PROC_ROOT") == 0);
+    assert(unsetenv("OC_AA_TEST_AAP_WAIT_MS") == 0);
+
+    /* Reader has no ev_fd yet -> first open_err flushes immediately, repeats rate-limited. */
+    wait_writes(1u, __LINE__);
+    usleep(220000);
+    uint32_t w_open_err = oc_test_touch_diag_writes();
+    assert(w_open_err >= 1u && w_open_err <= 2u);
+    read_file_str(diag_path, buf, sizeof(buf));
+    assert(parse_u32_field(buf, "ready_ok") == 1u);
+    assert(parse_u32_field(buf, "ready_ms") >= 40u);
+    assert(parse_u32_field(buf, "open_err") >= 1u);
+    assert(parse_u32_field(buf, "open_ok") == 0u);
+
+    /* Provide pipe -> reader recovers, open_ok=1 flushes immediately. */
+    uint32_t w_before_open = oc_test_touch_diag_writes();
+    int fifo_fd = make_touch_pipe();
+    wait_writes(w_before_open + 1u, __LINE__);
+    read_file_str(diag_path, buf, sizeof(buf));
+    assert(parse_u32_field(buf, "open_ok") == 1u);
+    assert(parse_u32_field(buf, "open_err") >= 2u);
+    assert(access(diag_tmp, F_OK) != 0);
+
+    /* 4. wait_rel, frames, dedup, coal, sent, send_err, ipc_sum/max, buckets, tui_supp, syn_drop, dev_err. */
+    /* Unfocused finger -> focus gain -> move & lift suppressed by wait_rel (2 frames). */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 10);
+    emit(fifo_fd, 3, 0x35, 2045);
+    emit(fifo_fd, 3, 0x36, 2045);
+    emit(fifo_fd, 0, 0, 0);
+    usleep(30000);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+    emit(fifo_fd, 3, 0x35, 2100);
+    emit(fifo_fd, 0, 0, 0);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    usleep(30000);
+    assert(g_ev_count == 0);
+
+    /* Fast DOWN (b10) + sub-pixel dedup MOVE + 3-frame coalesced MOVE (coal=2) + latency buckets + send_err. */
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 20);
+    emit(fifo_fd, 3, 0x35, 2045); /* scaled X = 399 */
+    emit(fifo_fd, 3, 0x36, 2045); /* scaled Y = 239 */
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(1, __LINE__);
+
+    /* Sub-pixel raw move 2045 -> 2046 still scales to (399, 239) -> dedup++ (0 sends). */
+    emit(fifo_fd, 3, 0x35, 2046);
+    emit(fifo_fd, 0, 0, 0);
+    usleep(30000);
+    assert(g_ev_count == 1);
+
+    /* 3 back-to-back pure-MOVE frames in one atomic write -> coal += 2, sent += 1 (b25 via 15 ms delay). */
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_delay_ms = 15;
+    pthread_mutex_unlock(&g_ev_mu);
+    {
+        test_ev_t batch[6] = {
+            {0, 0, 3, 0x35, 2200}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x35, 2400}, {0, 0, 0, 0, 0},
+            {0, 0, 3, 0x35, 2600}, {0, 0, 0, 0, 0},
+        };
+        assert(write(fifo_fd, batch, sizeof(batch)) == (ssize_t)sizeof(batch));
+    }
+    wait_ev_count(2, __LINE__);
+
+    /* 35 ms MOVE -> b50. */
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_delay_ms = 35;
+    pthread_mutex_unlock(&g_ev_mu);
+    emit(fifo_fd, 3, 0x35, 2800);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(3, __LINE__);
+
+    /* 70 ms MOVE -> b100. */
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_delay_ms = 70;
+    pthread_mutex_unlock(&g_ev_mu);
+    emit(fifo_fd, 3, 0x35, 2900);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(4, __LINE__);
+
+    /* 110 ms MOVE -> b100p. */
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_delay_ms = 110;
+    pthread_mutex_unlock(&g_ev_mu);
+    emit(fifo_fd, 3, 0x35, 3000);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(5, __LINE__);
+
+    /* Failed aap_send_touch_input (rc = 0x106) -> send_err++ (NOT sent++). */
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_delay_ms = 0;
+    g_touch_rc = 0x106;
+    pthread_mutex_unlock(&g_ev_mu);
+    emit(fifo_fd, 3, 0x35, 3200);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(6, __LINE__);
+
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_rc = 0;
+    pthread_mutex_unlock(&g_ev_mu);
+
+    /* SYN_DROPPED releases active finger (sent++) and bumps syn_drop. */
+    emit(fifo_fd, 0, 3, 0);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(7, __LINE__);
+
+    /* TUI suppression counter: 2 owned calls suppressed, 1 foreign call passed through. */
+    test_aap_touch_t dup = {0};
+    dup.device_type = 1;
+    dup.finger_count = 1;
+    dup.action = 1;
+    assert(aap_send_touch_input(&handle, &dup) == 0);
+    assert(aap_send_touch_input(&handle, &dup) == 0);
+    uintptr_t foreign_h = 0x9999u;
+    assert(aap_send_touch_input(&foreign_h, &dup) == 0);
+
+    /* 5. Rate-limiting during sustained drag + periodic refresh + gesture-end flush. */
+    usleep(120000); /* settle past debounce */
+    uint32_t w_drag0 = oc_test_touch_diag_writes();
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 30);
+    emit(fifo_fd, 3, 0x35, 500);
+    emit(fifo_fd, 3, 0x36, 500);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(9, __LINE__);
+    /* Burst of 6 rapid MOVEs over ~60 ms (< PERIOD_MS=300 ms) must NOT spam diag writes. */
+    for (int k = 0; k < 6; ++k) {
+        emit(fifo_fd, 3, 0x35, 600 + k * 200);
+        emit(fifo_fd, 0, 0, 0);
+        wait_ev_count(10 + k, __LINE__);
+        usleep(10000);
+    }
+    assert(oc_test_touch_diag_writes() == w_drag0);
+    /* Wait past PERIOD_MS=300 ms -> periodic refresh flushes mid-drag! */
+    wait_writes(w_drag0 + 1u, __LINE__);
+
+    /* Gesture-end lift after UP_DEBOUNCE_MS=80 ms triggers immediate flush! */
+    usleep(100000);
+    uint32_t w_before_up = oc_test_touch_diag_writes();
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(16, __LINE__);
+    wait_writes(w_before_up + 1u, __LINE__);
+
+    /* 5b. Isolated tap after >= PERIOD_MS (300 ms in test, 5 s prod) idle must NOT flush
+     *     on DOWN or MOVE, and must write strictly ONCE on gesture-end UP debounce. */
+    usleep(350000);
+    uint32_t w_idle = oc_test_touch_diag_writes();
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 35);
+    emit(fifo_fd, 3, 0x35, 1200);
+    emit(fifo_fd, 3, 0x36, 1200);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(17, __LINE__);
+    usleep(20000);
+    assert(oc_test_touch_diag_writes() == w_idle);
+    emit(fifo_fd, 3, 0x35, 1400);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(18, __LINE__);
+    usleep(20000);
+    assert(oc_test_touch_diag_writes() == w_idle);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(19, __LINE__);
+    wait_writes(w_idle + 1u, __LINE__);
+    usleep(120000); /* settle past UP_DEBOUNCE_MS=80 ms; must stay at exactly 1 write */
+    assert(oc_test_touch_diag_writes() == w_idle + 1u);
+
+    /* Close ev_fd -> triggers dev_err++; provide new pipe with wait_btn_up (ioctl mode 2). */
+    g_mock_ioctl_mode = 2;
+    uint32_t w_before_err = oc_test_touch_diag_writes();
+    close(fifo_fd);
+    wait_writes(w_before_err + 1u, __LINE__);
+    fifo_fd = make_touch_pipe();
+    wait_open_ok(2, __LINE__);
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 40);
+    emit(fifo_fd, 3, 0x35, 1000);
+    emit(fifo_fd, 0, 0, 0);
+    emit(fifo_fd, 3, 0x35, 1500);
+    emit(fifo_fd, 0, 0, 0);
+    /* Clear wait_btn_up and send one clean tap so we deterministically know both wait_btn frames ran. */
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 1, 0x14a, 0);
+    emit(fifo_fd, 0, 0, 0);
+    emit(fifo_fd, 3, 0x39, 41);
+    emit(fifo_fd, 3, 0x35, 2000);
+    emit(fifo_fd, 3, 0x36, 2000);
+    emit(fifo_fd, 1, 0x14a, 1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(20, __LINE__);
+
+    /* Final TUI suppress right before destroy -> synchronous teardown flush MUST capture it! */
+    assert(aap_send_touch_input(&handle, &dup) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+    close(fifo_fd);
+    g_mock_ioctl_mode = 0;
+
+    assert(access(diag_path, F_OK) == 0);
+    assert(access(diag_tmp, F_OK) != 0);
+    read_file_str(diag_path, buf, sizeof(buf));
+    assert(strlen(buf) <= 511u);
+
+    uint32_t open_ok = parse_u32_field(buf, "open_ok");
+    uint32_t open_err = parse_u32_field(buf, "open_err");
+    uint32_t dev_err = parse_u32_field(buf, "dev_err");
+    uint32_t syn_drop = parse_u32_field(buf, "syn_drop");
+    uint32_t wait_rel = parse_u32_field(buf, "wait_rel");
+    uint32_t wait_btn = parse_u32_field(buf, "wait_btn");
+    uint32_t frames = parse_u32_field(buf, "frames");
+    uint32_t coal = parse_u32_field(buf, "coal");
+    uint32_t dedup = parse_u32_field(buf, "dedup");
+    uint32_t sent = parse_u32_field(buf, "sent");
+    uint32_t send_err = parse_u32_field(buf, "send_err");
+    uint32_t ipc_sum = parse_u32_field(buf, "ipc_sum");
+    uint32_t ipc_max = parse_u32_field(buf, "ipc_max");
+    uint32_t b10 = parse_u32_field(buf, "b10");
+    uint32_t b25 = parse_u32_field(buf, "b25");
+    uint32_t b50 = parse_u32_field(buf, "b50");
+    uint32_t b100 = parse_u32_field(buf, "b100");
+    uint32_t b100p = parse_u32_field(buf, "b100p");
+    uint32_t tui_supp = parse_u32_field(buf, "tui_supp");
+    uint32_t ready_ms = parse_u32_field(buf, "ready_ms");
+    uint32_t ready_ok = parse_u32_field(buf, "ready_ok");
+    uint32_t ts_ms = parse_u32_field(buf, "ts_ms");
+
+    assert(open_ok == 2u);
+    assert(open_err >= 2u);
+    assert(dev_err == 1u);
+    assert(syn_drop == 1u);
+    assert(wait_rel == 2u);
+    assert(wait_btn == 2u);
+    assert(frames >= 24u);
+    assert(coal == 2u);
+    assert(dedup == 1u);
+    assert(sent == 19u); /* +1 b100 MOVE, +3 isolated tap, +1 wait_btn sync tap, +1 destroy UP */
+    assert(send_err == 1u);
+    assert(b10 + b25 + b50 + b100 + b100p == sent);
+    assert(b10 >= 13u);
+    assert(b25 >= 1u);
+    assert(b50 >= 1u);
+    assert(b100 >= 1u);
+    assert(b100p >= 1u);
+    assert(ipc_max >= 100u);
+    assert(ipc_sum >= ipc_max);
+    assert(tui_supp == 3u);
+    assert(ready_ok == 1u);
+    assert(ready_ms >= 40u);
+    assert(ts_ms > 0u);
+
+    /* 6. Unwritable diag directory must never block touch dispatch. */
+    oc_test_touch_set_diag_paths("/nonexistent_oc_dir/touch-aa.diag",
+                                 "/nonexistent_oc_dir/touch-aa.diag.tmp");
+    fifo_fd = make_touch_pipe();
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+    int ev_before = g_ev_count;
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 50);
+    emit(fifo_fd, 3, 0x35, 1000);
+    emit(fifo_fd, 3, 0x36, 1000);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(ev_before + 1, __LINE__);
+    assert(aap_destroy_session(&handle) == 0);
+    close(fifo_fd);
+    oc_test_touch_set_diag_paths(NULL, NULL);
+
+    puts("AA_TOUCH_DIAG_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_touch_diag_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_TOUCH_HOST_TEST",
+            "-DOC_AA_TOUCH_DIAG_PERIOD_MS=300u",
+            "-DOC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS=80u",
+            "-fsanitize=address,undefined",
+            str(ROOT / "cmu/features/aa/touch.c"),
+            str(harness),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        res = subprocess.run(
+            [str(exe), str(self.folder)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "AA_TOUCH_DIAG_OK")

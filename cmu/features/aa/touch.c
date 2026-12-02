@@ -58,7 +58,9 @@
 #define OC_O_WRONLY O_WRONLY
 #define OC_O_CREAT O_CREAT
 #define OC_O_EXCL O_EXCL
+#define OC_O_TRUNC O_TRUNC
 #define OC_O_NONBLOCK O_NONBLOCK
+#define OC_O_NOFOLLOW O_NOFOLLOW
 #define OC_O_CLOEXEC O_CLOEXEC
 #define OC_F_SETFD F_SETFD
 #define OC_FD_CLOEXEC FD_CLOEXEC
@@ -81,7 +83,9 @@ typedef ssize_t oc_ssize_t;
 #define OC_O_WRONLY 1
 #define OC_O_CREAT 0100
 #define OC_O_EXCL 0200
+#define OC_O_TRUNC 01000
 #define OC_O_NONBLOCK 04000
+#define OC_O_NOFOLLOW 0100000
 #define OC_O_CLOEXEC 02000000
 #define OC_F_SETFD 2
 #define OC_FD_CLOEXEC 1
@@ -139,6 +143,19 @@ extern long syscall(long num, ...);
 #endif
 
 #define OC_POLL_STOP (OC_POLLIN | OC_POLLHUP | OC_POLLERR | OC_POLLNVAL)
+
+#ifndef OC_AA_TOUCH_DIAG_PATH
+#define OC_AA_TOUCH_DIAG_PATH "/tmp/open-connect/touch-aa.diag"
+#endif
+#ifndef OC_AA_TOUCH_DIAG_TMP_PATH
+#define OC_AA_TOUCH_DIAG_TMP_PATH "/tmp/open-connect/touch-aa.diag.tmp"
+#endif
+#ifndef OC_AA_TOUCH_DIAG_PERIOD_MS
+#define OC_AA_TOUCH_DIAG_PERIOD_MS 5000u
+#endif
+#ifndef OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS
+#define OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS 250u
+#endif
 
 /* Linux ARMv7 32-bit evdev wire format (16 bytes) and constants. */
 typedef struct {
@@ -252,15 +269,19 @@ static aap_focus_fn real_aap_focus;
 static aap_touch_fn real_aap_touch;
 
 /*
- * Lock order:
+ * Lock order (strictly acyclic):
  *   g_xml_lock  — standalone leaf mutex for XML splice temp-file creation.
  *   g_send_lock — outer mutex serializing aap_send_touch_input calls and
  *                 focus-loss / stop / destroy pointer releases.
- *   g_lock      — strict inner leaf mutex for session/focus/thread/g_sent
- *                 state; NEVER held across OEM calls or pthread_join.
+ *   g_diag_lock — standalone outer mutex serializing touch-aa.diag snapshots
+ *                 and atomic .tmp -> rename() writes; NEVER acquired while
+ *                 holding g_send_lock, g_lock, or g_xml_lock.
+ *   g_lock      — strict inner leaf mutex for session/focus/thread/g_sent/g_diag
+ *                 state; NEVER held across OEM calls, file I/O, or pthread_join.
  */
 static oc_mutex_t g_xml_lock;
 static oc_mutex_t g_send_lock;
+static oc_mutex_t g_diag_lock;
 static oc_mutex_t g_lock;
 static int g_sync_state; /* 0 = uninit, 1 = initing, 2 = ready */
 static int g_touch_enabled; /* 0 = unchecked, 1 = disabled, 2 = enabled */
@@ -272,6 +293,40 @@ static oc_mt_state_t g_sent;
 static int g_thread_alive;
 static oc_thread_t g_thread;
 static int g_stop_pipe[2] = {-1, -1};
+
+typedef struct {
+    uint32_t open_ok;
+    uint32_t open_err;
+    uint32_t dev_err;
+    uint32_t syn_drop;
+    uint32_t wait_rel;
+    uint32_t wait_btn;
+    uint32_t frames;
+    uint32_t coal;
+    uint32_t dedup;
+    uint32_t sent;
+    uint32_t send_err;
+    uint32_t ipc_sum;
+    uint32_t ipc_max;
+    uint32_t b10;
+    uint32_t b25;
+    uint32_t b50;
+    uint32_t b100;
+    uint32_t b100p;
+    uint32_t tui_supp;
+    uint32_t ready_ms;
+    uint32_t ready_ok;
+} oc_aa_touch_diag_t;
+
+static oc_aa_touch_diag_t g_diag;
+static uint32_t g_diag_seq;
+static uint32_t g_diag_err_seq;
+
+#ifdef OC_AA_TOUCH_HOST_TEST
+static char g_test_touch_diag_path[256];
+static char g_test_touch_diag_tmp[256];
+static uint32_t g_test_touch_diag_writes;
+#endif
 
 void oc_aa_zero(void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;
@@ -309,6 +364,66 @@ void oc_aa_strlcpy(char *dst, const char *src, size_t cap) {
         }
     }
     dst[i] = '\0';
+}
+
+size_t oc_aa_diag_str(char *dst, size_t cap, size_t pos, const char *s) {
+    while (*s && pos + 1u < cap) dst[pos++] = *s++;
+    if (pos < cap) dst[pos] = '\0';
+    return pos;
+}
+
+size_t oc_aa_diag_u32(char *dst, size_t cap, size_t pos, uint32_t v) {
+    static const uint32_t p10[10] = {
+        1000000000u, 100000000u, 10000000u, 1000000u, 100000u,
+        10000u, 1000u, 100u, 10u, 1u
+    };
+    int started = 0;
+    for (unsigned i = 0; i < 10u; ++i) {
+        unsigned d = 0u;
+        while (v >= p10[i]) {
+            v -= p10[i];
+            ++d;
+        }
+        if (d || started || i == 9u) {
+            started = 1;
+            if (pos + 1u < cap) dst[pos++] = (char)('0' + d);
+        }
+    }
+    if (pos < cap) dst[pos] = '\0';
+    return pos;
+}
+
+size_t oc_aa_diag_kv(char *dst, size_t cap, size_t pos, const char *k, uint32_t v) {
+    if (pos > 0u) pos = oc_aa_diag_str(dst, cap, pos, " ");
+    pos = oc_aa_diag_str(dst, cap, pos, k);
+    pos = oc_aa_diag_str(dst, cap, pos, "=");
+    return oc_aa_diag_u32(dst, cap, pos, v);
+}
+
+int oc_aa_write_atomic_file(const char *tmp_path, const char *dst_path,
+                            const char *buf, size_t len) {
+    int fd = open(tmp_path,
+                  OC_O_WRONLY | OC_O_CREAT | OC_O_TRUNC | OC_O_NOFOLLOW | OC_O_NONBLOCK |
+                      OC_O_CLOEXEC,
+                  0644);
+    if (fd < 0) return 0;
+    size_t off = 0u;
+    int ok = 1;
+    while (off < len) {
+        oc_ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0 && OC_ERRNO == OC_EINTR) continue;
+        if (n <= 0) {
+            ok = 0;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) < 0) ok = 0;
+    if (!ok || rename(tmp_path, dst_path) != 0) {
+        (void)unlink(tmp_path);
+        return 0;
+    }
+    return 1;
 }
 
 #define zero_mem oc_aa_zero
@@ -413,6 +528,7 @@ static void ensure_sync(void) {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         pthread_mutex_init(&g_xml_lock, NULL);
         pthread_mutex_init(&g_send_lock, NULL);
+        pthread_mutex_init(&g_diag_lock, NULL);
         pthread_mutex_init(&g_lock, NULL);
         mt_init(&g_sent);
         __atomic_store_n(&g_sync_state, 2, __ATOMIC_RELEASE);
@@ -422,6 +538,133 @@ static void ensure_sync(void) {
         __asm__ volatile("" ::: "memory");
     }
 }
+
+static int touch_mono_ms(uint32_t *out) {
+    oc_timespec_t ts;
+    if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0;
+    /* Exact for 0..999999999 without pulling in libgcc division helpers. */
+    uint32_t ns = (ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L) ? (uint32_t)ts.tv_nsec : 0u;
+    uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
+    *out = (uint32_t)ts.tv_sec * 1000u + ms;
+    return 1;
+}
+
+static size_t format_touch_diag(char buf[512], const oc_aa_touch_diag_t *d, uint32_t ts_ms) {
+    size_t pos = 0u;
+    pos = oc_aa_diag_kv(buf, 512u, pos, "open_ok", d->open_ok);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "open_err", d->open_err);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "dev_err", d->dev_err);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "syn_drop", d->syn_drop);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wait_rel", d->wait_rel);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wait_btn", d->wait_btn);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "frames", d->frames);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "coal", d->coal);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "dedup", d->dedup);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "sent", d->sent);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "send_err", d->send_err);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ipc_sum", d->ipc_sum);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ipc_max", d->ipc_max);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "b10", d->b10);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "b25", d->b25);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "b50", d->b50);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "b100", d->b100);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "b100p", d->b100p);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "tui_supp", d->tui_supp);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ready_ms", d->ready_ms);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ready_ok", d->ready_ok);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ts_ms", ts_ms);
+    pos = oc_aa_diag_str(buf, 512u, pos, "\n");
+    return pos;
+}
+
+__attribute__((noinline))
+static void touch_diag_flush(uint32_t *seq_out, uint32_t *err_seq_out) {
+    ensure_sync();
+    pthread_mutex_lock(&g_diag_lock);
+
+    oc_aa_touch_diag_t d;
+    uint32_t seq = 0u, eseq = 0u;
+    pthread_mutex_lock(&g_lock);
+    copy_mem(&d, &g_diag, sizeof(d));
+    seq = g_diag_seq;
+    eseq = g_diag_err_seq;
+    pthread_mutex_unlock(&g_lock);
+
+    uint32_t now = 0u;
+    (void)touch_mono_ms(&now);
+
+    char buf[512];
+    size_t pos = format_touch_diag(buf, &d, now);
+
+#ifdef OC_AA_TOUCH_HOST_TEST
+    if (g_test_touch_diag_path[0] && g_test_touch_diag_tmp[0]) {
+        if (oc_aa_write_atomic_file(g_test_touch_diag_tmp, g_test_touch_diag_path, buf, pos)) {
+            __atomic_add_fetch(&g_test_touch_diag_writes, 1u, __ATOMIC_RELEASE);
+        }
+    }
+#else
+    static const char kDiag[] = OC_AA_TOUCH_DIAG_PATH;
+    static const char kDiagTmp[] = OC_AA_TOUCH_DIAG_TMP_PATH;
+    (void)oc_aa_write_atomic_file(kDiagTmp, kDiag, buf, pos);
+#endif
+
+    pthread_mutex_unlock(&g_diag_lock);
+    if (seq_out) *seq_out = seq;
+    if (err_seq_out) *err_seq_out = eseq;
+}
+
+#ifdef OC_AA_TOUCH_HOST_TEST
+void oc_test_touch_set_diag_paths(const char *path, const char *tmp_path) {
+    ensure_sync();
+    pthread_mutex_lock(&g_diag_lock);
+    oc_aa_strlcpy(g_test_touch_diag_path, path ? path : "", sizeof(g_test_touch_diag_path));
+    oc_aa_strlcpy(g_test_touch_diag_tmp, tmp_path ? tmp_path : "", sizeof(g_test_touch_diag_tmp));
+    __atomic_store_n(&g_test_touch_diag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_diag_lock);
+}
+
+uint32_t oc_test_touch_diag_writes(void) {
+    return __atomic_load_n(&g_test_touch_diag_writes, __ATOMIC_ACQUIRE);
+}
+
+void oc_test_touch_reset_diag(void) {
+    ensure_sync();
+    pthread_mutex_lock(&g_diag_lock);
+    pthread_mutex_lock(&g_lock);
+    zero_mem(&g_diag, sizeof(g_diag));
+    g_diag_seq = 0u;
+    g_diag_err_seq = 0u;
+    pthread_mutex_unlock(&g_lock);
+    __atomic_store_n(&g_test_touch_diag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_diag_lock);
+}
+
+size_t oc_test_touch_format_max(char buf[512]) {
+    oc_aa_touch_diag_t d;
+    d.open_ok = 0xffffffffu;
+    d.open_err = 0xffffffffu;
+    d.dev_err = 0xffffffffu;
+    d.syn_drop = 0xffffffffu;
+    d.wait_rel = 0xffffffffu;
+    d.wait_btn = 0xffffffffu;
+    d.frames = 0xffffffffu;
+    d.coal = 0xffffffffu;
+    d.dedup = 0xffffffffu;
+    d.sent = 0xffffffffu;
+    d.send_err = 0xffffffffu;
+    d.ipc_sum = 0xffffffffu;
+    d.ipc_max = 0xffffffffu;
+    d.b10 = 0xffffffffu;
+    d.b25 = 0xffffffffu;
+    d.b50 = 0xffffffffu;
+    d.b100 = 0xffffffffu;
+    d.b100p = 0xffffffffu;
+    d.tui_supp = 0xffffffffu;
+    d.ready_ms = 0xffffffffu;
+    d.ready_ok = 1u;
+    return format_touch_diag(buf, &d, 0xffffffffu);
+}
+#endif
 
 #ifndef OC_AA_TOUCH_HOST_TEST
 static void *resolve_next(void **slot, const char *name) {
@@ -724,10 +967,10 @@ static void mt_sync_kernel(int fd, oc_mt_state_t *state, int *active_slot,
 }
 
 /* Called with g_send_lock held and g_lock NOT held. */
-static void send_aap_touch_direct(aap_touch_fn fn, void *sess,
-                                  const oc_snap_entry_t *entries, int n,
-                                  uint32_t action, int action_index) {
-    if (!fn || !sess || n <= 0 || n > OC_MAX_FINGERS) return;
+static int send_aap_touch_direct(aap_touch_fn fn, void *sess,
+                                 const oc_snap_entry_t *entries, int n,
+                                 uint32_t action, int action_index) {
+    if (!fn || !sess || n <= 0 || n > OC_MAX_FINGERS) return 0;
 
     oc_aap_touch_event_t evt;
     zero_mem(&evt, sizeof(evt));
@@ -743,7 +986,34 @@ static void send_aap_touch_direct(aap_touch_fn fn, void *sess,
         evt.pointer_id[i] = (entries[i].fg.pid >= 0) ? (uint32_t)entries[i].fg.pid
                                                      : (uint32_t)entries[i].slot;
     }
-    (void)fn(sess, &evt);
+    uint32_t t0 = 0u, t1 = 0u;
+    int have_t0 = touch_mono_ms(&t0);
+    int rc = fn(sess, &evt);
+    int have_t1 = have_t0 ? touch_mono_ms(&t1) : 0;
+
+    pthread_mutex_lock(&g_lock);
+    if (rc == 0) {
+        uint32_t dt = 0u;
+        if (have_t0 && have_t1) {
+            int32_t diff = (int32_t)(t1 - t0);
+            if (diff > 0) dt = (uint32_t)diff;
+        }
+        g_diag.sent++;
+        g_diag.ipc_sum += dt;
+        if (dt > g_diag.ipc_max) g_diag.ipc_max = dt;
+        /* Latency buckets: <10 ms, 10..24 ms, 25..49 ms, 50..99 ms, >=100 ms. */
+        if (dt < 10u) g_diag.b10++;
+        else if (dt < 25u) g_diag.b25++;
+        else if (dt < 50u) g_diag.b50++;
+        else if (dt < 100u) g_diag.b100++;
+        else g_diag.b100p++;
+    } else {
+        g_diag.send_err++;
+        g_diag_err_seq++;
+    }
+    g_diag_seq++;
+    pthread_mutex_unlock(&g_lock);
+    return rc;
 }
 
 /* Release all active pointers in `sent` via PTR_UP -> UP. Called with g_send_lock held. */
@@ -758,11 +1028,11 @@ static void emit_release_all(aap_touch_fn fn, void *sess, const oc_mt_state_t *s
         }
     }
     while (n_live > 1) {
-        send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_PTR_UP, n_live - 1);
+        (void)send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_PTR_UP, n_live - 1);
         --n_live;
     }
     if (n_live == 1) {
-        send_aap_touch_direct(fn, sess, live, 1, OC_AAP_TOUCH_UP, 0);
+        (void)send_aap_touch_direct(fn, sess, live, 1, OC_AAP_TOUCH_UP, 0);
     }
 }
 
@@ -771,7 +1041,8 @@ static void emit_release_all(aap_touch_fn fn, void *sess, const oc_mt_state_t *s
  * - If match_handle != NULL, acts only when match_handle == g_session.
  * - If drop_focus != 0, clears g_video_focus and bumps g_focus_gen.
  * - If clear_session != 0, also clears g_session.
- * Returns 1 if active session matched (or match_handle == NULL), 0 otherwise.
+ * Returns 2 if matched and pointers were released, 1 if matched with no active
+ * pointers, 0 if match_handle did not match g_session.
  */
 static int release_sent_pointers(void *match_handle, int drop_focus, int clear_session) {
     aap_touch_fn fn = get_touch();
@@ -799,11 +1070,13 @@ static int release_sent_pointers(void *match_handle, int drop_focus, int clear_s
     }
     pthread_mutex_unlock(&g_lock);
 
+    int released = 0;
     if (sess && sent.n_active > 0) {
         emit_release_all(fn, sess, &sent);
+        released = 1;
     }
     pthread_mutex_unlock(&g_send_lock);
-    return 1;
+    return released ? 2 : 1;
 }
 
 static int find_entry_slot(const oc_snap_entry_t *list, int n, int slot) {
@@ -843,6 +1116,10 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
     }
 
     if (*wait_btn_up) {
+        pthread_mutex_lock(&g_lock);
+        g_diag.wait_btn++;
+        g_diag_seq++;
+        pthread_mutex_unlock(&g_lock);
         pthread_mutex_unlock(&g_send_lock);
         return;
     }
@@ -851,6 +1128,10 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
         if (cur->n_active == 0) {
             *wait_release = 0;
         }
+        pthread_mutex_lock(&g_lock);
+        g_diag.wait_rel++;
+        g_diag_seq++;
+        pthread_mutex_unlock(&g_lock);
         pthread_mutex_unlock(&g_send_lock);
         return;
     }
@@ -939,7 +1220,7 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
         live[j].fg.pid = keep_pid;
     }
     if (moved && n_live > 0) {
-        send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_MOVE, 0);
+        (void)send_aap_touch_direct(fn, sess, live, n_live, OC_AAP_TOUCH_MOVE, 0);
     }
 
     oc_mt_state_t next_sent;
@@ -951,6 +1232,10 @@ static void dispatch_mt_frame(const oc_mt_state_t *cur, int prev_kernel_active,
 
     pthread_mutex_lock(&g_lock);
     copy_mem(&g_sent, &next_sent, sizeof(g_sent));
+    if (!has_transition && n_live > 0 && !moved) {
+        g_diag.dedup++;
+        g_diag_seq++;
+    }
     pthread_mutex_unlock(&g_lock);
 
     pthread_mutex_unlock(&g_send_lock);
@@ -988,6 +1273,64 @@ static int is_pure_move_frame(const oc_mt_state_t *prev, const oc_mt_state_t *cu
     return 1;
 }
 
+typedef struct {
+    int written;
+    int dirty;
+    int open_err_reported;
+    uint32_t last_ms;
+    uint32_t dirty_since_ms;
+    uint32_t deadline_ms;
+    uint32_t flushed_seq;
+    uint32_t flushed_err_seq;
+} oc_touch_diag_sched_t;
+
+static void touch_diag_maybe_flush(oc_touch_diag_sched_t *ds, int force_now, int gesture_end) {
+    uint32_t seq = 0u, eseq = 0u;
+    pthread_mutex_lock(&g_lock);
+    seq = g_diag_seq;
+    eseq = g_diag_err_seq;
+    pthread_mutex_unlock(&g_lock);
+
+    uint32_t now = 0u;
+    (void)touch_mono_ms(&now);
+    int has_new = (seq != ds->flushed_seq);
+    int err_changed = (eseq != ds->flushed_err_seq);
+
+    if (!force_now && !ds->written) force_now = 1;
+    if (!force_now && !ds->dirty && !has_new && !err_changed) return;
+
+    int was_dirty = ds->dirty;
+    if (!was_dirty && (has_new || err_changed)) {
+        ds->dirty_since_ms = now;
+    }
+
+    int32_t since_last = ds->written ? (int32_t)(now - ds->last_ms)
+                                     : (int32_t)OC_AA_TOUCH_DIAG_PERIOD_MS;
+    int32_t since_dirty = (was_dirty || has_new || err_changed)
+                              ? (int32_t)(now - ds->dirty_since_ms)
+                              : 0;
+    int due_now = force_now ||
+                  (since_dirty >= (int32_t)OC_AA_TOUCH_DIAG_PERIOD_MS) ||
+                  (was_dirty && (int32_t)(now - ds->deadline_ms) >= 0) ||
+                  ((gesture_end || err_changed) &&
+                   since_last >= (int32_t)OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS);
+    if (due_now) {
+        touch_diag_flush(&ds->flushed_seq, &ds->flushed_err_seq);
+        ds->written = 1;
+        ds->dirty = 0;
+        ds->last_ms = now;
+        return;
+    }
+
+    uint32_t target = (gesture_end || err_changed)
+                          ? (ds->last_ms + (uint32_t)OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS)
+                          : (ds->dirty_since_ms + (uint32_t)OC_AA_TOUCH_DIAG_PERIOD_MS);
+    if (!was_dirty || (int32_t)(target - ds->deadline_ms) < 0) {
+        ds->deadline_ms = target;
+    }
+    ds->dirty = 1;
+}
+
 static void *touch_reader_main(void *arg) {
     int stop_fd = (int)(intptr_t)arg;
 #ifndef OC_AA_TOUCH_HOST_TEST
@@ -999,6 +1342,9 @@ static void *touch_reader_main(void *arg) {
     seen_gen = g_focus_gen;
     pthread_mutex_unlock(&g_lock);
 
+    oc_touch_diag_sched_t ds;
+    zero_mem(&ds, sizeof(ds));
+
     while (!stop_requested(stop_fd)) {
 #ifdef OC_AA_TOUCH_HOST_TEST
         int ev_fd = mock_open_touch_dev();
@@ -1006,9 +1352,25 @@ static void *touch_reader_main(void *arg) {
         int ev_fd = open(dev_path, OC_O_RDONLY | OC_O_NONBLOCK | OC_O_CLOEXEC, 0);
 #endif
         if (ev_fd < 0) {
+            int first_open_err = !ds.open_err_reported;
+            pthread_mutex_lock(&g_lock);
+            g_diag.open_err++;
+            g_diag_seq++;
+            if (first_open_err) g_diag_err_seq++;
+            pthread_mutex_unlock(&g_lock);
+            ds.open_err_reported = 1;
+            touch_diag_maybe_flush(&ds, first_open_err, 0);
             if (wait_stop_ms(stop_fd, 100)) break;
             continue;
         }
+
+        int recovered = ds.open_err_reported;
+        ds.open_err_reported = 0;
+        pthread_mutex_lock(&g_lock);
+        g_diag.open_ok++;
+        g_diag_seq++;
+        pthread_mutex_unlock(&g_lock);
+        touch_diag_maybe_flush(&ds, !ds.written || recovered, 0);
 
         oc_mt_state_t cur, last_dispatched, pending_move;
         int active_slot = 0;
@@ -1024,6 +1386,18 @@ static void *touch_reader_main(void *arg) {
 
         int dev_err = 0;
         while (!dev_err && !stop_requested(stop_fd)) {
+            int timeout_ms = -1;
+            if (ds.dirty) {
+                uint32_t now = 0u;
+                (void)touch_mono_ms(&now);
+                int32_t rem = (int32_t)(ds.deadline_ms - now);
+                if (rem <= 0) {
+                    touch_diag_maybe_flush(&ds, 1, 0);
+                } else {
+                    timeout_ms = (int)rem;
+                }
+            }
+
             oc_pollfd_t pfds[2];
             pfds[0].fd = stop_fd;
             pfds[0].events = OC_POLLIN;
@@ -1032,11 +1406,15 @@ static void *touch_reader_main(void *arg) {
             pfds[1].events = OC_POLLIN;
             pfds[1].revents = 0;
 
-            int pr = poll(pfds, 2, -1);
+            int pr = poll(pfds, 2, timeout_ms);
             if (pr < 0) {
                 if (OC_ERRNO == OC_EINTR) continue;
                 dev_err = 1;
                 break;
+            }
+            if (pr == 0) {
+                if (ds.dirty) touch_diag_maybe_flush(&ds, 0, 0);
+                continue;
             }
             if (pfds[0].revents & OC_POLL_STOP) break;
             if (!(pfds[1].revents & OC_POLLIN)) {
@@ -1048,6 +1426,7 @@ static void *touch_reader_main(void *arg) {
             }
 
             oc_input_event_t evs[32];
+            int batch_gesture_end = 0;
             for (;;) {
                 oc_ssize_t n = read(ev_fd, evs, sizeof(evs));
                 if (n < 0) {
@@ -1073,6 +1452,11 @@ static void *touch_reader_main(void *arg) {
                         has_pending_move = 0;
                         mt_init(&cur);
                         mt_init(&last_dispatched);
+                        pthread_mutex_lock(&g_lock);
+                        g_diag.syn_drop++;
+                        g_diag_err_seq++;
+                        g_diag_seq++;
+                        pthread_mutex_unlock(&g_lock);
                         (void)release_sent_pointers(NULL, 0, 0);
                         continue;
                     }
@@ -1124,8 +1508,16 @@ static void *touch_reader_main(void *arg) {
                             cur.slots[0].y = st_y;
                         }
                         mt_recount(&cur);
-                        if (!wait_release && !wait_btn_up &&
-                            is_pure_move_frame(&last_dispatched, &cur)) {
+                        int is_move = (!wait_release && !wait_btn_up &&
+                                       is_pure_move_frame(&last_dispatched, &cur));
+                        int coal_inc = (is_move && has_pending_move) ? 1 : 0;
+                        pthread_mutex_lock(&g_lock);
+                        g_diag.frames++;
+                        if (coal_inc) g_diag.coal++;
+                        g_diag_seq++;
+                        pthread_mutex_unlock(&g_lock);
+
+                        if (is_move) {
                             /* Collapse consecutive pure-MOVE frames already queued in ev_fd
                              * after any local IPC/scheduler stall; normal un-stalled frames
                              * flush immediately at EAGAIN with 0 ms added latency. */
@@ -1139,9 +1531,13 @@ static void *touch_reader_main(void *arg) {
                                          sizeof(last_dispatched));
                                 has_pending_move = 0;
                             }
-                            dispatch_mt_frame(&cur, last_dispatched.n_active,
+                            int prev_active = last_dispatched.n_active;
+                            dispatch_mt_frame(&cur, prev_active,
                                               &wait_release, &wait_btn_up, &seen_gen);
                             copy_mem(&last_dispatched, &cur, sizeof(last_dispatched));
+                            if (prev_active > 0 && cur.n_active == 0) {
+                                batch_gesture_end = 1;
+                            }
                         }
                     }
                 }
@@ -1152,15 +1548,25 @@ static void *touch_reader_main(void *arg) {
                 copy_mem(&last_dispatched, &pending_move, sizeof(last_dispatched));
                 has_pending_move = 0;
             }
+            if (!dev_err) {
+                touch_diag_maybe_flush(&ds, 0, batch_gesture_end);
+            }
         }
 
         close(ev_fd);
         if (dev_err) {
+            pthread_mutex_lock(&g_lock);
+            g_diag.dev_err++;
+            g_diag_err_seq++;
+            g_diag_seq++;
+            pthread_mutex_unlock(&g_lock);
             (void)release_sent_pointers(NULL, 0, 0);
+            touch_diag_maybe_flush(&ds, 0, 1);
             if (wait_stop_ms(stop_fd, 100)) break;
         }
     }
 
+    touch_diag_flush(NULL, NULL);
     return NULL;
 }
 
@@ -1184,7 +1590,7 @@ static void start_reader_locked(void) {
     g_thread_alive = 1;
 }
 
-static void stop_reader(void) {
+static int stop_reader(void) {
     oc_thread_t tid = 0;
     int alive = 0;
     int rfd = -1, wfd = -1;
@@ -1212,6 +1618,7 @@ static void stop_reader(void) {
         (void)pthread_join(tid, NULL);
         close(rfd);
     }
+    return alive;
 }
 
 /*
@@ -1232,16 +1639,6 @@ static void stop_reader(void) {
  */
 #define OC_AAP_READY_WAIT_MS 3000u
 #define OC_AAP_READY_POLL_MS 20u
-
-static int touch_mono_ms(uint32_t *out) {
-    oc_timespec_t ts;
-    if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0;
-    /* Exact for 0..999999999 without pulling in libgcc division helpers. */
-    uint32_t ns = (uint32_t)ts.tv_nsec;
-    uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
-    *out = (uint32_t)ts.tv_sec * 1000u + ms;
-    return 1;
-}
 
 static int is_ascii_pid(const char *s) {
     if (!s || !s[0]) return 0;
@@ -1359,7 +1756,8 @@ static int check_proc_aap_service(const char *pid, void *ctx) {
 }
 
 __attribute__((noinline))
-static int wait_for_aap_service_ready(void) {
+static int wait_for_aap_service_ready(uint32_t *elapsed_out) {
+    if (elapsed_out) *elapsed_out = 0u;
     const char *proc_root = "/proc";
     uint32_t wait_ms = OC_AAP_READY_WAIT_MS;
 #ifdef OC_AA_TOUCH_HOST_TEST
@@ -1375,25 +1773,35 @@ static int wait_for_aap_service_ready(void) {
     int has_clock = touch_mono_ms(&t0);
     uint32_t fallback_iters = (wait_ms / OC_AAP_READY_POLL_MS) + 2u;
     uint32_t iter = 0;
+    int ready = 0;
     for (;;) {
         if (scan_numeric_dir(proc_root, check_proc_aap_service, (void *)proc_root)) {
-            return 1;
+            ready = 1;
+            break;
         }
-        if (wait_ms == 0u) return 0;
+        if (wait_ms == 0u) break;
         uint32_t slice = OC_AAP_READY_POLL_MS;
         uint32_t now = 0;
         if (has_clock && touch_mono_ms(&now)) {
             uint32_t elapsed = now - t0;
-            if (elapsed >= wait_ms) return 0;
+            if (elapsed >= wait_ms) break;
             uint32_t rem = wait_ms - elapsed;
             if (rem < slice) slice = rem;
         } else {
             has_clock = 0;
-            if (++iter >= fallback_iters) return 0;
+            if (++iter >= fallback_iters) break;
         }
         /* Sleep one bounded slice; EINTR wakes early without burning a clock-mode cap. */
         (void)poll(NULL, 0, (int)slice);
     }
+    if (elapsed_out && has_clock) {
+        uint32_t t1 = 0u;
+        if (touch_mono_ms(&t1)) {
+            int32_t diff = (int32_t)(t1 - t0);
+            *elapsed_out = (diff > 0) ? (uint32_t)diff : 0u;
+        }
+    }
+    return ready;
 }
 
 __attribute__((visibility("default")))
@@ -1411,9 +1819,16 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
         oc_aa_wireless_before_destroy(handle_out);
         oc_aa_hud_before_destroy(handle_out);
         if (t_on && release_sent_pointers(handle_out, 1, 1)) {
-            stop_reader();
+            (void)stop_reader();
         }
-        (void)wait_for_aap_service_ready();
+        uint32_t ready_ms = 0u;
+        int ready_ok = wait_for_aap_service_ready(&ready_ms);
+        pthread_mutex_lock(&g_lock);
+        g_diag.ready_ms = ready_ms;
+        g_diag.ready_ok = ready_ok ? 1u : 0u;
+        if (!ready_ok) g_diag_err_seq++;
+        g_diag_seq++;
+        pthread_mutex_unlock(&g_lock);
     }
 
     const char *use_xml = (t_on || h_on) ? prepare_aa_xml(xml_path, t_on, h_on) : xml_path;
@@ -1428,20 +1843,24 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
     if (rc == 0 && handle_out) {
         if (t_on) {
             (void)release_sent_pointers(NULL, 1, 1);
-            stop_reader();
+            (void)stop_reader();
+            int started = 0;
             pthread_mutex_lock(&g_lock);
             g_session = handle_out;
             g_video_focus = 0;
             ++g_focus_gen;
             mt_init(&g_sent);
             start_reader_locked();
+            started = g_thread_alive;
             pthread_mutex_unlock(&g_lock);
+            if (!started) touch_diag_flush(NULL, NULL);
         }
         oc_aa_wireless_after_create(handle_out);
         oc_aa_hud_after_create(handle_out);
     } else {
         if (h_wrapped) oc_aa_hud_restore_cb(prev_ncb);
         if (w_wrapped) oc_aa_wireless_restore_cb(prev_wcb);
+        if (t_on) touch_diag_flush(NULL, NULL);
     }
     return rc;
 }
@@ -1450,8 +1869,8 @@ __attribute__((visibility("default")))
 int aap_stop_session(void *handle) {
     ensure_sync();
     if (handle) {
-        if (touch_enabled()) {
-            (void)release_sent_pointers(handle, 1, 0);
+        if (touch_enabled() && release_sent_pointers(handle, 1, 0)) {
+            touch_diag_flush(NULL, NULL);
         }
         oc_aa_wireless_on_stop(handle);
         oc_aa_hud_on_stop(handle);
@@ -1468,7 +1887,9 @@ int aap_destroy_session(void *handle) {
         oc_aa_wireless_before_destroy(handle);
         oc_aa_hud_before_destroy(handle);
         if (touch_enabled() && release_sent_pointers(handle, 1, 1)) {
-            stop_reader();
+            if (!stop_reader()) {
+                touch_diag_flush(NULL, NULL);
+            }
         }
     }
     aap_destroy_fn fn = get_destroy();
@@ -1483,7 +1904,9 @@ int aap_send_stream_focus_state(void *handle, uint32_t stream_type, uint32_t str
     int t_on = touch_enabled();
     if (t_on && handle && stream_type == OC_AAP_STREAM_VIDEO &&
         stream_state != OC_AAP_VIDEO_PROJECTED) {
-        (void)release_sent_pointers(handle, 1, 0);
+        if (release_sent_pointers(handle, 1, 0) > 1) {
+            touch_diag_flush(NULL, NULL);
+        }
     }
     aap_focus_fn fn = get_focus();
     if (!fn) return 0x103;
@@ -1513,6 +1936,10 @@ int aap_send_touch_input(void *handle, const oc_aap_touch_event_t *evt) {
     if (touch_enabled() && handle) {
         pthread_mutex_lock(&g_lock);
         int owned = (handle == g_session);
+        if (owned) {
+            g_diag.tui_supp++;
+            g_diag_seq++;
+        }
         pthread_mutex_unlock(&g_lock);
         if (owned) return 0;
     }

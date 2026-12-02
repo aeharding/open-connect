@@ -21,6 +21,8 @@ var ocCarPlay = (function (fw, win) {
   var focusList;
   var lastForegroundCtxt;
   var lastFocusCtxt;
+  var connectingAlert = false;
+  var skipConnectUntil = 0;
 
   var api = {
     busy: 0,
@@ -75,6 +77,38 @@ var ocCarPlay = (function (fw, win) {
     edge = null;
     clearTimeout(ttlTimer);
     clearTimeout(pumpTimer);
+  }
+
+  function isConnectingCtx(uiaId, ctxtId, params) {
+    if ((uiaId === "carplay" || uiaId === "btpairing") && ctxtId === "ConnectingDevice") {
+      return true;
+    }
+    if (uiaId === "system" && ctxtId === "SourceReconnect") {
+      var payload = params && params.payload;
+      return !!(payload && payload.audioSource === "CarPlay");
+    }
+    return false;
+  }
+
+  function suppressPendingConnect() {
+    connectingAlert = false;
+    skipConnectUntil = Date.now() + 60000;
+    stop();
+  }
+
+  function observeContext(uiaId, ctxtId, params) {
+    if (!uiaId || !ctxtId || ctxtId === "Idle") {
+      return;
+    }
+    if (isConnectingCtx(uiaId, ctxtId, params)) {
+      connectingAlert = true;
+    } else if (connectingAlert) {
+      if (uiaId === "system" && ctxtId === "HomeScreen") {
+        suppressPendingConnect();
+      } else if (uiaId !== "backupparking") {
+        connectingAlert = false;
+      }
+    }
   }
 
   function schedulePump() {
@@ -133,6 +167,7 @@ var ocCarPlay = (function (fw, win) {
         (focusList && focusList[0] && focusList[0].id === msg.uiaId);
       if (isForeground && msg.ctxtId !== "Idle") {
         lastForegroundCtxt = msg;
+        observeContext(msg.uiaId, msg.ctxtId, msg.params);
       }
       if (isForeground || /^(backupparking|phone)$/.test(msg.uiaId) || msg.ctxtId === "DisplayOff") {
         msg._cp.ctx = api.copy(msg);
@@ -142,9 +177,16 @@ var ocCarPlay = (function (fw, win) {
       }
     }
 
+    if (msg.uiaId === "carplay" && msgId === "TimedSbn_CarplaySessionFailure") {
+      connectingAlert = false;
+      skipConnectUntil = 0;
+    }
+
     if (msg.uiaId === "carplay" && msgId === "SendCPSessionState" && payload) {
       if (payload.state === false) {
         stop();
+        connectingAlert = false;
+        skipConnectUntil = 0;
         liveDevice = "";
         armed = saveMarker("A");
         firstConnection = false;
@@ -162,8 +204,10 @@ var ocCarPlay = (function (fw, win) {
         stop();
         liveDevice = deviceKey;
         var wasArmed = armed;
+        var skipped = !!(skipConnectUntil && Date.now() < skipConnectUntil);
+        skipConnectUntil = 0;
         armed = false;
-        if (saveMarker("C") && wasArmed && (!firstConnection || !inputCount)) {
+        if (saveMarker("C") && wasArmed && !skipped && (!firstConnection || !inputCount)) {
           var tmplt = fw._currTmpltInstance;
           edge = msg._cp;
           edge.origin = api.copy(tmplt && tmplt.contextInfo);
@@ -223,14 +267,24 @@ var ocCarPlay = (function (fw, win) {
     if (!appId) {
       return;
     }
-    var currentCtx = api.copy(appInst && appInst._currentContext) || [appId, "", 0];
+    var curObj = appInst && appInst._currentContext;
+    var currentCtx = api.copy(curObj) || [appId, "", 0];
     api.focus = ++seqNum;
     if (String(currentCtx) !== String(lastFocusCtxt)) {
+      observeContext(currentCtx[0], currentCtx[1], curObj && curObj.params);
       tapMessage({msgType: "ctxtChg", _cp: {seq: seqNum, ctx: currentCtx, focus: 1}});
     }
     lastFocusCtxt = currentCtx;
     schedulePump();
   });
+
+  if (typeof fw.sendEventToMmui === "function") {
+    wrap(fw, "sendEventToMmui", function (uiaId, eventId) {
+      if (connectingAlert && uiaId === "common" && eventId === "Global.IntentHome") {
+        suppressPendingConnect();
+      }
+    });
+  }
 
   wrap(fw, "_handleMessage", null, function (id, msg) {
     noteMessage(msg);

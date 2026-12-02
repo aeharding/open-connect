@@ -1202,7 +1202,7 @@ idle();
   assert.equal(pages.at(-1).ctrl.title.text1, "Developer options");
   assert.ok(pages.at(-1).ctrl.dataList.items.some(r => r.appData === "exportDiag" && r.text1 === "Export diagnostic log"));
   assert.deepEqual(
-    pages.at(-1).ctrl.dataList.items.filter(r => r.appData === "import" || r.appData === "exportDiag").map(r => r.hasCaret),
+    Array.from(pages.at(-1).ctrl.dataList.items.filter(r => r.appData === "import" || r.appData === "exportDiag"), r => r.hasCaret),
     [false, false]
   );
   choose("exportDiag");

@@ -3067,6 +3067,8 @@ class NativeInstall(unittest.TestCase):
                 "record=phase:active budget:3 acc_off:- last_boot:- notice:installed\n", text
             )
             self.assertIn("nvram=disable\n", text)
+            self.assertIn("ring_slot=0\n", text)
+            self.assertIn("ring_seq=0\n", text)
             self.assertIn("wireless_applied=1\n", text)
             self.assertIn("hook_entry|6.12\n", text)
             self.assertIn("<carplay><width>1024</width></carplay>\n", text)
@@ -3077,6 +3079,13 @@ class NativeInstall(unittest.TestCase):
             self.assertNotIn(token, text)
             self.assertNotIn("aa:bb:cc:dd:ee:ff", text)
             self.assertNotIn("de-ad-be-ef-01-23", text)
+            for absent_hdr in (
+                "--- touch_aa_diag ---",
+                "--- usbmgr_diag ---",
+                "--- aa_wireless_diag ---",
+                "--- devmgr_status ---",
+            ):
+                self.assertNotIn(absent_hdr, text)
 
             # 4) OC_STOCK fallback (ram/selected absent, budget=0, NVRAM absent) still captures!
             (ram / "selected").unlink()
@@ -3090,27 +3099,93 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("selected=0\n", fb_text)
             self.assertIn("budget:0", fb_text)
             self.assertIn("nvram=absent\n", fb_text)
+            self.assertIn("ring_slot=1\n", fb_text)
+            self.assertIn("ring_seq=1\n", fb_text)
             # Previous boot capture preserved in open-connect-logs/diag-000.txt AND pinned boot.txt!
             log_dir = vol / "open-connect-logs"
             self.assertTrue(log_dir.is_dir() and not log_dir.is_symlink())
             self.assertIn("reason=boot\n", (log_dir / "diag-000.txt").read_text())
             self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
             self.assertIn("reason=acc_off\n", (log_dir / "diag-001.txt").read_text())
-            self.assertEqual((log_dir / "index.txt").read_text(), "2\n")
+            self.assertEqual((log_dir / "index.txt").read_text(), "2 2\n")
+            # Neither normal boot (selected=1) nor acc_off (selected=0) pins fallback-boot.txt.
+            self.assertFalse((log_dir / "fallback-boot.txt").exists())
 
-            # 5) 720-slot (12 h) indexed ring wraps cleanly 718 -> 719 -> 000 without mass renames,
-            #    while preserving pinned boot.txt.
+            # 4b) Fallback boot (reason=boot && selected=0) pins open-connect-logs/fallback-boot.txt,
+            #     and a subsequent normal boot (selected=1) updates boot.txt without overwriting it!
+            r_fb_boot = run_diag("boot", "budget0-fallback-boot\n")
+            self.assertEqual(r_fb_boot.returncode, 0, r_fb_boot.stderr)
+            fb_boot_p = log_dir / "fallback-boot.txt"
+            self.assertTrue(fb_boot_p.is_file() and not fb_boot_p.is_symlink())
+            self.assertFalse((log_dir / "fallback-boot.tmp").exists())
+            fb_boot_text = fb_boot_p.read_text()
+            self.assertIn("reason=boot\n", fb_boot_text)
+            self.assertIn("selected=0\n", fb_boot_text)
+            self.assertIn("budget:0", fb_boot_text)
+            self.assertIn("ring_slot=2\n", fb_boot_text)
+            self.assertIn("ring_seq=2\n", fb_boot_text)
+            self.assertIn("budget0-fallback-boot\n", fb_boot_text)
+            self.assertEqual((log_dir / "boot.txt").read_text(), fb_boot_text)
+            self.assertEqual((log_dir / "index.txt").read_text(), "3 3\n")
+
+            # Subsequent normal boot (selected=1) overwrites boot.txt, preserves fallback-boot.txt.
+            (ram / "selected").write_text(snap + "\n")
+            (ram / "selected").chmod(0o600)
+            r_norm_boot = run_diag("boot", "recovered-normal-boot\n")
+            self.assertEqual(r_norm_boot.returncode, 0, r_norm_boot.stderr)
+            norm_boot_text = (log_dir / "boot.txt").read_text()
+            self.assertIn("selected=1\n", norm_boot_text)
+            self.assertIn("recovered-normal-boot\n", norm_boot_text)
+            self.assertIn("ring_slot=3\n", norm_boot_text)
+            self.assertIn("ring_seq=3\n", norm_boot_text)
+            self.assertEqual(fb_boot_p.read_text(), fb_boot_text)
+            self.assertEqual((log_dir / "index.txt").read_text(), "4 4\n")
+
+            # Tight-space failure while pinning fallback-boot.txt cleans up .tmp, preserves prior
+            # fallback-boot.txt, and never corrupts the main ring or index.txt.
+            (ram / "selected").unlink()
+            r_fb_nospace = subprocess.run(
+                [str(inst_bin), "--write-diag", "boot"],
+                input="fallback-nospace-body\n",
+                env={**env, "OC_HOST_DIAG_WRITE_FAIL": "fallback-boot.txt"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_fb_nospace.returncode, 0, r_fb_nospace.stderr)
+            self.assertFalse((log_dir / "fallback-boot.tmp").exists())
+            self.assertEqual(fb_boot_p.read_text(), fb_boot_text)
+            self.assertIn("fallback-nospace-body\n", (log_dir / "diag-004.txt").read_text())
+            self.assertIn("fallback-nospace-body\n", (log_dir / "boot.txt").read_text())
+            self.assertEqual((log_dir / "index.txt").read_text(), "5 5\n")
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+
+            # Symlinked fallback-boot.txt on fallback boot refused BEFORE RW remount.
+            fb_boot_p.unlink()
+            fb_boot_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_fb = run_diag("boot", "nope-fb\n")
+            self.assertNotEqual(r_sym_fb.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            fb_boot_p.unlink()
+
+            # 5) 720-slot (12 h) indexed ring upgrades legacy single-int index.txt -> dual-int,
+            #    wraps cleanly 718 -> 719 -> 000 with monotonic ring_seq, while preserving boot.txt.
             (log_dir / "index.txt").write_text("718\n")
-            for seq_idx, expect_slot in (
-                (0, "diag-718.txt"),
-                (1, "diag-719.txt"),
-                (2, "diag-000.txt"),
+            for seq_idx, expect_slot, expect_ring_slot, expect_ring_seq in (
+                (0, "diag-718.txt", 718, 718),
+                (1, "diag-719.txt", 719, 719),
+                (2, "diag-000.txt", 0, 720),
             ):
                 r_rot = run_diag("periodic", f"seq={seq_idx}\n")
                 self.assertEqual(r_rot.returncode, 0, r_rot.stderr)
-                self.assertIn(f"seq={seq_idx}\n", (log_dir / expect_slot).read_text())
+                slot_text = (log_dir / expect_slot).read_text()
+                self.assertIn(f"seq={seq_idx}\n", slot_text)
+                self.assertIn(f"ring_slot={expect_ring_slot}\n", slot_text)
+                self.assertIn(f"ring_seq={expect_ring_seq}\n", slot_text)
             self.assertIn("seq=2\n", diag_p.read_text())
-            self.assertEqual((log_dir / "index.txt").read_text(), "1\n")
+            self.assertEqual((log_dir / "index.txt").read_text(), "1 721\n")
             self.assertFalse((log_dir / "diag-720.txt").exists())
             self.assertIn("reason=boot\n", (log_dir / "boot.txt").read_text())
 
@@ -3146,18 +3221,22 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(outside.read_text(), "keep\n")
             idx_p.unlink()
 
-            # Corrupt / out-of-range index.txt falls back safely to slot 000.
-            idx_p.write_text("999\n")
-            r_oor = run_diag("periodic", "oor=1\n")
-            self.assertEqual(r_oor.returncode, 0, r_oor.stderr)
-            self.assertIn("oor=1\n", (log_dir / "diag-000.txt").read_text())
-            self.assertEqual(idx_p.read_text(), "1\n")
-
-            idx_p.write_text("not-a-number\n")
-            r_bad_idx = run_diag("periodic", "badidx=1\n")
-            self.assertEqual(r_bad_idx.returncode, 0, r_bad_idx.stderr)
-            self.assertIn("badidx=1\n", (log_dir / "diag-000.txt").read_text())
-            self.assertEqual(idx_p.read_text(), "1\n")
+            # Corrupt / out-of-range / malformed dual-int index.txt falls back safely to slot 0, seq 0.
+            for bad_idx_val, marker in (
+                ("999\n", "oor=1"),
+                ("not-a-number\n", "badidx=1"),
+                ("5 bad\n", "badseq=1"),
+                ("5 10 extra\n", "extra=1"),
+            ):
+                with self.subTest(bad_idx=bad_idx_val.strip()):
+                    idx_p.write_text(bad_idx_val)
+                    r_bad_idx = run_diag("periodic", f"{marker}\n")
+                    self.assertEqual(r_bad_idx.returncode, 0, r_bad_idx.stderr)
+                    slot0_text = (log_dir / "diag-000.txt").read_text()
+                    self.assertIn(f"{marker}\n", slot0_text)
+                    self.assertIn("ring_slot=0\n", slot0_text)
+                    self.assertIn("ring_seq=0\n", slot0_text)
+                    self.assertEqual(idx_p.read_text(), "1 1\n")
 
             # Symlinked open-connect-logs directory refused BEFORE RW remount.
             saved_dir = vol / "open-connect-logs-saved"
@@ -3322,16 +3401,24 @@ class NativeInstall(unittest.TestCase):
                     )
                     self.assertTrue(big_text.endswith("\n[TRUNCATED]\n"))
 
-            # Reset index.txt back to 1 before 8b expects diag-001.txt / index=2.
+            # Reset index.txt back to legacy single-int "1" before 8b expects diag-001.txt / "2 2\n".
             (log_dir / "index.txt").write_text("1\n")
 
             # 8b) Manual export (--write-diag manual) requires a single FAT32 USB drive
             #     without open-connect-log sentinel, refuses 0 or >1 drives with clear codes,
-            #     and includes hud-cp.diag / hud-aa.diag / touch-cp.diag telemetry when present.
+            #     and includes all .diag telemetry files and devmgr-status when present.
             (vol / "open-connect-log").unlink()
             (ram / "hud-cp.diag").write_text("en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n")
             (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
             (ram / "touch-cp.diag").write_text("mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n")
+            (ram / "touch-aa.diag").write_text("en=1 down=5 up=5 move=40 cap=" + ("Z" * 600) + "\n")
+            (ram / "usbmgr.diag").write_text("en=1 sup_cp=2 sup_aa=1 aoa_skip=1\n")
+            (ram / "aa-wireless.diag").write_text(
+                "state=active peer=11:22:33:44:55:66 tcp=5277 ok=1\n"
+            )
+            (ram / "devmgr-status").write_text(
+                "status=ok reason=ok wireless=1 applied=1 step=done devmgr=ok bind_fail=none\n"
+            )
             r_multi = run_diag("manual", "manual-body\n")
             self.assertNotEqual(r_multi.returncode, 0)
             self.assertEqual(r_multi.stdout.strip(), "multiple_usb_volumes")
@@ -3344,6 +3431,8 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_man.returncode, 0, r_man.stderr)
             man_text = diag_p.read_text()
             self.assertIn("reason=manual\n", man_text)
+            self.assertIn("ring_slot=1\n", man_text)
+            self.assertIn("ring_seq=1\n", man_text)
             self.assertIn(
                 "--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text
             )
@@ -3351,10 +3440,23 @@ class NativeInstall(unittest.TestCase):
             self.assertIn(
                 "--- touch_cp_diag ---\nmt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n", man_text
             )
+            self.assertIn("--- touch_aa_diag ---\nen=1 down=5 up=5 move=40 cap=", man_text)
+            touch_aa_val = man_text.split("--- touch_aa_diag ---\n", 1)[1].split("\n--- ", 1)[0]
+            self.assertEqual(len(touch_aa_val), 512)
+            self.assertIn("--- usbmgr_diag ---\nen=1 sup_cp=2 sup_aa=1 aoa_skip=1\n", man_text)
+            self.assertIn(
+                "--- aa_wireless_diag ---\nstate=active peer=XX:XX:XX:XX:XX:XX tcp=5277 ok=1\n",
+                man_text,
+            )
+            self.assertNotIn("11:22:33:44:55:66", man_text)
+            self.assertIn(
+                "--- devmgr_status ---\nstatus=ok reason=ok wireless=1 applied=1 step=done devmgr=ok bind_fail=none\n",
+                man_text,
+            )
             self.assertIn("manual-body\n", man_text)
-            # Manual export also archives into open-connect-logs/ and advances index.txt.
+            # Manual export also archives into open-connect-logs/ and upgrades index.txt to dual-int.
             self.assertIn("reason=manual\n", (log_dir / "diag-001.txt").read_text())
-            self.assertEqual((log_dir / "index.txt").read_text(), "2\n")
+            self.assertEqual((log_dir / "index.txt").read_text(), "2 2\n")
             (vol / "open-connect-log").write_text("")
             mounts_p.write_text(
                 base_mounts
@@ -3402,9 +3504,10 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("reason=usb\n", usb_text)
             self.assertIn("=== SYSTEM ===\n", usb_text)
 
-            # Execute the real session.sh --diag-body syslog, net_tcp, sysctl <unavailable>,
-            # iw_info SSID redaction, top_procs, and acc_off ping skip against temporary fixtures
-            # (works on macOS where /proc and /usr/sbin/iw are absent).
+            # Execute the real session.sh --diag-body syslog, net_tcp, netstat_tcpext,
+            # interrupts, d_state_procs, usb_role_mode, devmgr_debug redaction, dmesg redaction,
+            # sysctl <unavailable>, iw_info SSID redaction, top_procs, and acc_off ping skip
+            # against temporary fixtures (works on macOS where /proc and /usr/sbin/iw are absent).
             sample_log = root / "running.log"
             sample_log.write_text(
                 "CMU_NATIVE_BYPASS QuickStart ok\n"
@@ -3414,16 +3517,47 @@ class NativeInstall(unittest.TestCase):
                 "CarPlay PhoneBook Contact Jane Doe\n"
                 "CarPlay GPS lat=37.77 lon=-122.41\n"
                 "CarPlay SerialNumber=ABCDEF123456\n"
+                "USBMGR serial=SECRET_SER_1 port=1\n"
+                "USBMGR DeviceName=AlexPhone attached\n"
+                "CarPlay FriendlyName=AlexCarPlay ready\n"
+                "BCA BTName=AlexBT paired\n"
+                "VBS VIN=JM1NDAD70H0123456 info\n"
+                "AAPA IMEI: 359881234567890\n"
+                "USBMGR UDID=00008030-0011223344556677\n"
                 "wlcore tx_retries=42 ok\n"
                 "TouchScreen event rate=50Hz\n"
                 "TUI reader thread: errno = 2\n"
                 "AirPlay Late frame #315 (196 ms)\n"
+                "L_jciUSBMGR port 1 device attached\n"
+                "usbmgr role check ok\n"
+                "AOA protocol=2 probe ok\n"
+                "BCA spp channel 15 opened\n"
+                "CDRP session state=active\n"
+                "NMS wlan0 AP ready\n"
+                "PowerSource state=ACC_ON\n"
+                "ChargingThreshold updated=101\n"
+                "usbroleswitch mode=0 host\n"
                 "carplayd [PlatformAudio] AudioQueue write 4096 bytes\n"
                 "GUI_CARPLAY LimitedUI not change (mask=0)\n"
                 "L_jciCARPLAY AudioFocusChangeNotify mode 3 not supported\n"
                 'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1457)"UnderSpeed"\n'
                 'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1410)"ExceedSpeed"\n'
                 "GUI_CARPLAY carplayApp: Unknown context CarPlayUI\n"
+            )
+            fake_devmgr_debug = root / "devmgr_debug.txt"
+            fake_devmgr_debug.write_text(
+                "Ping handler Called\n"
+                "devmgr role switch ok\n"
+                "devmgr ChargingThreshold=101 applied\n"
+                "devmgr serial=DEVMGR_SER_999\n"
+                "devmgr DeviceName=PrivatePhone\n"
+                "devmgr FriendlyName=PrivateFriendly\n"
+                "devmgr BTName=PrivateBT\n"
+                "devmgr VIN=JM1SECRET00000001\n"
+                "devmgr IMEI=359889999999999\n"
+                "devmgr UDID=DEADBEEF-CAFE-BABE-1234\n"
+                "devmgr ssid=HomeNet psk=Pass999\n"
+                "devmgr token=tok_secret_42\n"
             )
             fake_iw = shim_dir / "fake-iw"
             fake_iw.write_text(
@@ -3440,6 +3574,11 @@ class NativeInstall(unittest.TestCase):
                 "if len(sys.argv) > 1 and sys.argv[1] == 'ping':\n"
                 f"    Path({str(ping_marker)!r}).write_text(' '.join(sys.argv[1:]) + '\\n')\n"
                 "    print('64 bytes from 192.168.100.100: seq=0 ttl=64 time=7.500 ms')\n"
+                "elif len(sys.argv) > 1 and sys.argv[1] == 'dmesg':\n"
+                "    print('[   12.34] wlcore: firmware booted')\n"
+                "    print('[   12.35] usb 1-1: serial=DMESG_SER_777')\n"
+                "    print('[   12.36] bt: BTName=SecretBTPhone')\n"
+                "    print('[   12.37] car: VIN=JM1DMESG00000002')\n"
             )
             fake_bb.chmod(0o700)
             fake_proc = root / "fake-proc"
@@ -3454,6 +3593,24 @@ class NativeInstall(unittest.TestCase):
             )
             (fake_proc / "303/stat").write_text(
                 "303 (idle) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 30\n"
+            )
+            fake_interrupts = fake_proc / "interrupts"
+            fake_interrupts.write_text(
+                "           CPU0       CPU1       \n"
+                " 29:     123456      98765       GIC  twd\n"
+                " 39:          0          0       GIC  sdma\n"
+                " 75:       8800          0       GIC  ehci_hcd:usb1\n"
+                "160:          0        500      GPIO  wl12xx\n"
+                "IPI0:         0          0  Timer broadcast interrupts\n"
+                "IPI1:     51234      49876  Rescheduling interrupts\n"
+                "Err:          0\n"
+            )
+            fake_netstat = fake_proc / "net_netstat"
+            fake_netstat.write_text(
+                "TcpExt: DelayedACKs TCPFastRetrans TCPTimeouts\n"
+                "TcpExt: 345 12 4\n"
+                "IpExt: InOctets OutOctets\n"
+                "IpExt: 99999 88888\n"
             )
             fake_tcp = fake_proc / "net_tcp"
             fake_tcp.write_text(
@@ -3472,16 +3629,22 @@ class NativeInstall(unittest.TestCase):
             fake_rmem = fake_proc / "tcp_rmem"
             # Intentionally omit trailing newline to verify read-without-NL resilience.
             fake_rmem.write_text("4096 87380 4194304")
+            fake_usb_role = fake_proc / "usb_role_mode"
+            fake_usb_role.write_text("0\n")
             sess_log_test = sess_work / "session-log-test.sh"
             sess_log_test.write_text(
                 sess_src.replace("/var/log/running_log/log", str(sample_log))
+                .replace("/tmp/devmgr_debug.txt", str(fake_devmgr_debug))
                 .replace("/usr/sbin/iw", str(fake_iw))
                 .replace("/bin/busybox", str(fake_bb))
                 .replace("/proc/[0-9]*/stat", f"{fake_proc}/[0-9]*/stat")
+                .replace("/proc/interrupts", str(fake_interrupts))
+                .replace("/proc/net/netstat", str(fake_netstat))
                 .replace("/proc/net/tcp", str(fake_tcp))
                 .replace("/proc/net/arp", str(fake_arp))
                 .replace("/proc/sys/net/ipv4/tcp_low_latency", str(fake_ll))
                 .replace("/proc/sys/net/ipv4/tcp_rmem", str(fake_rmem))
+                .replace("/proc/driver/usbroleswitch/0/mode", str(fake_usb_role))
                 .replace(
                     "/sys/module/wl12xx/parameters/ap_ch_is_dominant",
                     str(fake_proc / "missing_ap_ch"),
@@ -3498,7 +3661,27 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertIn("tcp_low_latency=1\n", flt.stdout)
             self.assertIn("tcp_rmem=4096 87380 4194304\n", flt.stdout)
+            self.assertIn("usb_role_mode=0\n", flt.stdout)
             self.assertIn("ap_ch_is_dominant=<unavailable>\n", flt.stdout)
+            irq_block = flt.stdout.split("--- interrupts ---\n", 1)[1].split("--- procs ---", 1)[0]
+            self.assertIn("CPU0", irq_block)
+            self.assertIn("ehci_hcd:usb1", irq_block)
+            self.assertIn("wl12xx", irq_block)
+            self.assertIn("Rescheduling interrupts", irq_block)
+            self.assertNotIn("sdma", irq_block)
+            self.assertNotIn("Timer broadcast", irq_block)
+            self.assertNotIn("Err:", irq_block)
+            # With no D-state tasks, --- d_state_procs --- is gracefully empty.
+            dstate_empty = flt.stdout.split("--- d_state_procs ---\n", 1)[1].split(
+                "--- top_procs ---", 1
+            )[0]
+            self.assertEqual(dstate_empty, "")
+            tcpext_block = flt.stdout.split("--- netstat_tcpext ---\n", 1)[1].split(
+                "--- net_tcp ---", 1
+            )[0]
+            self.assertIn("TcpExt: DelayedACKs TCPFastRetrans TCPTimeouts\n", tcpext_block)
+            self.assertIn("TcpExt: 345 12 4\n", tcpext_block)
+            self.assertNotIn("IpExt:", tcpext_block)
             net_tcp_block = flt.stdout.split("--- net_tcp ---\n", 1)[1].split(
                 "--- wlan_arp ---", 1
             )[0]
@@ -3520,13 +3703,50 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("pid=202 comm=jcinavi (nav) nice=0 utime=800 stime=400", top_lines[0])
             self.assertIn("pid=101 comm=carplayd nice=-15 utime=300 stime=100", top_lines[1])
             self.assertNotIn("pid=303", top_block)
+            devmgr_dbg_block = flt.stdout.split("--- devmgr_debug (non-ping tail) ---\n", 1)[
+                1
+            ].split("=== DMESG (tail) ===", 1)[0]
+            self.assertIn("devmgr role switch ok\n", devmgr_dbg_block)
+            self.assertIn("devmgr ChargingThreshold=101 applied\n", devmgr_dbg_block)
+            for dm_forbid in (
+                "Ping handler Called",
+                "DEVMGR_SER_999",
+                "PrivatePhone",
+                "PrivateFriendly",
+                "PrivateBT",
+                "JM1SECRET00000001",
+                "359889999999999",
+                "DEADBEEF-CAFE-BABE-1234",
+                "HomeNet",
+                "Pass999",
+                "tok_secret_42",
+            ):
+                self.assertNotIn(dm_forbid, devmgr_dbg_block)
+            dmesg_block = flt.stdout.split("=== DMESG (tail) ===\n", 1)[1].split(
+                "=== SYSTEM LOG (filtered) ===", 1
+            )[0]
+            self.assertIn("wlcore: firmware booted\n", dmesg_block)
+            for dmesg_forbid in ("DMESG_SER_777", "SecretBTPhone", "JM1DMESG00000002"):
+                self.assertNotIn(dmesg_forbid, dmesg_block)
             self.assertIn("=== SYSTEM LOG (filtered) ===\n", flt.stdout)
             sys_log_out = flt.stdout.split("=== SYSTEM LOG (filtered) ===\n", 1)[1]
-            self.assertIn("CMU_NATIVE_BYPASS QuickStart ok", sys_log_out)
-            self.assertIn("wlcore tx_retries=42 ok", sys_log_out)
-            self.assertIn("TouchScreen event rate=50Hz", sys_log_out)
-            self.assertIn("TUI reader thread: errno = 2", sys_log_out)
-            self.assertIn("AirPlay Late frame #315 (196 ms)", sys_log_out)
+            for expected_log in (
+                "CMU_NATIVE_BYPASS QuickStart ok",
+                "wlcore tx_retries=42 ok",
+                "TouchScreen event rate=50Hz",
+                "TUI reader thread: errno = 2",
+                "AirPlay Late frame #315 (196 ms)",
+                "L_jciUSBMGR port 1 device attached",
+                "usbmgr role check ok",
+                "AOA protocol=2 probe ok",
+                "BCA spp channel 15 opened",
+                "CDRP session state=active",
+                "NMS wlan0 AP ready",
+                "PowerSource state=ACC_ON",
+                "ChargingThreshold updated=101",
+                "usbroleswitch mode=0 host",
+            ):
+                self.assertIn(expected_log, sys_log_out)
             for forbidden in (
                 "UnderSpeed",
                 "ExceedSpeed",
@@ -3542,9 +3762,23 @@ class NativeInstall(unittest.TestCase):
                 "Jane Doe",
                 "37.77",
                 "ABCDEF123456",
+                "SECRET_SER_1",
+                "AlexPhone",
+                "AlexCarPlay",
+                "AlexBT",
+                "JM1NDAD70H0123456",
+                "359881234567890",
+                "00008030-0011223344556677",
             ):
                 self.assertNotIn(forbidden, sys_log_out)
 
+            # Adding a D-state task and removing usb_role_mode verifies both D-state capture
+            # (including comm with spaces/parens) and graceful usb_role_mode=<unavailable>.
+            (fake_proc / "404").mkdir(parents=True)
+            (fake_proc / "404/stat").write_text(
+                "404 (kworker/u:0 (usb)) D 2 0 0 0 -1 0 0 0 0 0 15 5 0 0 20 0 1 0 40\n"
+            )
+            fake_usb_role.unlink()
             # reason=acc_off MUST skip the 4 s wlan_rtt ping even when wlan0 ARP has an entry.
             ping_marker.unlink()
             flt_acc = subprocess.run(
@@ -3555,6 +3789,16 @@ class NativeInstall(unittest.TestCase):
                 timeout=15,
                 check=True,
             )
+            self.assertIn("usb_role_mode=<unavailable>\n", flt_acc.stdout)
+            dstate_block = flt_acc.stdout.split("--- d_state_procs ---\n", 1)[1].split(
+                "--- top_procs ---", 1
+            )[0]
+            self.assertIn(
+                "pid=404 ppid=2 comm=kworker/u:0 (usb) state=D nice=0 utime=15 stime=5\n",
+                dstate_block,
+            )
+            self.assertNotIn("pid=101", dstate_block)
+            self.assertNotIn("pid=202", dstate_block)
             self.assertNotIn("--- wlan_rtt ---", flt_acc.stdout)
             self.assertFalse(ping_marker.exists())
 

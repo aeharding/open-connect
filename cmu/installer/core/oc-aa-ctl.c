@@ -131,11 +131,16 @@ static int aa_line_match(const char *buf, const char *p, const char *tok) {
     return q == buf || q[-1] == '\n' || q[-1] == '\r';
 }
 
+static int aa_tok_end(char c) {
+    return c == '\0' || c == '\n' || c == '\r' || c == ' ' || c == '\t';
+}
+
 static int aa_find_bool_tri(const char *buf) {
     for (const char *s = buf; *s; ++s) {
         if (aa_line_match(buf, s, "boolean ")) {
-            if (oc_prefix(s + 8, "true")) return 1;
-            if (oc_prefix(s + 8, "false")) return 0;
+            const char *v = s + 8;
+            if (oc_prefix(v, "true") && aa_tok_end(v[4])) return 1;
+            if (oc_prefix(v, "false") && aa_tok_end(v[5])) return 0;
             return -1;
         }
     }

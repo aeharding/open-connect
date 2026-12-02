@@ -440,6 +440,9 @@ static oc_wired_pending_t g_wired_pending[OC_MAX_WIRED_PENDING];
 static uint32_t g_wired_pending_count;
 
 /* Pending D-Bus event ring buffer owned exclusively by the single supervisor thread. */
+_Static_assert(OC_DBUS_QUEUE_CAP > 0u &&
+                   (OC_DBUS_QUEUE_CAP & (OC_DBUS_QUEUE_CAP - 1u)) == 0u,
+               "OC_DBUS_QUEUE_CAP must be a power of 2");
 static oc_bds_event_t g_dbus_q[OC_DBUS_QUEUE_CAP];
 
 static void ensure_wsync(void) {
@@ -1786,6 +1789,25 @@ static void scan_pending_carplay_lock(oc_sup_state_t *st, void *dbus_conn, int s
     }
 }
 
+static int is_yielding_dbus_event(const oc_bds_event_t *ev) {
+    return ev->msg_type == OC_CDRP_REQ_RESET_AA || ev->msg_type == OC_AA_CTL_DISCONNECT ||
+           (ev->msg_type == OC_CDRP_SIG_CONNECTED_DEVICE && ev->status == 1u);
+}
+
+static int dbus_queue_has_pending_yield(const oc_sup_state_t *st, int wifi_active) {
+    for (uint32_t k = 0u; k < st->dbus_q_count; ++k) {
+        uint32_t idx = (st->dbus_q_head + k) & (OC_DBUS_QUEUE_CAP - 1u);
+        const oc_bds_event_t *qev = &g_dbus_q[idx];
+        if (qev->msg_type == OC_CARPLAY_SIG_LOCK_ADD ||
+            is_yielding_dbus_event(qev) ||
+            (!wifi_active && qev->msg_type == OC_CARPLAY_SIG_WIRELESS_STATE &&
+             qev->status == 2u)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /*
  * Keep BlueGo's inbound AVDTP (A2DP) blocklist and jciBCA's background ADD
  * auto-connect lock aligned with active Wireless AA.
@@ -2210,12 +2232,15 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     if (ev->msg_type == OC_BDS_SIG_CONNECTED && ev->status == OC_BDS_STATUS_OK) {
         if (ev->service_id == OC_BDS_SVC_AA_WIRELESS &&
             ev->service_type == OC_BDS_SVCTYPE_SPP) {
-            int cp_busy = sup_carplay_busy(st, dbus_conn);
+            int cp_busy = sup_carplay_busy(st, dbus_conn) || st->carplay_add_locked;
             pthread_mutex_lock(&g_wlock);
             int wired = g_wired_active;
             int wifi = g_wifi_active;
             int foreign_active = (wifi || st->a2dp_preblock_active) && !wired &&
                                  st->has_peer && st->peer_dev_id != ev->device_id;
+            if (!cp_busy && dbus_queue_has_pending_yield(st, wifi)) {
+                cp_busy = 1;
+            }
             if (!wired && !foreign_active && !cp_busy && ev->bd_addr_str[0]) {
                 oc_aa_strlcpy(g_last_bt_mac, ev->bd_addr_str, sizeof(g_last_bt_mac));
             }
@@ -2239,7 +2264,11 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             st->a2dp_preblock_active = 1;
             st->a2dp_preblock_until_ms = now_ms() + OC_A2DP_PREBLOCK_MS;
             sync_a2dp_policy(st, dbus_conn, stop_fd);
-            if (!valid_pty_path(ev->pty_path)) {
+            pthread_mutex_lock(&g_wlock);
+            wifi = g_wifi_active;
+            pthread_mutex_unlock(&g_wlock);
+            if (!valid_pty_path(ev->pty_path) || st->carplay_add_locked ||
+                dbus_queue_has_pending_yield(st, wifi) || wstop_requested(stop_fd)) {
                 st->a2dp_preblock_active = 0;
                 sync_a2dp_policy(st, dbus_conn, stop_fd);
                 return;
@@ -2252,8 +2281,23 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             }
             pthread_mutex_lock(&g_wlock);
             wired = g_wired_active;
+            wifi = g_wifi_active;
             pthread_mutex_unlock(&g_wlock);
-            if (wired || sup_carplay_busy(st, dbus_conn) || wstop_requested(stop_fd)) {
+            int bail = wired || st->carplay_add_locked ||
+                       dbus_queue_has_pending_yield(st, wifi) || wstop_requested(stop_fd);
+            if (!bail && sup_carplay_busy(st, dbus_conn)) {
+                bail = 1;
+            }
+            if (!bail && dbus_conn && !wstop_requested(stop_fd)) {
+                (void)pull_dbus_events(st, dbus_conn, stop_fd, 0);
+                pthread_mutex_lock(&g_wlock);
+                wired = g_wired_active;
+                wifi = g_wifi_active;
+                pthread_mutex_unlock(&g_wlock);
+                bail = wired || st->carplay_add_locked ||
+                       dbus_queue_has_pending_yield(st, wifi) || wstop_requested(stop_fd);
+            }
+            if (bail) {
                 st->a2dp_preblock_active = 0;
                 sync_a2dp_policy(st, dbus_conn, stop_fd);
                 return;
@@ -2514,11 +2558,6 @@ static void sup_dbus_close(void **conn_io, int *fd_io, char unique_out[64]) {
     unique_out[0] = '\0';
 }
 
-static int is_yielding_dbus_event(const oc_bds_event_t *ev) {
-    return ev->msg_type == OC_CDRP_REQ_RESET_AA || ev->msg_type == OC_AA_CTL_DISCONNECT ||
-           (ev->msg_type == OC_CDRP_SIG_CONNECTED_DEVICE && ev->status == 1u);
-}
-
 static void dispatch_dbus_queue(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                                 int carplay_only) {
     while (st->dbus_q_count > 0u) {
@@ -2553,12 +2592,23 @@ static void drain_dbus_signals(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                                int stop_fd, int carplay_only) {
     for (;;) {
         if (*conn_io) {
-            if (!pull_dbus_events(st, *conn_io, stop_fd, carplay_only)) {
+            if (!pull_dbus_events(st, *conn_io, stop_fd, carplay_only) &&
+                st->dbus_q_count < OC_DBUS_QUEUE_CAP) {
                 sup_dbus_close(conn_io, dbus_fd_io, st->dbus_unique_name);
             }
         }
         if (st->dbus_q_count == 0u) break;
         dispatch_dbus_queue(st, *conn_io, stop_fd, carplay_only);
+    }
+}
+
+static void sync_a2dp_and_drain(oc_sup_state_t *st, void **conn_io, int *dbus_fd_io,
+                                int stop_fd) {
+    for (int pass = 0; pass < 4; ++pass) {
+        sync_a2dp_policy(st, *conn_io, stop_fd);
+        if (wstop_requested(stop_fd) || st->dbus_q_count == 0u) break;
+        drain_dbus_signals(st, conn_io, dbus_fd_io, stop_fd, 0);
+        if (wstop_requested(stop_fd)) break;
     }
 }
 
@@ -2666,11 +2716,11 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                             if (st->a2dp_blocked) st->a2dp_need_reapply = 1;
                         }
                     }
-                    sync_a2dp_policy(st, *conn_io, stop_fd);
-                    if (st->dbus_q_count > 0u && !wstop_requested(stop_fd)) {
-                        drain_dbus_signals(st, conn_io, dbus_fd_io, stop_fd, 0);
-                    }
+                    sync_a2dp_and_drain(st, conn_io, dbus_fd_io, stop_fd);
                 }
+            }
+            if (st->dbus_q_count > 0u && !wstop_requested(stop_fd)) {
+                drain_dbus_signals(st, conn_io, dbus_fd_io, stop_fd, 0);
             }
             int cp_busy = sup_carplay_busy(st, *conn_io);
             pthread_mutex_lock(&g_dm_cb_lock);
@@ -2749,28 +2799,16 @@ static void *wireless_supervisor_main(void *arg) {
 
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
-        sync_a2dp_policy(&st, conn, stop_fd);
+        sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
-        if (st.dbus_q_count > 0u) {
-            drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
-            if (wstop_requested(stop_fd)) break;
-            sync_a2dp_policy(&st, conn, stop_fd);
-            if (wstop_requested(stop_fd)) break;
-        }
         flush_pending_wired(&st);
         if (wstop_requested(stop_fd)) break;
         handle_wake_events(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
-        sync_a2dp_policy(&st, conn, stop_fd);
+        sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
-        if (st.dbus_q_count > 0u) {
-            drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
-            if (wstop_requested(stop_fd)) break;
-            sync_a2dp_policy(&st, conn, stop_fd);
-            if (wstop_requested(stop_fd)) break;
-        }
         flush_pending_wired(&st);
         if (wstop_requested(stop_fd)) break;
         if (maybe_prewarm_ap(&st, conn, stop_fd)) {
@@ -2779,14 +2817,8 @@ static void *wireless_supervisor_main(void *arg) {
              * synchronous pre-warm D-Bus round-trips before entering poll(). */
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
-            sync_a2dp_policy(&st, conn, stop_fd);
+            sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
-            if (st.dbus_q_count > 0u) {
-                drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
-                if (wstop_requested(stop_fd)) break;
-                sync_a2dp_policy(&st, conn, stop_fd);
-                if (wstop_requested(stop_fd)) break;
-            }
             flush_pending_wired(&st);
         }
         if (wstop_requested(stop_fd)) break;
@@ -2897,7 +2929,7 @@ static void *wireless_supervisor_main(void *arg) {
             drain_fd(wake_fd);
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
-            sync_a2dp_policy(&st, conn, stop_fd);
+            sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
             if (wstop_requested(stop_fd)) break;
@@ -2905,14 +2937,8 @@ static void *wireless_supervisor_main(void *arg) {
             if (wstop_requested(stop_fd)) break;
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
-            sync_a2dp_policy(&st, conn, stop_fd);
+            sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
-            if (st.dbus_q_count > 0u) {
-                drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
-                if (wstop_requested(stop_fd)) break;
-                sync_a2dp_policy(&st, conn, stop_fd);
-                if (wstop_requested(stop_fd)) break;
-            }
             flush_pending_wired(&st);
         }
         if (pty_idx >= 0 && (pfds[pty_idx].revents & OC_WPOLL_STOP)) {

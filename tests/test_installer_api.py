@@ -1257,6 +1257,10 @@ case "$*" in
     elif [ -f "{cp_fail_once}" ]; then rm -f "{cp_fail_once}"; exit 1
     elif [ "${{MOCK_CP_MALFORMED:-0}}" = "1" ]; then
       printf '   struct {{\\n      string "no-bool"\\n   }}\\n'
+    elif [ "${{MOCK_CP_MALFORMED:-0}}" = "2" ]; then
+      printf '   boolean trueish\\n'
+    elif [ "${{MOCK_CP_MALFORMED:-0}}" = "3" ]; then
+      printf '   boolean false1\\n   boolean true\\n'
     elif [ "${{MOCK_CP_SPOOF:-0}}" = "1" ]; then
       printf '   struct {{\\n      string "boolean false"\\n      boolean true\\n   }}\\n'
     elif [ -f "{cp_stopped}" ]; then echo "   boolean false"
@@ -1517,9 +1521,15 @@ esac
             self.assertNotIn("ConnectRequestHfpAndAvp", m6_log)
             self.assertNotIn("OpenConnectCtl string:connect", m6_log)
 
-            # Persistent CarPlay status query failure (dbus error or malformed output) -> retries once,
-            # returns query_failed, and NEVER skips CarPlay teardown or emits OpenConnectCtl.
-            for extra in ({"MOCK_CP_FAIL": "1"}, {"MOCK_CP_MALFORMED": "1"}):
+            # Persistent CarPlay status query failure (dbus error or malformed output, including
+            # trailing token junk like boolean trueish / false1) -> retries once, returns
+            # query_failed, and NEVER skips CarPlay teardown or emits OpenConnectCtl.
+            for extra in (
+                {"MOCK_CP_FAIL": "1"},
+                {"MOCK_CP_MALFORMED": "1"},
+                {"MOCK_CP_MALFORMED": "2"},
+                {"MOCK_CP_MALFORMED": "3"},
+            ):
                 calls_log.unlink(missing_ok=True)
                 hdr, data = post(
                     sess / "token",

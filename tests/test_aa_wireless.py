@@ -365,6 +365,8 @@ static int g_bds_filter_fail_calls = 0;
 static uint8_t g_last_bds_filter[184];
 static const test_bds_event_t *g_filter_clear_silent_push = NULL;
 static const test_bds_event_t *g_filter_clear_silent_push2 = NULL;
+static const test_bds_event_t *g_filter_clear_silent_push3 = NULL;
+static const test_bds_event_t *g_filter_enable_silent_push = NULL;
 static void push_bds_event_silent(const test_bds_event_t *ev);
 int mock_bds_send_connect_filter(const uint8_t payload[184]) {
     pthread_mutex_lock(&g_mu);
@@ -377,18 +379,24 @@ int mock_bds_send_connect_filter(const uint8_t payload[184]) {
     memcpy(g_last_bds_filter, payload, 184);
     const test_bds_event_t *push1 = NULL;
     const test_bds_event_t *push2 = NULL;
+    const test_bds_event_t *push3 = NULL;
     if (payload[0x0c] > 0) {
         ++g_bds_filter_enable_calls;
+        push1 = g_filter_enable_silent_push;
+        g_filter_enable_silent_push = NULL;
     } else {
         ++g_bds_filter_clear_calls;
         push1 = g_filter_clear_silent_push;
         push2 = g_filter_clear_silent_push2;
+        push3 = g_filter_clear_silent_push3;
         g_filter_clear_silent_push = NULL;
         g_filter_clear_silent_push2 = NULL;
+        g_filter_clear_silent_push3 = NULL;
     }
     pthread_mutex_unlock(&g_mu);
     if (push1) push_bds_event_silent(push1);
     if (push2) push_bds_event_silent(push2);
+    if (push3) push_bds_event_silent(push3);
     return 1;
 }
 
@@ -596,9 +604,11 @@ int mock_open_pty(const char *path) {
 }
 
 static int g_dbus_pipe[2] = {-1, -1};
-#define TEST_BDS_Q_CAP 64
+#define TEST_BDS_Q_CAP 128
 static test_bds_event_t g_bds_q[TEST_BDS_Q_CAP];
 static int g_bds_head = 0, g_bds_tail = 0;
+static const test_bds_event_t *g_pop_empty_silent_push = NULL;
+static int g_close_q_remaining = -1;
 static const char *g_add_match_fail_substr = NULL;
 static int g_add_match_fail_once = 0;
 static int g_add_match_calls = 0;
@@ -654,6 +664,7 @@ void mock_dbus_close(void *conn_v) {
     if (c) {
         c->connected = 0;
         if (g_dbus_cur_conn == c) g_dbus_cur_conn = NULL;
+        g_close_q_remaining = (g_bds_tail - g_bds_head + TEST_BDS_Q_CAP) % TEST_BDS_Q_CAP;
         ++g_dbus_close_calls;
     }
     pthread_mutex_unlock(&g_mu);
@@ -669,6 +680,14 @@ int mock_dbus_pop_bds_event(void *conn_v, test_bds_event_t *out) {
     if (g_bds_head == g_bds_tail) {
         char drain[16];
         while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
+        const test_bds_event_t *delayed = g_pop_empty_silent_push;
+        g_pop_empty_silent_push = NULL;
+        if (delayed) {
+            int next = (g_bds_tail + 1) % TEST_BDS_Q_CAP;
+            assert(next != g_bds_head);
+            g_bds_q[g_bds_tail] = *delayed;
+            g_bds_tail = next;
+        }
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
@@ -712,10 +731,10 @@ int mock_aa_wireless_enabled(void) { return g_wireless_on; }
 /* Captured DevMgr callbacks delivered to blmjciaapa. */
 static int g_en_calls = 0;
 static int g_dis_calls = 0;
-static void *g_en_handles[128];
-static int g_en_bca_locked[128];
-static void *g_dis_handles[128];
-static int g_dis_bca_locked[128];
+static void *g_en_handles[256];
+static int g_en_bca_locked[256];
+static void *g_dis_handles[256];
+static int g_dis_bca_locked[256];
 static uint8_t g_last_en_info[2184];
 
 /* Synchronization hooks for deterministic concurrency tests (R2 Findings #1 & #2). */
@@ -730,7 +749,7 @@ static void blm_enabled_cb(void *dm_h, const void *dev_info, void *ctx) {
     void *h = NULL;
     if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
     pthread_mutex_lock(&g_mu);
-    assert(g_en_calls < 128);
+    assert(g_en_calls < 256);
     g_en_bca_locked[g_en_calls] = g_bca_lock_state;
     g_en_handles[g_en_calls++] = h;
     if (dev_info) memcpy(g_last_en_info, dev_info, sizeof(g_last_en_info));
@@ -751,7 +770,7 @@ static void blm_disabled_cb(void *dm_h, const void *dev_info, const void *cause,
     void *h = NULL;
     if (dev_info) memcpy(&h, (const uint8_t *)dev_info + 4, sizeof(h));
     pthread_mutex_lock(&g_mu);
-    assert(g_dis_calls < 128);
+    assert(g_dis_calls < 256);
     g_dis_bca_locked[g_dis_calls] = g_bca_lock_state;
     g_dis_handles[g_dis_calls++] = h;
     int hook = g_dis_hook_mode;
@@ -2989,6 +3008,294 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_mu);
         cp_w10.status = 1u;
         push_bds_event(&cp_w10);
+        usleep(20000);
+
+        /* 10c-3a. B1: LockAddSignal silently pulled by sync_a2dp_policy() on the wake_fd
+         *         (OC_WEV_CONN) path while AA is active MUST drain before handle_wake_events(),
+         *         suppressing spurious en_cb / dis_cb->en_cb->dis_cb churn and keeping CarPlay's
+         *         ADD lock intact. */
+        int en_b1a = g_en_calls;
+        int lk_b1a = g_bca_lock_calls;
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_en_calls, en_b1a + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_b1a + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+        usleep(30000); /* settle into fresh 500 ms poll() sleep */
+        int en_b1a_now = g_en_calls;
+        int dis_b1a = g_dis_calls;
+        int unlk_b1a = g_bca_unlock_calls;
+        pthread_mutex_lock(&g_mu);
+        g_pop_empty_silent_push = &cp_lk10;
+        pthread_mutex_unlock(&g_mu);
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_dis_calls, dis_b1a + 1, __LINE__);
+        usleep(40000);
+        assert(g_en_calls == en_b1a_now);
+        assert(g_dis_calls == dis_b1a + 1);
+        assert(g_bca_unlock_calls == unlk_b1a && g_bca_lock_state == 1);
+        pthread_mutex_lock(&g_mu);
+        assert(g_pop_empty_silent_push == NULL);
+        g_bca_lock_state = 0;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&cp_unlk10);
+        cp_w10.status = 1u;
+        push_bds_event(&cp_w10);
+        usleep(20000);
+
+        /* 10c-3b. B1: WirelessDeviceStatusSignal(2) silently pulled by sync_a2dp_policy() on
+         *         the wake_fd (OC_WEV_CONN) path while AA is idle with bt_add_need_unlock == 1
+         *         MUST drain before handle_wake_events() so AA does NOT enable ahead of CarPlay
+         *         and status=2 is NOT silently dropped. */
+        int en_b1b = g_en_calls;
+        int lk_b1b = g_bca_lock_calls;
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_en_calls, en_b1b + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_b1b + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+        int dis_b1b = g_dis_calls;
+        int fail_b1b = g_bca_lock_fail_calls;
+        pthread_mutex_lock(&g_mu);
+        g_bca_lock_mode = 1; /* keep bt_add_need_unlock == 1 after disconnect */
+        pthread_mutex_unlock(&g_mu);
+        g_captured_status_cb(NULL, tcp10_disc);
+        wait_cond(&g_dis_calls, dis_b1b + 1, __LINE__);
+        usleep(30000); /* settle into fresh 500 ms poll() sleep with bt_add_need_unlock == 1 */
+        assert(g_bca_lock_fail_calls > fail_b1b);
+        int en_b1b_now = g_en_calls;
+        int unlk_b1b = g_bca_unlock_calls;
+        test_bds_event_t cp_w2_b1b = {0};
+        cp_w2_b1b.msg_type = 1005u;
+        cp_w2_b1b.status = 2u;
+        pthread_mutex_lock(&g_mu);
+        g_bca_lock_mode = 0;
+        g_pop_empty_silent_push = &cp_w2_b1b;
+        pthread_mutex_unlock(&g_mu);
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_bca_unlock_calls, unlk_b1b + 1, __LINE__);
+        usleep(40000);
+        assert(g_en_calls == en_b1b_now && g_bca_lock_state == 0);
+        pthread_mutex_lock(&g_mu);
+        assert(g_pop_empty_silent_push == NULL);
+        pthread_mutex_unlock(&g_mu);
+        /* Subsequent passive TCP :5277 MUST remain blocked (status=2 armed carplay_yield_active). */
+        g_captured_status_cb(NULL, tcp10_conn);
+        usleep(30000);
+        assert(g_en_calls == en_b1b_now);
+        cp_w10.status = 1u;
+        push_bds_event(&cp_w10);
+        usleep(20000);
+
+        /* 10c-4. NB2: Non-LockAddSignal events (WirelessDeviceStatusSignal & OC_BDS_SIG_CONNECTED)
+         *        pulled during scan_pending_carplay_lock() are preserved in strict FIFO order
+         *        (neither lost nor reordered). */
+        int en_nb2 = g_en_calls;
+        int lk_nb2 = g_bca_lock_calls;
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_en_calls, en_nb2 + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_nb2 + 1, __LINE__);
+        assert(g_bca_lock_state == 1);
+        test_bds_event_t cp_w1_nb2 = {0};
+        cp_w1_nb2.msg_type = 1005u;
+        cp_w1_nb2.status = 1u;
+        test_bds_event_t cp_w2_nb2 = {0};
+        cp_w2_nb2.msg_type = 1005u;
+        cp_w2_nb2.status = 2u;
+        int en_nb2a = g_en_calls;
+        int dis_nb2a = g_dis_calls;
+        int conn_nb2a = g_bds_connect_calls;
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 480000u;
+        /* Pull [status=1, status=2] during scan_pending_carplay_lock(): FIFO leaves yield ARMED
+         * and connect_tries == 0 (LIFO or dropping status=2 would leave yield cleared!). */
+        g_filter_clear_silent_push = &cp_w1_nb2;
+        g_filter_clear_silent_push2 = &cp_w2_nb2;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&cdrp_en10);
+        wait_cond(&g_dis_calls, dis_nb2a + 1, __LINE__);
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 482000u;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        usleep(30000);
+        assert(g_bds_connect_calls == conn_nb2a);
+        g_captured_status_cb(NULL, tcp10_conn);
+        usleep(30000);
+        assert(g_en_calls == en_nb2a);
+        push_bds_event(&cp_w1_nb2);
+        usleep(20000);
+
+        /* Also verify [OC_BDS_SIG_CONNECTED(dev 7), OC_BDS_SIG_CONNECTED(dev 8), status=1] pulled
+         * during scan_pending_carplay_lock() dispatches in exact FIFO order (L1 dials dev 8). */
+        int lk_nb2b = g_bca_lock_calls;
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_en_calls, en_nb2a + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        wait_cond(&g_bca_lock_calls, lk_nb2b + 1, __LINE__);
+        test_bds_event_t hfp_nb2_7 = hfp10;
+        hfp_nb2_7.device_id = 7u;
+        memcpy(hfp_nb2_7.bd_addr, (uint8_t[6]){0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x07}, 6);
+        snprintf(hfp_nb2_7.bd_addr_str, sizeof(hfp_nb2_7.bd_addr_str), "AA:BB:CC:DD:EE:07");
+        test_bds_event_t hfp_nb2_8 = hfp10;
+        hfp_nb2_8.device_id = 8u;
+        memcpy(hfp_nb2_8.bd_addr, (uint8_t[6]){0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x08}, 6);
+        snprintf(hfp_nb2_8.bd_addr_str, sizeof(hfp_nb2_8.bd_addr_str), "AA:BB:CC:DD:EE:08");
+        int dis_nb2b = g_dis_calls;
+        int conn_nb2b = g_bds_connect_calls;
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 485000u;
+        g_filter_clear_silent_push = &hfp_nb2_7;
+        g_filter_clear_silent_push2 = &hfp_nb2_8;
+        g_filter_clear_silent_push3 = &cp_w1_nb2;
+        pthread_mutex_unlock(&g_mu);
+        push_bds_event(&cdrp_en10);
+        wait_cond(&g_dis_calls, dis_nb2b + 1, __LINE__);
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 487000u;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        wait_cond(&g_bds_connect_calls, conn_nb2b + 1, __LINE__);
+        uint32_t dialed_dev = 0;
+        memcpy(&dialed_dev, g_last_bds_req + 0x20, 4);
+        assert(dialed_dev == 8u);
+        assert(strcmp((const char *)(g_last_bds_req + 0x0e), "AA:BB:CC:DD:EE:08") == 0);
+        /* Restore dev_id=3 HFP peer for subsequent tests. */
+        push_bds_event(&hfp10);
+        usleep(20000);
+
+        /* 10c-5. NB1: WPP SPP connect whose sync_a2dp_policy() pulls LockAddSignal or
+         *        WirelessDeviceStatusSignal(2) into g_dbus_q MUST NOT open PTY / send
+         *        WifiStartRequest, and MUST dispatch the queued CarPlay signal in FIFO order. */
+        test_bds_event_t spp10 = hfp10;
+        spp10.service_id = 15u;
+        spp10.service_type = 0x4000u;
+        snprintf(spp10.pty_path, sizeof(spp10.pty_path), "/dev/pts/3");
+        for (int kind = 0; kind < 2; ++kind) {
+            int en_nb1 = g_en_calls;
+            int lk_nb1 = g_bca_lock_calls;
+            g_captured_status_cb(NULL, tcp10_conn);
+            wait_cond(&g_en_calls, en_nb1 + 1, __LINE__);
+            assert(aap_start_session(&aap_h, start_info) == 0);
+            assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa",
+                                         "NotifyBTConnectionComplete") == &g_sig_dummy);
+            wait_cond(&g_bca_lock_calls, lk_nb1 + 1, __LINE__);
+            assert(g_bca_lock_state == 1);
+            int dis_nb1 = g_dis_calls;
+            pthread_mutex_lock(&g_mu);
+            g_bca_lock_mode = 1; /* leave bt_add_need_unlock == 1 after disconnect */
+            pthread_mutex_unlock(&g_mu);
+            g_captured_status_cb(NULL, tcp10_disc);
+            wait_cond(&g_dis_calls, dis_nb1 + 1, __LINE__);
+            usleep(30000);
+            assert(socketpair(AF_UNIX, SOCK_STREAM, 0, g_pty_pair) == 0);
+            assert(fcntl(g_pty_pair[0], F_SETFL, O_NONBLOCK) == 0);
+            assert(fcntl(g_pty_pair[1], F_SETFL, O_NONBLOCK) == 0);
+            int pty_nb1 = g_pty_open_calls;
+            int flt_cl_nb1 = g_bds_filter_clear_calls;
+            int unlk_nb1 = g_bca_unlock_calls;
+            int en_nb1_now = g_en_calls;
+            pthread_mutex_lock(&g_mu);
+            g_bca_lock_mode = 0;
+            g_filter_enable_silent_push = (kind == 0) ? &cp_lk10 : &cp_w2_nb2;
+            pthread_mutex_unlock(&g_mu);
+            push_bds_event(&spp10);
+            wait_cond(&g_bds_filter_clear_calls, flt_cl_nb1 + 1, __LINE__);
+            usleep(30000);
+            assert(g_pty_open_calls == pty_nb1);
+            if (kind == 0) {
+                assert(g_bca_unlock_calls == unlk_nb1 && g_bca_lock_state == 1);
+            } else {
+                assert(g_bca_unlock_calls == unlk_nb1 + 1 && g_bca_lock_state == 0);
+            }
+            /* Queued CarPlay signal was preserved and dispatched -> TCP :5277 is blocked. */
+            g_captured_status_cb(NULL, tcp10_conn);
+            usleep(30000);
+            assert(g_en_calls == en_nb1_now);
+            close(g_pty_pair[0]);
+            close(g_pty_pair[1]);
+            g_pty_pair[0] = g_pty_pair[1] = -1;
+            if (kind == 0) {
+                pthread_mutex_lock(&g_mu);
+                g_bca_lock_state = 0;
+                pthread_mutex_unlock(&g_mu);
+                push_bds_event(&cp_unlk10);
+            }
+            push_bds_event(&cp_w1_nb2);
+            usleep(20000);
+        }
+
+        /* 10c-6. M1: Disconnected D-Bus peer with >64 buffered events defers sup_dbus_close()
+         *        until remaining buffered events (event #65 = LockAddSignal) are drained. */
+        int en_m1 = g_en_calls;
+        g_captured_status_cb(NULL, tcp10_conn);
+        wait_cond(&g_en_calls, en_m1 + 1, __LINE__);
+        assert(aap_start_session(&aap_h, start_info) == 0);
+        pthread_mutex_lock(&g_mu);
+        g_lock_pause = 1;
+        g_lock_in_flight = 0;
+        pthread_mutex_unlock(&g_mu);
+        assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
+               &g_sig_dummy);
+        pthread_mutex_lock(&g_mu);
+        while (!g_lock_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+        int dis_m1 = g_dis_calls;
+        int unlk_m1 = g_bca_unlock_calls;
+        int close_m1 = g_dbus_close_calls;
+        int open_m1 = g_dbus_open_sub_calls;
+        g_dbus_open_fail = 1; /* block reconnect so #65 MUST come from the closing conn */
+        g_close_q_remaining = -1;
+        for (int k = 0; k < 64; ++k) {
+            int next = (g_bds_tail + 1) % TEST_BDS_Q_CAP;
+            assert(next != g_bds_head);
+            g_bds_q[g_bds_tail] = flt_m5;
+            g_bds_tail = next;
+        }
+        {
+            int next = (g_bds_tail + 1) % TEST_BDS_Q_CAP;
+            assert(next != g_bds_head);
+            g_bds_q[g_bds_tail] = cp_lk10;
+            g_bds_tail = next;
+        }
+        assert(g_dbus_cur_conn != NULL);
+        g_dbus_cur_conn->connected = 0;
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        g_lock_pause = 0;
+        pthread_cond_broadcast(&g_cb_cv);
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_dis_calls, dis_m1 + 1, __LINE__);
+        wait_cond(&g_dbus_close_calls, close_m1 + 1, __LINE__);
+        usleep(30000);
+        assert(g_close_q_remaining == 0);
+        assert(g_bca_unlock_calls == unlk_m1 && g_bca_lock_state == 1);
+        pthread_mutex_lock(&g_mu);
+        g_dbus_open_fail = 0;
+        g_bca_lock_state = 0;
+        pthread_mutex_unlock(&g_mu);
+        wait_cond(&g_dbus_open_sub_calls, open_m1 + 1, __LINE__);
+        push_bds_event(&cp_unlk10);
+        push_bds_event(&cp_w1_nb2);
+        push_bds_event(&hfp10);
         usleep(20000);
 
         /* 10d-1. L1: Aborted wireless CarPlay takeover re-arms connect_tries = 2 after 1.5 s

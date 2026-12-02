@@ -7,7 +7,7 @@ firmware (real ARMv7 Opera 12, real ``jciMMUI``, real ``wayland-viv-compositor``
 real ``sm``, real BusyBox ``tcpsvd``, and unmodified freestanding ARMv7 Open Connect
 ELFs) inside the native ``open-connect-sim`` simulator.
 
-Suites (``--suite lifecycle|features|all``):
+Suites (``--suite lifecycle|features|all|screenshots``; ``all`` runs ``lifecycle`` + ``features``):
 
   ``lifecycle``:
     Phase 1: Stock boot & cold USB install with ``open-connect.prefs`` preset (#130:
@@ -67,6 +67,12 @@ Suites (``--suite lifecycle|features|all``):
               live ``menuLoop=1`` wrap-around + live ``List2Ctrl`` ``holdScroll``/``_ocListLoop``
               Opera probe, and in-UI Settings ``Uninstall`` (no USB) restoring exact stock
               SHA-256s and pristine ``/usr/bin`` & ``/etc/ssh`` listings.
+
+  ``screenshots`` (explicit opt-in; excluded from ``all``):
+    Cold-installs an unmodified release bundle on stock firmware, verifies fresh-install
+    defaults, and walks every Settings row/submenu via Commander Dial events to capture
+    all 23 native 800x480 guide PNGs plus a SHA-256 ``manifest.json`` under
+    ``<artifacts-dir>/guide/``.
 """
 
 from __future__ import annotations
@@ -130,6 +136,17 @@ def _wait_new_log(cmu, substr: str, prev_count: int, *, timeout: float = 20.0) -
             return
         time.sleep(0.1)
     raise TimeoutError(f"Timed out after {timeout:.1f}s waiting for new log matching {substr!r}")
+
+
+def _png_dimensions(png_bytes: bytes) -> tuple[int, int]:
+    """Validate PNG header and return (width, height) from the IHDR chunk."""
+    if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n") or len(png_bytes) < 24:
+        raise ValueError("Invalid PNG header")
+    length, ctype = struct.unpack(">I4s", png_bytes[8:16])
+    if ctype != b"IHDR" or length < 13:
+        raise ValueError(f"Expected IHDR chunk, got {ctype!r} (len={length})")
+    width, height = struct.unpack(">II", png_bytes[16:24])
+    return width, height
 
 
 def _png_body_hash(png_bytes: bytes, *, skip_rows: int = 80) -> str:
@@ -376,6 +393,96 @@ def _step_keys(cmu, key: str, count: int, *, delay: float = 0.25) -> None:
     for _ in range(count):
         cmu.key(key)
         time.sleep(delay)
+
+
+def _step_row(cmu, key: str, poll_frame: Path, count: int = 1) -> None:
+    """Step Commander Dial focus one row at a time, verifying each framebuffer change."""
+    for _ in range(count):
+        h_before = _body_hash(cmu, poll_frame)
+        cmu.key(key)
+        _wait_for_body_change(cmu, h_before, poll_frame, timeout=10.0)
+        cmu.wait_for_screen_settle(quiet_sec=0.35, timeout=5.0)
+
+
+def _probe_visible_page_text(
+    cmu,
+    expected_slugs: tuple[str, ...],
+    *,
+    check_body: bool = False,
+) -> dict[str, str]:
+    """Verify Open Connect Settings DOM contains all expected normalized text slugs."""
+    for slug in expected_slugs:
+        assert re.fullmatch(r"[a-z0-9_]+", slug), f"Invalid expected slug: {slug!r}"
+    checks = "&&".join(f"s.indexOf('{slug}')>=0" for slug in expected_slugs) or "true"
+    text_expr = (
+        "(document.body?(document.body.textContent||document.body.innerText||''):'')"
+        if check_body
+        else (
+            "(function(){"
+            "var p=fw&&fw._currTmpltInstance&&fw._currTmpltInstance.divElt&&"
+            "fw._currTmpltInstance.divElt.parentNode;"
+            "var vis=null;"
+            "if(p){for(var i=0;i<p.children.length;i++){"
+            "var el=p.children[i];"
+            "if(el&&el.style&&el.style.display!=='none'){vis=el;}"
+            "}}"
+            "return vis?(vis.textContent||vis.innerText||''):'';"
+            "})()"
+        )
+    )
+    js = (
+        "var fw=window.framework;"
+        "var open=fw&&fw.common&&typeof fw.common._openConnectPage==='function'?1:0;"
+        "var dlg=fw&&fw.common&&fw.common._openConnectDialog?1:0;"
+        f"var raw={text_expr};"
+        "var s=raw.toLowerCase().replace(/[^a-z0-9]+/g,'_');"
+        f"var ok=({checks})?1:0;"
+        "return 'open='+open+';dlg='+dlg+';ok='+ok+';len='+s.length;"
+    )
+    return _eval_opera_probe(cmu, js, timeout=15.0)
+
+
+def _snap_guide_png(
+    cmu,
+    guide_dir: Path,
+    filename: str,
+    manifest: list[dict[str, object]],
+    *,
+    expect_slugs: tuple[str, ...] = (),
+    expect_dialog: bool = False,
+) -> Path:
+    """Settle display, verify live Opera DOM, capture native 800x480 PNG, and record metadata."""
+    cmu.wait_for_screen_settle(quiet_sec=0.6, timeout=8.0)
+    if expect_slugs or expect_dialog:
+        probe = _probe_visible_page_text(cmu, expect_slugs, check_body=expect_dialog)
+        assert probe.get("open") == "1", f"Open Connect Settings not open for {filename}: {probe!r}"
+        assert probe.get("ok") == "1", (
+            f"Expected DOM slugs {expect_slugs!r} not visible for {filename}: {probe!r}"
+        )
+        expected_dlg = "1" if expect_dialog else "0"
+        assert probe.get("dlg") == expected_dlg, (
+            f"Expected dialog={expected_dlg} for {filename}: {probe!r}"
+        )
+    out_path = guide_dir / filename
+    cmu.screenshot(out_path)
+    raw = out_path.read_bytes()
+    dims = _png_dimensions(raw)
+    assert dims == (800, 480), f"Expected 800x480 PNG for {filename}, got {dims}"
+    sha256 = hashlib.sha256(raw).hexdigest()
+    manifest.append(
+        {
+            "file": filename,
+            "width": dims[0],
+            "height": dims[1],
+            "bytes": len(raw),
+            "sha256": sha256,
+        }
+    )
+    print(
+        f"[screenshots] Captured {filename} (800x480, {len(raw)} bytes, sha256={sha256[:12]})",
+        flush=True,
+    )
+    return out_path
 
 
 def _confirm_dialog_button2(cmu, poll_frame: Path, *, trigger: bool = True) -> None:
@@ -2312,6 +2419,379 @@ def _run_features_suite(
     return phases
 
 
+def _run_screenshots_suite(
+    *,
+    sim_harness_cls,
+    state_dir: Path,
+    usb_bundle: Path,
+    artifacts_dir: Path,
+    run_name: str,
+    boot_timeout: float,
+    save_screenshots: bool,
+) -> dict[str, str]:
+    """Capture a complete, fresh-default set of native 800x480 guide screenshots."""
+    guide_dir = artifacts_dir / "guide"
+    guide_dir.mkdir(parents=True, exist_ok=True)
+    manifest: list[dict[str, object]] = []
+    phases: dict[str, str] = {}
+
+    with (
+        tempfile.TemporaryDirectory(prefix="oc-sim-shots-") as poll_td,
+        sim_harness_cls.native(
+            state_dir=str(state_dir),
+            run_name=run_name,
+            headless=True,
+            auto_agree=True,
+            writable_rootfs=True,
+            ready_timeout=boot_timeout,
+            failure_artifact_dir=(artifacts_dir / "failures") if save_screenshots else None,
+        ) as cmu,
+    ):
+        poll_frame = Path(poll_td) / "frame.png"
+        try:
+            _cold_usb_install(cmu, usb_bundle, poll_frame, artifacts_dir, save_screenshots)
+            cmu.eject_usb("sda1")
+            cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
+            _wait_completion_dialog(cmu, poll_frame, timeout=25.0)
+            rec_init, init_cfg = _read_active_snapshot_file(cmu, "config")
+            assert rec_init[1] == "active" and rec_init[12] == "installed", (
+                f"Expected fresh 'installed' record for guide screenshots, got {rec_init!r}"
+            )
+            init_lines = set(init_cfg.splitlines())
+            assert {
+                "warning=1",
+                "touch=1",
+                "base=0",
+                "wireless=0",
+                "carplay-autoshow=0",
+                "carplay-enhanced=1",
+                "carplay-hd=0",
+                "aa-touch=1",
+                "aa-wireless=0",
+                "source-order=0",
+                "service.android-auto=1",
+                "service.pandora=1",
+                "service.siriusxm=1",
+            }.issubset(init_lines), f"Unexpected fresh-install defaults: {init_cfg!r}"
+            init_snap = rec_init[5]
+
+            pkg_version_path = shlex.quote(
+                f"/tmp/mnt/data_persist/open-connect/packages/{rec_init[3]}/VERSION"
+            )
+            r_meta = cmu.exec(
+                "grep -E '^(JCI_SW_VER|JCI_SW_FLAVOR)=' /jci/version.ini && "
+                f"v=$(cat {pkg_version_path}) && printf 'OC_VERSION=%s\\n' \"$v\""
+            )
+            assert r_meta.returncode == 0, f"Metadata probe failed: {r_meta.output!r}"
+            meta_lines = dict(
+                line.split("=", 1) for line in r_meta.output.splitlines() if "=" in line
+            )
+            for key in ("JCI_SW_VER", "JCI_SW_FLAVOR", "OC_VERSION"):
+                assert meta_lines.get(key, "").strip(), (
+                    f"Missing {key} in screenshot metadata: {r_meta.output!r}"
+                )
+            phases["fresh_default_boot"] = "ok"
+
+            # Open Settings from the post-install completion dialog ("Open settings" = button2)
+            n_list = _count_log(cmu, "template transition complete for List2Tmplt")
+            _confirm_dialog_button2(cmu, poll_frame, trigger=False)
+            _wait_new_log(cmu, "template transition complete for List2Tmplt", n_list, timeout=20.0)
+            cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
+
+            # Row 0: Touchscreen (top-level + 4-choice submenu)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-touchscreen.png",
+                manifest,
+                expect_slugs=(
+                    "open_connect",
+                    "touchscreen",
+                    "always_enabled",
+                    "apple_carplay",
+                    "android_auto",
+                ),
+            )
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "touchscreen-choices.png",
+                manifest,
+                expect_slugs=(
+                    "touchscreen",
+                    "factory_behavior",
+                    "always_enabled",
+                    "always_disabled",
+                    "menus_nav",
+                ),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 1: Startup disclaimer
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-startup-disclaimer.png",
+                manifest,
+                expect_slugs=("open_connect", "startup_disclaimer", "skip"),
+            )
+
+            # Row 2: Startup optimizations
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-startup-optimizations.png",
+                manifest,
+                expect_slugs=("open_connect", "startup_optimizations"),
+            )
+
+            # Row 3: Apple CarPlay submenu (6 rows)
+            _step_row(cmu, "cw", poll_frame, 1)
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-wireless-carplay.png",
+                manifest,
+                expect_slugs=("apple_carplay", "wireless_carplay", "prefer_wireless_over_usb"),
+            )
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-prefer-wireless.png",
+                manifest,
+                expect_slugs=("apple_carplay", "prefer_wireless_over_usb"),
+            )
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-show-carplay-on-connection.png",
+                manifest,
+                expect_slugs=("apple_carplay", "show_carplay_on_connection"),
+            )
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-enhanced-carplay.png",
+                manifest,
+                expect_slugs=("apple_carplay", "enhanced_carplay"),
+            )
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-high-resolution-carplay.png",
+                manifest,
+                expect_slugs=("apple_carplay", "high_resolution_carplay"),
+            )
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-hud-navigation.png",
+                manifest,
+                expect_slugs=("apple_carplay", "hud_navigation"),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 4: Android Auto submenu
+            _step_row(cmu, "cw", poll_frame, 1)
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-android-auto.png",
+                manifest,
+                expect_slugs=(
+                    "android_auto",
+                    "wireless_android_auto",
+                    "prefer_wireless_over_usb",
+                    "touchscreen",
+                    "hud_navigation",
+                ),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 5: Audio sources submenu (Source order + choices + Pandora + SiriusXM)
+            _step_row(cmu, "cw", poll_frame, 1)
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-source-order.png",
+                manifest,
+                expect_slugs=("audio_sources", "source_order", "pandora", "siriusxm"),
+            )
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "source-order-choices.png",
+                manifest,
+                expect_slugs=("source_order", "factory_order", "phone_media_first"),
+            )
+            _leave_submenu(cmu, poll_frame)
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-pandora.png",
+                manifest,
+                expect_slugs=("audio_sources", "pandora"),
+            )
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-siriusxm.png",
+                manifest,
+                expect_slugs=("audio_sources", "siriusxm"),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 6: Commander Dial submenu
+            _step_row(cmu, "cw", poll_frame, 1)
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-commander-dial.png",
+                manifest,
+                expect_slugs=("commander_dial", "wrap_around_menus_lists", "faster_hold_scroll"),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 7: Backup & restore submenu
+            _step_row(cmu, "cw", poll_frame, 1)
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-backup-restore.png",
+                manifest,
+                expect_slugs=("backup_restore", "export_preferences", "import_preferences"),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 8: Developer options submenu
+            _step_row(cmu, "cw", poll_frame, 1)
+            _open_submenu(cmu, poll_frame)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-developer-options.png",
+                manifest,
+                expect_slugs=(
+                    "developer_options",
+                    "uart",
+                    "ssh",
+                    "import_public_key",
+                    "export_diagnostic_log",
+                ),
+            )
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 10: Uninstall (Commander Dial skips disabled row 9 Apply changes)
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-uninstall.png",
+                manifest,
+                expect_slugs=("open_connect", "apply_changes", "uninstall", "about"),
+            )
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-apply-changes-disabled.png",
+                manifest,
+                expect_slugs=("open_connect", "apply_changes", "uninstall", "about"),
+            )
+
+            # Row 11: About
+            _step_row(cmu, "cw", poll_frame, 1)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-about.png",
+                manifest,
+                expect_slugs=("open_connect", "apply_changes", "uninstall", "about"),
+            )
+
+            # Toggle Wrap-around menus & lists to enable Apply changes (row 9) and its dialog
+            # Row 11 (About) -> 10 (Uninstall) -> 8 (Developer options, skipping disabled 9) ->
+            # 7 (Backup & restore) -> 6 (Commander Dial)
+            _step_row(cmu, "ccw", poll_frame, 4)
+            _open_submenu(cmu, poll_frame)
+            probe_dial = _probe_visible_page_text(
+                cmu, ("commander_dial", "wrap_around_menus_lists")
+            )
+            assert probe_dial.get("ok") == "1", (
+                f"Expected Commander Dial submenu before enabling Apply changes: {probe_dial!r}"
+            )
+            _confirm_dialog_button2(cmu, poll_frame, trigger=True)
+            _wait_snapshot_config(
+                cmu,
+                ("menu-loop=1",),
+                prev_snap=init_snap,
+                require_restart=True,
+                timeout=20.0,
+            )
+            cmu.wait_for_screen_settle(quiet_sec=0.5, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+
+            # Row 6 (Commander Dial) -> 7 (Backup & restore) -> 8 (Developer options) ->
+            # 9 (Apply changes, now enabled)
+            _step_row(cmu, "cw", poll_frame, 3)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "setting-apply-changes-enabled.png",
+                manifest,
+                expect_slugs=("open_connect", "apply_changes", "uninstall", "about"),
+            )
+
+            h_dlg = _body_hash(cmu, poll_frame)
+            cmu.key("select")
+            _wait_for_body_change(cmu, h_dlg, poll_frame, timeout=10.0)
+            _snap_guide_png(
+                cmu,
+                guide_dir,
+                "apply-changes-confirm.png",
+                manifest,
+                expect_slugs=("apply_changes", "restart_mazda_connect"),
+                expect_dialog=True,
+            )
+
+            manifest_payload = {
+                "firmware_version": meta_lines.get("JCI_SW_VER", ""),
+                "firmware_flavor": meta_lines.get("JCI_SW_FLAVOR", ""),
+                "open_connect_version": meta_lines.get("OC_VERSION", ""),
+                "usb_bundle": usb_bundle.name,
+                "count": len(manifest),
+                "screenshots": manifest,
+            }
+            (guide_dir / "manifest.json").write_text(
+                json.dumps(manifest_payload, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            phases["guide_screenshots_captured"] = f"{len(manifest)} pngs"
+            print(
+                f"[screenshots] Captured {len(manifest)} guide screenshots -> {guide_dir}",
+                flush=True,
+            )
+        except Exception:
+            _dump_open_connect_diag(cmu)
+            raise
+    return phases
+
+
 def run_suite(
     *,
     sim_dir: Path,
@@ -2361,6 +2841,18 @@ def run_suite(
                 save_screenshots=save_screenshots,
             )
         )
+    if suite == "screenshots":
+        phases.update(
+            _run_screenshots_suite(
+                sim_harness_cls=SimHarness,
+                state_dir=state_dir,
+                usb_bundle=usb_bundle,
+                artifacts_dir=artifacts_dir,
+                run_name=run_name,
+                boot_timeout=boot_timeout,
+                save_screenshots=save_screenshots,
+            )
+        )
 
     summary["phases"] = phases
     summary["elapsed_sec"] = round(time.monotonic() - t_start, 2)
@@ -2376,9 +2868,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Run Open Connect real-CMU simulator E2E suite.")
     parser.add_argument(
         "--suite",
-        choices=("lifecycle", "features", "all"),
+        choices=("lifecycle", "features", "all", "screenshots"),
         default="all",
-        help="E2E suite shard to run (default: all).",
+        help=(
+            "E2E suite shard to run (default: all; 'all' runs lifecycle + features "
+            "and excludes screenshots)."
+        ),
     )
     parser.add_argument(
         "--sim-dir",

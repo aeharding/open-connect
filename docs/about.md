@@ -23,7 +23,7 @@ See which version of Open Connect is installed.
 
 <figure class="oc-screen">
   <div class="oc-screen-frame"><img src="assets/guide/setting-about.png" alt="About highlighted at the bottom of the Open Connect menu." width="800" height="480"></div>
-  <figcaption>About highlighted (dev.19).</figcaption>
+  <figcaption>About highlighted at the bottom of the Open Connect menu.</figcaption>
 </figure>
 
 ## Notes

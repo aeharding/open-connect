@@ -23,7 +23,7 @@ Skip Mazda’s startup warning and CarPlay / Android Auto connection disclaimers
 
 <figure class="oc-screen">
   <div class="oc-screen-frame"><img src="assets/guide/setting-startup-disclaimer.png" alt="Startup disclaimer highlighted in Open Connect, with Skip displayed." width="800" height="480"></div>
-  <figcaption>Startup disclaimer highlighted (dev.19).</figcaption>
+  <figcaption>Startup disclaimer highlighted in Open Connect (fresh-install default: Skip).</figcaption>
 </figure>
 
 ## Notes

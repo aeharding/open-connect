@@ -11,7 +11,7 @@ Plug-and-play USB install.
 <p class="oc-availability">Development prerelease supporting Mazda Connect <strong>74.00.324 NA N</strong> (NA), <strong>74.00.324 EU N</strong> (EU), and <strong>74.00.333 4A N</strong> (ADR / Australia, NZ, Asia-Pacific). Live bench checks cover NA; EU and ADR are verified via offline firmware checks and ARMv7 QEMU end-to-end tests. Real-car qualification remains pending, and startup speed varies by setting.</p>
 
 <figure class="oc-screen oc-screen--lead">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-touchscreen.png" alt="Open Connect settings showing Touchscreen set to Always enabled, Startup disclaimer, Startup optimizations, CarPlay and Android Auto, and Audio sources." width="800" height="480"></div>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-touchscreen.png" alt="Open Connect settings showing Touchscreen set to Always enabled, Startup disclaimer set to Skip, Startup optimizations off, Apple CarPlay, and Android Auto." width="800" height="480"></div>
   <figcaption><span class="oc-nav-path" data-walkthrough="open-connect">Settings → System → Open Connect</span></figcaption>
 </figure>
 

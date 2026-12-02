@@ -22,8 +22,8 @@ Use direct SSH or UART access to the head unit or export sanitized diagnostic lo
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-developer-options.png" alt="Developer options highlighted in the Open Connect menu." width="800" height="480"></div>
-  <figcaption>Developer options highlighted (dev.19).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-developer-options.png" alt="Developer options submenu showing UART highlighted and off, SSH greyed out until a key is imported, Import public key, and Export diagnostic log." width="800" height="480"></div>
+  <figcaption>Developer options submenu showing UART, SSH (disabled until a public key is imported), Import public key, and Export diagnostic log.</figcaption>
 </figure>
 
 ## Notes

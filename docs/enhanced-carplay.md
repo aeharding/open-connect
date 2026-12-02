@@ -21,6 +21,11 @@ Improve Apple CarPlay touch responsiveness, multi-touch support, and service pri
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-enhanced-carplay.png" alt="Enhanced CarPlay highlighted and enabled in the Apple CarPlay submenu." width="800" height="480"></div>
+  <figcaption>Enhanced CarPlay highlighted in Apple CarPlay (fresh-install default: On).</figcaption>
+</figure>
+
 ## Notes
 
 <p>Enabled (<span class="oc-default oc-default--on">On</span>) by default on fresh installations. Works on both <strong>wired USB</strong> and <a href="wireless-carplay.md">Wireless CarPlay</a>.</p>

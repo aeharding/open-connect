@@ -65,7 +65,7 @@
     "android-auto": "Turn Android Auto on or off and confirm the change. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
     "wireless-setup": "Open Apple CarPlay, turn on Wireless CarPlay, and confirm Enable. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
     "phone-connections": "Apple CarPlay and Android Auto each have their own submenu under Open Connect. (This dev.20 video shows the older combined CarPlay & Android Auto submenu.)",
-    "startup-optimizations": "Turn Startup optimizations on or off and confirm the change. The inline screenshot shows it on; the fresh-install default is Off.",
+    "startup-optimizations": "Turn Startup optimizations on or off and confirm the change.",
     "audio-sources": audioNote,
     pandora: "Turn Pandora on or off and confirm the change. This controls Mazda’s integration, not Pandora through CarPlay or Bluetooth.",
     siriusxm: "Turn SiriusXM on or off and confirm the change. This controls satellite radio and SiriusXM data.",

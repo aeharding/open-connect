@@ -22,8 +22,8 @@ Control satellite radio and SiriusXM data services.
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-siriusxm.png" alt="SiriusXM highlighted and on in the Audio sources submenu." width="800" height="480"></div>
-  <figcaption>SiriusXM highlighted in Audio sources.</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-siriusxm.png" alt="SiriusXM highlighted and on at the bottom of the Audio sources submenu, below Source order and Pandora." width="800" height="480"></div>
+  <figcaption>SiriusXM highlighted in Audio sources (fresh-install default: On).</figcaption>
 </figure>
 
 ## Notes

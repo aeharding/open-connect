@@ -204,17 +204,22 @@ it is disabled when clean, confirms Restart and applies saved choices with an
 automatic Mazda Connect restart. Keep older screenshots labeled with their actual
 capture version.
 
+## Simulator guide capture provenance
+
+Current Settings guide screenshots are captured reproducibly by `tests/run_cmu_sim.py --suite screenshots` (automated via the manual `.github/workflows/capture-screenshots.yml` workflow) inside [`open-connect-sim`](https://github.com/aeharding/open-connect-sim) running real stock **74.00.324A NA (`cmu150_NA`)** firmware and an unmodified `make release` bundle. Every PNG is an unedited native **800×480** readback verified visually before publication and explicitly attributed as a simulator capture (not physical bench hardware or real-car evidence) in the [simulator capture provenance table](assets/guide/README.md#simulator-guide-captures-2026-12-01).
+
 ## Dev.20 video and Apply changes provenance
 
-The five Home-first Commander Dial MP4s and three native Apply changes PNGs were
-supplied on **November 25, 2026**, from **0.3.0-dev.20** on
+The five Home-first Commander Dial MP4s (still active on the site) and three
+earlier native Apply changes PNGs (now superseded by the simulator guide
+captures above) were supplied on **November 25, 2026**, from **0.3.0-dev.20** on
 **74.00.324A NA/cmu150_NA**, exact reviewed source
 `e29b58258c0c9e9f4c4689c7912f634b80008424`,
 [CI 45578042314](https://github.com/aeharding/open-connect/actions/runs/45578042314).
 The final video files were visually checked by the capture operator for tearing
-and private content with Bluetooth off. The Apply changes PNGs show the disabled
-row, enabled row and Restart confirmation. They are unedited 800×480 native
-captures, inspected offline by the documentation implementer.
+and private content with Bluetooth off. Those earlier Apply changes PNGs showed
+the disabled row, enabled row and Restart confirmation as unedited 800×480
+native captures, inspected offline by the documentation implementer.
 
 Torn video readbacks hold the previous intact native frame at the original
 timestamp. The H.264 encodes retain real-time playback and may have capture
@@ -226,11 +231,13 @@ dev.20 qualification used another source revision.
 
 ## Commander Dial capture provenance
 
+*(Historical — superseded for active Settings PNGs by the simulator guide captures above.)*
+
 The fourteen original November 24 `setting-*.png` images added for
 [#137](https://github.com/aeharding/open-connect/issues/137) and
 [#143](https://github.com/aeharding/open-connect/issues/143) were supplied on
 **November 24, 2026** from **v0.3.0-dev.19**, **74.00.324A NA/cmu150_NA**.
-They are unedited native **800×480 `/dev/fb0` BGRA readbacks**, navigated with
+They were unedited native **800×480 `/dev/fb0` BGRA readbacks**, navigated with
 Commander Dial events and no touch injection, with Bluetooth disconnected.
 Both the documentation implementer and coordinator inspected all fourteen for
 personal data, credentials and diagnostic overlays before publication.
@@ -246,16 +253,18 @@ and supplied two archive identities:
 The coordinator reports that all **50 extracted file members are byte-for-byte
 identical** between these archives; the ZIP archive hashes differ.
 
-The Pandora and SiriusXM row captures have since been replaced by the reviewed
+The Pandora and SiriusXM row captures were later updated by the reviewed
 post-dev.20 PR #149 images (source `ecddb381`, CI 45597702470, merged main
-`291492fa`), with Bluetooth OFF and no DVD row. Their [current provenance](assets/guide/README.md#audio-sources-pr-149-captures-2026-11-25)
-is separate; unchanged dev.19 captures retain their attribution.
-
-The [per-file provenance and SHA-256 table](assets/guide/README.md#commander-dial-setting-captures-2026-11-24)
-records the copied bytes, shown preferences and private supplied-original paths.
-Copying and hash checks were offline; this docs change makes no new live package,
-physical-controller or real-car qualification claim. Older ancillary captures
-retain their existing identities.
+`291492fa`), with Bluetooth OFF and no DVD row. Both the dev.19 and PR #149
+Settings PNGs have since been superseded by the simulator guide captures above;
+their historical hashes remain in the
+[PR #149 asset table](assets/guide/README.md#audio-sources-pr-149-captures-2026-11-25)
+and the
+[per-file provenance and SHA-256 table](assets/guide/README.md#commander-dial-setting-captures-2026-11-24)
+for reference. Older ancillary bench captures (`install.png`, `installing.png`,
+`complete.png`, `restarting.png`, `version-info.png`, `uart-console.png`,
+`ssh-key-imported.png`, `wireless-mode.png`, and `walkthroughs/*.mp4`) retain
+their existing physical-bench provenance.
 
 ## Write useful reverse-engineering notes
 

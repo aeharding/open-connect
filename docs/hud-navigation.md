@@ -21,6 +21,11 @@ Forward turn-by-turn navigation directions from both Apple CarPlay and Android A
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-hud-navigation.png" alt="HUD navigation highlighted and off at the bottom of the Apple CarPlay submenu." width="800" height="480"></div>
+  <figcaption>HUD navigation highlighted in Apple CarPlay (fresh-install default: Off).</figcaption>
+</figure>
+
 ## Notes
 
 <p>This is a single shared preference (<code>hud-nav</code>) shown under both <strong>Apple CarPlay</strong> and <strong>Android Auto</strong> — toggling it in either submenu updates both. On the <strong>Android Auto</strong> submenu it is disabled while Android Auto itself is turned off, but remains accessible under <strong>Apple CarPlay</strong>.</p>

@@ -22,8 +22,8 @@ Control Mazda’s built-in Pandora integration.
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-pandora.png" alt="Pandora highlighted and on in the Audio sources submenu." width="800" height="480"></div>
-  <figcaption>Pandora highlighted in Audio sources.</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-pandora.png" alt="Pandora highlighted and on in the Audio sources submenu, between Source order and SiriusXM." width="800" height="480"></div>
+  <figcaption>Pandora highlighted in Audio sources (fresh-install default: On).</figcaption>
 </figure>
 
 ## Notes

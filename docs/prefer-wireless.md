@@ -21,6 +21,11 @@ Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and A
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-prefer-wireless.png" alt="Prefer wireless over USB highlighted and off in the Apple CarPlay submenu." width="800" height="480"></div>
+  <figcaption>Prefer wireless over USB highlighted in Apple CarPlay (fresh-install default: Off).</figcaption>
+</figure>
+
 ## Notes
 
 <p>This is a single shared preference (<code>prefer-wireless</code>) shown under both <strong>Apple CarPlay</strong> and <strong>Android Auto</strong> — toggling it in either submenu updates both. On the <strong>Android Auto</strong> submenu it is disabled while Android Auto itself is turned off, but remains accessible under <strong>Apple CarPlay</strong>.</p>

@@ -21,6 +21,11 @@ Reorder Mazda Connect’s Entertainment **Sources** list so phone and media sour
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-source-order.png" alt="Source order highlighted in the Audio sources submenu, showing Factory above Pandora and SiriusXM." width="800" height="480"></div>
+  <figcaption>Source order highlighted in Audio sources (fresh-install default: Factory).</figcaption>
+</figure>
+
 ## Notes
 
 <p>Defaults to <span class="oc-default oc-default--off">Factory order</span> (<strong>Factory</strong> in the list) so fresh installations keep Mazda’s standard Sources list. Choices save automatically and apply on the <strong>next full Mazda Connect startup</strong> (use <a href="apply-changes.md">Apply changes</a> to restart right away).</p>
@@ -28,6 +33,11 @@ Reorder Mazda Connect’s Entertainment **Sources** list so phone and media sour
 <p>When set to <strong>Factory order</strong>, no reordering hook code is loaded into Mazda’s UI. Not measured separately in startup or memory benchmarks (see <a href="performance.md">Performance evidence</a>). Live bench tests verified setting persistence, UI hook injection and restart on <strong>74.00.324A NA</strong>; <strong>74.00.324A EU</strong> and <strong>74.00.333A ADR</strong> are verified via offline firmware checks and ARMv7 QEMU, while real-car driving remains unqualified.</p>
 
 ## Options
+
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/source-order-choices.png" alt="Source order submenu showing Factory order selected above Phone and media first." width="800" height="480" loading="lazy"></div>
+  <figcaption>Source order choices with Factory order selected.</figcaption>
+</figure>
 
 | Choice | List label | Behavior |
 | --- | --- | --- |

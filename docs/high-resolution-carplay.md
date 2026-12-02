@@ -21,6 +21,11 @@ Render Apple CarPlay at `1024×608` (hardware-scaled to Mazda’s `800×480` dis
   </div>
 </dl>
 
+<figure class="oc-screen">
+  <div class="oc-screen-frame"><img src="assets/guide/setting-high-resolution-carplay.png" alt="High-resolution CarPlay highlighted and off in the Apple CarPlay submenu." width="800" height="480"></div>
+  <figcaption>High-resolution CarPlay highlighted in Apple CarPlay (fresh-install default: Off).</figcaption>
+</figure>
+
 ## Notes
 
 <p>Off (<span class="oc-default oc-default--off">Off</span>) by default so fresh installations keep Mazda’s stock <code>800×480</code> CarPlay layout. Works on both <strong>wired USB</strong> and <a href="wireless-carplay.md">Wireless CarPlay</a>.</p>

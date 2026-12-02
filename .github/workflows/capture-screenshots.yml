@@ -1,0 +1,110 @@
+name: Capture guide screenshots
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: capture-screenshots-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    name: Capture simulator guide screenshots (NA)
+    if: github.repository == 'aeharding/open-connect'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Checkout open-connect-sim
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: aeharding/open-connect-sim
+          ref: 5ee35e3521c178ff8d11fe9793d3c26028809166 # fix: add normal_state_gate on audio_manager so SM waits for ready_flag
+          path: .cmu-sim
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Restore simulator tool cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/open-connect-sim/qemu
+            ~/.cache/open-connect-sim/mesa/stage
+            ~/.cache/open-connect-sim/host
+          key: cmu-sim-tools-v2-${{ runner.os }}-${{ hashFiles('.cmu-sim/qemu/**', '.cmu-sim/guest/**', '.cmu-sim/host/**', '.cmu-sim/mesa/**') }}
+      - name: Install build and simulator dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 update -qq
+          sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -y --no-install-recommends \
+            install bubblewrap clang lld llvm gcc zlib1g-dev xvfb libgl1 libgl1-mesa-dri libglx-mesa0 libegl1 libegl-mesa0 openssh-client
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      - name: Prepare NA firmware rootfs and simulator binaries
+        env:
+          GH_TOKEN: ${{ secrets.CMU_FIRMWARE_TOKEN }}
+          CMU_FIRMWARE_REPO: ${{ vars.CMU_FIRMWARE_REPO || 'aeharding/open-connect-private-fixtures' }}
+          CMU_FIRMWARE_TAG: ${{ vars.CMU_FIRMWARE_TAG || 'v74.00.324A' }}
+          CMU_FIRMWARE_SHA256: ${{ vars.CMU_FIRMWARE_SHA256 || secrets.CMU_FIRMWARE_SHA256 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ] || [ -z "$CMU_FIRMWARE_SHA256" ]; then
+            echo "::error::CMU_FIRMWARE_TOKEN and CMU_FIRMWARE_SHA256 must be configured."
+            exit 1
+          fi
+          state_dir="$HOME/.cache/open-connect-sim"
+          dl_dir="$(mktemp -d)"
+          trap 'rm -rf "$dl_dir"' EXIT
+          gh release download "$CMU_FIRMWARE_TAG" \
+            --repo "$CMU_FIRMWARE_REPO" \
+            --pattern '*.up' \
+            --dir "$dl_dir"
+          unset GH_TOKEN
+          mapfile -t up_files < <(find "$dl_dir" -maxdepth 1 -type f -name '*.up' | sort)
+          if [ "${#up_files[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .up asset in $CMU_FIRMWARE_REPO@$CMU_FIRMWARE_TAG, found ${#up_files[@]}."
+            exit 1
+          fi
+          up_file="${up_files[0]}"
+          printf '%s  %s\n' "$CMU_FIRMWARE_SHA256" "$up_file" | sha256sum -c -
+          ./.cmu-sim/cmu-sim --state-dir "$state_dir" import --up "$up_file"
+          rm -rf "$dl_dir"
+          if [ ! -x "$state_dir/qemu/qemu-arm" ]; then
+            ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-qemu --user-only
+            rm -rf "$state_dir/qemu-build"
+          fi
+          if [ ! -x "$state_dir/mesa/stage/opt/cmu-lab-gl/bin/cmu-exec-agent" ]; then
+            ./.cmu-sim/cmu-sim --state-dir "$state_dir" build-mesa \
+              --rootfs "$state_dir/firmware/rootfs" --helpers-only
+            rm -rf "$state_dir/mesa/src" "$state_dir/mesa/dl" "$state_dir/mesa/sysroot"
+          fi
+      - name: Build unmodified release USB bundle
+        run: make release OUT=runs/release
+      - name: Capture guide screenshots
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          set -euo pipefail
+          state_dir="$HOME/.cache/open-connect-sim"
+          trap 'rm -rf "$state_dir/runs" "$state_dir/firmware"' EXIT
+          xvfb-run -a -s "-screen 0 800x480x24" python3 -B tests/run_cmu_sim.py \
+            --suite screenshots \
+            --run-name open-connect-guide-screenshots \
+            --sim-dir "$PWD/.cmu-sim" \
+            --state-dir "$state_dir" \
+            --artifacts-dir runs/guide-screenshots
+      - name: Upload captured guide screenshots
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: guide-screenshots
+          path: |
+            runs/guide-screenshots/guide/*.png
+            runs/guide-screenshots/guide/manifest.json
+            runs/guide-screenshots/summary.json
+          if-no-files-found: error
+          retention-days: 7

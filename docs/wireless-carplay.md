@@ -22,8 +22,8 @@ Connect your iPhone to CarPlay without plugging in a USB cable. Open Connect ena
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-wireless-carplay.png" alt="Wireless CarPlay highlighted and enabled in the CarPlay and Android Auto submenu." width="800" height="480"></div>
-  <figcaption>Wireless CarPlay highlighted (dev.19); shown on, with a fresh-install default of Off unless factory enabled.</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-wireless-carplay.png" alt="Wireless CarPlay highlighted and off in the Apple CarPlay submenu." width="800" height="480"></div>
+  <figcaption>Wireless CarPlay highlighted in Apple CarPlay (fresh-install default: Off, unless factory enabled).</figcaption>
 </figure>
 
 ## Notes

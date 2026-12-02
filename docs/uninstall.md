@@ -22,8 +22,8 @@ Remove Open Connect directly from Mazda Settings. You don’t need a USB drive o
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-uninstall.png" alt="Uninstall highlighted in the Open Connect menu, between Developer options and About." width="800" height="480"></div>
-  <figcaption>Uninstall highlighted (dev.19).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-uninstall.png" alt="Uninstall highlighted in the Open Connect menu, between disabled Apply changes and About." width="800" height="480"></div>
+  <figcaption>Uninstall highlighted in Open Connect, below Apply changes and above About.</figcaption>
 </figure>
 
 ## Notes

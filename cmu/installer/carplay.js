@@ -21,8 +21,13 @@ var ocCarPlay = (function (fw, win) {
   var focusList;
   var lastForegroundCtxt;
   var lastFocusCtxt;
+  var lastAppCtxt = {};
   var connectingAlert = false;
+  var connectingApp = "";
+  var connectingSrcSeq = 0;
   var connectingSeq = 0;
+  var reverseResumeApp = "";
+  var reverseResumeSeq = 0;
   var connectBoundarySeq = 0;
   var skipConnectUntil = 0;
 
@@ -94,7 +99,11 @@ var ocCarPlay = (function (fw, win) {
 
   function clearConnectingAlert() {
     connectingAlert = false;
+    connectingApp = "";
+    connectingSrcSeq = 0;
     connectingSeq = 0;
+    reverseResumeApp = "";
+    reverseResumeSeq = 0;
     connectBoundarySeq = seqNum;
   }
 
@@ -109,8 +118,18 @@ var ocCarPlay = (function (fw, win) {
       return;
     }
     if (isConnectingCtx(uiaId, ctxtId, params)) {
-      if (ctxSeq ? ctxSeq > connectBoundarySeq : connectBoundarySeq === 0) {
+      var resumeMatch = !!(
+        fromFocus &&
+        reverseResumeApp &&
+        uiaId === reverseResumeApp &&
+        ctxSeq === reverseResumeSeq
+      );
+      reverseResumeApp = "";
+      reverseResumeSeq = 0;
+      if ((ctxSeq ? ctxSeq > connectBoundarySeq : connectBoundarySeq === 0) || resumeMatch) {
         connectingAlert = true;
+        connectingApp = uiaId;
+        connectingSrcSeq = ctxSeq;
         connectingSeq = seqNum;
       }
     } else if (connectingAlert) {
@@ -119,11 +138,17 @@ var ocCarPlay = (function (fw, win) {
       } else if (fromFocus && uiaId === "system" && (!ctxSeq || ctxSeq < connectingSeq)) {
         return;
       } else if (uiaId === "backupparking") {
-        connectingAlert = false;
-        connectingSeq = 0;
+        var resumeApp = connectingApp && connectingApp !== "system" ? connectingApp : "";
+        var resumeSeq = resumeApp ? connectingSrcSeq : 0;
+        clearConnectingAlert();
+        reverseResumeApp = resumeApp;
+        reverseResumeSeq = resumeSeq;
       } else {
         clearConnectingAlert();
       }
+    } else if (uiaId !== "backupparking") {
+      reverseResumeApp = "";
+      reverseResumeSeq = 0;
     }
   }
 
@@ -179,6 +204,9 @@ var ocCarPlay = (function (fw, win) {
       focusList = msg.appIdList;
     }
     if (msg.msgType === "ctxtChg") {
+      if (msg.uiaId && msg.ctxtId && msg.ctxtId !== "Idle") {
+        lastAppCtxt[msg.uiaId] = msg;
+      }
       var isForeground = msg.uiaId === fw.getCurrentApp() ||
         (focusList && focusList[0] && focusList[0].id === msg.uiaId);
       if (isForeground && msg.ctxtId !== "Idle") {
@@ -289,13 +317,14 @@ var ocCarPlay = (function (fw, win) {
     var currentCtx = api.copy(curObj) || [appId, "", 0];
     api.focus = ++seqNum;
     if (String(currentCtx) !== String(lastFocusCtxt)) {
-      observeContext(
-        currentCtx[0],
-        currentCtx[1],
-        curObj && curObj.params,
-        true,
-        curObj && curObj._cp ? curObj._cp.seq : 0
-      );
+      var curSeq = curObj && curObj._cp ? curObj._cp.seq : 0;
+      var curParams = curObj && curObj.params;
+      var latest = lastAppCtxt[currentCtx[0]];
+      if (latest && latest.ctxtId === currentCtx[1] && latest._cp && latest._cp.seq > curSeq) {
+        curSeq = latest._cp.seq;
+        curParams = latest.params;
+      }
+      observeContext(currentCtx[0], currentCtx[1], curParams, true, curSeq);
       tapMessage({msgType: "ctxtChg", _cp: {seq: seqNum, ctx: currentCtx, focus: 1}});
     }
     lastFocusCtxt = currentCtx;

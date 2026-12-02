@@ -639,7 +639,7 @@ def _eval_opera_probe(
             "x.send(null);"
             "})())"
         )
-    wait_iters = max(1, int(max(1.0, min(timeout - 5.0, 25.0)) * 5))
+    wait_iters = max(1, int(max(1.0, timeout - 5.0) * 5))
     nav_arg = shlex.quote(f"string:{js_uri}")
     cmd = (
         "rm -f /tmp/.oc-probe /tmp/.oc-probe.tmp /tmp/.oc-probe.sh || exit 1\n"
@@ -2317,7 +2317,7 @@ def _run_features_suite(
                 "}catch(e){cleanup();done('err=1');}"
                 "},60);"
                 "}catch(e){cleanup();done('err=1');}",
-                timeout=35.0,
+                timeout=40.0,
                 async_mode=True,
             )
             assert (

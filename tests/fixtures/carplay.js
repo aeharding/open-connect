@@ -781,15 +781,17 @@ f.connect(true);
 assert.equal(f.count(),1,'non-CarPlay SourceReconnect does not suppress CarPlay autoshow');
 
 // Clicking on-screen Home (Global.IntentHome) during ConnectingDevice on a reconnect
-// (where firstConnection=false) skips autoshow EVEN IF SendCPSessionState(true) arrives
-// before HomeScreen (isolates the fw.sendEventToMmui wrapper).
+// (where firstConnection=false) suppresses edge creation immediately in SendCPSessionState(true),
+// isolating the fw.sendEventToMmui wrapper (without it, f.session(true) creates a non-null edge).
 f=fixture();
 f.connect(true);assert.equal(f.count(),1);
 f.session(false);
 f.native('carplay','ConnectingDevice');
 f.fw.sendEventToMmui('common','Global.IntentHome');
-f.connect(true);
-assert.equal(f.count(),1,'Global.IntentHome wrapper skips reconnect autoshow before HomeScreen arrives');
+f.session(true);
+assert.equal(f.ctx.ocCarPlay.edge(),null,'Global.IntentHome wrapper prevents edge creation before HomeScreen arrives');
+f.menu(true);f.advance();
+assert.equal(f.count(),1,'Global.IntentHome wrapper skips reconnect autoshow');
 
 // Wireless CarPlay SourceReconnect (audioSource='CarPlayWifi') -> Home also skips autoshow (#379).
 f=fixture();
@@ -885,7 +887,6 @@ assert.equal(f.count(),1,'stale cached SourceReconnect(CarPlay) on post-disconne
 // after carplayApp loads -> pressing Home still skips autoshow.
 f=fixture();
 const lazyMsg={msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:30};
-f.background('carplay','ConnectingDevice',30);
 f.fw.routeMmuiMsg(lazyMsg);
 f.apps.carplay._currentContext=null;
 f.focus('carplay');
@@ -896,6 +897,78 @@ f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:31});
 f.focus('system');
 f.connect(true);
 assert.equal(f.count(),0,'lazy-loaded carplay/ConnectingDevice delivered via _handleMessage still suppresses on Home');
+
+// R2-B1: Stock mutable BaseApp._handleContext mutates contextSeq in place when (uiaId, ctxtId) is unchanged,
+// retaining the old object's _cp.seq. Verify repeat ConnectingDevice and fresh Applications return still work.
+function mutableFixture() {
+  const x=fixture();
+  x.contexts(function(m) {
+    if(this.isContextDifferent(this._currentContext,m))this._currentContext=m;
+    else this._currentContext.contextSeq=m.contextSeq;
+  },differentContext);
+  return x;
+}
+// R2-B1 #1: Repeat carplay/ConnectingDevice after Home-skip + silent connect/disconnect still suppresses on Home.
+f=mutableFixture();
+f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:11});f.focus('carplay');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:12});f.focus('system');
+f.connect(true);assert.equal(f.count(),0,'first Home-skip suppresses');
+f.session(false);
+f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:13});f.focus('carplay');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:14});f.focus('system');
+f.connect(true);assert.equal(f.count(),0,'repeat carplay/ConnectingDevice under mutable BaseApp still suppresses (R2-B1 #1)');
+
+// R2-B1 #2: Retry carplay/ConnectingDevice after TimedSbn_CarplaySessionFailure still suppresses on Home.
+f=mutableFixture();
+f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:15});f.focus('carplay');
+f.msg('TimedSbn_CarplaySessionFailure',{});
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:16});f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:17});f.focus('carplay');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:18});f.focus('system');
+f.connect(true);assert.equal(f.count(),0,'retry carplay/ConnectingDevice after session failure still suppresses (R2-B1 #2)');
+
+// R2-B1 #3: Repeat btpairing/ConnectingDevice after Home-skip still suppresses on Home.
+f=mutableFixture();
+f.send({msgType:'ctxtChg',uiaId:'btpairing',ctxtId:'ConnectingDevice',contextSeq:19});f.focus('btpairing');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:20});f.focus('system');
+f.connect(true);assert.equal(f.count(),0);
+f.session(false);
+f.send({msgType:'ctxtChg',uiaId:'btpairing',ctxtId:'ConnectingDevice',contextSeq:21});f.focus('btpairing');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:22});f.focus('system');
+f.connect(true);assert.equal(f.count(),0,'repeat btpairing/ConnectingDevice under mutable BaseApp still suppresses (R2-B1 #3)');
+
+// R2-B1 #4: Fresh return to system/Applications under mutable BaseApp clears connectingAlert so a much-later
+// Home press from Applications does NOT falsely suppress CarPlay autoshow.
+f=mutableFixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'Applications',contextSeq:23});f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:24});f.focus('carplay');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'Applications',contextSeq:25});f.focus('system');
+f.advance(30000);
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:26});f.focus('system');
+f.connect(true);assert.equal(f.count(),1,'fresh system/Applications return under mutable BaseApp clears connectingAlert (R2-B1 #4)');
+
+// R2-B2 #1: SourceReconnect(CarPlay) -> backupparking -> focusStack([system]) BEFORE ctxtChg(HomeScreen)
+// must NOT re-arm connectingAlert from cached SourceReconnect(CarPlay) or suppress boot autoshow.
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:27,params:{payload:{audioSource:'CarPlay'}}});
+f.focus('system');
+f.native('backupparking','TVMCameraDisplay');
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:28});
+f.advance(3000);
+f.connect(true);assert.equal(f.count(),1,'focusStack-first reverse exit after SourceReconnect(CarPlay) does not suppress (R2-B2 #1)');
+
+// R2-B2 #2: SourceReconnect(CarPlay) -> carplay/ConnectingDevice -> backupparking -> focusStack([system])
+// BEFORE ctxtChg(HomeScreen) must NOT re-arm connectingAlert from cached SourceReconnect(CarPlay).
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:29,params:{payload:{audioSource:'CarPlay'}}});
+f.focus('system');
+f.native('carplay','ConnectingDevice');
+f.native('backupparking','TVMCameraDisplay');
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:30});
+f.advance(3000);
+f.connect(true);assert.equal(f.count(),1,'focusStack-first reverse exit after SourceReconnect->ConnectingDevice does not suppress (R2-B2 #2)');
 
 }
 backgroundReplay();

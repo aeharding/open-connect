@@ -91,13 +91,18 @@ Host code lives in tooling/open_connect/, with tests in tests/.
 The offline runner includes the CLI and bench profile and opens no physical device.
 The installed entry point is oc; python -m open_connect is equivalent.
 
-CI runs those host checks on Linux with Python 3.13 for every PR and main push:
+CI runs on Linux with Python 3.13 for every PR and `main` push:
 `Host checks` (lint, format, `make check-ui`, `make release`, and the installed CLI
-dry-run outside the checkout), three sharded `Offline tests (1/3..3/3)` jobs, and
+dry-run outside the checkout), three sharded `Offline tests (1/3..3/3)` jobs,
 `ARMv7 QEMU userspace tests` (running the unmodified `make release` ARMv7 binaries
-and synthetic ARMv7 lifecycle binaries under `qemu-arm` with BusyBox on tmpfs). Require the CI jobs to pass alongside
-adversarial review before merging. To apply formatting
-locally, run `.venv/bin/ruff format tooling tests`.
+and synthetic ARMv7 lifecycle binaries under `qemu-arm` with BusyBox on tmpfs), and
+a 6-job `CMU simulator E2E` matrix (`[na, eu, adr]` × `[lifecycle, features]`,
+optional on forks or when private firmware fixtures are unconfigured) running
+`tests/run_cmu_sim.py` against `open-connect-sim`. On `v*` release tags in
+`aeharding/open-connect`, CI also runs `Build release changelog` (`changelog`) and
+`Publish release` (`release`) after `host`, `host-tests`, and `arm-qemu` pass.
+Require the CI jobs to pass alongside adversarial review before merging. To apply
+formatting locally, run `.venv/bin/ruff format tooling tests`.
 
 Ruff covers tooling/ and tests/. The offline suite includes the public CLI,
 publication/undo with real local files and mappings, generated video,
@@ -135,8 +140,10 @@ See [documentation guidance](docs/documentation.md) for content and publication 
 
 Use the [maintained installer workflow](docs/installer-development.md) for bench
 verification. Report missing private OEM inputs rather than claiming their checks passed.
-Read [bench setup](docs/bench-setup.md), [CLI usage](docs/cli.md) and the current
-[lab state](docs/bench-state.txt) before operating the project's bench.
+Read [bench setup](docs/bench-setup.md), [CLI usage](docs/cli.md), and the local
+gitignored `.bench-state/hardware.md` (if present) before operating a live bench;
+[docs/bench-state.txt](docs/bench-state.txt) is a frozen historical handoff, not
+live lab state.
 One operator owns UART and cleanup.
 
 Before implementing a substantive patch, state the user-visible outcome, the
@@ -166,7 +173,8 @@ inventing a general framework. Git history preserves retired implementations.
 Only original AGPL-compatible code and sanitized findings belong in commits.
 Never add OEM binaries/sources, credentials, private captures or the noncommercial
 comparison adaptations. See [THIRD_PARTY.md](THIRD_PARTY.md).
-Support one exact firmware baseline: currently 74.00.324A NA.
+Support exact pinned v74 firmware baselines: currently `74.00.324A NA` (`cmu150_NA`),
+`74.00.324A EU` (`cmu150_EU`), and `74.00.333A ADR` (`cmu150_ADR`).
 
 Use [PLAN.md](PLAN.md) for priorities and [STEERING.md](STEERING.md) for product
 direction. Update useful findings after results, not a journal after every command.

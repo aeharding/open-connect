@@ -143,7 +143,7 @@
                                             oc_diag_run acc_off || :
                                         fi
                                     else
-                                        if [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
+                                        if [ "$acc_off_sent" = 0 ] && [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
                                             boot_tries=$((boot_tries + 1))
                                             ticks=0
                                             if oc_diag_run boot; then

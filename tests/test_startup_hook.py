@@ -828,10 +828,20 @@ class StartupHookAndJoinTests(unittest.TestCase):
                             break
                         time.sleep(0.01)
                     if mode == "after_failed_boot":
-                        self.assertEqual(events[:2], ["boot", "acc_off"])
+                        # Verify post-acc_off ticks with acc=0 and usb_seen=0 do not trigger a slow boot retry.
+                        post_tick = tick_count()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and tick_count() < post_tick + 3:
+                            time.sleep(0.01)
+                        events = events_log.read_text().splitlines() if events_log.exists() else []
+                        self.assertEqual(events, ["boot", "acc_off"])
                     else:
-                        self.assertGreaterEqual(len(events), 1)
-                        self.assertEqual(events[0], "acc_off")
+                        post_tick = tick_count()
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and tick_count() < post_tick + 3:
+                            time.sleep(0.01)
+                        events = events_log.read_text().splitlines() if events_log.exists() else []
+                        self.assertEqual(events, ["acc_off"])
                     (ram / "boot-id").unlink()
                     deadline = time.monotonic() + 3.0
                     while time.monotonic() < deadline:

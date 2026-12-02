@@ -71,14 +71,14 @@ if test "${1:-}" = --diag-body; then
         test -r "$proc_dir/stat" || continue
         comm=
         if test -r "$proc_dir/comm"; then
-            IFS= read -r comm < "$proc_dir/comm" 2>/dev/null || :
+            IFS= read -r comm 2>/dev/null < "$proc_dir/comm" || :
         fi
         fds=-
         case "$comm" in
             carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|L_jciBCA|jci-linux_imx6_|lvds_service|opera|ignition|hostapd|aap_service|ipoddev_full_au|dmserver|bds|BdsMainThread|L_jciBTHF|L_jciBTAUDIO|audio_manager|devicemanager|L_jciCDRP|L_blm_nms_svc|udhcpd|syslog-ng)
                 if test -d "$proc_dir/fd" && test -r "$proc_dir/fd"; then
                     set -- "$proc_dir"/fd/*
-                    if test -e "$1" || test -L "$1"; then
+                    if test "$#" -gt 1 || test -e "$1" || test -L "$1"; then
                         fds=$#
                     else
                         fds=0
@@ -252,7 +252,7 @@ if test "${1:-}" = --diag-body; then
         fi
         tail -n "$log_scan" /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
-                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch|BTHF|BTAUDIO|A2DP|AVRCP|SCO|AudioManagement|audio_manager|audioMgr|AudioFocus|ALSA|xrun|underrun|PowerMgr|Shutdown|Watchdog|OOM|Out of memory|SIGSEGV|segfault|sm_svclauncher/ &&
+                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch|BTHF|BTAUDIO|A2DP|AVRCP|(^|[^A-Z])SCO([^A-Z]|$)|AudioManagement|audio_manager|audioMgr|AudioFocus|ALSA|xrun|underrun|PowerMgr|Shutdown|Watchdog|OOM|Out of memory|SIGSEGV|segfault|sm_svclauncher/ &&
                 !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|LimitedUI not change|AudioFocusChangeNotify.*not support|Ignore this event\. because the same entityType\.|ScreenResourceState\.cpp:432 SelectDevice.*not support/ &&
                 (!/Info .*\[PlatformAudio\] ### CarPlayAudio(Prepare|Start|Stop|ConnectionStatus Notify Success)/ || /TUI|tuireader|errno|Error/) &&
                 tolower($0) !~ d

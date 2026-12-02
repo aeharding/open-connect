@@ -769,11 +769,13 @@ class SessionDiagBodyTests(unittest.TestCase):
             )
             fake_bb.chmod(0o700)
 
-            # Build a 300-event syslog plus benign/interleaved PlatformAudio lines at the newest end.
-            log_lines = [f"CarPlay event #{i:03d}" for i in range(1, 297)]
+            # Build a 300-event syslog plus benign/interleaved PlatformAudio and SCO boundary lines.
+            log_lines = [f"CarPlay event #{i:03d}" for i in range(1, 296)]
             log_lines.extend(
                 [
+                    "00:36:50.245 UnrelatedApp DISCONNECT unrelated noise",
                     "00:36:50.246 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
+                    "00:46:00.227 AudioSvc HFP_SCO audio link opened",
                     "00:46:00.228 Std[] Info (: )  TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
                     "00:46:00.229 Std[] Info (: ) tuireader flush [PlatformAudio] ### CarPlayAudioStop called",
                     "00:46:00.230 Std[] Info (: ) errno=5 [PlatformAudio] ### CarPlayAudioPrepare - audioType=0",
@@ -826,8 +828,10 @@ class SessionDiagBodyTests(unittest.TestCase):
 
             sys_per = out_per.split("=== SYSTEM LOG (filtered) ===\n", 1)[1].splitlines()
             self.assertEqual(len(sys_per), 220)
-            # 296 numbered + 4 preserved interleaved/error [PlatformAudio] = 300 kept -> newest 220 start at #081.
+            # 295 numbered + 1 HFP_SCO + 4 preserved interleaved/error [PlatformAudio] = 300 kept -> newest 220 start at #081.
             self.assertEqual(sys_per[0], "CarPlay event #081")
+            self.assertIn("HFP_SCO audio link opened", sys_per[-5])
+            self.assertFalse(any("UnrelatedApp DISCONNECT" in ln for ln in sys_per))
             self.assertIn("TUI reader thread: errno = 2822839", sys_per[-4])
             self.assertIn("tuireader flush", sys_per[-3])
             self.assertIn("errno=5", sys_per[-2])

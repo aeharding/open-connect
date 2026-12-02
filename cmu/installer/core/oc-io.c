@@ -155,6 +155,11 @@ long oc_block(void) {
     sigemptyset(&mask); sigaddset(&mask,SIGHUP); sigaddset(&mask,SIGINT); sigaddset(&mask,SIGTERM); sigaddset(&mask,SIGPIPE);
     return sigprocmask(SIG_BLOCK,&mask,0)<0?-errno:0;
 }
+long oc_unblock(void) {
+    sigset_t mask;
+    sigemptyset(&mask); sigaddset(&mask,SIGHUP); sigaddset(&mask,SIGINT); sigaddset(&mask,SIGTERM); sigaddset(&mask,SIGPIPE);
+    return sigprocmask(SIG_UNBLOCK,&mask,0)<0?-errno:0;
+}
 void oc_cut(const char *phase) {
     const char *cut=getenv("OC_BOOT_CUT");
     if (cut && oc_equal(cut,phase)) _exit(97);
@@ -385,6 +390,10 @@ long oc_umount_detach(const char *target) { return oc_syscall4(52,(long)target,1
 long oc_block(void) {
     oc_u64 mask=20483; /* HUP, INT, TERM, PIPE. */
     return oc_syscall4(175,0,(long)&mask,0,8);
+}
+long oc_unblock(void) {
+    oc_u64 mask=20483; /* HUP, INT, TERM, PIPE. */
+    return oc_syscall4(175,1,(long)&mask,0,8);
 }
 int oc_stock_meta(int root, OcMeta *stock) { return oc_stat(root,stock)>=0; }
 #ifdef OC_TEST_PINFILE
@@ -764,6 +773,7 @@ int oc_run_cmd_io(const char *path, char *const argv[], int in_fd, int out_fd,
         return -1;
     }
     if (pid==0) {
+        (void)oc_unblock();
         if (keep_fd>=0 && oc_set_cloexec(keep_fd,0)<0) oc_exit(127);
         if (pfd[0]>=0) (void)oc_close(pfd[0]);
         int wfd=cap_buf ? pfd[1] : out_fd;

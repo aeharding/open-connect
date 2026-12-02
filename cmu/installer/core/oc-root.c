@@ -553,7 +553,9 @@ int oc_open_single_usb_file(int root, const char *filename, oc_u64 max_size,
 int oc_usb_remount(int root, const char *target, int rw) {
 #if defined(OC_HOST) || defined(OC_TEST_PINFILE)
 #ifdef OC_HOST
-    if (getenv("OC_HOST_USB_REMOUNT_FAIL")) return 0;
+    const char *rf=getenv("OC_HOST_USB_REMOUNT_FAIL");
+    int rw_late=rf && oc_equal(rf,"rw_late");
+    if (rf && !rw_late) return 0;
 #endif
     char *buf=oc_big_buf, *out=oc_big_buf+16384;
     int n=oc_text(root,"proc/self/mounts",buf,16384,0);
@@ -610,6 +612,9 @@ int oc_usb_remount(int root, const char *target, int rw) {
     if (fd<0) return 0;
     int ok=oc_write_all((int)fd,out,used);
     if (oc_close((int)fd)<0) ok=0;
+#ifdef OC_HOST
+    if (rw_late && rw) return 0;
+#endif
     return ok && oc_vfat_mount_mode(root,target)==(rw?1:2);
 #else
     char tbuf[32];

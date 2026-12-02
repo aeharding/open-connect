@@ -36,6 +36,15 @@ class StartupHookAndJoinTests(unittest.TestCase):
         cls._sel_bin = cls._shims / "open-connect-boot-select"
         cls._sel_bin.write_text('#!/bin/sh\neval "$OC_TEST_SELECTOR_BODY"\n')
         cls._sel_bin.chmod(0o700)
+        real_sleep = shutil.which("sleep") or "/bin/sleep"
+        cls._sleep_shim = cls._shims / "watcher-sleep"
+        cls._sleep_shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "${1:-}" = __warmup ]; then exit 0; fi\n'
+            'if [ -n "${1:-}" ]; then printf "1\\n" >> "$1"; fi\n'
+            f"exec {shlex.quote(real_sleep)} 0.02\n"
+        )
+        cls._sleep_shim.chmod(0o700)
         cls._recover_tools = cls._shims / "recover-tools"
         cls._recover_tools.mkdir(mode=0o700)
         (cls._recover_tools / "id").write_text("#!/bin/sh\necho 0\n")
@@ -60,6 +69,7 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 timeout=10,
             )
             subprocess.run([str(cls._timeout_bin), "-t", "5", "true"], check=True, timeout=10)
+            subprocess.run([str(cls._sleep_shim), "__warmup"], check=True, timeout=10)
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -378,9 +388,11 @@ class StartupHookAndJoinTests(unittest.TestCase):
             root = Path(td).resolve()
             tools = root / "tools"
             tools.mkdir()
+            timeout_log = root / "timeout.log"
             (tools / "timeout").write_text(
                 f"#!{sys.executable}\nimport os, sys\n"
                 "args = sys.argv[1:]\n"
+                f"with open({str(timeout_log)!r}, 'a') as f: f.write(' '.join(args) + '\\n')\n"
                 "if len(args) >= 2 and args[0] == '-t': args = args[2:]\n"
                 "os.execvp(args[0], args)\n"
             )
@@ -400,7 +412,7 @@ class StartupHookAndJoinTests(unittest.TestCase):
             )
             (tools / "readlink").chmod(0o700)
 
-            def run_case(damage: str | None) -> tuple[bool, str]:
+            def run_case(damage: str | None) -> tuple[int, bool, str]:
                 sub = root / f"case-{damage or 'ok'}"
                 data = sub / "data"
                 ram = sub / "ram"
@@ -419,10 +431,15 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 )
                 flush_bin.chmod(0o700)
 
-                sess_src = "#!/bin/sh\nif [ \"${1:-}\" = --diag-body ]; then printf 'BODY_OK\\n'; exit 0; fi\n"
+                sess_src = (
+                    '#!/bin/sh\nif [ "${1:-}" = --diag-body ]; then '
+                    "printf 'BODY_OK:%s\\n' \"${2:-}\"; exit 0; fi\n"
+                )
+                inst_exit = "1" if damage == "install_fail" else "0"
                 inst_src = (
                     "#!/bin/sh\n"
                     f'body=$(cat); printf \'%s|%s\\n\' "$2" "$body" > {shlex.quote(str(capture))}\n'
+                    f"exit {inst_exit}\n"
                 )
                 sess_sha = hashlib.sha256(sess_src.encode()).hexdigest()
                 inst_sha = hashlib.sha256(inst_src.encode()).hexdigest()
@@ -486,13 +503,29 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     timeout=10,
                     env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]},
                 )
-                self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertEqual(list(ram.glob(".diag-*")), [])
-                return capture.exists(), (capture.read_text().strip() if capture.exists() else "")
+                return (
+                    res.returncode,
+                    capture.exists(),
+                    (capture.read_text().strip() if capture.exists() else ""),
+                )
 
-            ran, got = run_case(None)
+            rc_ok, ran, got = run_case(None)
+            self.assertEqual(rc_ok, 0)
             self.assertTrue(ran)
-            self.assertEqual(got, "boot|BODY_OK")
+            self.assertEqual(got, "boot|BODY_OK:boot")
+            t_calls = timeout_log.read_text().splitlines()
+            self.assertTrue(
+                any(ln.startswith("-t 15 sh ") and "--diag-body boot" in ln for ln in t_calls),
+                t_calls,
+            )
+            self.assertTrue(
+                any(ln.startswith("-t 30 ") and "--write-diag boot" in ln for ln in t_calls),
+                t_calls,
+            )
+            rc_fail, ran_fail, _ = run_case("install_fail")
+            self.assertNotEqual(rc_fail, 0)
+            self.assertTrue(ran_fail)
             for bad in (
                 "bad_data_mode",
                 "symlink_data",
@@ -505,7 +538,8 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 "missing_flush",
             ):
                 with self.subTest(damage=bad):
-                    ran_bad, _ = run_case(bad)
+                    rc_bad, ran_bad, _ = run_case(bad)
+                    self.assertNotEqual(rc_bad, 0, f"oc_diag_run must return non-zero on {bad}")
                     self.assertFalse(ran_bad, f"oc_diag_run must fail closed on {bad}")
 
     def test_diag_watcher_runs_on_normal_and_oc_stock_and_exits_on_boot_id_removal(self):
@@ -525,10 +559,6 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 acc_val.write_text("1\n")
                 events_log = root / "events.log"
                 pid_file = root / "watcher.pid"
-                tools = root / "tools"
-                tools.mkdir()
-                (tools / "sleep").write_text(f"#!{sys.executable}\nimport time; time.sleep(0.05)\n")
-                (tools / "sleep").chmod(0o700)
 
                 hook = (ASSETS / "startup-hook.sh").read_text()
                 start = hook.index("oc_finish_selection() {")
@@ -539,12 +569,8 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
                 )
                 fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
-                fn_src = fn_src.replace(
-                    "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
-                    f"PATH={tools}:/usr/bin:/bin:/usr/sbin:/sbin",
-                )
                 # Standalone BusyBox runs built-in sleep without searching PATH.
-                fn_src = fn_src.replace("sleep 5", f"{shlex.quote(str(tools / 'sleep'))} 5")
+                fn_src = fn_src.replace("sleep 5", shlex.quote(str(self._sleep_shim)))
                 fn_src = fn_src.replace(
                     "done\n                        ) </dev/null >/dev/null 2>&1 &",
                     f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
@@ -592,6 +618,228 @@ class StartupHookAndJoinTests(unittest.TestCase):
                             break
                         time.sleep(0.02)
                     self.assertTrue(exited, f"watcher pid {wpid} did not exit after boot-id unlink")
+                finally:
+                    try:
+                        os.kill(wpid, 9)
+                    except ProcessLookupError:
+                        pass
+
+    def test_diag_watcher_retries_boot_until_success_and_caps_broken_drive(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+
+        def run_watcher_scenario(fail_limit: int, *, replug: bool = False):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                ram = root / "ram"
+                (ram / "ignition").mkdir(parents=True)
+                (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+                mnt_sda1 = root / "mnt/sda1"
+                mnt_sda1.mkdir(parents=True)
+                sentinel = mnt_sda1 / "open-connect-log"
+                sentinel.write_text("")
+                acc_val = root / "acc_value"
+                acc_val.write_text("0\n")
+                events_log = root / "events.log"
+                ticks_log = root / "ticks.log"
+                count_file = root / "boot.count"
+                count_file.write_text("0\n")
+                pid_file = root / "watcher.pid"
+
+                def tick_count() -> int:
+                    return len(ticks_log.read_text().splitlines()) if ticks_log.exists() else 0
+
+                def wait_ticks(target: int, timeout: float = 3.0) -> None:
+                    dl = time.monotonic() + timeout
+                    while time.monotonic() < dl:
+                        if tick_count() >= target:
+                            return
+                        time.sleep(0.01)
+                    self.fail(f"watcher reached {tick_count()} ticks, expected >= {target}")
+
+                hook = (ASSETS / "startup-hook.sh").read_text()
+                start = hook.index("oc_finish_selection() {")
+                end = hook.index('\n        if test "$oc_result" = 95', start)
+                fn_src = hook[start:end]
+                fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+                fn_src = fn_src.replace(
+                    "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+                )
+                fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+                fn_src = fn_src.replace(
+                    "sleep 5",
+                    f"{shlex.quote(str(self._sleep_shim))} {shlex.quote(str(ticks_log))}",
+                )
+                fn_src = fn_src.replace(
+                    "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                    f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                    f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+                )
+                stub = (
+                    "oc_diag_run() {\n"
+                    f"  read -r c < {shlex.quote(str(count_file))}\n"
+                    "  c=$((c + 1))\n"
+                    f'  printf "%s\\n" "$c" > {shlex.quote(str(count_file))}\n'
+                    f'  printf "%s:%s\\n" "$1" "$c" >> {shlex.quote(str(events_log))}\n'
+                    f'  [ "$c" -gt {fail_limit} ]\n'
+                    "}\n"
+                )
+                driver = root / "watch.sh"
+                driver.write_text(stub + "oc_result=0\n" + fn_src + "\noc_finish_selection\n")
+                res = subprocess.run(
+                    [*shell, str(driver)], capture_output=True, text=True, timeout=10
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                wpid = int(pid_file.read_text().strip())
+                try:
+                    expected_first = 3 if fail_limit == 2 else 5
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        lines = events_log.read_text().splitlines() if events_log.exists() else []
+                        if len(lines) >= expected_first:
+                            break
+                        time.sleep(0.01)
+                    # Wait deterministically for several extra ticks to verify no further retries.
+                    wait_ticks(tick_count() + 3)
+                    before_replug = (
+                        events_log.read_text().splitlines() if events_log.exists() else []
+                    )
+                    after_replug = before_replug
+                    if replug:
+                        sentinel.unlink()
+                        # Waiting +2 ticks after unlink guarantees at least one full loop
+                        # iteration evaluated has_usb=0 before sentinel is recreated.
+                        wait_ticks(tick_count() + 2)
+                        sentinel.write_text("")
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline:
+                            after_replug = events_log.read_text().splitlines()
+                            if len(after_replug) > len(before_replug):
+                                break
+                            time.sleep(0.01)
+                    (ram / "boot-id").unlink()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(wpid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
+                    return before_replug, after_replug
+                finally:
+                    try:
+                        os.kill(wpid, 9)
+                    except ProcessLookupError:
+                        pass
+
+        # 1) Transient failure twice -> succeeds on 3rd attempt and latches usb_seen=1.
+        transient, _ = run_watcher_scenario(fail_limit=2)
+        self.assertEqual(transient, ["boot:1", "boot:2", "boot:3"])
+
+        # 2) Permanently failing drive -> caps at 5 attempts, then resets on USB unplug/replug.
+        capped, replugged = run_watcher_scenario(fail_limit=99, replug=True)
+        self.assertEqual(capped, ["boot:1", "boot:2", "boot:3", "boot:4", "boot:5"])
+        self.assertGreater(len(replugged), 5)
+
+    def test_diag_watcher_prioritizes_acc_off_over_boot_retry(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+
+        for mode in ("after_failed_boot", "usb_inserted_on_acc_off"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                root = Path(td).resolve()
+                ram = root / "ram"
+                (ram / "ignition").mkdir(parents=True)
+                (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+                mnt_sda1 = root / "mnt/sda1"
+                mnt_sda1.mkdir(parents=True)
+                sentinel = mnt_sda1 / "open-connect-log"
+                if mode == "after_failed_boot":
+                    sentinel.write_text("")
+                acc_val = root / "acc_value"
+                acc_val.write_text("1\n")
+                events_log = root / "events.log"
+                ticks_log = root / "ticks.log"
+                pid_file = root / "watcher.pid"
+
+                def tick_count() -> int:
+                    return len(ticks_log.read_text().splitlines()) if ticks_log.exists() else 0
+
+                hook = (ASSETS / "startup-hook.sh").read_text()
+                start = hook.index("oc_finish_selection() {")
+                end = hook.index('\n        if test "$oc_result" = 95', start)
+                fn_src = hook[start:end]
+                fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+                fn_src = fn_src.replace(
+                    "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+                )
+                fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+                fn_src = fn_src.replace(
+                    "sleep 5",
+                    f"{shlex.quote(str(self._sleep_shim))} {shlex.quote(str(ticks_log))}",
+                )
+                fn_src = fn_src.replace(
+                    "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                    f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                    f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+                )
+                if mode == "after_failed_boot":
+                    # On the first boot attempt (while acc=1 was already read for tick 1),
+                    # drop ACC to 0 and fail boot so tick 2 sees acc=0 && acc_on=1 && usb_seen=0.
+                    stub = (
+                        "oc_diag_run() {\n"
+                        f'  printf "%s\\n" "$1" >> {shlex.quote(str(events_log))}\n'
+                        '  if [ "$1" = boot ]; then\n'
+                        f'    printf "0\\n" > {shlex.quote(str(acc_val))}\n'
+                        "    return 1\n"
+                        "  fi\n"
+                        "  return 0\n"
+                        "}\n"
+                    )
+                else:
+                    stub = (
+                        "oc_diag_run() {\n"
+                        f'  printf "%s\\n" "$1" >> {shlex.quote(str(events_log))}\n'
+                        "  return 0\n"
+                        "}\n"
+                    )
+                driver = root / "watch.sh"
+                driver.write_text(stub + "oc_result=0\n" + fn_src + "\noc_finish_selection\n")
+                res = subprocess.run(
+                    [*shell, str(driver)], capture_output=True, text=True, timeout=10
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                wpid = int(pid_file.read_text().strip())
+                try:
+                    if mode == "usb_inserted_on_acc_off":
+                        # Wait until watcher has latched acc_on=1 with no USB inserted.
+                        deadline = time.monotonic() + 3.0
+                        while time.monotonic() < deadline and tick_count() < 2:
+                            time.sleep(0.01)
+                        self.assertGreaterEqual(tick_count(), 2)
+                        # Drop ACC first, then insert USB so the first tick with USB sees acc=0.
+                        acc_val.write_text("0\n")
+                        sentinel.write_text("")
+                    deadline = time.monotonic() + 3.0
+                    events: list[str] = []
+                    while time.monotonic() < deadline:
+                        events = events_log.read_text().splitlines() if events_log.exists() else []
+                        if "acc_off" in events:
+                            break
+                        time.sleep(0.01)
+                    if mode == "after_failed_boot":
+                        self.assertEqual(events[:2], ["boot", "acc_off"])
+                    else:
+                        self.assertGreaterEqual(len(events), 1)
+                        self.assertEqual(events[0], "acc_off")
+                    (ram / "boot-id").unlink()
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        try:
+                            os.kill(wpid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
                 finally:
                     try:
                         os.kill(wpid, 9)

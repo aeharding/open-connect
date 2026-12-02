@@ -3,6 +3,7 @@
 set -eu
 
 if test "${1:-}" = --diag-body; then
+    diag_reason=${2:-}
     printf '=== SYSTEM ===\n'
     for kv in \
         loadavg:/proc/loadavg \
@@ -11,8 +12,12 @@ if test "${1:-}" = --diag-body; then
         bt_coex_state:/sys/devices/platform/sdhci-esdhc-imx.1/mmc_host/mmc0/mmc0:0001/mmc0:0001:2/wl12xx/bt_coex_state \
         tcp_low_latency:/proc/sys/net/ipv4/tcp_low_latency \
         tcp_rmem:/proc/sys/net/ipv4/tcp_rmem; do
-        if test -r "${kv#*:}" && read -r val < "${kv#*:}"; then
+        p=${kv#*:}
+        val=
+        if test -r "$p" && { read -r val < "$p" || test -n "$val"; } 2>/dev/null; then
             printf '%s=%s\n' "${kv%%:*}" "$val"
+        else
+            printf '%s=<unavailable>\n' "${kv%%:*}"
         fi
     done
 
@@ -65,7 +70,7 @@ if test "${1:-}" = --diag-body; then
     printf '%s\n' '--- snmp_tcp ---'
     awk '/^Tcp:/' /proc/net/snmp 2>/dev/null || :
     printf '%s\n' '--- net_tcp ---'
-    head -n 40 /proc/net/tcp 2>/dev/null || :
+    awk 'NR==1 || ($2 !~ /^0100007F:/ && $3 != "00000000:0000")' /proc/net/tcp 2>/dev/null | head -n 40 || :
     printf '%s\n' '--- wlan_arp ---'
     awk '$NF == "wlan0" && $1 ~ /^192\.168\.100\./' /proc/net/arp 2>/dev/null || :
 
@@ -79,17 +84,19 @@ if test "${1:-}" = --diag-body; then
     printf '%s\n' '--- iptables_dscp ---'
     timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head -n 30 || :
 
-    ip=$(awk '
-        $NF == "wlan0" && $1 ~ /^192\.168\.100\.[1-9][0-9]*$/ && $3 ~ /^0x[1-9a-fA-F]/ {
-            split($1, octets, ".")
-            if (octets[4] >= 1 && octets[4] <= 254) {
-                print $1
-                exit
-            }
-        }' /proc/net/arp 2>/dev/null || :)
-    if test -n "$ip"; then
-        printf '%s\n' '--- wlan_rtt ---'
-        timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :
+    if test "$diag_reason" != acc_off; then
+        ip=$(awk '
+            $NF == "wlan0" && $1 ~ /^192\.168\.100\.[1-9][0-9]*$/ && $3 ~ /^0x[1-9a-fA-F]/ {
+                split($1, octets, ".")
+                if (octets[4] >= 1 && octets[4] <= 254) {
+                    print $1
+                    exit
+                }
+            }' /proc/net/arp 2>/dev/null || :)
+        if test -n "$ip"; then
+            printf '%s\n' '--- wlan_rtt ---'
+            timeout -t 4 /bin/busybox ping -c 3 -W 1 -- "$ip" 2>/dev/null | head -n 15 || :
+        fi
     fi
 
     printf '=== HUD / DEVMGR ===\n'
@@ -119,7 +126,7 @@ if test "${1:-}" = --diag-body; then
         tail -n 6000 /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
                 /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource/ &&
-                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI/ &&
+                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|\[PlatformAudio\]|LimitedUI not change|AudioFocusChangeNotify.*not support/ &&
                 tolower($0) !~ d
             ' | tail -n 400 || :
     fi
@@ -184,8 +191,8 @@ trap 'exit 1' HUP INT TERM
 if test -x "$work/install" && test ! -L "$work/install"; then
     for v in sda1 sdb1 sdc1 sdd1; do
         if test -f "/tmp/mnt/$v/open-connect-log" && test ! -L "/tmp/mnt/$v/open-connect-log"; then
-            (sh "$work/session.sh" --diag-body </dev/null || :) |
-                timeout -t 20 "$work/install" --write-diag usb >/dev/null 2>&1 || :
+            (timeout -t 15 sh "$work/session.sh" --diag-body usb </dev/null || :) |
+                timeout -t 30 "$work/install" --write-diag usb >/dev/null 2>&1 || :
             break
         fi
     done

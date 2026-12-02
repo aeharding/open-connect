@@ -3177,8 +3177,9 @@ class NativeInstall(unittest.TestCase):
             self.assertNotEqual(r_dup.returncode, 0)
             (vol2 / "open-connect-log").unlink()
 
-            # 8) Busy diag.lock returns cleanly without modifying USB or blocking API lock.
-            import fcntl
+            # 8) Busy diag.lock returns cleanly after bounded retry without modifying USB.
+            import signal
+            import time
 
             with (ram / "diag.lock").open("r+b") as lf:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3187,6 +3188,142 @@ class NativeInstall(unittest.TestCase):
                 self.assertNotEqual(r_busy.returncode, 0)
                 self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 8a) Pipe mode reads stdin BEFORE acquiring diag.lock, snapshots header AFTER
+            #     stdin EOF (timestamp alignment), and retries transient diag.lock contention.
+            (ram / "touch-cp.diag").write_text("mt=1 gen=1 pre_stdin=1\n")
+            proc_pipe = subprocess.Popen(
+                [str(inst_bin), "--write-diag", "periodic"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                text=True,
+            )
+            assert proc_pipe.stdin is not None
+            try:
+                proc_pipe.stdin.write("part1\n")
+                proc_pipe.stdin.flush()
+                time.sleep(0.15)
+                # While install is blocked reading stdin, diag.lock MUST NOT be held.
+                with (ram / "diag.lock").open("r+b") as lf:
+                    fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    try:
+                        (ram / "touch-cp.diag").write_text("mt=1 gen=2 post_stdin=1\n")
+                        proc_pipe.stdin.write("part2\n")
+                        proc_pipe.stdin.close()
+                        time.sleep(0.35)
+                        # Must still be retrying diag.lock, not failing immediately.
+                        self.assertIsNone(proc_pipe.poll())
+                    finally:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+                p_out, p_err = proc_pipe.communicate(timeout=5)
+                self.assertEqual(proc_pipe.returncode, 0, (p_out, p_err))
+            finally:
+                if proc_pipe.poll() is None:
+                    proc_pipe.kill()
+                    proc_pipe.wait(timeout=5)
+            pipe_text = diag_p.read_text()
+            self.assertIn("part1\npart2\n", pipe_text)
+            self.assertIn("mt=1 gen=2 post_stdin=1\n", pipe_text)
+            self.assertNotIn("pre_stdin=1", pipe_text)
+            self.assertNotIn("[TRUNCATED]", pipe_text)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+
+            # 8a2) SIGTERM before remount kills cleanly (USB stays ro); SIGTERM mid-write
+            #      is blocked across remount,rw -> remount,ro so USB is never stranded rw,
+            #      then symmetrically unblocked on exit (both normal and remount,rw error).
+            os.utime(mounts_p, (1, 1))
+            r_term_pre = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="before-remount-body\n",
+                env={**env, "OC_BOOT_TERM": "diag_before_remount"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_term_pre.returncode, -signal.SIGTERM)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertNotIn("before-remount-body", diag_p.read_text())
+
+            r_term_rw = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="survived-term-body\n",
+                env={**env, "OC_BOOT_TERM": "diag_rw"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_term_rw.returncode, -signal.SIGTERM)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertFalse((vol / "open-connect-diagnostics.txt.tmp").exists())
+            self.assertIn("survived-term-body\n", diag_p.read_text())
+
+            # Error exit on remount,rw failure unblocks pending SIGTERM cleanly.
+            os.utime(mounts_p, (1, 1))
+            r_term_rw_fail = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="remount-fail-body\n",
+                env={
+                    **env,
+                    "OC_HOST_USB_REMOUNT_FAIL": "1",
+                    "OC_BOOT_TERM": "diag_remount_rw_fail",
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_term_rw_fail.returncode, -signal.SIGTERM)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertNotIn("remount-fail-body", diag_p.read_text())
+
+            # Late-failing remount,rw (flipped mount rw before returning failure) still
+            # remounts back to ro on cleanup before unblocking pending signals.
+            r_rw_late = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="rw-late-body\n",
+                env={**env, "OC_HOST_USB_REMOUNT_FAIL": "rw_late"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_rw_late.returncode, 0)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertNotIn("rw-late-body", diag_p.read_text())
+
+            r_rw_late_term = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="rw-late-term-body\n",
+                env={
+                    **env,
+                    "OC_HOST_USB_REMOUNT_FAIL": "rw_late",
+                    "OC_BOOT_TERM": "diag_remount_rw_fail",
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_rw_late_term.returncode, -signal.SIGTERM)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertNotIn("rw-late-term-body", diag_p.read_text())
+
+            # 8a3) Hitting the 128 KiB oc_diag_out cap (either raw stdin > 128 KiB or
+            #      header + stdin > 128 KiB) appends an explicit [TRUNCATED] marker.
+            for big_len in (140_000, 130_500):
+                with self.subTest(big_len=big_len):
+                    r_big = run_diag("periodic", ("X" * 99 + "\n") * (big_len // 100))
+                    self.assertEqual(r_big.returncode, 0, r_big.stderr)
+                    raw_bytes = diag_p.read_bytes()
+                    self.assertLessEqual(len(raw_bytes), 131072)
+                    big_text = raw_bytes.decode()
+                    self.assertTrue(
+                        big_text.startswith("=== OPEN CONNECT DIAGNOSTICS (OCDIAG1) ===\n")
+                    )
+                    self.assertTrue(big_text.endswith("\n[TRUNCATED]\n"))
+
+            # Reset index.txt back to 1 before 8b expects diag-001.txt / index=2.
+            (log_dir / "index.txt").write_text("1\n")
 
             # 8b) Manual export (--write-diag manual) requires a single FAT32 USB drive
             #     without open-connect-log sentinel, refuses 0 or >1 drives with clear codes,
@@ -3265,8 +3402,9 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("reason=usb\n", usb_text)
             self.assertIn("=== SYSTEM ===\n", usb_text)
 
-            # Execute the real session.sh --diag-body syslog, iw_info SSID redaction, and top_procs
-            # against temporary fixtures (works on macOS where /proc and /usr/sbin/iw are absent).
+            # Execute the real session.sh --diag-body syslog, net_tcp, sysctl <unavailable>,
+            # iw_info SSID redaction, top_procs, and acc_off ping skip against temporary fixtures
+            # (works on macOS where /proc and /usr/sbin/iw are absent).
             sample_log = root / "running.log"
             sample_log.write_text(
                 "CMU_NATIVE_BYPASS QuickStart ok\n"
@@ -3279,6 +3417,10 @@ class NativeInstall(unittest.TestCase):
                 "wlcore tx_retries=42 ok\n"
                 "TouchScreen event rate=50Hz\n"
                 "TUI reader thread: errno = 2\n"
+                "AirPlay Late frame #315 (196 ms)\n"
+                "carplayd [PlatformAudio] AudioQueue write 4096 bytes\n"
+                "GUI_CARPLAY LimitedUI not change (mask=0)\n"
+                "L_jciCARPLAY AudioFocusChangeNotify mode 3 not supported\n"
                 'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1457)"UnderSpeed"\n'
                 'MMUI_CARPLAY Unexpected event. Context=(1011)"CarPlayUI", event=(1410)"ExceedSpeed"\n'
                 "GUI_CARPLAY carplayApp: Unknown context CarPlayUI\n"
@@ -3291,6 +3433,15 @@ class NativeInstall(unittest.TestCase):
                 "\\ttype AP\\n\\tchannel 6 (2437 MHz), width: 20 MHz\\n\\ttxpower 20.00 dBm')\n"
             )
             fake_iw.chmod(0o700)
+            ping_marker = root / "ping.ran"
+            fake_bb = shim_dir / "fake-busybox"
+            fake_bb.write_text(
+                f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'ping':\n"
+                f"    Path({str(ping_marker)!r}).write_text(' '.join(sys.argv[1:]) + '\\n')\n"
+                "    print('64 bytes from 192.168.100.100: seq=0 ttl=64 time=7.500 ms')\n"
+            )
+            fake_bb.chmod(0o700)
             fake_proc = root / "fake-proc"
             (fake_proc / "101").mkdir(parents=True)
             (fake_proc / "202").mkdir(parents=True)
@@ -3304,21 +3455,60 @@ class NativeInstall(unittest.TestCase):
             (fake_proc / "303/stat").write_text(
                 "303 (idle) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 30\n"
             )
+            fake_tcp = fake_proc / "net_tcp"
+            fake_tcp.write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+                "   0: 00000000:1388 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1001\n"
+                "   1: 0100007F:3C23 0100007F:A1B2 01 00000000:00000000 00:00000000 00000000     0        0 1002\n"
+                "   2: 0164A8C0:1B58 6464A8C0:C350 01 00000100:00000200 02:00000010 00000001     0        0 1003\n"
+            )
+            fake_arp = fake_proc / "net_arp"
+            fake_arp.write_text(
+                "IP address       HW type     Flags       HW address            Mask     Device\n"
+                "192.168.100.100  0x1         0x2         aa:bb:cc:dd:ee:ff     *        wlan0\n"
+            )
+            fake_ll = fake_proc / "tcp_low_latency"
+            fake_ll.write_text("1\n")
+            fake_rmem = fake_proc / "tcp_rmem"
+            # Intentionally omit trailing newline to verify read-without-NL resilience.
+            fake_rmem.write_text("4096 87380 4194304")
             sess_log_test = sess_work / "session-log-test.sh"
             sess_log_test.write_text(
                 sess_src.replace("/var/log/running_log/log", str(sample_log))
                 .replace("/usr/sbin/iw", str(fake_iw))
+                .replace("/bin/busybox", str(fake_bb))
                 .replace("/proc/[0-9]*/stat", f"{fake_proc}/[0-9]*/stat")
+                .replace("/proc/net/tcp", str(fake_tcp))
+                .replace("/proc/net/arp", str(fake_arp))
+                .replace("/proc/sys/net/ipv4/tcp_low_latency", str(fake_ll))
+                .replace("/proc/sys/net/ipv4/tcp_rmem", str(fake_rmem))
+                .replace(
+                    "/sys/module/wl12xx/parameters/ap_ch_is_dominant",
+                    str(fake_proc / "missing_ap_ch"),
+                )
             )
             sess_log_test.chmod(0o700)
             flt = subprocess.run(
-                ["sh", str(sess_log_test), "--diag-body"],
+                ["sh", str(sess_log_test), "--diag-body", "periodic"],
                 env=s_env,
                 capture_output=True,
                 text=True,
                 timeout=15,
                 check=True,
             )
+            self.assertIn("tcp_low_latency=1\n", flt.stdout)
+            self.assertIn("tcp_rmem=4096 87380 4194304\n", flt.stdout)
+            self.assertIn("ap_ch_is_dominant=<unavailable>\n", flt.stdout)
+            net_tcp_block = flt.stdout.split("--- net_tcp ---\n", 1)[1].split(
+                "--- wlan_arp ---", 1
+            )[0]
+            self.assertIn("local_address rem_address", net_tcp_block)
+            self.assertIn("0164A8C0:1B58 6464A8C0:C350", net_tcp_block)
+            self.assertNotIn("0100007F:", net_tcp_block)
+            self.assertNotIn("00000000:0000", net_tcp_block)
+            self.assertIn("--- wlan_rtt ---\n", flt.stdout)
+            self.assertIn("time=7.500 ms", flt.stdout)
+            self.assertTrue(ping_marker.exists())
             self.assertIn("--- iw_info ---\n", flt.stdout)
             self.assertIn("channel 6 (2437 MHz)", flt.stdout)
             self.assertIn("txpower 20.00 dBm", flt.stdout)
@@ -3336,10 +3526,14 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("wlcore tx_retries=42 ok", sys_log_out)
             self.assertIn("TouchScreen event rate=50Hz", sys_log_out)
             self.assertIn("TUI reader thread: errno = 2", sys_log_out)
+            self.assertIn("AirPlay Late frame #315 (196 ms)", sys_log_out)
             for forbidden in (
                 "UnderSpeed",
                 "ExceedSpeed",
                 "Unknown context CarPlayUI",
+                "[PlatformAudio]",
+                "LimitedUI not change",
+                "AudioFocusChangeNotify",
                 "OCUSB|",
                 "0123456789abcdef",
                 "token=",
@@ -3350,6 +3544,19 @@ class NativeInstall(unittest.TestCase):
                 "ABCDEF123456",
             ):
                 self.assertNotIn(forbidden, sys_log_out)
+
+            # reason=acc_off MUST skip the 4 s wlan_rtt ping even when wlan0 ARP has an entry.
+            ping_marker.unlink()
+            flt_acc = subprocess.run(
+                ["sh", str(sess_log_test), "--diag-body", "acc_off"],
+                env=s_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertNotIn("--- wlan_rtt ---", flt_acc.stdout)
+            self.assertFalse(ping_marker.exists())
 
     def test_fresh_install_preflight_console_and_startup_refusals(self):
         with tempfile.TemporaryDirectory() as td:

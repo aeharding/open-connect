@@ -142,6 +142,7 @@ static inline int oc_run_cmd(const char *prog, char *const argv[], int out_fd, c
     return oc_run_cmd_io(prog,argv,-1,out_fd,out,out_cap,keep_fd);
 }
 long oc_block(void);
+long oc_unblock(void);
 #ifdef OC_HOST
 void oc_cut(const char *phase);
 #else

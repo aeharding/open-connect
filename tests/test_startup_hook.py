@@ -16,6 +16,55 @@ ASSETS = ROOT / "cmu/installer"
 
 
 class StartupHookAndJoinTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._shim_dir = tempfile.TemporaryDirectory()
+        cls._shims = Path(cls._shim_dir.name).resolve()
+        # Minimal BusyBox-style `timeout -t SEC CMD...` shims, created once per class
+        # and warmed on macOS so syspolicyd first-exec evaluation does not stall
+        # inside startup-hook.sh's 1 s `read -t 1` gate window under parallel load.
+        cls._timeout_bin = cls._shims / "timeout"
+        cls._timeout_bin.write_text('#!/bin/sh\nif [ "$1" = -t ]; then shift 2; fi\nexec "$@"\n')
+        cls._timeout_bin.chmod(0o700)
+        cls._bb_shim = cls._shims / "busybox"
+        cls._bb_shim.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = timeout ]; then shift; if [ "$1" = -t ]; then shift 2; fi; fi\n'
+            'exec "$@"\n'
+        )
+        cls._bb_shim.chmod(0o700)
+        cls._sel_bin = cls._shims / "open-connect-boot-select"
+        cls._sel_bin.write_text('#!/bin/sh\neval "$OC_TEST_SELECTOR_BODY"\n')
+        cls._sel_bin.chmod(0o700)
+        cls._recover_tools = cls._shims / "recover-tools"
+        cls._recover_tools.mkdir(mode=0o700)
+        (cls._recover_tools / "id").write_text("#!/bin/sh\necho 0\n")
+        (cls._recover_tools / "id").chmod(0o700)
+        (cls._recover_tools / "stat").write_text(
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            "a = sys.argv[1:]\n"
+            "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
+            "st = Path(a[-1]).lstat()\n"
+            "vals = {'a': format(st.st_mode & 0o777, 'o'), 'u': 0, 'g': 0}\n"
+            "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
+            "print(fmt)\n"
+        )
+        (cls._recover_tools / "stat").chmod(0o700)
+        if sys.platform == "darwin":
+            subprocess.run(
+                [str(cls._bb_shim), "timeout", "-t", "5", str(cls._sel_bin)],
+                env={**os.environ, "OC_TEST_SELECTOR_BODY": "exit 0"},
+                check=True,
+                timeout=10,
+            )
+            subprocess.run([str(cls._timeout_bin), "-t", "5", "true"], check=True, timeout=10)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._shim_dir.cleanup()
+
     def _run_hook(
         self,
         selector_body: str,
@@ -41,8 +90,14 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 ig_dir = ram / "ignition"
                 ig_dir.mkdir(mode=0o700)
                 ig_bin = ig_dir / "ignition"
-                ig_bin.write_text(f"#!/bin/sh\n: > {shlex.quote(str(root / 'ignition-ran'))}\n")
+                ig_bin.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "${1:-}" = __warmup ]; then exit 0; fi\n'
+                    f": > {shlex.quote(str(root / 'ignition-ran'))}\n"
+                )
                 ig_bin.chmod(0o700)
+                if sys.platform == "darwin":
+                    subprocess.run([str(ig_bin), "__warmup"], check=True, timeout=10)
 
             if with_startup_times:
                 (ram / "startup-times").write_text("")
@@ -53,20 +108,9 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 mktemp_bin.write_text("#!/bin/sh\nexit 1\n")
                 mktemp_bin.chmod(0o700)
 
-            sel_bin = tools / "open-connect-boot-select"
-            sel_bin.write_text("#!/bin/sh\n" + selector_body + "\n")
-            sel_bin.chmod(0o700)
-
-            # Minimal BusyBox-style `timeout -t SEC CMD...` shim for host macOS/Linux parity.
-            timeout_bin = tools / "timeout"
-            timeout_bin.write_text('#!/bin/sh\nif [ "$1" = -t ]; then shift 2; fi\nexec "$@"\n')
-            timeout_bin.chmod(0o700)
-            bb_shim = tools / "busybox"
-            bb_shim.write_text(
-                f'#!/bin/sh\nif [ "$1" = timeout ]; then shift; exec {shlex.quote(str(timeout_bin))} "$@"; fi\n'
-                'exec "$@"\n'
-            )
-            bb_shim.chmod(0o700)
+            sel_bin = self._sel_bin
+            timeout_bin = self._timeout_bin
+            bb_shim = self._bb_shim
 
             data = None
             mounts_file = None
@@ -114,20 +158,6 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     real_data = root / "real-data"
                     data.rename(real_data)
                     data.symlink_to(real_data)
-                (tools / "id").write_text("#!/bin/sh\necho 0\n")
-                (tools / "id").chmod(0o700)
-                (tools / "stat").write_text(
-                    f"#!{sys.executable}\n"
-                    "import os, sys\n"
-                    "from pathlib import Path\n"
-                    "a = sys.argv[1:]\n"
-                    "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
-                    "st = Path(a[-1]).lstat()\n"
-                    "vals = {'a': format(st.st_mode & 0o777, 'o'), 'u': 0, 'g': 0}\n"
-                    "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
-                    "print(fmt)\n"
-                )
-                (tools / "stat").chmod(0o700)
 
             hook = (ASSETS / "startup-hook.sh").read_text()
             join = (ASSETS / "startup-join.sh").read_text()
@@ -164,10 +194,15 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 else:
                     join = src
 
+            path_entries = [str(tools), str(self._shims)]
+            if real_recover is not None:
+                path_entries.append(str(self._recover_tools))
+            path_prefix = os.pathsep.join(path_entries)
+
             driver = root / "driver.sh"
             driver.write_text(
                 "set -u\n"
-                f'export PATH={shlex.quote(str(tools))}:"$PATH"\n'
+                f'export PATH={shlex.quote(path_prefix)}:"$PATH"\n'
                 "SMCFG_NORMALMODE=stock-normal\n"
                 "SMCFG_WCPMODE=stock-wcp\n"
                 + hook
@@ -177,7 +212,11 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 + 'printf "NORMAL=%s\\nWCP=%s\\nRES=%s\\nREL=%s\\n" '
                 '"$SMCFG_NORMALMODE" "$SMCFG_WCPMODE" "$oc_result" "$oc_released"\n'
             )
-            env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]}
+            env = {
+                **os.environ,
+                "PATH": path_prefix + os.pathsep + os.environ["PATH"],
+                "OC_TEST_SELECTOR_BODY": selector_body,
+            }
             res = subprocess.run(
                 [*shell, str(driver)], capture_output=True, text=True, timeout=10, env=env
             )
@@ -190,7 +229,9 @@ class StartupHookAndJoinTests(unittest.TestCase):
             # Brief settle for backgrounded ignition marker if expected.
             ig_ran = False
             if with_ignition:
-                for _ in range(50):
+                settle = 3.0 if out.get("RES") in ("0", "2") else 0.5
+                deadline = time.monotonic() + settle
+                while time.monotonic() < deadline:
                     if (root / "ignition-ran").exists():
                         ig_ran = True
                         break

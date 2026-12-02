@@ -319,8 +319,9 @@ extern int mock_hud_send_msg2(const char *street, uint8_t sync_bit);
  *   g_hud_lock      — strict inner leaf mutex protecting desired HUD state,
  *                     original callback pointer, and wake pipe write fd.
  *                     NEVER held across D-Bus I/O, file I/O, OEM callbacks, or join.
- *   g_hud_diag_lock — standalone leaf mutex serializing atomic .diag.tmp writes;
- *                     NEVER acquired while holding g_hud_lock or g_hud_life_lock.
+ *   g_hud_diag_lock — standalone leaf mutex serializing .diag snapshots and atomic
+ *                     .diag.tmp writes; NEVER acquired while holding g_hud_lock or
+ *                     g_hud_life_lock.
  */
 static oc_hmutex_t g_hud_life_lock;
 static oc_hmutex_t g_hud_lock;
@@ -422,6 +423,7 @@ static int hud_write_atomic_file(const char *tmp_path, const char *dst_path,
 
 static void hud_diag_write(void) {
     hud_ensure_sync();
+    pthread_mutex_lock(&g_hud_diag_lock);
     char buf[512];
     size_t pos = 0u;
     oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
@@ -474,7 +476,6 @@ static void hud_diag_write(void) {
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
 
-    pthread_mutex_lock(&g_hud_diag_lock);
 #ifdef OC_AA_HUD_HOST_TEST
     if (g_test_hud_diag_path[0] && g_test_hud_diag_tmp[0]) {
         if (hud_write_atomic_file(g_test_hud_diag_tmp, g_test_hud_diag_path, buf, pos)) {
@@ -1160,6 +1161,8 @@ static void *hud_worker_main(void *arg) {
     int diag_prev_have_turn = 0;
     int diag_prev_has_sent = 0;
     uint32_t diag_prev_icon = 0u;
+    uint16_t diag_prev_dist = 0u;
+    uint8_t diag_prev_unit = 0u;
     char diag_prev_street[OC_HUD_STREET_CAP];
     diag_prev_street[0] = '\0';
     uint32_t diag_prev_status = 0u;
@@ -1235,8 +1238,10 @@ static void *hud_worker_main(void *arg) {
                 __atomic_load_n(&g_diag_ev_status, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_diag_ev_turn, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_diag_ev_dist, __ATOMIC_RELAXED) +
-                __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED) +
-                (uint32_t)last_sent.dist_tenths + (uint32_t)last_sent.dist_unit;
+                __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED);
+            int tick_changed = (cur_tick_sum != diag_prev_tick_sum ||
+                                last_sent.dist_tenths != diag_prev_dist ||
+                                last_sent.dist_unit != diag_prev_unit);
             int immediate = (!diag_written || active != diag_prev_active ||
                              have_turn != diag_prev_have_turn || has_sent != diag_prev_has_sent ||
                              last_sent.maneuver != diag_prev_icon ||
@@ -1244,7 +1249,7 @@ static void *hud_worker_main(void *arg) {
                              cur_status != diag_prev_status ||
                              cur_err_sum != diag_prev_err_sum);
             uint32_t now_d = hud_now_ms();
-            if (immediate || (diag_dirty || cur_tick_sum != diag_prev_tick_sum)) {
+            if (immediate || diag_dirty || tick_changed) {
                 if (immediate ||
                     (int32_t)(now_d - diag_last_ms) >= (int32_t)OC_HUD_DIAG_THROTTLE_MS) {
                     hud_diag_write();
@@ -1255,6 +1260,8 @@ static void *hud_worker_main(void *arg) {
                     diag_prev_have_turn = have_turn;
                     diag_prev_has_sent = has_sent;
                     diag_prev_icon = last_sent.maneuver;
+                    diag_prev_dist = last_sent.dist_tenths;
+                    diag_prev_unit = last_sent.dist_unit;
                     oc_aa_strlcpy(diag_prev_street, last_sent.street, sizeof(diag_prev_street));
                     diag_prev_status = cur_status;
                     diag_prev_err_sum = cur_err_sum;

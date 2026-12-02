@@ -128,6 +128,7 @@ int dbus_message_iter_get_arg_type(t_dbus_iter_t *iter) {
 void dbus_message_iter_get_basic(t_dbus_iter_t *iter, void *val) {
     DBusMessage *m = (DBusMessage *)iter->p[0];
     assert(m != NULL && val != NULL);
+    assert(m->arg_type == (int)'y' || m->arg_type == (int)'u' || m->arg_type == (int)'i');
     if (m->arg_type == (int)'y') *(uint8_t *)val = m->u8;
     else if (m->arg_type == (int)'u') *(uint32_t *)val = m->u32;
     else if (m->arg_type == (int)'i') *(int32_t *)val = m->i32;
@@ -986,6 +987,21 @@ static void test_retry_backoff_partial_emit_and_edge_cases(void) {
     assert(aap_destroy_session(&h5) == 0);
 }
 
+static int wait_diag_contains(const char *path, uint32_t min_writes, const char *needle,
+                              char *buf, size_t cap, int timeout_ms) {
+    uint32_t waited = 0u;
+    for (;;) {
+        uint32_t w = oc_test_hud_diag_writes();
+        if (w >= min_writes && access(path, F_OK) == 0) {
+            read_file_str(path, buf, cap);
+            if (!needle || strstr(buf, needle) != NULL) return 1;
+        }
+        if (waited >= (uint32_t)timeout_ms) return 0;
+        sleep_ms(2);
+        waited += 2u;
+    }
+}
+
 static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     char diag_path[256];
     char diag_tmp[256];
@@ -1011,22 +1027,58 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "en=1 wrap=") != NULL);
 
-    /* 2. D1: hdbus_flush_bounded passively counts ERROR replies & non-100 VBS return codes */
+    /* 2. D1: hdbus_flush_bounded inspects BYTE/UINT32/INT32/ERROR and ignores SIGNAL/empty/'s' */
     DBusConnection fake_conn = { 1, -1, 0 };
     dbus_mock_reset();
     dbus_mock_push(4, 0, 0u, 0u, 0);               /* SIGNAL -> ignored */
     dbus_mock_push(2, (int)'y', 100u, 0u, 0);      /* METHOD_RETURN byte 100 (VBS_OK) */
     dbus_mock_push(2, 0, 0u, 0u, 0);               /* empty METHOD_RETURN -> ignored */
+    dbus_mock_push(2, (int)'s', 0u, 0u, 0);        /* non-integer METHOD_RETURN -> ignored */
     dbus_mock_push(2, (int)'y', 7u, 0u, 0);        /* non-100 -> vbs_rc=7, vbs_rc_err=1 */
     dbus_mock_push(3, 0, 0u, 0u, 0);               /* ERROR -> vbs_derr=1 */
     dbus_mock_push(2, (int)'y', 0u, 0u, 0);        /* non-100 -> vbs_rc=0, vbs_rc_err=2 */
     dbus_mock_push(3, 0, 0u, 0u, 0);               /* ERROR -> vbs_derr=2 */
     assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
-    assert(g_dbus_unrefs == 7);
+    assert(g_dbus_unrefs == 8);
     oc_test_hud_diag_write();
     assert(access(diag_tmp, F_OK) != 0);
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=0 vbs_rc_err=2") != NULL);
+
+    /* UINT32 ('u') ok & >255 clamping */
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'u', 0u, 100u, 0);      /* UINT32 100 -> vbs_rc=100, vbs_rc_err=2 */
+    dbus_mock_push(2, (int)'u', 0u, 500u, 0);      /* UINT32 >255 -> clamped 255, vbs_rc_err=3 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    assert(g_dbus_unrefs == 2);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=255 vbs_rc_err=3") != NULL);
+
+    /* INT32 ('i') ok, <0 clamping, >255 clamping, valid non-100, and trailing 's' ignored */
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'i', 0u, 0u, 100);      /* INT32 100 -> vbs_rc=100, vbs_rc_err=3 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=100 vbs_rc_err=3") != NULL);
+
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'i', 0u, 0u, -5);       /* INT32 <0 -> clamped 255, vbs_rc_err=4 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=255 vbs_rc_err=4") != NULL);
+
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'i', 0u, 0u, 300);      /* INT32 >255 -> clamped 255, vbs_rc_err=5 */
+    dbus_mock_push(2, (int)'i', 0u, 0u, 42);       /* INT32 42 -> vbs_rc=42, vbs_rc_err=6 */
+    dbus_mock_push(2, (int)'s', 0u, 0u, 0);        /* non-integer -> ignored, leaves vbs_rc=42 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    assert(g_dbus_unrefs == 3);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=42 vbs_rc_err=6") != NULL);
 
     DBusConnection dead_conn = { 0, -1, 0 };
     assert(oc_test_hud_flush_bounded(&dead_conn, 50) == 0);
@@ -1035,6 +1087,7 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     void *h = NULL;
     assert(aap_create_session(g_xml_in, NULL, cbs, &h) == 0);
     nav_cb_fn wrapped = (nav_cb_fn)g_captured_cbs[10];
+    uint32_t w_turn = oc_test_hud_diag_writes();
     t_nav_status_t st_act = { 0x0500u, 1u };
     t_nav_turn_t tn = { 0x0501u, "Oak Ave", 7u, 2u, 13u, NULL, 0u, 270, 3 };
     t_nav_dist_t ds = { 0x0502u, 250, 15, 250000, 1u };
@@ -1042,12 +1095,11 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     wrapped(NULL, &tn);
     wrapped(NULL, &ds);
     assert(wait_recs(2, 1000) == 2);
-    sleep_ms(20);
+    assert(wait_diag_contains(diag_path, w_turn + 1u, "icon=46 dist=2500 unit=1 sync=1", diag_buf,
+                              sizeof(diag_buf), 1000));
     assert(access(diag_tmp, F_OK) != 0);
-    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "turn_ev=13 side=2 angle=270 num=3 road_len=7 ") != NULL);
     assert(strstr(diag_buf, "dist_m=250 dist_e3=250000 aa_unit=1") != NULL);
-    assert(strstr(diag_buf, "icon=46 dist=2500 unit=1 sync=1") != NULL);
 
     uint32_t writes_before = oc_test_hud_diag_writes();
     for (int i = 0; i < 5; ++i) {
@@ -1057,10 +1109,24 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     }
     uint32_t writes_after_burst = oc_test_hud_diag_writes();
     assert(writes_after_burst - writes_before <= 1u); /* throttled! */
-    sleep_ms(320); /* past 250 ms throttle -> delayed flush lands automatically */
-    assert(oc_test_hud_diag_writes() >= writes_before + 1u);
-    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
-    assert(strstr(diag_buf, "dist=2000 unit=1 ") != NULL);
+    assert(wait_diag_contains(diag_path, writes_before + 1u, "dist=2000 unit=1 ", diag_buf,
+                              sizeof(diag_buf), 1000));
+
+    /* Regression: 1.2 mi -> 1.0 mi (-2 dist_tenths drop alongside +1 ev_dist +1 vbs_ok)
+     * must NOT cancel out in tick change detection; delayed .diag flush must land! */
+    uint32_t w_mi = oc_test_hud_diag_writes();
+    t_nav_dist_t ds_12 = { 0x0502u, 1931, 60, 1200, 5u }; /* 1.2 mi -> dist=12 unit=2 */
+    wrapped(NULL, &ds_12);
+    assert(wait_recs(8, 1000) == 8);
+    assert(wait_diag_contains(diag_path, w_mi + 1u, "dist=12 unit=2 ", diag_buf, sizeof(diag_buf),
+                              1000));
+
+    uint32_t w_drop = oc_test_hud_diag_writes();
+    t_nav_dist_t ds_10 = { 0x0502u, 1609, 50, 1000, 5u }; /* 1.0 mi -> dist=10 unit=2 */
+    wrapped(NULL, &ds_10);
+    assert(wait_recs(9, 1000) == 9);
+    assert(wait_diag_contains(diag_path, w_drop + 1u, "dist=10 unit=2 ", diag_buf, sizeof(diag_buf),
+                              1000));
 
     /* 4. Post-loop teardown zero-clear flushes atomic hud-aa.diag before returning */
     assert(aap_destroy_session(&h) == 0);

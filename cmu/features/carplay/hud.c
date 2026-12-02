@@ -482,8 +482,9 @@ static void cp_strlcpy(char *dst, const char *src, size_t cap) {
  *   2. g_cp_hud_lock  — strict leaf mutex protecting desired HUD state,
  *                       maneuver cache, active handles, callbacks, and wake pipe.
  *                       NEVER held across D-Bus, DevMgr IPC, file I/O, or callbacks.
- *   g_cp_diag_lock    — standalone leaf mutex serializing atomic .diag.tmp writes;
- *                       NEVER acquired while holding g_cp_hud_lock or g_cp_life_lock.
+ *   g_cp_diag_lock    — standalone leaf mutex serializing .diag snapshots and atomic
+ *                       .diag.tmp writes; NEVER acquired while holding g_cp_hud_lock
+ *                       or g_cp_life_lock.
  */
 static oc_chmutex_t g_cp_life_lock;
 static oc_chmutex_t g_cp_hud_lock;
@@ -621,6 +622,7 @@ static int cp_write_atomic_file(const char *tmp_path, const char *dst_path,
 
 static void cp_diag_write(void) {
     cp_ensure_sync();
+    pthread_mutex_lock(&g_cp_diag_lock);
     char buf[512];
     size_t pos = 0u;
     oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
@@ -685,7 +687,6 @@ static void cp_diag_write(void) {
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
 
-    pthread_mutex_lock(&g_cp_diag_lock);
 #ifdef OC_CARPLAY_HUD_HOST_TEST
     if (g_test_cp_diag_path[0] && g_test_cp_diag_tmp[0]) {
         if (cp_write_atomic_file(g_test_cp_diag_tmp, g_test_cp_diag_path, buf, pos)) {
@@ -1437,7 +1438,7 @@ static void oc_cp_nav_maneuver_cb(void *proc_h, void *dev_h, void *user_ctx, con
     pthread_mutex_lock(&g_cp_hud_lock);
     if (!g_hud_proc || proc_h != g_hud_proc || !g_active_dev || dev_h != g_active_dev) {
         __atomic_add_fetch(&g_diag_man_drop, 1u, __ATOMIC_RELAXED);
-        if (mc == 1u || (mc & 15u) == 0u) cp_wake_locked();
+        cp_wake_locked();
         pthread_mutex_unlock(&g_cp_hud_lock);
         return;
     }
@@ -1512,7 +1513,7 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     pthread_mutex_lock(&g_cp_hud_lock);
     if (!g_hud_proc || proc_h != g_hud_proc || !g_active_dev || dev_h != g_active_dev) {
         __atomic_add_fetch(&g_diag_guid_drop, 1u, __ATOMIC_RELAXED);
-        if (gc == 1u || (gc & 15u) == 0u) cp_wake_locked();
+        cp_wake_locked();
         pthread_mutex_unlock(&g_cp_hud_lock);
         return;
     }
@@ -1524,7 +1525,9 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     }
 
     int changed = 0;
+    int diag_wake = 0;
     int reroute_cleared = 0;
+    int cache_cleared = 0;
     if (v & OC_IAP2_RG_BIT_ROUTE_STATE) {
         uint32_t prev_state = g_route_state;
         g_route_state = g->route_state;
@@ -1537,9 +1540,11 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
             if (prev_state == OC_IAP2_ROUTE_SET || prev_state == OC_IAP2_ROUTE_ARRIVED ||
                 prev_state == OC_IAP2_ROUTE_PROCEED_TO_ROUTE) {
                 cp_clear_cache_locked();
+                cache_cleared = 1;
             }
             if (!(v & OC_IAP2_RG_BIT_MANEUVER_LST) || g->maneuver_list_count == 0u) {
                 reroute_cleared = 1;
+                g_last_mlist_count = 0u;
                 cp_clear_dist_turn_locked();
                 __atomic_store_n(&g_diag_active_idx, -1, __ATOMIC_RELAXED);
                 __atomic_store_n(&g_diag_mlcnt, 0u, __ATOMIC_RELAXED);
@@ -1572,7 +1577,7 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
 
         if (mlcnt > 0u) {
             uint16_t idx = g->maneuver_list[0];
-            int idx_changed = (!g_have_active_idx || g_active_idx != idx);
+            int idx_changed = (cache_cleared || !g_have_active_idx || g_active_idx != idx);
             g_nav_active = 1;
             g_have_active_idx = 1;
             g_active_idx = idx;
@@ -1585,6 +1590,7 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
                 cp_apply_maneuver_locked(e, &changed);
             } else {
                 __atomic_add_fetch(&g_diag_cache_miss, 1u, __ATOMIC_RELAXED);
+                diag_wake = 1;
                 if (idx_changed) {
                     /* Hold emission briefly for the paired RouteManeuverUpdate instead of
                      * flashing a blank HUD frame on every uncached maneuver transition. */
@@ -1655,6 +1661,7 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
                 if (parse_failed &&
                     (v & (OC_IAP2_RG_BIT_DIST_STR | OC_IAP2_RG_BIT_DIST_UNITS))) {
                     __atomic_add_fetch(&g_diag_parse_fail, 1u, __ATOMIC_RELAXED);
+                    diag_wake = 1;
                 }
                 if (g_desired_dist_tenths != tenths || g_desired_dist_unit != unit) {
                     g_desired_dist_tenths = tenths;
@@ -1668,7 +1675,7 @@ static void oc_cp_nav_guidance_cb(void *proc_h, void *dev_h, void *user_ctx, con
     if (changed) {
         ++g_desired_seq;
         cp_wake_locked();
-    } else if (gc == 1u || (gc & 15u) == 0u) {
+    } else if (diag_wake || gc == 1u || (gc & 15u) == 0u) {
         cp_wake_locked();
     }
     pthread_mutex_unlock(&g_cp_hud_lock);
@@ -2075,6 +2082,8 @@ static void *cp_hud_worker_main(void *arg) {
     int diag_prev_have_turn = 0;
     int diag_prev_has_sent = 0;
     uint32_t diag_prev_icon = 0u;
+    uint16_t diag_prev_dist = 0u;
+    uint8_t diag_prev_unit = 0u;
     char diag_prev_street[OC_HUD_STREET_CAP];
     diag_prev_street[0] = '\0';
     uint32_t diag_prev_rg_state = 0u;
@@ -2171,8 +2180,10 @@ static void *cp_hud_worker_main(void *arg) {
             uint32_t cur_tick_sum =
                 __atomic_load_n(&g_diag_guid_cnt, __ATOMIC_RELAXED) +
                 __atomic_load_n(&g_diag_man_cnt, __ATOMIC_RELAXED) +
-                __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED) +
-                (uint32_t)last_sent.dist_tenths + (uint32_t)last_sent.dist_unit;
+                __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED);
+            int tick_changed = (cur_tick_sum != diag_prev_tick_sum ||
+                                last_sent.dist_tenths != diag_prev_dist ||
+                                last_sent.dist_unit != diag_prev_unit);
             int immediate = (!diag_written || active != diag_prev_active ||
                              have_turn != diag_prev_have_turn || has_sent != diag_prev_has_sent ||
                              last_sent.maneuver != diag_prev_icon ||
@@ -2183,7 +2194,7 @@ static void *cp_hud_worker_main(void *arg) {
                              cur_comp_id != diag_prev_comp_id ||
                              cur_err_sum != diag_prev_err_sum);
             uint32_t now_d = cp_now_ms();
-            if (immediate || (diag_dirty || cur_tick_sum != diag_prev_tick_sum)) {
+            if (immediate || diag_dirty || tick_changed) {
                 if (immediate ||
                     (int32_t)(now_d - diag_last_ms) >= (int32_t)OC_CP_HUD_DIAG_THROTTLE_MS) {
                     cp_diag_write();
@@ -2194,6 +2205,8 @@ static void *cp_hud_worker_main(void *arg) {
                     diag_prev_have_turn = have_turn;
                     diag_prev_has_sent = has_sent;
                     diag_prev_icon = last_sent.maneuver;
+                    diag_prev_dist = last_sent.dist_tenths;
+                    diag_prev_unit = last_sent.dist_unit;
                     cp_strlcpy(diag_prev_street, last_sent.street, sizeof(diag_prev_street));
                     diag_prev_rg_state = cur_rg_state;
                     diag_prev_start_rc = cur_start_rc;
@@ -2274,6 +2287,12 @@ static void cp_reset_session_fields_locked(void) {
 }
 
 static void cp_stop_worker_locked(void) {
+    pthread_mutex_lock(&g_cp_hud_lock);
+    g_hud_proc = NULL;
+    g_mirroring_registered = 0;
+    cp_reset_session_fields_locked();
+    pthread_mutex_unlock(&g_cp_hud_lock);
+
     if (g_cp_thread_alive) {
         int sw = g_cp_stop_pipe[1];
         if (sw >= 0) {
@@ -2304,9 +2323,6 @@ static void cp_stop_worker_locked(void) {
         close(g_cp_wake_pipe[1]);
         g_cp_wake_pipe[1] = -1;
     }
-    g_hud_proc = NULL;
-    g_mirroring_registered = 0;
-    cp_reset_session_fields_locked();
     pthread_mutex_unlock(&g_cp_hud_lock);
 }
 

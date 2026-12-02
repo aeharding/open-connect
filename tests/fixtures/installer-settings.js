@@ -357,7 +357,7 @@ choose("sources"); assert.deepEqual(keys(), ["pandora", "siriusxm"]);
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.value), [1, 1]);
 back(); assert.equal(pages.at(-1).ctrl.focussedItem, 5);
 choose("developer");
-assert.equal(pages.at(-1).ctrl.dataList.items[2].hasCaret, true);
+assert.equal(pages.at(-1).ctrl.dataList.items[2].hasCaret, false);
 back(); assert.equal(pages.at(-1).ctrl.focussedItem, 6);
 
 // Each toggle has a cancel-first native dialog, saves the same backend key and
@@ -758,6 +758,7 @@ settings.open(fw, backupStore);
 choose("backup");
 assert.equal(pages.at(-1).ctrl.title.text1, "Backup & restore");
 assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.appData), ["exportPrefs", "importPrefs"]);
+assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.hasCaret), [false, false]);
 pick(0);
 assert.equal(modal.props.title, "Export preferences?");
 assert.equal(modal.props.initialFocus, 0);
@@ -1200,6 +1201,10 @@ idle();
   choose("developer");
   assert.equal(pages.at(-1).ctrl.title.text1, "Developer options");
   assert.ok(pages.at(-1).ctrl.dataList.items.some(r => r.appData === "exportDiag" && r.text1 === "Export diagnostic log"));
+  assert.deepEqual(
+    pages.at(-1).ctrl.dataList.items.filter(r => r.appData === "import" || r.appData === "exportDiag").map(r => r.hasCaret),
+    [false, false]
+  );
   choose("exportDiag");
   assert.equal(modal.props.title, "Export diagnostic log?");
   assert.equal(modal.props.initialFocus, 0);

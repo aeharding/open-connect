@@ -1675,9 +1675,39 @@ def _run_features_suite(
             _leave_submenu(cmu, poll_frame)
 
             # Row 7: Backup & restore (cw x1 from row 6)
+            # Install a temporary Opera 12 List2Tmplt observer to verify submenu vs modal-action
+            # hasCaret flags across Backup & restore, Developer options, and root Settings (#380).
+            caret_spy = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework;"
+                "if(!window.__ocOrigInst){window.__ocOrigInst=fw.instantiateTemplate;}"
+                "window.__ocLastListItems=null;"
+                "fw.instantiateTemplate=function(a,c,t,p){"
+                "if(t==='List2Tmplt'&&p&&p.List2Ctrl&&p.List2Ctrl.dataList&&p.List2Ctrl.dataList.items){"
+                "window.__ocLastListItems=p.List2Ctrl.dataList.items;"
+                "}"
+                "return window.__ocOrigInst.apply(this,arguments);"
+                "};"
+                "return 'armed=1';",
+                timeout=15.0,
+            )
+            assert caret_spy.get("armed") == "1", (
+                f"Failed to arm List2Tmplt caret spy: {caret_spy!r}"
+            )
             cmu.insert_usb(None, slot="sda1", preset="empty")
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
+            backup_carets = _eval_opera_probe(
+                cmu,
+                "var it=window.__ocLastListItems||[];"
+                "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
+                "return 'n='+it.length+';exp='+(m.exportPrefs===undefined?'x':m.exportPrefs)+"
+                "';imp='+(m.importPrefs===undefined?'x':m.importPrefs);",
+                timeout=15.0,
+            )
+            assert backup_carets.get("exp") == "0" and backup_carets.get("imp") == "0", (
+                f"Backup & restore modal actions must not show submenu carets (#380): {backup_carets!r}"
+            )
             # Row 0: Export preferences -> confirm -> wait for open-connect.prefs + lock release
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             h_exp_prog = _body_hash(cmu, poll_frame)
@@ -1761,6 +1791,25 @@ def _run_features_suite(
 
             _step_keys(cmu, "cw", 1, delay=0.25)
             _open_submenu(cmu, poll_frame)
+            dev_carets = _eval_opera_probe(
+                cmu,
+                "var it=window.__ocLastListItems||[];"
+                "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
+                "return 'n='+it.length+"
+                "';uart='+(m.uart===undefined?'x':m.uart)+"
+                "';ssh='+(m.ssh===undefined?'x':m.ssh)+"
+                "';key='+(m['import']===undefined?'x':m['import'])+"
+                "';diag='+(m.exportDiag===undefined?'x':m.exportDiag);",
+                timeout=15.0,
+            )
+            assert (
+                dev_carets.get("uart") == "0"
+                and dev_carets.get("ssh") == "0"
+                and dev_carets.get("key") == "0"
+                and dev_carets.get("diag") == "0"
+            ), (
+                f"Developer options modal actions must not show submenu carets (#380): {dev_carets!r}"
+            )
             # Row 0=UART, Row 1=SSH (disabled until key imported), Row 2=Import public key.
             # Mazda List2Ctrl skips disabled items, so 1 cw from row 0 lands on row 2.
             _step_keys(cmu, "cw", 1, delay=0.25)
@@ -1787,6 +1836,34 @@ def _run_features_suite(
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
             cmu.eject_usb("sda1")
             _leave_submenu(cmu, poll_frame)
+            root_carets = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework,it=window.__ocLastListItems||[];"
+                "if(window.__ocOrigInst){fw.instantiateTemplate=window.__ocOrigInst;delete window.__ocOrigInst;}"
+                "delete window.__ocLastListItems;"
+                "var m={};for(var i=0;i<it.length;i++){m[String(it[i].appData)]=it[i].hasCaret?1:0;}"
+                "return 'cp='+(m.carplay===undefined?'x':m.carplay)+"
+                "';aa='+(m.androidAuto===undefined?'x':m.androidAuto)+"
+                "';src='+(m.sources===undefined?'x':m.sources)+"
+                "';dial='+(m.dial===undefined?'x':m.dial)+"
+                "';bak='+(m.backup===undefined?'x':m.backup)+"
+                "';dev='+(m.developer===undefined?'x':m.developer)+"
+                "';rst='+(m.restart===undefined?'x':m.restart)+"
+                "';uni='+(m.uninstall===undefined?'x':m.uninstall)+"
+                "';abt='+(m.about===undefined?'x':m.about);",
+                timeout=15.0,
+            )
+            assert (
+                root_carets.get("cp") == "1"
+                and root_carets.get("aa") == "1"
+                and root_carets.get("src") == "1"
+                and root_carets.get("dial") == "1"
+                and root_carets.get("bak") == "1"
+                and root_carets.get("dev") == "1"
+                and root_carets.get("rst") == "0"
+                and root_carets.get("uni") == "0"
+                and root_carets.get("abt") == "0"
+            ), f"Root Settings submenu vs modal action carets mismatch (#380): {root_carets!r}"
 
             # Row 11: About dialog (cw x3 from row 8 -> row 11) -> open & dismiss OK -> back to 9
             _step_keys(cmu, "cw", 3, delay=0.25)

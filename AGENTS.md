@@ -1,7 +1,9 @@
 # Agent instructions
 
 Read [STEERING.md](STEERING.md) for user direction and [PLAN.md](PLAN.md) for priorities.
-Use [docs/bench-state.txt](docs/bench-state.txt) only when operating the existing lab.
+Read `.bench-state/hardware.md` (local, gitignored) for live bench hardware/SSH
+configuration; [docs/bench-state.txt](docs/bench-state.txt) is a frozen historical
+handoff, not live lab state.
 Historical plans, ready profiles and assignments are evidence, not current authority.
 
 ## Ownership and pace
@@ -16,9 +18,10 @@ again. No standing specialists. Use Gemini 4 Neon (`Gemini 4 Neon (XHigh)` via
 `agy`) for major-plan, architecture critique, and final PR reviews as described
 in CONTRIBUTING.md; do not use Astra for reviews. Peers are equals with room to
 challenge the approach. Keep live bench ownership serialized.
-Create fresh Herdr agents; do not reuse the owner's previously open sessions.
-Use --no-parent --no-notify so inherited context cannot route updates into them.
-Attach each new reviewer to a visible Herdr tab immediately.
+Spawn fresh ephemeral agents via `hc run --bg --name <name> ...` nested under the
+current session; do not reuse the owner's previously open sessions, and do not
+pass `--no-parent` unless intentionally detaching from `hc wait --children`.
+Wait with `hc wait` and clean up with `hc kill` and `hc rm` when done.
 Answer the user promptly; status questions do not cancel ongoing work.
 Current work is bench hacking, with no real-car installations. Favor quick,
 bounded experiments and usable increments. Keep working toward the release path;
@@ -29,7 +32,8 @@ logs. Apply STEERING.md: outcome first,
 early prior art, one decision per experiment, and separate device/tooling failures.
 
 Run commands and file operations directly, including Git, builds and tests.
-Use Herdr hc only for agent communication. Give uploads and boot observers
+Use `herdr-core` (`hc`) only for agent delegation, waiting, and cleanup. Give
+uploads and boot observers
 explicit deadlines long enough to complete. Keep UART/camera ownership serialized
 and close owned resources. Match process identity before termination.
 The user supplies physical resources; agents handle software operation. Do not
@@ -45,20 +49,27 @@ ask the user to press buttons, dismiss dialogs or rewire things to complete agen
   Navigation and site settings are in zensical.toml. Use Git for historical records.
 - GitHub issues/PRs: work queue and review. No separate progress-dashboard requirement.
 
-The installed oc command (or python -m open_connect) is only for bench
-instrumentation: oc uart for low-level UART and oc bench for the profile.
+The installed `oc` command (or `python -m open_connect`) is only for bench
+instrumentation: `oc uart` for low-level UART and `oc bench` for the bench profile
+(`setup`/`status`/`teardown`), ACC relay (`acc`), RAM clock sync (`sync-time`),
+watchdog flight recorder (`watch`), and SSH resource sampling (`sample`).
 Release builds use Make/shell and standard native compiler/linker tools directly.
 Keep installer logic in static files; generate compiled assets and data manifests
 only. Do not add Python packaging/code generation or custom ELF linking.
 Use one simple UI/backend command contract and one authoritative durable
 transaction record. See STEERING.md for the release implementation direction.
 See docs/cli.md for bench operations.
-Run tests/run_offline.py for host changes, then only relevant experiment checks.
+Run `tests/run_offline.py` for host changes, `make check-ui` for CMU UI/JS edits,
+and `tests/run_arm_qemu.py` (ARMv7 userspace ELF/tmpfs) or `tests/run_cmu_sim.py`
+(`open-connect-sim` real-CMU E2E) when touching installer/target behavior, then
+only relevant hardware checks.
 Do not change historical manifests to claim old evidence used new code.
 
 ## Device work
 
-Current source baseline is exactly 74.00.324A NA/cmu150_NA; release qualification is in progress.
+Current supported exact v74 baselines are `74.00.324A NA` (`cmu150_NA`),
+`74.00.324A EU` (`cmu150_EU`), and `74.00.333A ADR` (`cmu150_ADR`); release
+qualification is in progress.
 Confirm actual identity before operations; remembered paths/PIDs/inodes are not authority.
 Read `.bench-state/hardware.md` (local, gitignored) if present for this lab's exact SSH
 alias/config, serial ports, power supply, and attached test phones.
@@ -138,5 +149,6 @@ Follow CONTRIBUTING.md; ephemeral review agents are explicitly authorized for th
 Never publish ignored OEM files, credentials, raw captures or incompatible comparison
 adaptations. Reviewed direct UI screenshots for the owner guide are allowed;
 see docs/documentation.md. Stage an explicit reviewed file set; see THIRD_PARTY.md.
-Current state belongs only in docs/bench-state.txt; new knowledge belongs in
+Live bench hardware/SSH state belongs in local gitignored `.bench-state/hardware.md`
+(keep frozen `docs/bench-state.txt` historical); new knowledge belongs in
 docs/reverse-engineering.md with a concise supporting record when needed.

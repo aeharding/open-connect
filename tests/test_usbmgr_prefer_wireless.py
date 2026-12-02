@@ -15,10 +15,16 @@ READELF = shutil.which("llvm-readelf") or (
     if Path("/opt/homebrew/opt/llvm/bin/llvm-readelf").exists()
     else None
 )
+LLD = shutil.which("ld.lld") or (
+    "/opt/homebrew/opt/lld/bin/ld.lld"
+    if Path("/opt/homebrew/opt/lld/bin/ld.lld").exists()
+    else None
+)
 
 HOST_HARNESS = textwrap.dedent(
     r"""
     #include <assert.h>
+    #include <errno.h>
     #include <pthread.h>
     #include <stddef.h>
     #include <stdint.h>
@@ -26,6 +32,12 @@ HOST_HARNESS = textwrap.dedent(
     #include <stdlib.h>
     #include <string.h>
     #include <sys/stat.h>
+    #include <unistd.h>
+
+    #define OC_IFACE_PROBE 0
+    #define OC_IFACE_PURE_MSC 1
+    #define OC_IFACE_UNREADY -1
+    #define OC_IFACE_MOCK_REAL -2
 
     struct udev { int dummy; };
     struct udev_monitor { int dummy; };
@@ -54,19 +66,69 @@ HOST_HARNESS = textwrap.dedent(
         uint32_t *last_audio, uint32_t *connected_wcp);
     extern struct udev_device *udev_monitor_receive_device(struct udev_monitor *mon);
     extern struct udev_device *udev_device_new_from_syspath(struct udev *udev, const char *syspath);
+    extern int oc_usbmgr_test_parse_getdents64(const uint8_t *dbuf, size_t dn,
+                                               const char *usb_syspath);
     extern void oc_usbmgr_test_reset(void);
+
+    typedef struct {
+        int raw;        /* 1 = proto, 0 = short reply, -1 = open() errno, -2 = ioctl() errno */
+        uint16_t proto;
+        int err;
+    } mock_aoa_step_t;
 
     static int g_flag_cp = 0;
     static int g_flag_aa = 0;
     static const char *g_cmdline = NULL;
     static size_t g_cmdline_len = 0;
-    static int g_aoa_proto = 0;
+    static mock_aoa_step_t g_aoa_default = {1, 0, 0};
+    static mock_aoa_step_t g_aoa_seq[8];
+    static int g_aoa_seq_len = 0;
+    static int g_aoa_seq_idx = 0;
     static int g_aoa_calls = 0;
-    static int g_mass_storage = 0; /* >=0 mocked verdict; -1 -> real sysfs dir scan */
+    static int g_iface_class = OC_IFACE_PROBE; /* OC_IFACE_MOCK_REAL -> real sysfs dir scan */
     static int g_usleep_calls = 0;
     static int g_wcp_force_null_at = -1;
     static int g_wcp_nul_len_macs = 0;
     static struct udev_device *g_next_dev = NULL;
+
+    static void set_aoa_proto(uint16_t proto) {
+        g_aoa_seq_len = 0;
+        g_aoa_seq_idx = 0;
+        g_aoa_default.raw = 1;
+        g_aoa_default.proto = proto;
+        g_aoa_default.err = 0;
+    }
+
+    static void set_aoa_short_reply(void) {
+        g_aoa_seq_len = 0;
+        g_aoa_seq_idx = 0;
+        g_aoa_default.raw = 0;
+        g_aoa_default.proto = 0;
+        g_aoa_default.err = 0;
+    }
+
+    static void set_aoa_open_err(int err) {
+        g_aoa_seq_len = 0;
+        g_aoa_seq_idx = 0;
+        g_aoa_default.raw = -1;
+        g_aoa_default.proto = 0;
+        g_aoa_default.err = err;
+    }
+
+    static void set_aoa_ioctl_err(int err) {
+        g_aoa_seq_len = 0;
+        g_aoa_seq_idx = 0;
+        g_aoa_default.raw = -2;
+        g_aoa_default.proto = 0;
+        g_aoa_default.err = err;
+    }
+
+    static void set_aoa_seq(const mock_aoa_step_t *steps, int count) {
+        assert(count >= 0 && count <= 8);
+        for (int i = 0; i < count; ++i) g_aoa_seq[i] = steps[i];
+        g_aoa_seq_len = count;
+        g_aoa_seq_idx = 0;
+    }
 
     /* Syspath registry so mock udev_device_get_parent_with_subsystem_devtype()
      * genuinely calls the interposed udev_device_new_from_syspath(), matching real libudev. */
@@ -111,19 +173,27 @@ HOST_HARNESS = textwrap.dedent(
         memcpy(buf, g_cmdline, n);
         return n;
     }
-    int oc_test_probe_aoa(const char *devnode) {
+    int oc_test_probe_aoa(const char *devnode, uint16_t *proto_out, int *err_out) {
         (void)devnode;
         g_aoa_calls++;
-        return g_aoa_proto;
+        mock_aoa_step_t step = g_aoa_default;
+        if (g_aoa_seq_len > 0) {
+            int idx = g_aoa_seq_idx < g_aoa_seq_len ? g_aoa_seq_idx : g_aoa_seq_len - 1;
+            step = g_aoa_seq[idx];
+            g_aoa_seq_idx++;
+        }
+        *proto_out = step.proto;
+        *err_out = step.err;
+        return step.raw;
     }
-    int oc_test_has_mass_storage(const char *syspath) {
+    int oc_test_classify_interfaces(const char *syspath) {
         (void)syspath;
-        return g_mass_storage;
+        return g_iface_class;
     }
     void oc_test_usleep(unsigned usec) {
         (void)usec;
-        g_usleep_calls++;
-        if (g_on_usleep) g_on_usleep(g_usleep_calls);
+        int call_idx = __atomic_add_fetch(&g_usleep_calls, 1, __ATOMIC_SEQ_CST);
+        if (g_on_usleep) g_on_usleep(call_idx);
     }
 
     char *mock_SerialID_BufGetWCP(
@@ -192,7 +262,7 @@ HOST_HARNESS = textwrap.dedent(
         return d ? d : g_next_dev;
     }
     struct udev_device *udev_device_unref(struct udev_device *dev) {
-        if (dev) dev->unref_count++;
+        if (dev) __atomic_add_fetch(&dev->unref_count, 1, __ATOMIC_RELAXED);
         return NULL;
     }
     const char *udev_device_get_syspath(struct udev_device *dev) { return dev ? dev->syspath : NULL; }
@@ -244,19 +314,150 @@ HOST_HARNESS = textwrap.dedent(
         }
     }
 
+    static void write_text_file(const char *path, const char *text) {
+        FILE *f = fopen(path, "w");
+        assert(f != NULL);
+        fputs(text, f);
+        fclose(f);
+    }
+
+    static const char *g_settle_iface_dir = NULL;
+    static const char *g_settle_cls_text = NULL;
+    static int g_settle_at_sleep = 0;
+
+    static void settle_iface_on_sleep(int call_idx) {
+        if (call_idx == g_settle_at_sleep && g_settle_iface_dir && g_settle_cls_text) {
+            assert(mkdir(g_settle_iface_dir, 0700) == 0);
+            char cls_path[360];
+            snprintf(cls_path, sizeof(cls_path), "%s/bInterfaceClass", g_settle_iface_dir);
+            write_text_file(cls_path, g_settle_cls_text);
+        }
+    }
+
+    static size_t append_dirent64(uint8_t *buf, size_t pos, size_t cap,
+                                  uint8_t dtype, const char *name) {
+        size_t nlen = strlen(name);
+        size_t raw = 19u + nlen + 1u;
+        size_t reclen = (raw + 7u) & ~7u;
+        assert(pos + reclen <= cap);
+        memset(buf + pos, 0, reclen);
+        buf[pos + 16u] = (uint8_t)(reclen & 0xffu);
+        buf[pos + 17u] = (uint8_t)((reclen >> 8) & 0xffu);
+        buf[pos + 18u] = dtype;
+        memcpy(buf + pos + 19u, name, nlen + 1u);
+        return pos + reclen;
+    }
+
+    /* Multithreaded coldplug 3-state wait harness (Finding #4). */
+    static pthread_mutex_t g_mt_mu = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_cond_t g_mt_cv = PTHREAD_COND_INITIALIZER;
+    static int g_mt_mode = 0;
+    static pthread_t g_mt_leader_tid;
+    static int g_mt_leader_in_sleep = 0;
+    static int g_mt_follower_in_sleep = 0;
+    static int g_mt_leader_sleeps = 0;
+    static int g_mt_follower_sleeps = 0;
+    static int g_mt_leader_done = 0;
+    static int g_mt_release = 0;
+
+    static void mt_on_usleep(int call_idx) {
+        (void)call_idx;
+        pthread_mutex_lock(&g_mt_mu);
+        int is_leader = pthread_equal(pthread_self(), g_mt_leader_tid);
+        if (is_leader) {
+            g_mt_leader_sleeps++;
+            if (!g_mt_leader_in_sleep) {
+                g_mt_leader_in_sleep = 1;
+                pthread_cond_broadcast(&g_mt_cv);
+            }
+            if (g_mt_mode == 1) {
+                while (!g_mt_follower_in_sleep) {
+                    pthread_cond_wait(&g_mt_cv, &g_mt_mu);
+                }
+                if (!g_mt_release) {
+                    pthread_mutex_unlock(&g_mt_mu);
+                    deliver_wcp_table();
+                    pthread_mutex_lock(&g_mt_mu);
+                    g_mt_release = 1;
+                    pthread_cond_broadcast(&g_mt_cv);
+                }
+            } else if (g_mt_mode == 2) {
+                while (!g_mt_follower_in_sleep) {
+                    pthread_cond_wait(&g_mt_cv, &g_mt_mu);
+                }
+            }
+        } else {
+            g_mt_follower_sleeps++;
+            if (!g_mt_follower_in_sleep) {
+                g_mt_follower_in_sleep = 1;
+                pthread_cond_broadcast(&g_mt_cv);
+            }
+            if (g_mt_mode == 1) {
+                while (!g_mt_release) {
+                    pthread_cond_wait(&g_mt_cv, &g_mt_mu);
+                }
+            } else if (g_mt_mode == 2) {
+                while (!g_mt_leader_done) {
+                    pthread_cond_wait(&g_mt_cv, &g_mt_mu);
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_mt_mu);
+    }
+
+    typedef struct {
+        struct udev *u;
+        const char *syspath;
+        struct udev_device *result;
+        int is_leader;
+    } mt_worker_arg_t;
+
+    static void *mt_lookup_worker(void *arg) {
+        mt_worker_arg_t *w = (mt_worker_arg_t *)arg;
+        if (w->is_leader) {
+            pthread_mutex_lock(&g_mt_mu);
+            g_mt_leader_tid = pthread_self();
+            pthread_mutex_unlock(&g_mt_mu);
+        } else {
+            pthread_mutex_lock(&g_mt_mu);
+            while (!g_mt_leader_in_sleep) {
+                pthread_cond_wait(&g_mt_cv, &g_mt_mu);
+            }
+            pthread_mutex_unlock(&g_mt_mu);
+        }
+        w->result = udev_device_new_from_syspath(w->u, w->syspath);
+        if (w->is_leader) {
+            pthread_mutex_lock(&g_mt_mu);
+            g_mt_leader_done = 1;
+            pthread_cond_broadcast(&g_mt_cv);
+            pthread_mutex_unlock(&g_mt_mu);
+        }
+        return NULL;
+    }
+
     static void reset_all(int cp, int aa) {
         oc_usbmgr_test_reset();
         g_flag_cp = cp;
         g_flag_aa = aa;
         g_cmdline = NULL;
         g_cmdline_len = 0;
-        g_aoa_proto = 0;
+        set_aoa_proto(0);
         g_aoa_calls = 0;
-        g_mass_storage = 0;
+        g_iface_class = OC_IFACE_PROBE;
         g_usleep_calls = 0;
         g_wcp_force_null_at = -1;
         g_wcp_nul_len_macs = 0;
         g_on_usleep = NULL;
+        g_settle_iface_dir = NULL;
+        g_settle_cls_text = NULL;
+        g_settle_at_sleep = 0;
+        g_mt_mode = 0;
+        g_mt_leader_in_sleep = 0;
+        g_mt_follower_in_sleep = 0;
+        g_mt_leader_sleeps = 0;
+        g_mt_follower_sleeps = 0;
+        g_mt_leader_done = 0;
+        g_mt_release = 0;
         g_next_dev = NULL;
         g_registry_count = 0;
         memset(g_slots, 0, sizeof(g_slots));
@@ -429,8 +630,8 @@ HOST_HARNESS = textwrap.dedent(
         assert(g_usleep_calls == 3);
         assert(iphone_a_hid.unref_count == 1);
 
-        /* 2b. One-shot coldplug wait exhaustion: when 0 WCP entries arrive, wait runs ONCE
-         *     (75 iters) on root usb_device, then NEVER again on child events or later plug-ins! */
+        /* 2b. One-shot coldplug wait exhaustion with g_wcp_loaded==0 must fail open
+         *     WITHOUT sleeping again AND WITHOUT swallowing remove once exposed! */
         reset_all(1, 0);
         register_dev(&parent_hub);
         register_dev(&iphone_a);
@@ -441,15 +642,226 @@ HOST_HARNESS = textwrap.dedent(
         g_next_dev = &iphone_a;
         assert(udev_monitor_receive_device(&m) == &iphone_a);
         assert(g_usleep_calls == 75);
-        /* Child event and second attach must NOT sleep again! */
+        /* Child event and second attach must NOT sleep again while g_wcp_loaded==0. */
         iphone_a_hid.action = "add";
+        iphone_a_hid.unref_count = 0;
         g_next_dev = &iphone_a_hid;
         assert(udev_monitor_receive_device(&m) == &iphone_a_hid);
         assert(g_usleep_calls == 75);
         iphone_a.action = "add";
+        iphone_a.unref_count = 0;
         g_next_dev = &iphone_a;
         assert(udev_monitor_receive_device(&m) == &iphone_a);
         assert(g_usleep_calls == 75);
+        /* Once SerialID_BufGetWCP delivers iPhone A as paired, this ALREADY-EXPOSED
+         * physical plug session finishes cleanly so remove is NEVER swallowed! */
+        g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
+        g_slots[0].bt_mac = "58:E2:8F:45:90:A9";
+        g_slots[0].wf_mac = "58:E2:8F:45:90:A8";
+        deliver_wcp_table();
+        iphone_a_hid.action = "add";
+        iphone_a_hid.unref_count = 0;
+        g_next_dev = &iphone_a_hid;
+        assert(udev_monitor_receive_device(&m) == &iphone_a_hid);
+        assert(g_usleep_calls == 75);
+        iphone_a_hid.action = "remove";
+        g_next_dev = &iphone_a_hid;
+        assert(udev_monitor_receive_device(&m) == &iphone_a_hid);
+        iphone_a.action = "remove";
+        iphone_a.unref_count = 0;
+        g_next_dev = &iphone_a;
+        assert(udev_monitor_receive_device(&m) == &iphone_a);
+        assert(iphone_a.unref_count == 0);
+        /* Next physical attach suppresses cleanly from add through remove! */
+        iphone_a.action = "add";
+        iphone_a.unref_count = 0;
+        g_next_dev = &iphone_a;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_a.unref_count == 1);
+        iphone_a_hid.action = "add";
+        iphone_a_hid.unref_count = 0;
+        g_next_dev = &iphone_a_hid;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_a_hid.unref_count == 1);
+        iphone_a.action = "remove";
+        iphone_a.unref_count = 0;
+        g_next_dev = &iphone_a;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_a.unref_count == 1);
+
+        /* 2b-child: Coldplug child-before-parent wait exhaustion does NOT expose root or
+         * poison g_allowed; once WCP loads, root coldplug lookup suppresses immediately! */
+        reset_all(1, 0);
+        register_dev(&parent_hub);
+        register_dev(&iphone_a);
+        register_dev(&iphone_a_iface);
+        register_dev(&iphone_a_hid);
+        iphone_a_hid.action = NULL;
+        iphone_a_hid.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, iphone_a_hid.syspath) == &iphone_a_hid);
+        assert(g_usleep_calls == 75);
+        g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
+        g_slots[0].bt_mac = "58:E2:8F:45:90:A9";
+        g_slots[0].wf_mac = "58:E2:8F:45:90:A8";
+        deliver_wcp_table();
+        iphone_a.action = NULL;
+        iphone_a.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, iphone_a.syspath) == NULL);
+        assert(iphone_a.unref_count == 1);
+        assert(g_usleep_calls == 75);
+        iphone_a.action = "remove";
+        iphone_a.unref_count = 0;
+        g_next_dev = &iphone_a;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_a.unref_count == 1);
+
+        /* 2c. Mid-drive WCP pairing: active exposed plug session MUST deliver remove cleanly
+         *     (never phantom-stick DeviceIAP2), then NEXT attach suppresses from add..remove! */
+        reset_all(1, 0);
+        deliver_wcp_table(); /* g_wcp_loaded==1, 0 paired devices */
+        struct udev_device iphone_b_hid = {
+            .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1/1-1.1:1.3/hidraw/hidraw1",
+            .subsystem = "hidraw", .devtype = NULL, .action = "add",
+            .parent = &iphone_b,
+        };
+        register_dev(&parent_hub);
+        register_dev(&iphone_b);
+        register_dev(&iphone_b_hid);
+        iphone_b.action = "add";
+        iphone_b.unref_count = 0;
+        g_next_dev = &iphone_b;
+        assert(udev_monitor_receive_device(&m) == &iphone_b);
+        /* Unpaired while g_wcp_loaded==1 -> cached in g_allowed & g_exposed; child passes. */
+        iphone_b_hid.action = "add";
+        iphone_b_hid.unref_count = 0;
+        g_next_dev = &iphone_b_hid;
+        assert(udev_monitor_receive_device(&m) == &iphone_b_hid);
+        /* Pair iphone_b mid-drive -> commits WCP table & clears g_allowed, keeps g_exposed! */
+        g_slots[0].serial = "guest00000000000000000000000000000000000";
+        g_slots[0].bt_mac = "11:22:33:44:55:66";
+        g_slots[0].wf_mac = "11:22:33:44:55:67";
+        deliver_wcp_table();
+        /* Active plug session finishes cleanly (change, child, syspath, and remove pass)! */
+        iphone_b.action = "change";
+        iphone_b.unref_count = 0;
+        g_next_dev = &iphone_b;
+        assert(udev_monitor_receive_device(&m) == &iphone_b);
+        iphone_b_hid.action = "add";
+        iphone_b_hid.unref_count = 0;
+        g_next_dev = &iphone_b_hid;
+        assert(udev_monitor_receive_device(&m) == &iphone_b_hid);
+        iphone_b.action = NULL;
+        iphone_b.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, iphone_b.syspath) == &iphone_b);
+        iphone_b_hid.action = "remove";
+        g_next_dev = &iphone_b_hid;
+        assert(udev_monitor_receive_device(&m) == &iphone_b_hid);
+        iphone_b.action = "remove";
+        iphone_b.unref_count = 0;
+        g_next_dev = &iphone_b;
+        assert(udev_monitor_receive_device(&m) == &iphone_b);
+        assert(iphone_b.unref_count == 0);
+        /* Next physical attach suppresses cleanly from add through remove! */
+        iphone_b.action = "add";
+        iphone_b.unref_count = 0;
+        g_next_dev = &iphone_b;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_b.unref_count == 1);
+        iphone_b_hid.action = "add";
+        iphone_b_hid.unref_count = 0;
+        g_next_dev = &iphone_b_hid;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_b_hid.unref_count == 1);
+        iphone_b.action = "remove";
+        iphone_b.unref_count = 0;
+        g_next_dev = &iphone_b;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(iphone_b.unref_count == 1);
+        iphone_b.action = "add";
+
+        /* 2c-child: Unpaired coldplug child cached in g_allowed (root NOT exposed yet) ->
+         * mid-drive WCP commit clears g_allowed so root lookup suppresses immediately! */
+        reset_all(1, 0);
+        deliver_wcp_table(); /* 0 paired */
+        register_dev(&parent_hub);
+        register_dev(&iphone_b);
+        register_dev(&iphone_b_hid);
+        iphone_b_hid.action = NULL;
+        assert(udev_device_new_from_syspath(&u, iphone_b_hid.syspath) == &iphone_b_hid);
+        g_slots[0].serial = "guest00000000000000000000000000000000000";
+        g_slots[0].bt_mac = "11:22:33:44:55:66";
+        g_slots[0].wf_mac = "11:22:33:44:55:67";
+        deliver_wcp_table();
+        iphone_b.action = NULL;
+        iphone_b.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, iphone_b.syspath) == NULL);
+        assert(iphone_b.unref_count == 1);
+        iphone_b.action = "add";
+
+        /* 2d. 3-state atomic coldplug wait (Finding #4): concurrent threads wait until
+         *     g_wcp_loaded==1 || state==DONE without extending the single 1.5 s deadline! */
+        struct udev_device iphone_mt1 = iphone_a;
+        iphone_mt1.syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1";
+        iphone_mt1.action = NULL;
+        struct udev_device iphone_mt2 = iphone_a;
+        iphone_mt2.syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.2";
+        iphone_mt2.action = NULL;
+        struct udev_device iphone_mt3 = iphone_a;
+        iphone_mt3.syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.3";
+        iphone_mt3.action = NULL;
+
+        /* 2d-hit: WCP arrives mid-wait -> BOTH leader and concurrent follower suppress! */
+        reset_all(1, 0);
+        register_dev(&parent_hub);
+        register_dev(&iphone_mt1);
+        register_dev(&iphone_mt2);
+        iphone_mt1.unref_count = 0;
+        iphone_mt2.unref_count = 0;
+        g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
+        g_slots[0].connected_wcp = 1;
+        g_mt_mode = 1;
+        g_on_usleep = mt_on_usleep;
+        mt_worker_arg_t w1 = {&u, iphone_mt1.syspath, NULL, 1};
+        mt_worker_arg_t w2 = {&u, iphone_mt2.syspath, NULL, 0};
+        pthread_t t1, t2;
+        assert(pthread_create(&t1, NULL, mt_lookup_worker, &w1) == 0);
+        assert(pthread_create(&t2, NULL, mt_lookup_worker, &w2) == 0);
+        assert(pthread_join(t1, NULL) == 0);
+        assert(pthread_join(t2, NULL) == 0);
+        assert(w1.result == NULL && w2.result == NULL);
+        assert(iphone_mt1.unref_count == 1 && iphone_mt2.unref_count == 1);
+        assert(g_mt_leader_sleeps == 1 && g_mt_follower_sleeps == 1);
+
+        /* 2d-timeout: WCP never arrives -> follower joins leader, wakes as soon as leader
+         * sets DONE (1 sleep, NOT 75 extra), and 3rd thread sleeps 0 times! */
+        reset_all(1, 0);
+        register_dev(&parent_hub);
+        register_dev(&iphone_mt1);
+        register_dev(&iphone_mt2);
+        register_dev(&iphone_mt3);
+        iphone_mt1.unref_count = 0;
+        iphone_mt2.unref_count = 0;
+        g_mt_mode = 2;
+        g_on_usleep = mt_on_usleep;
+        w1 = (mt_worker_arg_t){&u, iphone_mt1.syspath, NULL, 1};
+        w2 = (mt_worker_arg_t){&u, iphone_mt2.syspath, NULL, 0};
+        assert(pthread_create(&t1, NULL, mt_lookup_worker, &w1) == 0);
+        assert(pthread_create(&t2, NULL, mt_lookup_worker, &w2) == 0);
+        assert(pthread_join(t1, NULL) == 0);
+        assert(pthread_join(t2, NULL) == 0);
+        assert(w1.result == &iphone_mt1 && w2.result == &iphone_mt2);
+        assert(g_mt_leader_sleeps == 75);
+        assert(g_mt_follower_sleeps == 1);
+        assert(g_usleep_calls == 76);
+        g_on_usleep = NULL;
+        assert(udev_device_new_from_syspath(&u, iphone_mt3.syspath) == &iphone_mt3);
+        assert(g_usleep_calls == 76);
+        iphone_mt1.action = "remove";
+        g_next_dev = &iphone_mt1;
+        assert(udev_monitor_receive_device(&m) == &iphone_mt1);
+        iphone_mt2.action = "remove";
+        g_next_dev = &iphone_mt2;
+        assert(udev_monitor_receive_device(&m) == &iphone_mt2);
 
         /* 3. Factory-WCP mode: cp flag off, '-a wcp' in /proc/self/cmdline -> coldplug waits too! */
         reset_all(0, 0);
@@ -481,7 +893,7 @@ HOST_HARNESS = textwrap.dedent(
 
         /* 4. Apple USB Ethernet Adapter (05ac:1402) is NEVER suppressed or AOA-probed. */
         reset_all(1, 1);
-        g_aoa_proto = 2;
+        set_aoa_proto(2);
         struct udev_device apple_eth = {
             .syspath = "/sys/devices/platform/fsl-ehci.1/usb2/2-1/2-1.3",
             .subsystem = "usb", .devtype = "usb_device", .action = "add",
@@ -492,7 +904,8 @@ HOST_HARNESS = textwrap.dedent(
         assert(udev_monitor_receive_device(&m) == &apple_eth);
         assert(g_aoa_calls == 0);
 
-        /* 5. Android AOA protocol strictness (only v1 and v2 accepted; 0, 3, 0x1234 rejected). */
+        /* 5. Android AOA protocol strictness (only v1 and v2 accepted; EPIPE, short reply,
+         *    0, 3, 0x1234, 0xffff are definite non-AOA with zero retries). */
         reset_all(0, 1);
         struct udev_device pixel = {
             .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1",
@@ -501,37 +914,64 @@ HOST_HARNESS = textwrap.dedent(
             .vid = "18d1", .pid = "4ee7", .serial = "31311JEHN16502", .devclass = "00",
             .parent = &parent_hub,
         };
-        const int bad_protos[] = {-1, 0, 3, 0x1234, 0xffff};
-        for (int i = 0; i < 5; ++i) {
-            g_aoa_proto = bad_protos[i];
+        struct udev_device pixel_iface = {
+            .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1/1-1.1:1.0",
+            .subsystem = "usb", .devtype = "usb_interface", .action = "add",
+            .parent = &pixel,
+        };
+        /* Definite EPIPE STALL -> 1 probe, 0 retries/sleeps. */
+        set_aoa_ioctl_err(EPIPE);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
+        /* Short (<2 B) control reply -> 1 probe, 0 retries/sleeps. */
+        set_aoa_short_reply();
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
+        const uint16_t bad_protos[] = {0, 3, 0x1234, 0xffff};
+        for (int i = 0; i < 4; ++i) {
+            set_aoa_proto(bad_protos[i]);
             g_aoa_calls = 0;
+            g_usleep_calls = 0;
             pixel.unref_count = 0;
             g_next_dev = &pixel;
             assert(udev_monitor_receive_device(&m) == &pixel);
             assert(g_aoa_calls == 1);
+            assert(g_usleep_calls == 0);
         }
-        for (int v = 1; v <= 2; ++v) {
-            g_aoa_proto = v;
+        for (uint16_t v = 1; v <= 2; ++v) {
+            set_aoa_proto(v);
             g_aoa_calls = 0;
+            g_usleep_calls = 0;
             pixel.unref_count = 0;
             g_next_dev = &pixel;
             assert(udev_monitor_receive_device(&m) == NULL);
             assert(g_aoa_calls == 1);
+            assert(g_usleep_calls == 0);
             assert(pixel.unref_count == 1);
         }
 
         /* Already-AOA Android device (18d1:2d01) suppressed without probing AOA_GET_PROTOCOL. */
         g_aoa_calls = 0;
-        g_aoa_proto = 0;
+        set_aoa_proto(0);
         pixel.pid = "2d01";
         pixel.unref_count = 0;
         g_next_dev = &pixel;
         assert(udev_monitor_receive_device(&m) == NULL);
         assert(g_aoa_calls == 0);
         assert(pixel.unref_count == 1);
+        pixel.pid = "4ee7";
 
-        /* 5b. Negative-verdict cache: non-AOA device probed ONCE on attach, 0 times on children/change,
-         *     and re-probed cleanly after remove! */
+        /* 5b. Negative-verdict cache: definite non-AOA (EPIPE STALL) probed ONCE on attach,
+         *     0 times on children/change, and re-probed cleanly after remove! */
         struct udev_device non_aoa = {
             .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.3",
             .subsystem = "usb", .devtype = "usb_device", .action = "add",
@@ -551,10 +991,12 @@ HOST_HARNESS = textwrap.dedent(
         assert(udev_device_new_from_syspath(&u, root_hub.syspath) == &root_hub);
         assert(udev_device_new_from_syspath(&u, parent_hub.syspath) == &parent_hub);
         g_aoa_calls = 0;
-        g_aoa_proto = 0;
+        g_usleep_calls = 0;
+        set_aoa_ioctl_err(EPIPE);
         g_next_dev = &non_aoa;
         assert(udev_monitor_receive_device(&m) == &non_aoa);
         assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
         /* Child tty, root change, and repeated coldplug syspath lookup hit g_allowed -> 0 extra probes! */
         g_next_dev = &non_aoa_tty;
         assert(udev_monitor_receive_device(&m) == &non_aoa_tty);
@@ -571,44 +1013,380 @@ HOST_HARNESS = textwrap.dedent(
         g_next_dev = &non_aoa;
         assert(udev_monitor_receive_device(&m) == &non_aoa);
         non_aoa.action = "add";
-        g_aoa_proto = 2;
+        set_aoa_proto(2);
         g_next_dev = &non_aoa;
         assert(udev_monitor_receive_device(&m) == NULL);
         assert(g_aoa_calls == 2);
 
-        /* 6. Real filesystem Mass Storage scan (has_mass_storage_interface() with real temp dirs!). */
+        /* 5c. Hard-bounded transient AOA probe retries & per-device cap (Findings #1, #2, #5):
+         *     - Fast transient errors (open ENOENT/ENXIO/EINTR/EBUSY/EAGAIN, ioctl EINTR/EBUSY/EAGAIN)
+         *       retry briefly (<= 2 x 20 ms).
+         *     - Slow ioctl ETIMEDOUT returns immediately (0 in-event retries/sleeps).
+         *     - Per-device transient failure budget caps retries at 2 -> fails open into g_allowed.
+         *     - Exposed root add NEVER swallows remove! */
+        struct udev_device pixel_iface1 = {
+            .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1/1-1.1:1.1",
+            .subsystem = "usb", .devtype = "usb_interface", .action = "add",
+            .parent = &pixel,
+        };
+        struct udev_device pixel_hid = {
+            .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1/1-1.1:1.1/hidraw/hidraw2",
+            .subsystem = "hidraw", .devtype = NULL, .action = "add",
+            .parent = &pixel_iface1,
+        };
+        struct udev_device pixel_tty = {
+            .syspath = "/sys/devices/platform/fsl-ehci.0/usb1/1-1/1-1.1/1-1.1:1.0/ttyUSB0",
+            .subsystem = "tty", .devtype = NULL, .action = "add",
+            .parent = &pixel_iface,
+        };
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        register_dev(&pixel_iface);
+        register_dev(&pixel_iface1);
+        register_dev(&pixel_hid);
+        register_dev(&pixel_tty);
+
+        /* Case 5c-1: open() ENOENT recovers on retry #2 -> suppressed on initial usb_device add! */
+        const mock_aoa_step_t enoent_then_ok[] = {
+            {-1, 0, ENOENT},
+            {1, 2, 0},
+        };
+        set_aoa_seq(enoent_then_ok, 2);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.action = "add";
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 2);
+        assert(g_usleep_calls == 1);
+        assert(pixel.unref_count == 1);
+        pixel.action = "remove";
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(pixel.unref_count == 1);
+        pixel.action = "add";
+
+        /* Case 5c-2: open() ENXIO + ioctl() EINTR recovers on retry #3 -> suppressed immediately! */
+        const mock_aoa_step_t enxio_eintr_ok[] = {
+            {-1, 0, ENXIO},
+            {-2, 0, EINTR},
+            {1, 1, 0},
+        };
+        set_aoa_seq(enxio_eintr_ok, 3);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 3);
+        assert(g_usleep_calls == 2);
+        assert(pixel.unref_count == 1);
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        pixel.action = "add";
+
+        /* Case 5c-2b: open() ENOENT then ioctl() ETIMEDOUT -> stops IMMEDIATELY on ETIMEDOUT
+         * (never multiplies 200 ms timeout!), exposed root delivers remove cleanly! */
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        const mock_aoa_step_t enoent_then_timeout[] = {
+            {-1, 0, ENOENT},
+            {-2, 0, ETIMEDOUT},
+            {1, 2, 0},
+        };
+        set_aoa_seq(enoent_then_timeout, 3);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.action = "add";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        assert(g_aoa_calls == 2);
+        assert(g_usleep_calls == 1);
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        pixel.action = "add";
+
+        /* Case 5c-3a: Hotplug persistent ETIMEDOUT -> 1 probe (0 sleeps!), exposed session
+         * finishes cleanly with 0 extra probes, and remove is NEVER swallowed! */
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        register_dev(&pixel_iface);
+        register_dev(&pixel_iface1);
+        register_dev(&pixel_hid);
+        set_aoa_ioctl_err(ETIMEDOUT);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.action = "add";
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
+        /* Child events during active exposed session pass cleanly with 0 extra probes,
+         * even if AOA v2 later answers -> remove MUST NOT be swallowed! */
+        set_aoa_proto(2);
+        pixel_iface.action = "add";
+        g_next_dev = &pixel_iface;
+        assert(udev_monitor_receive_device(&m) == &pixel_iface);
+        pixel_iface1.action = "add";
+        g_next_dev = &pixel_iface1;
+        assert(udev_monitor_receive_device(&m) == &pixel_iface1);
+        pixel_hid.action = "add";
+        g_next_dev = &pixel_hid;
+        assert(udev_monitor_receive_device(&m) == &pixel_hid);
+        assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
+        pixel.action = "remove";
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        assert(pixel.unref_count == 0);
+        /* Next fresh attach suppresses cleanly from add through remove! */
+        pixel.action = "add";
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 2);
+        assert(pixel.unref_count == 1);
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        pixel.action = "add";
+
+        /* Case 5c-3b: Coldplug child-before-parent persistent ETIMEDOUT across multiple child
+         * interfaces/nodes -> bounded per-device retry budget (2) fails open into g_allowed
+         * (<= 400 ms total, never 640 ms x N), and root remove passes cleanly! */
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        register_dev(&pixel_iface);
+        register_dev(&pixel_iface1);
+        register_dev(&pixel_hid);
+        register_dev(&pixel_tty);
+        set_aoa_ioctl_err(ETIMEDOUT);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.action = NULL;
+        pixel_iface.action = NULL;
+        pixel_iface1.action = NULL;
+        pixel_hid.action = NULL;
+        pixel_tty.action = NULL;
+        assert(udev_device_new_from_syspath(&u, pixel_iface.syspath) == &pixel_iface);
+        assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
+        assert(udev_device_new_from_syspath(&u, pixel_iface1.syspath) == &pixel_iface1);
+        assert(g_aoa_calls == 2);
+        assert(g_usleep_calls == 0);
+        /* Budget (2) exhausted -> cached in g_allowed: remaining children & root do 0 probes! */
+        assert(udev_device_new_from_syspath(&u, pixel_hid.syspath) == &pixel_hid);
+        assert(udev_device_new_from_syspath(&u, pixel_tty.syspath) == &pixel_tty);
+        assert(udev_device_new_from_syspath(&u, pixel.syspath) == &pixel);
+        assert(g_aoa_calls == 2);
+        assert(g_usleep_calls == 0);
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        /* Remove cleared g_allowed & fail budget -> fresh attach re-probes & suppresses! */
+        set_aoa_proto(2);
+        pixel.action = "add";
+        pixel.unref_count = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 3);
+        assert(pixel.unref_count == 1);
+
+        /* Case 5c-3c: Coldplug child-before-parent transient ETIMEDOUT recovering on 2nd child
+         * (before root was ever exposed!) suppresses cleanly from child through root & remove! */
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        register_dev(&pixel_iface);
+        register_dev(&pixel_iface1);
+        set_aoa_ioctl_err(ETIMEDOUT);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        pixel.action = NULL;
+        pixel_iface.action = NULL;
+        pixel_iface1.action = NULL;
+        assert(udev_device_new_from_syspath(&u, pixel_iface.syspath) == &pixel_iface);
+        assert(g_aoa_calls == 1);
+        assert(g_usleep_calls == 0);
+        set_aoa_proto(2);
+        pixel_iface1.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, pixel_iface1.syspath) == NULL);
+        assert(g_aoa_calls == 2);
+        assert(pixel_iface1.unref_count == 1);
+        pixel.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, pixel.syspath) == NULL);
+        assert(pixel.unref_count == 1);
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        pixel.action = "add";
+        pixel_iface.action = "add";
+        pixel_iface1.action = "add";
+
+        /* Case 5c-4: Persistent open() ENOENT and ioctl() EBUSY retry 2 x 20 ms per event,
+         * cap at budget 2 across coldplug children, and never swallow remove when exposed! */
+        const int persist_open_or_ioctl[2][2] = {{-1, ENOENT}, {-2, EBUSY}};
+        for (int i = 0; i < 2; ++i) {
+            /* Hotplug exposed path: 3 calls / 2 sleeps, exposed -> remove passes! */
+            reset_all(0, 1);
+            register_dev(&parent_hub);
+            register_dev(&pixel);
+            register_dev(&pixel_iface);
+            if (persist_open_or_ioctl[i][0] == -1) {
+                set_aoa_open_err(persist_open_or_ioctl[i][1]);
+            } else {
+                set_aoa_ioctl_err(persist_open_or_ioctl[i][1]);
+            }
+            g_aoa_calls = 0;
+            g_usleep_calls = 0;
+            pixel.action = "add";
+            g_next_dev = &pixel;
+            assert(udev_monitor_receive_device(&m) == &pixel);
+            assert(g_aoa_calls == 3);
+            assert(g_usleep_calls == 2);
+            set_aoa_proto(1);
+            pixel_iface.action = "add";
+            g_next_dev = &pixel_iface;
+            assert(udev_monitor_receive_device(&m) == &pixel_iface);
+            assert(g_aoa_calls == 3);
+            pixel.action = "remove";
+            g_next_dev = &pixel;
+            assert(udev_monitor_receive_device(&m) == &pixel);
+
+            /* Coldplug child-before-parent: bounded to 2 transient failures -> g_allowed! */
+            reset_all(0, 1);
+            register_dev(&parent_hub);
+            register_dev(&pixel);
+            register_dev(&pixel_iface);
+            register_dev(&pixel_iface1);
+            register_dev(&pixel_hid);
+            if (persist_open_or_ioctl[i][0] == -1) {
+                set_aoa_open_err(persist_open_or_ioctl[i][1]);
+            } else {
+                set_aoa_ioctl_err(persist_open_or_ioctl[i][1]);
+            }
+            g_aoa_calls = 0;
+            g_usleep_calls = 0;
+            pixel.action = NULL;
+            pixel_iface.action = NULL;
+            pixel_iface1.action = NULL;
+            pixel_hid.action = NULL;
+            assert(udev_device_new_from_syspath(&u, pixel_iface.syspath) == &pixel_iface);
+            assert(g_aoa_calls == 3 && g_usleep_calls == 2);
+            assert(udev_device_new_from_syspath(&u, pixel_iface1.syspath) == &pixel_iface1);
+            assert(g_aoa_calls == 6 && g_usleep_calls == 4);
+            assert(udev_device_new_from_syspath(&u, pixel_hid.syspath) == &pixel_hid);
+            assert(udev_device_new_from_syspath(&u, pixel.syspath) == &pixel);
+            assert(g_aoa_calls == 6 && g_usleep_calls == 4);
+            pixel.action = "remove";
+            g_next_dev = &pixel;
+            assert(udev_monitor_receive_device(&m) == &pixel);
+            pixel.action = "add";
+            pixel_iface.action = "add";
+            pixel_iface1.action = "add";
+            pixel_hid.action = "add";
+        }
+
+        /* Case 5c-5: devnode == NULL -> returns transient immediately (0 calls, 0 sleeps).
+         * Hotplug exposed delivers remove; coldplug child-first does NOT poison g_allowed! */
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        register_dev(&pixel_iface);
+        set_aoa_proto(2);
+        pixel.devnode = NULL;
+        pixel.action = "add";
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+        assert(g_aoa_calls == 0 && g_usleep_calls == 0);
+        pixel.devnode = "/dev/bus/usb/001/006";
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == &pixel);
+
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&pixel);
+        register_dev(&pixel_iface);
+        register_dev(&pixel_iface1);
+        set_aoa_proto(2);
+        pixel.devnode = NULL;
+        pixel.action = NULL;
+        pixel_iface.action = NULL;
+        pixel_iface1.action = NULL;
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        assert(udev_device_new_from_syspath(&u, pixel_iface.syspath) == &pixel_iface);
+        assert(g_aoa_calls == 0 && g_usleep_calls == 0);
+        pixel.devnode = "/dev/bus/usb/001/006";
+        pixel_iface1.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, pixel_iface1.syspath) == NULL);
+        assert(g_aoa_calls == 1);
+        assert(pixel_iface1.unref_count == 1);
+        pixel.action = "remove";
+        g_next_dev = &pixel;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        pixel.action = "add";
+        pixel_iface.action = "add";
+        pixel_iface1.action = "add";
+
+        /* 6. Real filesystem interface scan: pure MSC (ignoring legacy ':' entries),
+         *    composite CD-ROM+MTP, OC_IFACE_UNREADY brief is_fresh_root retry, remove safety,
+         *    and direct ARMv7 getdents64 buffer parser & sysfs hardening (Findings #2, #3, #5, #7)! */
         char msc_dir[256], msc_if[300], msc_cls[320];
+        char msc_legacy_dir[300], msc_legacy_lnk[300], msc_other_dir[300], msc_reg_file[300];
         char non_msc_dir[256], non_msc_if[300], non_msc_cls[320];
         snprintf(msc_dir, sizeof(msc_dir), "%s/1-1.4", sysfs_tmp);
         snprintf(msc_if, sizeof(msc_if), "%s/1-1.4:1.0", msc_dir);
         snprintf(msc_cls, sizeof(msc_cls), "%s/bInterfaceClass", msc_if);
+        snprintf(msc_legacy_dir, sizeof(msc_legacy_dir), "%s/usb_device:usbdev1.2", msc_dir);
+        snprintf(msc_legacy_lnk, sizeof(msc_legacy_lnk), "%s/usb_endpoint:usbdev1.2_ep00", msc_dir);
+        snprintf(msc_other_dir, sizeof(msc_other_dir), "%s/foo:bar", msc_dir);
+        snprintf(msc_reg_file, sizeof(msc_reg_file), "%s/1-1.4:notadir", msc_dir);
         assert(mkdir(msc_dir, 0700) == 0 && mkdir(msc_if, 0700) == 0);
-        FILE *f = fopen(msc_cls, "w");
-        assert(f != NULL);
-        fputs("08\n", f);
-        fclose(f);
+        assert(mkdir(msc_legacy_dir, 0700) == 0 && mkdir(msc_other_dir, 0700) == 0);
+        assert(symlink(msc_if, msc_legacy_lnk) == 0);
+        write_text_file(msc_reg_file, "ignore\n");
+        write_text_file(msc_cls, "08\n");
 
         snprintf(non_msc_dir, sizeof(non_msc_dir), "%s/1-1.5", sysfs_tmp);
         snprintf(non_msc_if, sizeof(non_msc_if), "%s/1-1.5:1.0", non_msc_dir);
         snprintf(non_msc_cls, sizeof(non_msc_cls), "%s/bInterfaceClass", non_msc_if);
         assert(mkdir(non_msc_dir, 0700) == 0 && mkdir(non_msc_if, 0700) == 0);
-        f = fopen(non_msc_cls, "w");
-        assert(f != NULL);
-        fputs("ff\n", f);
-        fclose(f);
+        write_text_file(non_msc_cls, "ff\n");
 
         reset_all(0, 1);
-        g_mass_storage = -1; /* Use real directory scan! */
-        g_aoa_proto = 2;
+        g_iface_class = OC_IFACE_MOCK_REAL; /* Use real directory scan! */
+        set_aoa_proto(2);
         struct udev_device flash = {
             .syspath = msc_dir,
             .subsystem = "usb", .devtype = "usb_device", .action = "add",
             .devnode = "/dev/bus/usb/001/009",
             .vid = "0781", .pid = "5583", .serial = "SANDISK123", .devclass = "00",
         };
+        /* Non-interface ':' entries ('usb_device:usbdev1.2', 'usb_endpoint:...', 'foo:bar',
+         * and non-dir '1-1.4:notadir') MUST be ignored so flash drive classifies PURE_MSC! */
+        g_usleep_calls = 0;
         g_next_dev = &flash;
         assert(udev_monitor_receive_device(&m) == &flash);
         assert(g_aoa_calls == 0);
+        assert(g_usleep_calls == 0);
+        flash.action = "remove";
+        g_next_dev = &flash;
+        assert(udev_monitor_receive_device(&m) == &flash);
+        flash.action = "add";
 
         struct udev_device android_real_dir = flash;
         android_real_dir.syspath = non_msc_dir;
@@ -618,9 +1396,299 @@ HOST_HARNESS = textwrap.dedent(
         assert(udev_monitor_receive_device(&m) == NULL);
         assert(g_aoa_calls == 1);
 
+        /* 6b. Composite Android phone exposing virtual CD-ROM (08) + MTP (06) or vendor (ff)
+         *     MUST still be probed and suppressed, while pure multi-interface MSC (08+08) skips! */
+        char comp_mtp_dir[256], comp_mtp_if0[300], comp_mtp_if1[300], pbuf[340];
+        snprintf(comp_mtp_dir, sizeof(comp_mtp_dir), "%s/1-1.10", sysfs_tmp);
+        snprintf(comp_mtp_if0, sizeof(comp_mtp_if0), "%s/1-1.10:1.0", comp_mtp_dir);
+        snprintf(comp_mtp_if1, sizeof(comp_mtp_if1), "%s/1-1.10:1.1", comp_mtp_dir);
+        assert(mkdir(comp_mtp_dir, 0700) == 0);
+        assert(mkdir(comp_mtp_if0, 0700) == 0 && mkdir(comp_mtp_if1, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", comp_mtp_if0);
+        write_text_file(pbuf, "08\n");
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", comp_mtp_if1);
+        write_text_file(pbuf, "06\n");
+
+        g_aoa_calls = 0;
+        struct udev_device composite_phone = flash;
+        composite_phone.syspath = comp_mtp_dir;
+        composite_phone.vid = "2a70";
+        composite_phone.pid = "9011";
+        composite_phone.unref_count = 0;
+        g_next_dev = &composite_phone;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 1);
+        assert(composite_phone.unref_count == 1);
+
+        char dual_msc_dir[256], dual_msc_if0[300], dual_msc_if1[300];
+        snprintf(dual_msc_dir, sizeof(dual_msc_dir), "%s/1-1.11", sysfs_tmp);
+        snprintf(dual_msc_if0, sizeof(dual_msc_if0), "%s/1-1.11:1.0", dual_msc_dir);
+        snprintf(dual_msc_if1, sizeof(dual_msc_if1), "%s/1-1.11:1.1", dual_msc_dir);
+        assert(mkdir(dual_msc_dir, 0700) == 0);
+        assert(mkdir(dual_msc_if0, 0700) == 0 && mkdir(dual_msc_if1, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bNumInterfaces", dual_msc_dir);
+        write_text_file(pbuf, " 2\n");
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", dual_msc_if0);
+        write_text_file(pbuf, "08\n");
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", dual_msc_if1);
+        write_text_file(pbuf, "08\n");
+
+        g_aoa_calls = 0;
+        struct udev_device dual_msc = flash;
+        dual_msc.syspath = dual_msc_dir;
+        dual_msc.unref_count = 0;
+        g_next_dev = &dual_msc;
+        assert(udev_monitor_receive_device(&m) == &dual_msc);
+        assert(g_aoa_calls == 0);
+
+        /* Composite phone staying OC_IFACE_UNREADY past brief 3 x 15 ms retry window:
+         * fails open without probing, active exposed session delivers remove cleanly,
+         * and NEXT attach (once settled) suppresses cleanly from add through remove! */
+        char mid_dir[256], mid_if0[300], mid_if1[300];
+        snprintf(mid_dir, sizeof(mid_dir), "%s/1-1.12", sysfs_tmp);
+        snprintf(mid_if0, sizeof(mid_if0), "%s/1-1.12:1.0", mid_dir);
+        snprintf(mid_if1, sizeof(mid_if1), "%s/1-1.12:1.1", mid_dir);
+        assert(mkdir(mid_dir, 0700) == 0 && mkdir(mid_if0, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bNumInterfaces", mid_dir);
+        write_text_file(pbuf, " 2\n");
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", mid_if0);
+        write_text_file(pbuf, "08\n");
+
+        struct udev_device mid_dev = flash;
+        mid_dev.syspath = mid_dir;
+        mid_dev.vid = "2717";
+        mid_dev.pid = "ff48";
+        mid_dev.parent = &parent_hub;
+        struct udev_device mid_iface1 = {
+            .syspath = mid_if1,
+            .subsystem = "usb", .devtype = "usb_interface", .action = "add",
+            .parent = &mid_dev,
+        };
+        register_dev(&parent_hub);
+        register_dev(&mid_dev);
+        register_dev(&mid_iface1);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        g_next_dev = &mid_dev;
+        assert(udev_monitor_receive_device(&m) == &mid_dev);
+        assert(g_aoa_calls == 0);
+        assert(g_usleep_calls == 3);
+        assert(mkdir(mid_if1, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", mid_if1);
+        write_text_file(pbuf, "ff\n");
+        /* Active exposed plug session passes child & remove cleanly (never swallowed)! */
+        g_next_dev = &mid_iface1;
+        assert(udev_monitor_receive_device(&m) == &mid_iface1);
+        mid_dev.action = "remove";
+        mid_dev.unref_count = 0;
+        g_next_dev = &mid_dev;
+        assert(udev_monitor_receive_device(&m) == &mid_dev);
+        assert(mid_dev.unref_count == 0);
+        /* Next fresh attach suppresses cleanly on add AND remove! */
+        mid_dev.action = "add";
+        mid_dev.unref_count = 0;
+        g_next_dev = &mid_dev;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 1);
+        assert(mid_dev.unref_count == 1);
+        mid_dev.action = "remove";
+        g_next_dev = &mid_dev;
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        /* 6c. OC_IFACE_UNREADY settling WITHIN brief is_fresh_root retry window (<= 3 x 15 ms):
+         *     both pure-MSC flash drive and Android phone get clean verdicts ON usb_device add! */
+        char race_flash_dir[256], race_flash_if0[300];
+        snprintf(race_flash_dir, sizeof(race_flash_dir), "%s/1-1.8", sysfs_tmp);
+        snprintf(race_flash_if0, sizeof(race_flash_if0), "%s/1-1.8:1.0", race_flash_dir);
+        assert(mkdir(race_flash_dir, 0700) == 0);
+
+        struct udev_device race_flash = flash;
+        race_flash.syspath = race_flash_dir;
+        race_flash.parent = &parent_hub;
+        struct udev_device race_flash_iface = {
+            .syspath = race_flash_if0,
+            .subsystem = "usb", .devtype = "usb_interface", .action = "add",
+            .parent = &race_flash,
+        };
+        register_dev(&race_flash);
+        register_dev(&race_flash_iface);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        g_settle_iface_dir = race_flash_if0;
+        g_settle_cls_text = "08\n";
+        g_settle_at_sleep = 1;
+        g_on_usleep = settle_iface_on_sleep;
+        g_next_dev = &race_flash;
+        assert(udev_monitor_receive_device(&m) == &race_flash);
+        assert(g_aoa_calls == 0);
+        assert(g_usleep_calls == 1);
+        g_on_usleep = NULL;
+        g_next_dev = &race_flash_iface;
+        assert(udev_monitor_receive_device(&m) == &race_flash_iface);
+        assert(g_aoa_calls == 0);
+        race_flash.action = "remove";
+        g_next_dev = &race_flash;
+        assert(udev_monitor_receive_device(&m) == &race_flash);
+
+        /* Android phone starting at 0 interfaces settles on sleep #2 -> SUPPRESSED ON usb_device add! */
+        char race_phone_dir[256], race_phone_if0[300], race_phone_if1[300];
+        snprintf(race_phone_dir, sizeof(race_phone_dir), "%s/1-1.9", sysfs_tmp);
+        snprintf(race_phone_if0, sizeof(race_phone_if0), "%s/1-1.9:1.0", race_phone_dir);
+        snprintf(race_phone_if1, sizeof(race_phone_if1), "%s/1-1.9:1.1", race_phone_dir);
+        assert(mkdir(race_phone_dir, 0700) == 0);
+
+        struct udev_device race_phone = flash;
+        race_phone.syspath = race_phone_dir;
+        race_phone.vid = "18d1";
+        race_phone.pid = "4ee7";
+        race_phone.parent = &parent_hub;
+        struct udev_device race_phone_iface0 = {
+            .syspath = race_phone_if0,
+            .subsystem = "usb", .devtype = "usb_interface", .action = "add",
+            .parent = &race_phone,
+        };
+        struct udev_device race_phone_iface1 = {
+            .syspath = race_phone_if1,
+            .subsystem = "usb", .devtype = "usb_interface", .action = "add",
+            .parent = &race_phone,
+        };
+        register_dev(&race_phone);
+        register_dev(&race_phone_iface0);
+        register_dev(&race_phone_iface1);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        g_settle_iface_dir = race_phone_if0;
+        g_settle_cls_text = "ff\n";
+        g_settle_at_sleep = 2;
+        g_on_usleep = settle_iface_on_sleep;
+        race_phone.unref_count = 0;
+        g_next_dev = &race_phone;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_usleep_calls == 2);
+        assert(g_aoa_calls == 1);
+        assert(race_phone.unref_count == 1);
+        g_on_usleep = NULL;
+        /* Child interfaces and remove all hit g_suppressed cleanly with 0 extra probes! */
+        race_phone_iface0.unref_count = 0;
+        g_next_dev = &race_phone_iface0;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        race_phone_iface1.unref_count = 0;
+        g_next_dev = &race_phone_iface1;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(g_aoa_calls == 1);
+        assert(race_phone_iface0.unref_count == 1 && race_phone_iface1.unref_count == 1);
+        race_phone.action = "remove";
+        race_phone.unref_count = 0;
+        g_next_dev = &race_phone;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(race_phone.unref_count == 1);
+
+        /* 6c-coldplug: Child-before-parent OC_IFACE_UNREADY does 0 sleeps, does NOT poison
+         * g_allowed, and suppresses once interfaces settle (before root is ever exposed)! */
+        char cp_mid_dir[256], cp_mid_if0[300], cp_mid_if1[300];
+        snprintf(cp_mid_dir, sizeof(cp_mid_dir), "%s/1-1.13", sysfs_tmp);
+        snprintf(cp_mid_if0, sizeof(cp_mid_if0), "%s/1-1.13:1.0", cp_mid_dir);
+        snprintf(cp_mid_if1, sizeof(cp_mid_if1), "%s/1-1.13:1.1", cp_mid_dir);
+        assert(mkdir(cp_mid_dir, 0700) == 0 && mkdir(cp_mid_if0, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bNumInterfaces", cp_mid_dir);
+        write_text_file(pbuf, " 2\n");
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", cp_mid_if0);
+        write_text_file(pbuf, "08\n");
+
+        struct udev_device cp_mid_dev = flash;
+        cp_mid_dev.syspath = cp_mid_dir;
+        cp_mid_dev.vid = "2717";
+        cp_mid_dev.pid = "ff48";
+        cp_mid_dev.action = NULL;
+        cp_mid_dev.parent = &parent_hub;
+        struct udev_device cp_mid_iface0 = {
+            .syspath = cp_mid_if0,
+            .subsystem = "usb", .devtype = "usb_interface", .action = NULL,
+            .parent = &cp_mid_dev,
+        };
+        struct udev_device cp_mid_iface1 = {
+            .syspath = cp_mid_if1,
+            .subsystem = "usb", .devtype = "usb_interface", .action = NULL,
+            .parent = &cp_mid_dev,
+        };
+        register_dev(&cp_mid_dev);
+        register_dev(&cp_mid_iface0);
+        register_dev(&cp_mid_iface1);
+        g_aoa_calls = 0;
+        g_usleep_calls = 0;
+        assert(udev_device_new_from_syspath(&u, cp_mid_iface0.syspath) == &cp_mid_iface0);
+        assert(g_aoa_calls == 0 && g_usleep_calls == 0);
+        assert(mkdir(cp_mid_if1, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", cp_mid_if1);
+        write_text_file(pbuf, "ff\n");
+        cp_mid_iface1.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, cp_mid_iface1.syspath) == NULL);
+        assert(g_aoa_calls == 1 && cp_mid_iface1.unref_count == 1);
+        cp_mid_dev.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, cp_mid_dev.syspath) == NULL);
+        assert(cp_mid_dev.unref_count == 1);
+        cp_mid_dev.action = "remove";
+        g_next_dev = &cp_mid_dev;
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        /* 6d. Direct ARMv7 getdents64 buffer parser & sysfs trailing-char hardening (Findings #3 & #7). */
+        uint8_t gd_buf[256];
+        size_t gd_len = 0;
+        gd_len = append_dirent64(gd_buf, gd_len, sizeof(gd_buf), 4u /* DT_DIR */, ".");
+        gd_len = append_dirent64(gd_buf, gd_len, sizeof(gd_buf), 4u /* DT_DIR */, "usb_device:usbdev1.2");
+        gd_len = append_dirent64(gd_buf, gd_len, sizeof(gd_buf), 10u /* DT_LNK */, "1-1.4:1.1");
+        gd_len = append_dirent64(gd_buf, gd_len, sizeof(gd_buf), 4u /* DT_DIR */, "1-1.4:1.0");
+        assert(oc_usbmgr_test_parse_getdents64(gd_buf, gd_len, msc_dir) == OC_IFACE_PURE_MSC);
+
+        /* DT_UNKNOWN (0) is also accepted for valid "<devname>:" interface entries. */
+        gd_len = append_dirent64(gd_buf, 0, sizeof(gd_buf), 0u /* DT_UNKNOWN */, "1-1.4:1.0");
+        assert(oc_usbmgr_test_parse_getdents64(gd_buf, gd_len, msc_dir) == OC_IFACE_PURE_MSC);
+
+        /* Malformed getdents64 records MUST set read_err -> OC_IFACE_UNREADY! */
+        uint8_t bad_reclen[32];
+        memset(bad_reclen, 0, sizeof(bad_reclen));
+        bad_reclen[16] = 16u; /* reclen < 20 */
+        assert(oc_usbmgr_test_parse_getdents64(bad_reclen, sizeof(bad_reclen), msc_dir) == OC_IFACE_UNREADY);
+
+        uint8_t overrun_buf[32];
+        gd_len = append_dirent64(overrun_buf, 0, sizeof(overrun_buf), 4u, "1-1.4:1.0");
+        overrun_buf[16] = (uint8_t)(gd_len + 8u); /* pos + reclen > dn */
+        assert(oc_usbmgr_test_parse_getdents64(overrun_buf, gd_len, msc_dir) == OC_IFACE_UNREADY);
+
+        /* Valid entry followed by truncated <20 B tail -> OC_IFACE_UNREADY! */
+        uint8_t tail_buf[64];
+        gd_len = append_dirent64(tail_buf, 0, sizeof(tail_buf), 4u, "1-1.4:1.0");
+        memset(tail_buf + gd_len, 0, 8u);
+        assert(oc_usbmgr_test_parse_getdents64(tail_buf, gd_len + 8u, msc_dir) == OC_IFACE_UNREADY);
+
+        /* Unterminated d_name (no NUL within reclen - 19) -> OC_IFACE_UNREADY! */
+        uint8_t nonul_buf[32];
+        memset(nonul_buf, 'x', sizeof(nonul_buf));
+        nonul_buf[16] = 24u;
+        nonul_buf[17] = 0u;
+        nonul_buf[18] = 4u;
+        assert(oc_usbmgr_test_parse_getdents64(nonul_buf, 24u, msc_dir) == OC_IFACE_UNREADY);
+
+        /* Malformed bInterfaceClass ("08x\n", "080\n") -> OC_IFACE_UNREADY; malformed
+         * bNumInterfaces (" 2x\n") ignored cleanly instead of misparsing as 2! */
+        char bad_attr_dir[256], bad_attr_if0[300];
+        snprintf(bad_attr_dir, sizeof(bad_attr_dir), "%s/1-1.14", sysfs_tmp);
+        snprintf(bad_attr_if0, sizeof(bad_attr_if0), "%s/1-1.14:1.0", bad_attr_dir);
+        assert(mkdir(bad_attr_dir, 0700) == 0 && mkdir(bad_attr_if0, 0700) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bInterfaceClass", bad_attr_if0);
+        write_text_file(pbuf, "08x\n");
+        gd_len = append_dirent64(gd_buf, 0, sizeof(gd_buf), 4u, "1-1.14:1.0");
+        assert(oc_usbmgr_test_parse_getdents64(gd_buf, gd_len, bad_attr_dir) == OC_IFACE_UNREADY);
+        write_text_file(pbuf, "080\n");
+        assert(oc_usbmgr_test_parse_getdents64(gd_buf, gd_len, bad_attr_dir) == OC_IFACE_UNREADY);
+        write_text_file(pbuf, "08\n");
+        snprintf(pbuf, sizeof(pbuf), "%s/bNumInterfaces", bad_attr_dir);
+        write_text_file(pbuf, " 2x\n");
+        assert(oc_usbmgr_test_parse_getdents64(gd_buf, gd_len, bad_attr_dir) == OC_IFACE_PURE_MSC);
+
         /* 7. Hubs, root hubs, Mazda hub, Microchip bridge/SD reader NEVER probed or suppressed. */
-        g_mass_storage = 0;
-        g_aoa_proto = 2;
+        g_iface_class = OC_IFACE_PROBE;
+        set_aoa_proto(2);
         const char *exempt_vids[] = {"1d6b", "0508", "0424"};
         for (int i = 0; i < 3; ++i) {
             struct udev_device ex = flash;
@@ -642,7 +1710,7 @@ HOST_HARNESS = textwrap.dedent(
 
         /* 8. 8-slot g_suppressed ring wrap & oversized syspath rejection. */
         reset_all(0, 1);
-        g_aoa_proto = 2;
+        set_aoa_proto(2);
         char paths[9][64];
         for (int i = 0; i < 9; ++i) {
             snprintf(paths[i], sizeof(paths[i]), "/sys/devices/usb1/1-1/1-1.%d", i + 1);
@@ -679,15 +1747,32 @@ HOST_HARNESS = textwrap.dedent(
 
         /* 9. Mode isolation: aa_on=1 & cp_on=0 -> iPhone passes; cp_on=1 & aa_on=0 -> Android passes. */
         reset_all(0, 1);
-        g_aoa_proto = 2;
+        set_aoa_proto(2);
         iphone_a.action = "add";
         iphone_a.unref_count = 0;
         g_next_dev = &iphone_a;
         assert(udev_monitor_receive_device(&m) == &iphone_a);
         assert(g_aoa_calls == 0);
 
+        /* 9b. Finding #6: !cp_active Apple mobile child lookup -> subsequent WCP table
+         *     arrival clears g_allowed and activates suppression for unexposed root! */
+        reset_all(0, 1);
+        register_dev(&parent_hub);
+        register_dev(&iphone_a);
+        register_dev(&iphone_a_iface);
+        register_dev(&iphone_a_hid);
+        iphone_a_hid.action = NULL;
+        assert(udev_device_new_from_syspath(&u, iphone_a_hid.syspath) == &iphone_a_hid);
+        g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
+        g_slots[0].connected_wcp = 1;
+        deliver_wcp_table();
+        iphone_a.action = NULL;
+        iphone_a.unref_count = 0;
+        assert(udev_device_new_from_syspath(&u, iphone_a.syspath) == NULL);
+        assert(iphone_a.unref_count == 1);
+
         reset_all(1, 0);
-        g_aoa_proto = 2;
+        set_aoa_proto(2);
         pixel.pid = "4ee7";
         pixel.unref_count = 0;
         g_next_dev = &pixel;
@@ -737,7 +1822,7 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         )
         self.assertIn("ALL_USBMGR_TESTS_OK", res.stdout)
 
-    @unittest.skipUnless(READELF and shutil.which("ld.lld"), "LLVM tools required")
+    @unittest.skipUnless(READELF and LLD, "LLVM tools required")
     def test_arm_elf_hygiene(self):
         out = self.folder / "build"
         subprocess.run(
@@ -750,6 +1835,7 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         )
         dso = out / "usbmgr.so"
         self.assertTrue(dso.is_file())
+        self.assertLessEqual(dso.stat().st_size, 16384)
         info = subprocess.run(
             [READELF, "-h", "-d", "-r", "-S", "--dyn-syms", str(dso)],
             check=True,
@@ -770,6 +1856,7 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
             self.assertIn(f"Shared library: [{lib}]", info)
         self.assertIn("Library rpath: [/jci/usbmgr:/jci/lib:/usr/lib]", info)
         self.assertNotIn("R_ARM_RELATIVE", info)
+        self.assertNotIn("RELCOUNT", info)
         self.assertNotIn(".init_array", info)
         self.assertNotIn("__aeabi_", info)
         for sym in (

@@ -131,13 +131,15 @@ static int aa_line_match(const char *buf, const char *p, const char *tok) {
     return q == buf || q[-1] == '\n' || q[-1] == '\r';
 }
 
-static int aa_find_bool(const char *buf) {
+static int aa_find_bool_tri(const char *buf) {
     for (const char *s = buf; *s; ++s) {
         if (aa_line_match(buf, s, "boolean ")) {
-            return oc_prefix(s + 8, "true") ? 1 : 0;
+            if (oc_prefix(s + 8, "true")) return 1;
+            if (oc_prefix(s + 8, "false")) return 0;
+            return -1;
         }
     }
-    return 0;
+    return -1;
 }
 
 static int aa_query_aa_active(void) {
@@ -147,7 +149,7 @@ static int aa_query_aa_active(void) {
                       "com.jci.aapa.GetStatusMenuInfo", 0, 0,
                       aa_out_buf, sizeof aa_out_buf))
         return 0;
-    return aa_find_bool(aa_out_buf);
+    return aa_find_bool_tri(aa_out_buf) == 1 ? 1 : 0;
 }
 
 static int aa_query_carplay_active(void) {
@@ -159,7 +161,7 @@ static int aa_query_carplay_active(void) {
         return -1;
     /* GetConnectDeviceInfo returns ((su)(ssuusss)bb); the first line-anchored
      * boolean is isActiveCPSession (preceding string fields are quoted). */
-    return aa_find_bool(aa_out_buf);
+    return aa_find_bool_tri(aa_out_buf);
 }
 
 static unsigned aa_query_hfp_dev_id(void) {
@@ -440,18 +442,39 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
     }
 
     if (oc_equal(action, "connect")) {
+        unsigned retry_ms = aa_poll_ms();
+        if (retry_ms > 150u) retry_ms = 150u;
+
         char target_mac[18];
         target_mac[0] = 0;
         OcAaDev devs[12];
         int pcnt = aa_fetch_paired(devs, 12u);
+        if (pcnt < 0) {
+            oc_sleep_ms(retry_ms);
+            pcnt = aa_fetch_paired(devs, 12u);
+        }
+        if (pcnt < 0) {
+            return aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
+        }
         for (int i = 0; i < pcnt; ++i) {
             if (devs[i].id == (unsigned)id) {
                 (void)oc_join(target_mac, sizeof target_mac, "", devs[i].mac);
                 break;
             }
         }
+        if (!target_mac[0]) {
+            return aa_write("{\"ok\":false,\"error\":\"invalid_device\"}\n");
+        }
 
-        int cp_active = aa_query_carplay_active() == 1 ? 1 : 0;
+        int cp_rc = aa_query_carplay_active();
+        if (cp_rc < 0) {
+            oc_sleep_ms(retry_ms);
+            cp_rc = aa_query_carplay_active();
+        }
+        if (cp_rc < 0) {
+            return aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
+        }
+        int cp_active = cp_rc == 1 ? 1 : 0;
         int aa_active = aa_query_aa_active();
         unsigned hfp_id = aa_query_hfp_dev_id();
         int switched = 0;

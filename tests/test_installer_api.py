@@ -1218,11 +1218,13 @@ class InstallerApiNative(unittest.TestCase):
             )
             calls_log = d / "dbus.log"
             mon_fail = d / "mon_fail"
+            mon_fail_once = d / "mon_fail_once"
             mon_trunc = d / "mon_trunc"
             mock_mon = d / "mock-dbus-monitor"
             mock_mon.write_text(
                 f"""#!/bin/sh
 if [ -f "{mon_fail}" ]; then exit 1; fi
+if [ -f "{mon_fail_once}" ]; then rm -f "{mon_fail_once}"; exit 1; fi
 if [ -f "{mon_trunc}" ]; then
   printf 'signal sender=:1.1 member=AvailablePairedListResp\\n   uint32 9999999999'
   exit 0
@@ -1235,6 +1237,7 @@ sleep 2
             mock_mon.chmod(0o755)
             mock_send = d / "mock-dbus-send"
             cp_stopped = d / "cp_stopped"
+            cp_fail_once = d / "cp_fail_once"
             hfp_conn = d / "hfp_conn"
             hfp_polls = d / "hfp_polls"
             mock_send.write_text(
@@ -1250,7 +1253,11 @@ case "$*" in
     echo "   int32 100" ;;
   *GetStatusMenuInfo*) echo "   boolean ${{MOCK_AA_ACTIVE:-true}}" ;;
   *GetConnectDeviceInfo*)
-    if [ "${{MOCK_CP_SPOOF:-0}}" = "1" ]; then
+    if [ "${{MOCK_CP_FAIL:-0}}" = "1" ]; then exit 1
+    elif [ -f "{cp_fail_once}" ]; then rm -f "{cp_fail_once}"; exit 1
+    elif [ "${{MOCK_CP_MALFORMED:-0}}" = "1" ]; then
+      printf '   struct {{\\n      string "no-bool"\\n   }}\\n'
+    elif [ "${{MOCK_CP_SPOOF:-0}}" = "1" ]; then
       printf '   struct {{\\n      string "boolean false"\\n      boolean true\\n   }}\\n'
     elif [ -f "{cp_stopped}" ]; then echo "   boolean false"
     else echo "   boolean ${{MOCK_CP_ACTIVE:-false}}"
@@ -1458,6 +1465,99 @@ esac
             self.assertNotIn("OpenConnectCtl string:connect", fail_log)
             # 1 initial query + 24 wait-loop polls = 25 QueryConnectStatus calls.
             self.assertEqual(fail_log.count("com.jci.bca.QueryConnectStatus"), 25)
+
+            # 4e-m6. M6: aa|connect must NOT fail open on aa_fetch_paired() < 0, unknown device,
+            # or aa_query_carplay_active() < 0; retries once transiently and fails closed otherwise.
+            # Persistent paired-list failure -> retries once, returns query_failed, zero connect calls.
+            calls_log.unlink(missing_ok=True)
+            mon_fail.write_text("1")
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {"OC_HOST_POLL_MS": "10"},
+            )
+            mon_fail.unlink()
+            self.assertEqual(data, {"ok": False, "error": "query_failed"})
+            m6_log = calls_log.read_text()
+            self.assertEqual(m6_log.count("com.jci.bca.AvailablePairedDeviceList"), 2)
+            self.assertNotIn("ConnectRequestHfpAndAvp", m6_log)
+            self.assertNotIn("OpenConnectCtl string:connect", m6_log)
+
+            # Transient paired-list failure -> retries once and succeeds with authoritative MAC.
+            calls_log.unlink(missing_ok=True)
+            mon_fail_once.write_text("1")
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {
+                    "MOCK_AA_ACTIVE": "false",
+                    "MOCK_CP_ACTIVE": "false",
+                    "MOCK_HFP_STATE": "3",
+                    "MOCK_HFP_ID": "3",
+                    "OC_HOST_POLL_MS": "10",
+                },
+            )
+            self.assertEqual(data, {"ok": True, "id": 3, "switched": False})
+            m6_log = calls_log.read_text()
+            self.assertEqual(m6_log.count("com.jci.bca.AvailablePairedDeviceList"), 2)
+            self.assertIn(
+                "com.jci.aapa.OpenConnectCtl string:connect uint32:3 string:74:74:46:B0:ED:51",
+                m6_log,
+            )
+
+            # Paired list succeeds but requested id is absent -> invalid_device (no empty-MAC connect).
+            calls_log.unlink(missing_ok=True)
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|9|-",
+                {"OC_HOST_POLL_MS": "10"},
+            )
+            self.assertEqual(data, {"ok": False, "error": "invalid_device"})
+            m6_log = calls_log.read_text()
+            self.assertNotIn("ConnectRequestHfpAndAvp", m6_log)
+            self.assertNotIn("OpenConnectCtl string:connect", m6_log)
+
+            # Persistent CarPlay status query failure (dbus error or malformed output) -> retries once,
+            # returns query_failed, and NEVER skips CarPlay teardown or emits OpenConnectCtl.
+            for extra in ({"MOCK_CP_FAIL": "1"}, {"MOCK_CP_MALFORMED": "1"}):
+                calls_log.unlink(missing_ok=True)
+                hdr, data = post(
+                    sess / "token",
+                    f"{tok}|-|aa|connect|3|-",
+                    {**extra, "OC_HOST_POLL_MS": "10"},
+                )
+                self.assertEqual(data, {"ok": False, "error": "query_failed"})
+                m6_log = calls_log.read_text()
+                self.assertEqual(m6_log.count("com.jci.carplay.GetConnectDeviceInfo"), 2)
+                self.assertNotIn("ConnectRequestHfpAndAvp", m6_log)
+                self.assertNotIn("OpenConnectCtl string:connect", m6_log)
+
+            # Transient CarPlay status failure followed by boolean true -> retries once, terminates
+            # CarPlay properly, and completes handoff with switched=True.
+            calls_log.unlink(missing_ok=True)
+            cp_stopped.unlink(missing_ok=True)
+            hfp_conn.unlink(missing_ok=True)
+            cp_fail_once.write_text("1")
+            hdr, data = post(
+                sess / "token",
+                f"{tok}|-|aa|connect|3|-",
+                {
+                    "MOCK_AA_ACTIVE": "false",
+                    "MOCK_CP_ACTIVE": "true",
+                    "MOCK_HFP_STATE": "6",
+                    "MOCK_HFP_ID": "0",
+                    "OC_HOST_POLL_MS": "10",
+                },
+            )
+            self.assertEqual(data, {"ok": True, "id": 3, "switched": True})
+            m6_log = calls_log.read_text()
+            self.assertIn(
+                "com.jci.aapa.NotifyTerminateCPAndLaunchAADialogResult boolean:true", m6_log
+            )
+            self.assertIn(
+                "com.jci.aapa.OpenConnectCtl string:connect uint32:3 string:74:74:46:B0:ED:51",
+                m6_log,
+            )
 
             # 4f. Closed installed session or missing feature/aa-wireless.on is strictly refused (I6).
             (sess / "closed").write_text("1\n")

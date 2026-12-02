@@ -16,6 +16,11 @@ void oc_aa_copy(void *dst, const void *src, size_t n);
 size_t oc_aa_strlen(const char *s);
 int oc_aa_streq(const char *a, const char *b);
 void oc_aa_strlcpy(char *dst, const char *src, size_t cap);
+size_t oc_aa_diag_str(char *dst, size_t cap, size_t pos, const char *s);
+size_t oc_aa_diag_u32(char *dst, size_t cap, size_t pos, uint32_t v);
+size_t oc_aa_diag_kv(char *dst, size_t cap, size_t pos, const char *k, uint32_t v);
+int oc_aa_write_atomic_file(const char *tmp_path, const char *dst_path,
+                            const char *buf, size_t len);
 
 #if defined(OC_AA_TOUCH_HOST_TEST) && !defined(OC_AA_WIRELESS_HOST_TEST)
 static inline void *oc_aa_wireless_wrap_cbs(void *cbs, void *buf[OC_AAP_CBS_WORDS],

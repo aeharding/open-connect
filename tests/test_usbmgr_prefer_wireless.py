@@ -3,6 +3,7 @@
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -1786,6 +1787,553 @@ HOST_HARNESS = textwrap.dedent(
 )
 
 
+DIAG_HARNESS = textwrap.dedent(
+    r"""
+    #include <assert.h>
+    #include <errno.h>
+    #include <pthread.h>
+    #include <stddef.h>
+    #include <stdint.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <sys/stat.h>
+    #include <unistd.h>
+
+    #define OC_IFACE_PROBE 0
+    #define OC_IFACE_PURE_MSC 1
+    #define OC_IFACE_UNREADY -1
+    #define OC_IFACE_MOCK_REAL -2
+
+    struct udev { int dummy; };
+    struct udev_monitor { int dummy; };
+    struct udev_device {
+        const char *syspath;
+        const char *subsystem;
+        const char *devtype;
+        const char *action;
+        const char *devnode;
+        const char *vid;
+        const char *pid;
+        const char *serial;
+        const char *devclass;
+        struct udev_device *parent;
+        int unref_count;
+    };
+
+    extern char *SerialID_BufGetWCP(
+        char *buf,
+        char *serial_id, uint32_t *serial_len,
+        char *bt_mac, uint32_t *bt_mac_len,
+        char *wf_mac, uint32_t *wf_mac_len,
+        char *friendly_name, uint32_t *friendly_name_len,
+        uint32_t *connect_mode, uint32_t *last_video,
+        uint32_t *last_audio, uint32_t *connected_wcp);
+    extern struct udev_device *udev_monitor_receive_device(struct udev_monitor *mon);
+    extern struct udev_device *udev_device_new_from_syspath(struct udev *udev, const char *syspath);
+    extern void oc_usbmgr_test_reset(void);
+    extern void oc_usbmgr_test_set_diag_paths(const char *path, const char *tmp_path);
+    extern uint32_t oc_usbmgr_test_diag_writes(void);
+    extern size_t oc_usbmgr_test_format_max(char buf[512]);
+
+    static pthread_mutex_t g_mock_mu = PTHREAD_MUTEX_INITIALIZER;
+    static int g_flag_cp = 1;
+    static int g_flag_aa = 1;
+    static int g_aoa_raw = 1;
+    static uint16_t g_aoa_proto = 2;
+    static int g_aoa_err = 0;
+    static int g_iface_mode = OC_IFACE_PROBE;
+    static int g_iface_unready_left = 0;
+    static struct udev_device *g_next_dev = NULL;
+    static void (*g_on_usleep)(int call_idx) = NULL;
+    static int g_usleep_calls = 0;
+
+    #define MAX_REG 64
+    static struct udev_device *g_reg[MAX_REG];
+    static int g_reg_n = 0;
+
+    typedef struct {
+        const char *serial;
+        const char *bt_mac;
+        const char *wf_mac;
+        uint32_t connected_wcp;
+    } mock_wcp_slot_t;
+    static mock_wcp_slot_t g_slots[14];
+    static char g_wcp_buf[15];
+
+    static void reg_dev(struct udev_device *d) {
+        pthread_mutex_lock(&g_mock_mu);
+        assert(g_reg_n < MAX_REG);
+        g_reg[g_reg_n++] = d;
+        pthread_mutex_unlock(&g_mock_mu);
+    }
+
+    int oc_test_flag_cp(void) { return __atomic_load_n(&g_flag_cp, __ATOMIC_ACQUIRE); }
+    int oc_test_flag_aa(void) { return __atomic_load_n(&g_flag_aa, __ATOMIC_ACQUIRE); }
+    size_t oc_test_read_cmdline(char *buf, size_t cap) { (void)buf; (void)cap; return 0; }
+    int oc_test_probe_aoa(const char *devnode, uint16_t *proto_out, int *err_out) {
+        (void)devnode;
+        pthread_mutex_lock(&g_mock_mu);
+        int raw = g_aoa_raw;
+        *proto_out = g_aoa_proto;
+        *err_out = g_aoa_err;
+        pthread_mutex_unlock(&g_mock_mu);
+        return raw;
+    }
+    int oc_test_classify_interfaces(const char *syspath) {
+        (void)syspath;
+        pthread_mutex_lock(&g_mock_mu);
+        int res = g_iface_mode;
+        if (g_iface_unready_left > 0) {
+            g_iface_unready_left--;
+            res = OC_IFACE_UNREADY;
+        }
+        pthread_mutex_unlock(&g_mock_mu);
+        return res;
+    }
+    void oc_test_usleep(unsigned usec) {
+        (void)usec;
+        int idx = __atomic_add_fetch(&g_usleep_calls, 1, __ATOMIC_ACQ_REL);
+        void (*cb)(int) = __atomic_load_n(&g_on_usleep, __ATOMIC_ACQUIRE);
+        if (cb) cb(idx);
+    }
+
+    char *mock_SerialID_BufGetWCP(
+        char *buf,
+        char *serial_id, uint32_t *serial_len,
+        char *bt_mac, uint32_t *bt_mac_len,
+        char *wf_mac, uint32_t *wf_mac_len,
+        char *friendly_name, uint32_t *friendly_name_len,
+        uint32_t *connect_mode, uint32_t *last_video,
+        uint32_t *last_audio, uint32_t *connected_wcp) {
+        if (!buf) return NULL;
+        ptrdiff_t idx = buf - g_wcp_buf;
+        assert(idx >= 0 && idx < 14);
+        pthread_mutex_lock(&g_mock_mu);
+        mock_wcp_slot_t s = g_slots[idx];
+        pthread_mutex_unlock(&g_mock_mu);
+        if (s.serial && s.serial[0]) {
+            strncpy(serial_id, s.serial, 103);
+            serial_id[103] = '\0';
+            *serial_len = (uint32_t)strlen(serial_id);
+        } else {
+            serial_id[0] = '\0';
+            *serial_len = 0;
+        }
+        if (s.bt_mac && s.bt_mac[0]) {
+            strncpy(bt_mac, s.bt_mac, 19);
+            bt_mac[19] = '\0';
+            *bt_mac_len = (uint32_t)strlen(bt_mac);
+        } else {
+            bt_mac[0] = '\0';
+            *bt_mac_len = 0;
+        }
+        if (s.wf_mac && s.wf_mac[0]) {
+            strncpy(wf_mac, s.wf_mac, 19);
+            wf_mac[19] = '\0';
+            *wf_mac_len = (uint32_t)strlen(wf_mac);
+        } else {
+            wf_mac[0] = '\0';
+            *wf_mac_len = 0;
+        }
+        friendly_name[0] = '\0';
+        *friendly_name_len = 0;
+        *connect_mode = 1;
+        *last_video = 0;
+        *last_audio = 0;
+        *connected_wcp = s.connected_wcp;
+        return buf + 1;
+    }
+
+    struct udev_device *mock_udev_monitor_receive_device(struct udev_monitor *mon) {
+        (void)mon;
+        pthread_mutex_lock(&g_mock_mu);
+        struct udev_device *d = g_next_dev;
+        pthread_mutex_unlock(&g_mock_mu);
+        return d;
+    }
+    struct udev_device *mock_udev_device_new_from_syspath(struct udev *udev, const char *syspath) {
+        (void)udev;
+        pthread_mutex_lock(&g_mock_mu);
+        struct udev_device *found = NULL;
+        for (int i = 0; i < g_reg_n; ++i) {
+            if (g_reg[i] && g_reg[i]->syspath && syspath && strcmp(g_reg[i]->syspath, syspath) == 0) {
+                found = g_reg[i];
+                break;
+            }
+        }
+        if (!found) found = g_next_dev;
+        pthread_mutex_unlock(&g_mock_mu);
+        return found;
+    }
+    struct udev_device *udev_device_unref(struct udev_device *dev) {
+        if (dev) __atomic_add_fetch(&dev->unref_count, 1, __ATOMIC_RELAXED);
+        return NULL;
+    }
+    const char *udev_device_get_syspath(struct udev_device *dev) { return dev ? dev->syspath : NULL; }
+    const char *udev_device_get_subsystem(struct udev_device *dev) { return dev ? dev->subsystem : NULL; }
+    const char *udev_device_get_devtype(struct udev_device *dev) { return dev ? dev->devtype : NULL; }
+    const char *udev_device_get_action(struct udev_device *dev) { return dev ? dev->action : NULL; }
+    const char *udev_device_get_devnode(struct udev_device *dev) { return dev ? dev->devnode : NULL; }
+    const char *udev_device_get_sysattr_value(struct udev_device *dev, const char *attr) {
+        if (!dev || !attr) return NULL;
+        if (strcmp(attr, "idVendor") == 0) return dev->vid;
+        if (strcmp(attr, "idProduct") == 0) return dev->pid;
+        if (strcmp(attr, "serial") == 0) return dev->serial;
+        if (strcmp(attr, "bDeviceClass") == 0) return dev->devclass;
+        return NULL;
+    }
+    struct udev_device *udev_device_get_parent_with_subsystem_devtype(
+        struct udev_device *dev, const char *subsystem, const char *devtype) {
+        struct udev_device *cur = dev ? dev->parent : NULL;
+        while (cur) {
+            struct udev_device *res = udev_device_new_from_syspath(NULL, cur->syspath);
+            if (res) {
+                int s_ok = !subsystem || (res->subsystem && strcmp(res->subsystem, subsystem) == 0);
+                int d_ok = !devtype || (res->devtype && strcmp(res->devtype, devtype) == 0);
+                if (s_ok && d_ok) return res;
+            }
+            cur = cur->parent;
+        }
+        return NULL;
+    }
+
+    static void deliver_wcp_table(void) {
+        char *cur = g_wcp_buf;
+        for (int i = 0; i < 14; ++i) {
+            char sid[104], bmac[20], wmac[20], fname[256];
+            uint32_t slen = 0, blen = 0, wlen = 0, flen = 0, cm = 0, lv = 0, la = 0, cw = 0;
+            cur = SerialID_BufGetWCP(cur, sid, &slen, bmac, &blen, wmac, &wlen, fname, &flen,
+                                     &cm, &lv, &la, &cw);
+            assert(cur != NULL);
+        }
+    }
+
+    static void deliver_on_3rd_wait(int idx) {
+        if (idx == 3) deliver_wcp_table();
+    }
+
+    static void read_file_str(const char *path, char *buf, size_t cap) {
+        FILE *f = fopen(path, "rb");
+        assert(f != NULL);
+        size_t n = fread(buf, 1, cap - 1, f);
+        buf[n] = '\0';
+        fclose(f);
+    }
+
+    static long parse_i32_field(const char *text, const char *key) {
+        char pat[32];
+        snprintf(pat, sizeof(pat), "%s=", key);
+        const char *p = strstr(text, pat);
+        if (!p) {
+            fprintf(stderr, "missing field '%s' in: %s\n", key, text);
+            assert(0);
+        }
+        p += strlen(pat);
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        assert(end != p);
+        return v;
+    }
+
+    typedef struct {
+        int tid;
+        struct udev *u;
+        struct udev_device *dev;
+    } tsan_worker_t;
+
+    static void *tsan_worker_fn(void *arg) {
+        tsan_worker_t *w = (tsan_worker_t *)arg;
+        for (int i = 0; i < 20; ++i) {
+            if (w->tid == 0 && (i % 5) == 0) {
+                deliver_wcp_table();
+            } else {
+                (void)udev_device_new_from_syspath(w->u, w->dev->syspath);
+            }
+            usleep(1000);
+        }
+        return NULL;
+    }
+
+    int main(int argc, char **argv) {
+        assert(argc == 3);
+        const char *dir = argv[1];
+        const char *mode = argv[2];
+        char diag_path[256], diag_tmp[256], buf[1024];
+        snprintf(diag_path, sizeof(diag_path), "%s/usbmgr.diag", dir);
+        snprintf(diag_tmp, sizeof(diag_tmp), "%s/usbmgr.diag.tmp", dir);
+
+        struct udev u = {0};
+        struct udev_monitor m = {0};
+
+        if (strcmp(mode, "tsan") == 0) {
+            oc_usbmgr_test_reset();
+            oc_usbmgr_test_set_diag_paths(diag_path, diag_tmp);
+            g_flag_cp = 1;
+            g_flag_aa = 1;
+            g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
+            g_slots[0].bt_mac = "58:E2:8F:45:90:A9";
+            g_slots[0].wf_mac = "58:E2:8F:45:90:A8";
+            g_slots[0].connected_wcp = 1;
+
+            struct udev_device devs[4] = {
+                {
+                    .syspath = "/sys/devices/usb1/1-1/1-1.1", .subsystem = "usb",
+                    .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/002",
+                    .vid = "05ac", .pid = "12a8", .serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9",
+                    .devclass = "00",
+                },
+                {
+                    .syspath = "/sys/devices/usb1/1-1/1-1.2", .subsystem = "usb",
+                    .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/003",
+                    .vid = "05ac", .pid = "12a8", .serial = "guest1234567890",
+                    .devclass = "00",
+                },
+                {
+                    .syspath = "/sys/devices/usb1/1-1/1-1.3", .subsystem = "usb",
+                    .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/004",
+                    .vid = "18d1", .pid = "4ee7", .devclass = "00",
+                },
+                {
+                    .syspath = "/sys/devices/usb1/1-1/1-1.4", .subsystem = "usb",
+                    .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/005",
+                    .vid = "18d1", .pid = "2d01", .devclass = "00",
+                },
+            };
+            for (int i = 0; i < 4; ++i) reg_dev(&devs[i]);
+
+            pthread_t thrs[4];
+            tsan_worker_t args[4];
+            for (int i = 0; i < 4; ++i) {
+                args[i].tid = i;
+                args[i].u = &u;
+                args[i].dev = &devs[i];
+                assert(pthread_create(&thrs[i], NULL, tsan_worker_fn, &args[i]) == 0);
+            }
+            for (int i = 0; i < 4; ++i) assert(pthread_join(thrs[i], NULL) == 0);
+
+            /* Final forced commit guarantees latest counters are flushed atomically. */
+            deliver_wcp_table();
+            assert(access(diag_path, F_OK) == 0);
+            assert(access(diag_tmp, F_OK) != 0);
+            read_file_str(diag_path, buf, sizeof(buf));
+            assert(strlen(buf) <= 511u);
+            assert(parse_i32_field(buf, "cp_en") == 1);
+            assert(parse_i32_field(buf, "aa_en") == 1);
+            assert(parse_i32_field(buf, "wcp_loaded") == 1);
+            assert(parse_i32_field(buf, "wcp_cnt") == 1);
+            assert(parse_i32_field(buf, "sup_aa") >= 40);
+            assert(parse_i32_field(buf, "aoa_ok") >= 20);
+            assert(parse_i32_field(buf, "alw") >= 20);
+            assert(parse_i32_field(buf, "exp_cnt") == 1);
+            puts("USBMGR_DIAG_TSAN_OK");
+            return 0;
+        }
+
+        /* 1. Worst-case formatted string length must be strictly <= 511 B. */
+        char max_buf[512];
+        size_t max_len = oc_usbmgr_test_format_max(max_buf);
+        assert(max_len > 0u && max_len <= 511u);
+        assert(max_buf[max_len - 1u] == '\n');
+        assert(strstr(max_buf, "aoa_errno=-2147483648 exp_cnt=8\n") != NULL);
+
+        /* 2. O_NOFOLLOW symlink rejection on .tmp must never overwrite target canary. */
+        oc_usbmgr_test_reset();
+        char canary[256];
+        snprintf(canary, sizeof(canary), "%s/canary.txt", dir);
+        {
+            FILE *f = fopen(canary, "wb");
+            assert(f != NULL);
+            fputs("CANARY_INTACT", f);
+            fclose(f);
+        }
+        assert(symlink(canary, diag_tmp) == 0);
+        oc_usbmgr_test_set_diag_paths(diag_path, diag_tmp);
+        deliver_wcp_table();
+        assert(oc_usbmgr_test_diag_writes() == 0u);
+        read_file_str(canary, buf, sizeof(buf));
+        assert(strcmp(buf, "CANARY_INTACT") == 0);
+        assert(unlink(diag_tmp) == 0);
+
+        /* 3. Exact accuracy for all 14 fields across coldplug wait, CP/AA suppression,
+         *    MSC skip, zero_if retry, AOA ok/err/errno, and exp_cnt add/remove. */
+        oc_usbmgr_test_reset();
+        oc_usbmgr_test_set_diag_paths(diag_path, diag_tmp);
+        g_flag_cp = 1;
+        g_flag_aa = 1;
+        g_usleep_calls = 0;
+        g_slots[0].serial = "4aa23c7224012d49991cabaf0ba031c4b6a70dc9";
+        g_slots[0].bt_mac = "58:E2:8F:45:90:A9";
+        g_slots[0].wf_mac = "58:E2:8F:45:90:A8";
+        g_slots[1].serial = "00008110-001234567890ABCD";
+        g_slots[1].connected_wcp = 1;
+        g_on_usleep = deliver_on_3rd_wait;
+
+        struct udev_device iphone_paired = {
+            .syspath = "/sys/devices/usb1/1-1/1-1.1", .subsystem = "usb",
+            .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/010",
+            .vid = "05ac", .pid = "12a8", .serial = "4AA23C7224012D49991CABAF0BA031C4B6A70DC9",
+            .devclass = "00",
+        };
+        g_next_dev = &iphone_paired;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        g_on_usleep = NULL;
+        assert(access(diag_path, F_OK) == 0);
+        assert(access(diag_tmp, F_OK) != 0);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "cp_en") == 1);
+        assert(parse_i32_field(buf, "aa_en") == 1);
+        assert(parse_i32_field(buf, "wcp_loaded") == 1);
+        assert(parse_i32_field(buf, "wcp_cnt") == 2);
+        assert(parse_i32_field(buf, "wait_iters") == 3);
+        assert(parse_i32_field(buf, "sup_cp") == 1);
+        assert(parse_i32_field(buf, "exp_cnt") == 0);
+
+        /* Guest iPhone allowed -> alw=1, exp_cnt=1; remove -> exp_cnt=0. */
+        struct udev_device iphone_guest = iphone_paired;
+        iphone_guest.syspath = "/sys/devices/usb1/1-1/1-1.2";
+        iphone_guest.serial = "guest0000000000000";
+        g_next_dev = &iphone_guest;
+        assert(udev_monitor_receive_device(&m) == &iphone_guest);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "alw") == 1);
+        assert(parse_i32_field(buf, "exp_cnt") == 1);
+
+        iphone_guest.action = "remove";
+        g_next_dev = &iphone_guest;
+        assert(udev_monitor_receive_device(&m) == &iphone_guest);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "exp_cnt") == 0);
+
+        /* Pure MSC flash drive -> msc_skip=1, alw=2, exp_cnt=1; remove -> exp_cnt=0. */
+        g_iface_mode = OC_IFACE_PURE_MSC;
+        struct udev_device flash = {
+            .syspath = "/sys/devices/usb1/1-1/1-1.3", .subsystem = "usb",
+            .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/011",
+            .vid = "0781", .pid = "5583", .devclass = "00",
+        };
+        g_next_dev = &flash;
+        assert(udev_monitor_receive_device(&m) == &flash);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "msc_skip") == 1);
+        assert(parse_i32_field(buf, "alw") == 2);
+        assert(parse_i32_field(buf, "exp_cnt") == 1);
+        flash.action = "remove";
+        g_next_dev = &flash;
+        assert(udev_monitor_receive_device(&m) == &flash);
+
+        /* Zero-interface race settling on retry -> zero_if=1, aoa_ok=1, sup_aa=1. */
+        g_iface_mode = OC_IFACE_PROBE;
+        g_iface_unready_left = 2;
+        g_aoa_raw = 1;
+        g_aoa_proto = 2;
+        g_aoa_err = 0;
+        struct udev_device android = {
+            .syspath = "/sys/devices/usb1/1-1/1-1.4", .subsystem = "usb",
+            .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/012",
+            .vid = "18d1", .pid = "4ee7", .devclass = "00",
+        };
+        g_next_dev = &android;
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        /* Already-AOA PID (18d1:2d01) -> sup_aa=2 without probing. */
+        struct udev_device aoa_dev = android;
+        aoa_dev.syspath = "/sys/devices/usb1/1-1/1-1.5";
+        aoa_dev.pid = "2d01";
+        g_next_dev = &aoa_dev;
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        /* Refill token bucket before checking AOA error cases so every flush lands immediately. */
+        usleep(120000);
+
+        /* AOA open EACCES -> aoa_err=1, aoa_errno=EACCES, alw=3. */
+        g_aoa_raw = -1;
+        g_aoa_err = EACCES;
+        struct udev_device err_dev = android;
+        err_dev.syspath = "/sys/devices/usb1/1-1/1-1.6";
+        g_next_dev = &err_dev;
+        assert(udev_monitor_receive_device(&m) == &err_dev);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "aoa_err") == 1);
+        assert(parse_i32_field(buf, "aoa_errno") == EACCES);
+        assert(parse_i32_field(buf, "alw") == 3);
+
+        /* AOA ioctl ETIMEDOUT -> aoa_err=2, aoa_errno=ETIMEDOUT, alw=4. */
+        g_aoa_raw = -2;
+        g_aoa_err = ETIMEDOUT;
+        err_dev.syspath = "/sys/devices/usb1/1-1/1-1.7";
+        g_next_dev = &err_dev;
+        assert(udev_monitor_receive_device(&m) == &err_dev);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "aoa_err") == 2);
+        assert(parse_i32_field(buf, "aoa_errno") == ETIMEDOUT);
+        assert(parse_i32_field(buf, "alw") == 4);
+
+        /* Clean non-AOA proto=0 keeps aoa_errno sticky at ETIMEDOUT and does NOT bump aoa_err. */
+        g_aoa_raw = 1;
+        g_aoa_proto = 0;
+        g_aoa_err = 0;
+        err_dev.syspath = "/sys/devices/usb1/1-1/1-1.8";
+        g_next_dev = &err_dev;
+        assert(udev_monitor_receive_device(&m) == &err_dev);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(strlen(buf) <= 511u);
+        assert(access(diag_tmp, F_OK) != 0);
+        assert(parse_i32_field(buf, "zero_if") == 1);
+        assert(parse_i32_field(buf, "aoa_ok") == 1);
+        assert(parse_i32_field(buf, "sup_aa") == 2);
+        assert(parse_i32_field(buf, "aoa_err") == 2);
+        assert(parse_i32_field(buf, "aoa_errno") == ETIMEDOUT);
+        assert(parse_i32_field(buf, "alw") == 5);
+        assert(parse_i32_field(buf, "exp_cnt") == 3);
+
+        /* 4. Hotplug burst throttling: 20 back-to-back attaches must cap diag writes <= BURST,
+         *    then after refill window expires the next attach flushes the updated count. */
+        oc_usbmgr_test_reset();
+        oc_usbmgr_test_set_diag_paths(diag_path, diag_tmp);
+        g_flag_cp = 0;
+        g_flag_aa = 1;
+        char bpaths[22][64];
+        for (int i = 0; i < 20; ++i) {
+            snprintf(bpaths[i], sizeof(bpaths[i]), "/sys/devices/usb1/1-1/1-2.%d", i + 1);
+            struct udev_device bd = {
+                .syspath = bpaths[i], .subsystem = "usb", .devtype = "usb_device",
+                .action = "add", .devnode = "/dev/bus/usb/001/030",
+                .vid = "18d1", .pid = "2d01", .devclass = "00",
+            };
+            g_next_dev = &bd;
+            assert(udev_monitor_receive_device(&m) == NULL);
+        }
+        uint32_t burst_writes = oc_usbmgr_test_diag_writes();
+        /* 1 forced init_flags write + at most OC_USBMGR_DIAG_BURST (4 in test) burst writes. */
+        assert(burst_writes >= 2u && burst_writes <= 6u);
+        usleep(80000); /* refill > 1 token (REFILL_MS=40 ms in test) */
+        snprintf(bpaths[20], sizeof(bpaths[20]), "/sys/devices/usb1/1-1/1-2.21");
+        struct udev_device bd21 = {
+            .syspath = bpaths[20], .subsystem = "usb", .devtype = "usb_device",
+            .action = "add", .devnode = "/dev/bus/usb/001/031",
+            .vid = "18d1", .pid = "2d01", .devclass = "00",
+        };
+        g_next_dev = &bd21;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(oc_usbmgr_test_diag_writes() == burst_writes + 1u);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "sup_aa") == 21);
+
+        /* 5. Unwritable diag path fails silently without affecting suppression. */
+        oc_usbmgr_test_set_diag_paths("/nonexistent_oc_usb_dir/usbmgr.diag",
+                                      "/nonexistent_oc_usb_dir/usbmgr.diag.tmp");
+        g_next_dev = &bd21;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        oc_usbmgr_test_set_diag_paths(NULL, NULL);
+
+        puts("USBMGR_DIAG_ASAN_OK");
+        return 0;
+    }
+    """
+)
+
+
 @unittest.skipUnless(shutil.which("clang"), "Clang required")
 class UsbmgrPreferWirelessTest(unittest.TestCase):
     def setUp(self):
@@ -1799,28 +2347,96 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         sysfs_dir = self.folder / "sysfs"
         sysfs_dir.mkdir()
         exe = self.folder / "test_usbmgr"
+        cmd = [
+            "clang",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-DOC_USBMGR_HOST_TEST",
+            str(SRC),
+            str(harness),
+            "-lpthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
         subprocess.run(
-            [
-                "clang",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-DOC_USBMGR_HOST_TEST",
-                str(SRC),
-                str(harness),
-                "-lpthread",
-                "-o",
-                str(exe),
-            ],
+            cmd,
             check=True,
             capture_output=True,
             text=True,
             timeout=30,
         )
         res = subprocess.run(
-            [str(exe), str(sysfs_dir)], check=True, capture_output=True, text=True, timeout=10
+            [str(exe), str(sysfs_dir)], check=True, capture_output=True, text=True, timeout=15
         )
         self.assertIn("ALL_USBMGR_TESTS_OK", res.stdout)
+
+    def test_host_diag_asan_ubsan(self):
+        harness = self.folder / "diag_harness.c"
+        harness.write_text(DIAG_HARNESS)
+        exe = self.folder / "test_usbmgr_diag_asan"
+        cmd = [
+            "clang",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-DOC_USBMGR_HOST_TEST",
+            "-DOC_USBMGR_DIAG_BURST=4u",
+            "-DOC_USBMGR_DIAG_REFILL_MS=40u",
+            str(SRC),
+            str(harness),
+            "-lpthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(
+            [str(exe), str(self.folder), "asan"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "USBMGR_DIAG_ASAN_OK")
+
+    def test_host_diag_tsan(self):
+        harness = self.folder / "diag_harness_tsan.c"
+        harness.write_text(DIAG_HARNESS)
+        exe = self.folder / "test_usbmgr_diag_tsan"
+        cmd = [
+            "clang",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=thread",
+            "-DOC_USBMGR_HOST_TEST",
+            str(SRC),
+            str(harness),
+            "-lpthread",
+            "-o",
+            str(exe),
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=30)
+        res = subprocess.run(
+            [str(exe), str(self.folder), "tsan"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "USBMGR_DIAG_TSAN_OK")
 
     @unittest.skipUnless(READELF and LLD, "LLVM tools required")
     def test_arm_elf_hygiene(self):
@@ -1859,6 +2475,7 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         self.assertNotIn("RELCOUNT", info)
         self.assertNotIn(".init_array", info)
         self.assertNotIn("__aeabi_", info)
+        self.assertNotIn("__atomic_", info)
         for sym in (
             "SerialID_BufGetWCP",
             "udev_monitor_receive_device",

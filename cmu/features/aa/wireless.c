@@ -227,6 +227,16 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 
 #define OC_WPOLL_STOP (OC_POLLIN | OC_POLLHUP | OC_POLLERR | OC_POLLNVAL)
 
+#ifndef OC_AA_WIRELESS_DIAG_PATH
+#define OC_AA_WIRELESS_DIAG_PATH "/tmp/open-connect/aa-wireless.diag"
+#endif
+#ifndef OC_AA_WIRELESS_DIAG_TMP_PATH
+#define OC_AA_WIRELESS_DIAG_TMP_PATH "/tmp/open-connect/aa-wireless.diag.tmp"
+#endif
+#ifndef OC_AA_WIRELESS_DIAG_THROTTLE_MS
+#define OC_AA_WIRELESS_DIAG_THROTTLE_MS 1000u
+#endif
+
 /* Verified stock Mazda v74 constants and ABI layouts. */
 #define OC_AA_PORT                 5277u
 #define OC_AA_SECURITY_WPA2_PSK    8u
@@ -378,13 +388,62 @@ static void *real_dm_register;
 static void *real_dm_get_settings;
 static void *real_jcidbus_sig_create;
 
-/* Lock order: g_sup_life_lock -> g_dm_cb_lock -> g_wlock. */
+/*
+ * Lock order (strictly acyclic):
+ *   g_sup_life_lock -> g_dm_cb_lock -> g_wlock
+ *   g_sup_life_lock -> (join) -> g_wdiag_lock -> g_wlock
+ * g_wdiag_lock serializes aa-wireless.diag atomic writes; NEVER acquired
+ * while holding g_dm_cb_lock or g_wlock. g_wlock is NEVER held across I/O.
+ */
 static oc_wmutex_t g_sup_life_lock;
 static oc_wmutex_t g_dm_cb_lock;
+static oc_wmutex_t g_wdiag_lock;
 static oc_wmutex_t g_wlock;
 static int g_wsync_state; /* 0 = uninit, 1 = initing, 2 = ready */
 #ifndef OC_AA_WIRELESS_HOST_TEST
 static int g_w_enabled;   /* 0 = unchecked, 1 = disabled, 2 = enabled */
+#endif
+
+typedef struct {
+    uint32_t wifi;
+    uint32_t wired;
+    uint32_t bt_ready;
+    uint32_t add_held;
+    uint32_t cp_add_lock;
+    uint32_t cp_yield;
+    uint32_t cp_usb_yield;
+    uint32_t man_disc;
+    uint32_t a2dp_blk;
+    uint32_t prewarm;
+    uint32_t lock_add;
+    uint32_t unlock_add;
+    uint32_t wdev_1;
+    uint32_t wdev_2;
+    uint32_t wdev_3;
+    uint32_t wdev_4;
+    uint32_t cdrp_1;
+    uint32_t cdrp_0;
+    uint32_t ctl_conn;
+    uint32_t ctl_disc;
+    uint32_t add_match_fail;
+} oc_wdiag_snap_t;
+
+static uint32_t g_wdiag_lock_add;
+static uint32_t g_wdiag_unlock_add;
+static uint32_t g_wdiag_wdev_1;
+static uint32_t g_wdiag_wdev_2;
+static uint32_t g_wdiag_wdev_3;
+static uint32_t g_wdiag_wdev_4;
+static uint32_t g_wdiag_cdrp_1;
+static uint32_t g_wdiag_cdrp_0;
+static uint32_t g_wdiag_ctl_conn;
+static uint32_t g_wdiag_ctl_disc;
+static uint32_t g_wdiag_add_match_fail;
+
+#ifdef OC_AA_WIRELESS_HOST_TEST
+static char g_test_wdiag_path[256];
+static char g_test_wdiag_tmp[256];
+static uint32_t g_test_wdiag_writes;
 #endif
 
 static void *g_aap_handle;
@@ -452,6 +511,7 @@ static void ensure_wsync(void) {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         pthread_mutex_init(&g_sup_life_lock, NULL);
         pthread_mutex_init(&g_dm_cb_lock, NULL);
+        pthread_mutex_init(&g_wdiag_lock, NULL);
         pthread_mutex_init(&g_wlock, NULL);
         __atomic_store_n(&g_wsync_state, 2, __ATOMIC_RELEASE);
         return;
@@ -460,6 +520,126 @@ static void ensure_wsync(void) {
         __asm__ volatile("" ::: "memory");
     }
 }
+
+static uint32_t wdiag_now_ms(void) {
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+#else
+    oc_timespec_t ts;
+    if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    uint32_t ns = (uint32_t)ts.tv_nsec;
+    uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
+    return (uint32_t)ts.tv_sec * 1000u + ms;
+#endif
+}
+
+static size_t format_wireless_diag(char buf[512], const oc_wdiag_snap_t *s) {
+    size_t pos = 0u;
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wifi", s->wifi);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wired", s->wired);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "bt_ready", s->bt_ready);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "add_held", s->add_held);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "cp_add_lock", s->cp_add_lock);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "cp_yield", s->cp_yield);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "cp_usb_yield", s->cp_usb_yield);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "man_disc", s->man_disc);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "a2dp_blk", s->a2dp_blk);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "prewarm", s->prewarm);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "lock_add", s->lock_add);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "unlock_add", s->unlock_add);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wdev_1", s->wdev_1);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wdev_2", s->wdev_2);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wdev_3", s->wdev_3);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "wdev_4", s->wdev_4);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "cdrp_1", s->cdrp_1);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "cdrp_0", s->cdrp_0);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ctl_conn", s->ctl_conn);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ctl_disc", s->ctl_disc);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "add_match_fail", s->add_match_fail);
+    pos = oc_aa_diag_str(buf, 512u, pos, "\n");
+    return pos;
+}
+
+__attribute__((noinline))
+static void wireless_diag_write_snap(const oc_wdiag_snap_t *s) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_wdiag_lock);
+    char buf[512];
+    size_t pos = format_wireless_diag(buf, s);
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    if (g_test_wdiag_path[0] && g_test_wdiag_tmp[0]) {
+        if (oc_aa_write_atomic_file(g_test_wdiag_tmp, g_test_wdiag_path, buf, pos)) {
+            __atomic_add_fetch(&g_test_wdiag_writes, 1u, __ATOMIC_RELEASE);
+        }
+    }
+#else
+    static const char kDiag[] = OC_AA_WIRELESS_DIAG_PATH;
+    static const char kDiagTmp[] = OC_AA_WIRELESS_DIAG_TMP_PATH;
+    (void)oc_aa_write_atomic_file(kDiagTmp, kDiag, buf, pos);
+#endif
+    pthread_mutex_unlock(&g_wdiag_lock);
+}
+
+#ifdef OC_AA_WIRELESS_HOST_TEST
+void oc_test_wireless_set_diag_paths(const char *path, const char *tmp_path) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_wdiag_lock);
+    oc_aa_strlcpy(g_test_wdiag_path, path ? path : "", sizeof(g_test_wdiag_path));
+    oc_aa_strlcpy(g_test_wdiag_tmp, tmp_path ? tmp_path : "", sizeof(g_test_wdiag_tmp));
+    __atomic_store_n(&g_test_wdiag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wdiag_lock);
+}
+
+uint32_t oc_test_wireless_diag_writes(void) {
+    return __atomic_load_n(&g_test_wdiag_writes, __ATOMIC_ACQUIRE);
+}
+
+void oc_test_wireless_reset_diag(void) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_wdiag_lock);
+    __atomic_store_n(&g_wdiag_lock_add, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_unlock_add, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_wdev_1, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_wdev_2, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_wdev_3, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_wdev_4, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_cdrp_1, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_cdrp_0, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_ctl_conn, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_ctl_disc, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_add_match_fail, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_test_wdiag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wdiag_lock);
+}
+
+size_t oc_test_wireless_format_max(char buf[512]) {
+    oc_wdiag_snap_t s;
+    s.wifi = 1u;
+    s.wired = 1u;
+    s.bt_ready = 1u;
+    s.add_held = 1u;
+    s.cp_add_lock = 1u;
+    s.cp_yield = 1u;
+    s.cp_usb_yield = 1u;
+    s.man_disc = 1u;
+    s.a2dp_blk = 1u;
+    s.prewarm = 2u;
+    s.lock_add = 0xffffffffu;
+    s.unlock_add = 0xffffffffu;
+    s.wdev_1 = 0xffffffffu;
+    s.wdev_2 = 0xffffffffu;
+    s.wdev_3 = 0xffffffffu;
+    s.wdev_4 = 0xffffffffu;
+    s.cdrp_1 = 0xffffffffu;
+    s.cdrp_0 = 0xffffffffu;
+    s.ctl_conn = 0xffffffffu;
+    s.ctl_disc = 0xffffffffu;
+    s.add_match_fail = 0xffffffffu;
+    return format_wireless_diag(buf, &s);
+}
+#endif
 
 static int wireless_enabled(void) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
@@ -1417,10 +1597,14 @@ static int open_raw_pty(const char *path) {
 
 static int call_add_match_rule(void *conn, const char *rule, int timeout_ms) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
-    return mock_dbus_add_match(conn, rule, timeout_ms);
+    int ok = mock_dbus_add_match(conn, rule, timeout_ms);
 #else
-    return dbus_call_add_match((DBusConnection *)conn, rule, timeout_ms);
+    int ok = dbus_call_add_match((DBusConnection *)conn, rule, timeout_ms);
 #endif
+    if (!ok) {
+        __atomic_add_fetch(&g_wdiag_add_match_fail, 1u, __ATOMIC_RELAXED);
+    }
+    return ok;
 }
 
 static int subscribe_service_dbus(void *conn) {
@@ -1604,6 +1788,7 @@ typedef struct {
     uint32_t connect_at_ms;
     int ap_prewarm_done;
     int ap_prewarm_started;
+    int ap_prewarm_pushed;
     int ap_prewarm_armed;
     int ap_prewarm_tries;
     int ap_prewarm_allow;
@@ -1711,10 +1896,16 @@ static void send_bds_a2dp_disconnect(void *dbus_conn, uint32_t device_id) {
 
 static int send_bca_add_lock(void *dbus_conn, int lock) {
 #ifdef OC_AA_WIRELESS_HOST_TEST
-    return mock_bca_set_add_lock(dbus_conn, lock);
+    int rc = mock_bca_set_add_lock(dbus_conn, lock);
 #else
-    return dbus_bca_set_add_lock((DBusConnection *)dbus_conn, lock);
+    int rc = dbus_bca_set_add_lock((DBusConnection *)dbus_conn, lock);
 #endif
+    if (lock && rc != 0) {
+        __atomic_add_fetch(&g_wdiag_lock_add, 1u, __ATOMIC_RELAXED);
+    } else if (!lock && rc == 1) {
+        __atomic_add_fetch(&g_wdiag_unlock_add, 1u, __ATOMIC_RELAXED);
+    }
+    return rc;
 }
 
 static void record_carplay_add_lock(oc_sup_state_t *st) {
@@ -2090,6 +2281,7 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
         return;
     }
     if (ev->msg_type == OC_AA_CTL_DISCONNECT) {
+        __atomic_add_fetch(&g_wdiag_ctl_disc, 1u, __ATOMIC_RELAXED);
         if (allow_yield) {
             yield_wifi_for_carplay(st, dbus_conn, stop_fd, OC_YIELD_MANUAL_DISCONNECT);
         }
@@ -2097,6 +2289,7 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
     }
     if (ev->msg_type == OC_CDRP_SIG_CONNECTED_DEVICE) {
         if (ev->status == 1u) {
+            __atomic_add_fetch(&g_wdiag_cdrp_1, 1u, __ATOMIC_RELAXED);
             /* Wired USB CarPlay capability enabled (CCdrp::DevEnableCapsCb):
              * yield active Wireless AA immediately so SessionDeactiveAA
              * reaches MMUI_CARPLAY 2-4 s before carplayd SessionActiveCP (#342). */
@@ -2105,20 +2298,24 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
             if (allow_yield) {
                 yield_wifi_for_carplay(st, dbus_conn, stop_fd, OC_YIELD_CARPLAY_USB);
             }
-        } else if (ev->status == 0u && st->carplay_usb_attached &&
-                   (!st->carplay_usb_serial[0] ||
-                    (ev->serial[0] && oc_aa_streq(st->carplay_usb_serial, ev->serial)))) {
-            int was_usb_yield = st->carplay_usb_yield_active;
-            st->carplay_usb_attached = 0;
-            st->carplay_usb_serial[0] = '\0';
-            st->carplay_usb_yield_active = 0;
-            if (was_usb_yield) {
-                maybe_rearm_after_carplay_yield(st, now_ms());
+        } else if (ev->status == 0u) {
+            __atomic_add_fetch(&g_wdiag_cdrp_0, 1u, __ATOMIC_RELAXED);
+            if (st->carplay_usb_attached &&
+                (!st->carplay_usb_serial[0] ||
+                 (ev->serial[0] && oc_aa_streq(st->carplay_usb_serial, ev->serial)))) {
+                int was_usb_yield = st->carplay_usb_yield_active;
+                st->carplay_usb_attached = 0;
+                st->carplay_usb_serial[0] = '\0';
+                st->carplay_usb_yield_active = 0;
+                if (was_usb_yield) {
+                    maybe_rearm_after_carplay_yield(st, now_ms());
+                }
             }
         }
         return;
     }
     if (ev->msg_type == OC_AA_CTL_CONNECT) {
+        __atomic_add_fetch(&g_wdiag_ctl_conn, 1u, __ATOMIC_RELAXED);
         if (ev->device_id == 0u || st->pty_fd >= 0) return;
         pthread_mutex_lock(&g_wlock);
         int busy = g_wired_active || g_wifi_active;
@@ -2159,6 +2356,7 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
          *   1 = CancelConnecting / NotFound / Failed / error
          *   4 = DisplayDialogResult declined */
         if (ev->status == 2u) {
+            __atomic_add_fetch(&g_wdiag_wdev_2, 1u, __ATOMIC_RELAXED);
             /* Ignore passive wireless CarPlay search while AA is already active;
              * active AA yields only on explicit CarPlay triggers (LockAddSignal,
              * CDRP SetDeviceSettings index=4/1, or wired CarPlay USB attach). */
@@ -2173,6 +2371,7 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                 close_pty(st);
             }
         } else if (ev->status == 1u) {
+            __atomic_add_fetch(&g_wdiag_wdev_1, 1u, __ATOMIC_RELAXED);
             /* Never clear carplay_yield_active while CarPlay holds ADD lock
              * (CancelConnecting from background search races manual Connect, H5). */
             if (!st->carplay_add_locked && st->carplay_yield_active) {
@@ -2180,11 +2379,13 @@ static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
                 maybe_rearm_after_carplay_yield(st, now_ms());
             }
         } else if (ev->status == 4u) {
+            __atomic_add_fetch(&g_wdiag_wdev_4, 1u, __ATOMIC_RELAXED);
             if (st->carplay_yield_active) {
                 st->carplay_yield_active = 0;
                 maybe_rearm_after_carplay_yield(st, now_ms());
             }
         } else if (ev->status == 3u) {
+            __atomic_add_fetch(&g_wdiag_wdev_3, 1u, __ATOMIC_RELAXED);
             /* Only clear immediately once GetConnectDeviceInfo confirms
              * isActiveCPSession == true; otherwise clamp to a brief grace
              * period so AA cannot hijack before GetConnectDeviceInfo catches up (H5). */
@@ -2460,6 +2661,7 @@ static int maybe_prewarm_ap(oc_sup_state_t *st, void *dbus_conn, int stop_fd) {
     if (have && ap.ready) {
         if (push_ap_info_if_needed(&st->pushed_ap, &ap)) {
             oc_aa_copy(&st->ap, &ap, sizeof(st->ap));
+            st->ap_prewarm_pushed = 1;
             st->ap_prewarm_done = 1;
             st->ap_prewarm_armed = 0;
             return 1;
@@ -2765,6 +2967,54 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
     }
 }
 
+static void wdiag_snapshot(const oc_sup_state_t *st, oc_wdiag_snap_t *out) {
+    pthread_mutex_lock(&g_wlock);
+    out->wifi = g_wifi_active ? 1u : 0u;
+    out->wired = g_wired_active ? 1u : 0u;
+    out->bt_ready = g_wifi_bt_ready ? 1u : 0u;
+    out->add_held = st ? (sup_bt_add_held(st) ? 1u : 0u) : (g_bt_add_held ? 1u : 0u);
+    pthread_mutex_unlock(&g_wlock);
+
+    out->cp_add_lock = (st && st->carplay_add_locked) ? 1u : 0u;
+    out->cp_yield = (st && st->carplay_yield_active) ? 1u : 0u;
+    out->cp_usb_yield = (st && st->carplay_usb_yield_active) ? 1u : 0u;
+    out->man_disc = (st && st->manual_disconnect_active) ? 1u : 0u;
+    out->a2dp_blk = (st && st->a2dp_blocked) ? 1u : 0u;
+    /* prewarm state: 0 = idle, 1 = AP start requested, 2 = AP creds pushed. */
+    out->prewarm = (st && st->ap_prewarm_pushed) ? 2u
+                 : ((st && st->ap_prewarm_started) ? 1u : 0u);
+
+    out->lock_add = __atomic_load_n(&g_wdiag_lock_add, __ATOMIC_RELAXED);
+    out->unlock_add = __atomic_load_n(&g_wdiag_unlock_add, __ATOMIC_RELAXED);
+    out->wdev_1 = __atomic_load_n(&g_wdiag_wdev_1, __ATOMIC_RELAXED);
+    out->wdev_2 = __atomic_load_n(&g_wdiag_wdev_2, __ATOMIC_RELAXED);
+    out->wdev_3 = __atomic_load_n(&g_wdiag_wdev_3, __ATOMIC_RELAXED);
+    out->wdev_4 = __atomic_load_n(&g_wdiag_wdev_4, __ATOMIC_RELAXED);
+    out->cdrp_1 = __atomic_load_n(&g_wdiag_cdrp_1, __ATOMIC_RELAXED);
+    out->cdrp_0 = __atomic_load_n(&g_wdiag_cdrp_0, __ATOMIC_RELAXED);
+    out->ctl_conn = __atomic_load_n(&g_wdiag_ctl_conn, __ATOMIC_RELAXED);
+    out->ctl_disc = __atomic_load_n(&g_wdiag_ctl_disc, __ATOMIC_RELAXED);
+    out->add_match_fail = __atomic_load_n(&g_wdiag_add_match_fail, __ATOMIC_RELAXED);
+}
+
+static int wdiag_state_differs(const oc_wdiag_snap_t *a, const oc_wdiag_snap_t *b) {
+    return a->wifi != b->wifi || a->wired != b->wired || a->bt_ready != b->bt_ready ||
+           a->add_held != b->add_held || a->cp_add_lock != b->cp_add_lock ||
+           a->cp_yield != b->cp_yield || a->cp_usb_yield != b->cp_usb_yield ||
+           a->man_disc != b->man_disc || a->a2dp_blk != b->a2dp_blk ||
+           a->prewarm != b->prewarm ||
+           (a->add_match_fail == 0u && b->add_match_fail > 0u);
+}
+
+static int wdiag_counters_differ(const oc_wdiag_snap_t *a, const oc_wdiag_snap_t *b) {
+    return a->lock_add != b->lock_add || a->unlock_add != b->unlock_add ||
+           a->wdev_1 != b->wdev_1 || a->wdev_2 != b->wdev_2 ||
+           a->wdev_3 != b->wdev_3 || a->wdev_4 != b->wdev_4 ||
+           a->cdrp_1 != b->cdrp_1 || a->cdrp_0 != b->cdrp_0 ||
+           a->ctl_conn != b->ctl_conn || a->ctl_disc != b->ctl_disc ||
+           a->add_match_fail != b->add_match_fail;
+}
+
 static void *wireless_supervisor_main(void *arg) {
     const oc_sup_args_t *sa = (const oc_sup_args_t *)arg;
     int stop_fd = sa ? sa->stop_fd : -1;
@@ -2778,6 +3028,12 @@ static void *wireless_supervisor_main(void *arg) {
     st.bt_add_need_unlock = g_bt_add_unlock_pending;
     g_bt_add_held = st.bt_add_need_unlock ? 1 : 0;
     pthread_mutex_unlock(&g_wlock);
+
+    oc_wdiag_snap_t diag_prev;
+    oc_aa_zero(&diag_prev, sizeof(diag_prev));
+    int diag_written = 0;
+    int diag_dirty = 0;
+    uint32_t diag_last_ms = 0u;
 
     void *conn = NULL;
     int dbus_fd = -1;
@@ -2823,6 +3079,26 @@ static void *wireless_supervisor_main(void *arg) {
         }
         if (wstop_requested(stop_fd)) break;
         maybe_send_outbound_connect(&st, conn);
+
+        {
+            oc_wdiag_snap_t diag_cur;
+            wdiag_snapshot(&st, &diag_cur);
+            int st_chg = !diag_written || wdiag_state_differs(&diag_prev, &diag_cur);
+            int cnt_chg = wdiag_counters_differ(&diag_prev, &diag_cur);
+            if (st_chg || cnt_chg || diag_dirty) {
+                uint32_t dnow = wdiag_now_ms();
+                if (st_chg ||
+                    (int32_t)(dnow - diag_last_ms) >= (int32_t)OC_AA_WIRELESS_DIAG_THROTTLE_MS) {
+                    wireless_diag_write_snap(&diag_cur);
+                    oc_aa_copy(&diag_prev, &diag_cur, sizeof(diag_prev));
+                    diag_written = 1;
+                    diag_dirty = 0;
+                    diag_last_ms = dnow;
+                } else {
+                    diag_dirty = 1;
+                }
+            }
+        }
 
         oc_wpollfd_t pfds[4];
         unsigned long nfds = 0;
@@ -2907,6 +3183,12 @@ static void *wireless_supervisor_main(void *arg) {
             int32_t diff = (int32_t)(st.ap_prewarm_at_ms - now);
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
+        }
+        if (diag_dirty) {
+            int32_t rem = (int32_t)(diag_last_ms + (uint32_t)OC_AA_WIRELESS_DIAG_THROTTLE_MS -
+                                    wdiag_now_ms());
+            if (rem <= 0) timeout_ms = 0;
+            else if (rem < timeout_ms) timeout_ms = (int)rem;
         }
 
         int pr = poll(pfds, nfds, timeout_ms);
@@ -2998,6 +3280,11 @@ static void *wireless_supervisor_main(void *arg) {
     }
     flush_pending_wired(&st);
     sup_dbus_close(&conn, &dbus_fd, st.dbus_unique_name);
+    {
+        oc_wdiag_snap_t diag_final;
+        wdiag_snapshot(&st, &diag_final);
+        wireless_diag_write_snap(&diag_final);
+    }
     return NULL;
 }
 
@@ -3281,8 +3568,12 @@ static void oc_dm_disabled_wrap(void *dm_handle, const void *dev_info,
     pthread_mutex_lock(&g_wlock);
     dis_cb = g_dm_disabled_cb;
     if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
+        int was_wired = g_wired_active;
         wired_remove_locked(real_h);
         canceled_pending = wired_pending_cancel_locked(real_h);
+        if (was_wired && !g_wired_active) {
+            wake_supervisor_locked();
+        }
     }
     pthread_mutex_unlock(&g_wlock);
 

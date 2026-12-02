@@ -17,6 +17,10 @@ READELF = shutil.which("llvm-readelf") or next(
     ),
     None,
 )
+LLD = shutil.which("ld.lld") or next(
+    (p for p in ("/opt/homebrew/opt/lld/bin/ld.lld",) if Path(p).exists()),
+    None,
+)
 
 
 class AAWirelessInterposer(unittest.TestCase):
@@ -25,7 +29,7 @@ class AAWirelessInterposer(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.folder = Path(self.temp.name).resolve()
 
-    @unittest.skipUnless(READELF and shutil.which("ld.lld"), "LLVM tools required")
+    @unittest.skipUnless(READELF and LLD, "LLVM tools required")
     def test_aa_nms_elf_layout_and_zero_relcount(self):
         subprocess.run(
             ["make", "release", "OUT=" + str(self.folder / "build")],
@@ -3425,3 +3429,647 @@ int main(int argc, char **argv) {
         res_en = subprocess.run([str(exe), "enabled"], capture_output=True, text=True, timeout=15)
         self.assertEqual(res_en.returncode, 0, res_en.stdout + res_en.stderr)
         self.assertEqual(res_en.stdout.strip(), "AA_WIRELESS_ENABLED_OK")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_aa_wireless_diag_atomic_handoff_yield_and_add_match_fail(self):
+        harness = self.folder / "wireless_diag_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    uint32_t type;
+    char ip_address[128];
+    uint32_t port;
+    char bssid[128];
+    char ssid[128];
+    char passphrase[256];
+    uint32_t security_mode;
+    uint32_t num_channels;
+    uint32_t channels[10];
+    uint32_t tcp_recv_wind;
+} test_aap_update_info_t;
+
+typedef struct {
+    char ssid[128];
+    char passphrase[256];
+    char bssid[32];
+    uint32_t freq_mhz;
+    int ready;
+} test_ap_creds_t;
+
+typedef struct {
+    uint32_t msg_type;
+    uint8_t bd_addr[6];
+    char bd_addr_str[18];
+    uint32_t device_id;
+    uint32_t service_id;
+    uint32_t service_type;
+    uint32_t status;
+    char pty_path[24];
+    char serial[64];
+} test_bds_event_t;
+
+typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
+typedef void (*dm_en_cb_t)(void *dm_h, const void *dev_info, void *ctx);
+typedef void (*dm_dis_cb_t)(void *dm_h, const void *dev_info, const void *cause, void *ctx);
+
+extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
+extern int aap_start_session(void *handle, void *start_info);
+extern int aap_stop_session(void *handle);
+extern int aap_destroy_session(void *handle);
+extern int eDevMgrRegisterProcess(void **out_handle, uint32_t cap, void *cb_struct, void *ctx);
+extern void *JCIDBUS_signal_create(const char *path, const char *iface, const char *name);
+extern void oc_test_wireless_set_diag_paths(const char *path, const char *tmp_path);
+extern uint32_t oc_test_wireless_diag_writes(void);
+extern void oc_test_wireless_reset_diag(void);
+extern size_t oc_test_wireless_format_max(char buf[512]);
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+
+/* Touch mocks (touch disabled). */
+int mock_open_touch_dev(void) { return -1; }
+int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (void)arg; return -1; }
+const char *mock_xml_out_path(void) { return "/nonexistent/aa.xml"; }
+const char *mock_xml_tmp_path(void) { return "/nonexistent/aa.xml.tmp"; }
+int mock_xml_in_allowed(const char *path) { (void)path; return 0; }
+int mock_aap_send_touch_input(void *h, const void *ev) { (void)h; (void)ev; return 0; }
+
+int mock_aa_wireless_enabled(void) { return 1; }
+int mock_aa_warning_enabled(void) { return 0; }
+
+static status_cb_t g_status_cb = NULL;
+static void orig_status_cb(void *ctx, const uint32_t *info) { (void)ctx; (void)info; }
+
+int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
+    (void)xml; (void)a1;
+    void **arr = (void **)cbs;
+    pthread_mutex_lock(&g_mu);
+    g_status_cb = arr ? (status_cb_t)arr[1] : NULL;
+    pthread_mutex_unlock(&g_mu);
+    *(uintptr_t *)handle_out = 0x55aa1001u;
+    return 0;
+}
+int mock_aap_start_session(void *h, void *si) { (void)h; (void)si; return 0; }
+int mock_aap_stop_session(void *h) { (void)h; return 0; }
+int mock_aap_destroy_session(void *h) { (void)h; return 0; }
+int mock_aap_send_stream_focus_state(void *h, uint32_t t, uint32_t s, uint8_t u) {
+    (void)h; (void)t; (void)s; (void)u; return 0;
+}
+int mock_aap_update_info(void *h, const test_aap_update_info_t *info) {
+    (void)h; (void)info; return 0;
+}
+
+static dm_en_cb_t g_wrapped_en = NULL;
+static dm_dis_cb_t g_wrapped_dis = NULL;
+static void *g_dm_ctx_saved = NULL;
+static void *g_dm_handle_val = (void *)(uintptr_t)0xdd000001u;
+static void orig_dm_en(void *dm_h, const void *info, void *ctx) { (void)dm_h; (void)info; (void)ctx; }
+static void orig_dm_dis(void *dm_h, const void *info, const void *c, void *ctx) {
+    (void)dm_h; (void)info; (void)c; (void)ctx;
+}
+
+int mock_dm_register_process(void **out_handle, uint32_t cap, void *cb_struct, void *ctx) {
+    (void)cap;
+    void **cb = (void **)cb_struct;
+    void **tbl = (void **)cb[3];
+    pthread_mutex_lock(&g_mu);
+    g_wrapped_en = (dm_en_cb_t)tbl[0];
+    g_wrapped_dis = (dm_dis_cb_t)tbl[1];
+    g_dm_ctx_saved = ctx;
+    pthread_mutex_unlock(&g_mu);
+    if (out_handle) *out_handle = g_dm_handle_val;
+    return 1;
+}
+int mock_dm_get_device_settings(void *dm_h, void *dev_h, uint32_t *s) {
+    (void)dm_h; (void)dev_h; (void)s; return 1;
+}
+
+static int g_sig_dummy = 0;
+void *mock_jcidbus_signal_create(const char *path, const char *iface, const char *name) {
+    (void)path; (void)iface; (void)name; return &g_sig_dummy;
+}
+int mock_aa_send_agree(void) { return 1; }
+int mock_jcidbus_add_boolean_param(void *container, int val) {
+    (void)container; (void)val; return 0;
+}
+int mock_jcidbus_signal_send(void *conn, void *sig) {
+    (void)conn; (void)sig; return 0;
+}
+void mock_jcidbus_signal_free(void *sig) { (void)sig; }
+
+static int g_prewarm_should_start = 0;
+static int g_ap_creds_ready = 0;
+int mock_nms_should_prewarm_ap(void) {
+    pthread_mutex_lock(&g_mu);
+    int v = g_prewarm_should_start;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+int mock_nms_start_ap(void) { return 1; }
+int mock_nms_get_ap_creds(test_ap_creds_t *out) {
+    pthread_mutex_lock(&g_mu);
+    int r = g_ap_creds_ready;
+    pthread_mutex_unlock(&g_mu);
+    if (!r) {
+        memset(out, 0, sizeof(*out));
+        return 0;
+    }
+    memset(out, 0, sizeof(*out));
+    strcpy(out->ssid, "MazdaDiagAP");
+    strcpy(out->passphrase, "DiagSecret123");
+    strcpy(out->bssid, "02:11:22:33:44:55");
+    out->freq_mhz = 5180u;
+    out->ready = 1;
+    return 1;
+}
+
+int mock_bds_send_connect(const uint8_t p[44]) { (void)p; return 1; }
+int mock_bds_send_disconnect(const uint8_t p[44]) { (void)p; return 1; }
+int mock_bds_send_connect_filter(const uint8_t p[184]) { (void)p; return 1; }
+int mock_bca_set_add_lock(void *conn, int lock) { (void)conn; (void)lock; return 1; }
+
+static int g_cp_active = 0;
+int mock_carplay_is_active(void) {
+    pthread_mutex_lock(&g_mu);
+    int v = g_cp_active;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+int mock_open_pty(const char *path) { (void)path; return -1; }
+
+static uint32_t g_clock_ms = 10000u;
+uint32_t mock_now_ms(void) {
+    pthread_mutex_lock(&g_mu);
+    uint32_t v = g_clock_ms;
+    pthread_mutex_unlock(&g_mu);
+    return v;
+}
+
+static int g_dbus_pipe[2] = {-1, -1};
+static int g_dbus_token = 1;
+static int g_fail_ctl_match = 0;
+static int g_fail_eavesdrop_match = 0;
+static int g_dbus_open_ok = 0;
+
+#define QCAP 64
+static test_bds_event_t g_q[QCAP];
+static int g_q_head = 0;
+static int g_q_tail = 0;
+
+static void push_ev(const test_bds_event_t *ev) {
+    pthread_mutex_lock(&g_mu);
+    int next = (g_q_tail + 1) % QCAP;
+    assert(next != g_q_head);
+    g_q[g_q_tail] = *ev;
+    g_q_tail = next;
+    pthread_mutex_unlock(&g_mu);
+    char b = 1;
+    assert(write(g_dbus_pipe[1], &b, 1) == 1);
+}
+
+void *mock_dbus_open(int subscribe, int *fd_out) {
+    if (fd_out) *fd_out = subscribe ? g_dbus_pipe[0] : -1;
+    return &g_dbus_token;
+}
+int mock_dbus_add_match(void *conn, const char *rule, int timeout_ms) {
+    (void)conn; (void)timeout_ms;
+    pthread_mutex_lock(&g_mu);
+    int fail_ctl = g_fail_ctl_match;
+    int fail_eav = g_fail_eavesdrop_match;
+    pthread_mutex_unlock(&g_mu);
+    if (fail_ctl && strstr(rule, "OpenConnectCtl")) return 0;
+    if (fail_eav && strstr(rule, "SetDeviceSettings")) {
+        pthread_mutex_lock(&g_mu);
+        ++g_dbus_open_ok;
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    if (!fail_eav && strstr(rule, "SetDeviceSettings")) {
+        pthread_mutex_lock(&g_mu);
+        ++g_dbus_open_ok;
+        pthread_mutex_unlock(&g_mu);
+    }
+    return 1;
+}
+int mock_dbus_is_connected(void *conn) { return conn != NULL; }
+void mock_dbus_close(void *conn) { (void)conn; }
+int mock_dbus_pop_bds_event(void *conn, test_bds_event_t *out) {
+    (void)conn;
+    char drain[64];
+    while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
+    pthread_mutex_lock(&g_mu);
+    if (g_q_head == g_q_tail) {
+        pthread_mutex_unlock(&g_mu);
+        return 0;
+    }
+    *out = g_q[g_q_head];
+    g_q_head = (g_q_head + 1) % QCAP;
+    pthread_mutex_unlock(&g_mu);
+    return 1;
+}
+
+typedef struct {
+    uint32_t wifi, wired, bt_ready, add_held;
+    uint32_t cp_add_lock, cp_yield, cp_usb_yield, man_disc;
+    uint32_t a2dp_blk, prewarm;
+    uint32_t lock_add, unlock_add;
+    uint32_t wdev_1, wdev_2, wdev_3, wdev_4;
+    uint32_t cdrp_1, cdrp_0, ctl_conn, ctl_disc, add_match_fail;
+} diag_vals_t;
+
+static int parse_diag_str(const char *s, size_t len, diag_vals_t *v) {
+    if (len == 0 || len > 511 || s[len - 1] != '\n') return 0;
+    memset(v, 0, sizeof(*v));
+    int n = sscanf(
+        s,
+        "wifi=%u wired=%u bt_ready=%u add_held=%u cp_add_lock=%u cp_yield=%u "
+        "cp_usb_yield=%u man_disc=%u a2dp_blk=%u prewarm=%u lock_add=%u unlock_add=%u "
+        "wdev_1=%u wdev_2=%u wdev_3=%u wdev_4=%u cdrp_1=%u cdrp_0=%u ctl_conn=%u "
+        "ctl_disc=%u add_match_fail=%u\n",
+        &v->wifi, &v->wired, &v->bt_ready, &v->add_held,
+        &v->cp_add_lock, &v->cp_yield, &v->cp_usb_yield, &v->man_disc,
+        &v->a2dp_blk, &v->prewarm,
+        &v->lock_add, &v->unlock_add,
+        &v->wdev_1, &v->wdev_2, &v->wdev_3, &v->wdev_4,
+        &v->cdrp_1, &v->cdrp_0, &v->ctl_conn, &v->ctl_disc, &v->add_match_fail);
+    return n == 21;
+}
+
+static int read_diag_file(const char *path, diag_vals_t *v, char raw[512]) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, raw, 511);
+    close(fd);
+    if (n <= 0) return 0;
+    raw[n] = '\0';
+    return parse_diag_str(raw, (size_t)n, v);
+}
+
+static void assert_no_tmp(const char *tmp_path) {
+    struct stat st;
+    assert(lstat(tmp_path, &st) != 0 && errno == ENOENT);
+}
+
+static void wait_diag(const char *path, const char *tmp_path,
+                      int (*pred)(const diag_vals_t *), diag_vals_t *out, int line) {
+    char raw[512];
+    raw[0] = '\0';
+    for (int i = 0; i < 400; ++i) {
+        if (read_diag_file(path, out, raw) && pred(out)) {
+            assert_no_tmp(tmp_path);
+            return;
+        }
+        usleep(10000);
+    }
+    fprintf(stderr, "wait_diag timeout at line %d, last='%s'\n", line, raw);
+    abort();
+}
+
+static int pred_amf_ge1(const diag_vals_t *v) { return v->add_match_fail >= 1u; }
+static int pred_amf_ge2(const diag_vals_t *v) { return v->add_match_fail >= 2u; }
+static int pred_prewarm1(const diag_vals_t *v) { return v->prewarm == 1u; }
+static int pred_prewarm2(const diag_vals_t *v) { return v->prewarm == 2u; }
+static int pred_wifi_active(const diag_vals_t *v) { return v->wifi == 1u && v->a2dp_blk == 1u; }
+static int pred_bt_locked(const diag_vals_t *v) {
+    return v->wifi == 1u && v->bt_ready == 1u && v->add_held == 1u && v->lock_add == 1u;
+}
+static int pred_disc_unlocked(const diag_vals_t *v) {
+    return v->wifi == 0u && v->bt_ready == 0u && v->add_held == 0u &&
+           v->a2dp_blk == 0u && v->unlock_add == 1u;
+}
+static int pred_bt_locked2(const diag_vals_t *v) {
+    return v->wifi == 1u && v->bt_ready == 1u && v->add_held == 1u && v->lock_add == 2u;
+}
+static int pred_cp_lock_yield(const diag_vals_t *v) {
+    return v->wifi == 0u && v->cp_add_lock == 1u && v->cp_yield == 1u && v->add_held == 0u;
+}
+static int pred_cp_unlock(const diag_vals_t *v) {
+    return v->cp_add_lock == 0u && v->cp_yield == 1u;
+}
+static int pred_wdev_all(const diag_vals_t *v) {
+    return v->wdev_1 == 1u && v->wdev_2 == 3u && v->wdev_3 == 1u && v->wdev_4 == 1u &&
+           v->cp_yield == 0u;
+}
+static int pred_wdev1_burst(const diag_vals_t *v) { return v->wdev_1 == 6u; }
+static int pred_wifi_only(const diag_vals_t *v) { return v->wifi == 1u; }
+static int pred_cdrp_yield(const diag_vals_t *v) {
+    return v->wifi == 0u && v->cp_usb_yield == 1u && v->cdrp_1 == 1u;
+}
+static int pred_cdrp_clear(const diag_vals_t *v) {
+    return v->cp_usb_yield == 0u && v->cdrp_0 == 1u;
+}
+static int pred_man_disc(const diag_vals_t *v) {
+    return v->wifi == 0u && v->man_disc == 1u && v->ctl_disc == 1u;
+}
+static int pred_ctl_conn(const diag_vals_t *v) {
+    return v->man_disc == 0u && v->ctl_conn == 1u;
+}
+static int pred_wired_on(const diag_vals_t *v) { return v->wired == 1u; }
+static int pred_wired_off(const diag_vals_t *v) { return v->wired == 0u; }
+static int pred_bt_locked3(const diag_vals_t *v) {
+    return v->wifi == 1u && v->bt_ready == 1u && v->add_held == 1u && v->lock_add == 3u;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    const char *dir = argv[1];
+    assert(pipe(g_dbus_pipe) == 0);
+    assert(fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK) == 0);
+    assert(fcntl(g_dbus_pipe[1], F_SETFL, O_NONBLOCK) == 0);
+
+    /* 1. Worst-case formatted string strictly <= 511 B and parses all 21 fields. */
+    char maxbuf[512];
+    size_t maxn = oc_test_wireless_format_max(maxbuf);
+    assert(maxn > 0 && maxn <= 511);
+    assert(maxbuf[maxn - 1] == '\n');
+    diag_vals_t mv;
+    assert(parse_diag_str(maxbuf, maxn, &mv));
+    assert(mv.wifi == 1u && mv.wired == 1u && mv.bt_ready == 1u && mv.add_held == 1u);
+    assert(mv.cp_add_lock == 1u && mv.cp_yield == 1u && mv.cp_usb_yield == 1u);
+    assert(mv.man_disc == 1u && mv.a2dp_blk == 1u && mv.prewarm == 2u);
+    assert(mv.lock_add == 0xffffffffu && mv.unlock_add == 0xffffffffu);
+    assert(mv.wdev_1 == 0xffffffffu && mv.wdev_4 == 0xffffffffu);
+    assert(mv.cdrp_1 == 0xffffffffu && mv.cdrp_0 == 0xffffffffu);
+    assert(mv.ctl_conn == 0xffffffffu && mv.ctl_disc == 0xffffffffu);
+    assert(mv.add_match_fail == 0xffffffffu);
+
+    void *dm_tbl[3] = {(void *)orig_dm_en, (void *)orig_dm_dis, NULL};
+    void *dm_cb[5] = {NULL, NULL, NULL, dm_tbl, NULL};
+    void *dm_h = NULL;
+    assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cb, (void *)(uintptr_t)0x1234u) == 1);
+    assert(g_wrapped_en != NULL && g_wrapped_dis != NULL);
+
+    void *aap_cbs[19] = {0};
+    aap_cbs[1] = (void *)orig_status_cb;
+    void *aap_h = NULL;
+
+    /* 2. O_NOFOLLOW symlink rejection on .tmp without clobbering canary or blocking. */
+    char canary[256], sym_tmp[256], sym_diag[256];
+    snprintf(canary, sizeof(canary), "%s/canary.txt", dir);
+    snprintf(sym_tmp, sizeof(sym_tmp), "%s/sym.diag.tmp", dir);
+    snprintf(sym_diag, sizeof(sym_diag), "%s/sym.diag", dir);
+    {
+        int cfd = open(canary, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(cfd >= 0);
+        assert(write(cfd, "SAFE", 4) == 4);
+        close(cfd);
+    }
+    assert(symlink(canary, sym_tmp) == 0);
+    oc_test_wireless_reset_diag();
+    oc_test_wireless_set_diag_paths(sym_diag, sym_tmp);
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    usleep(50000);
+    assert(aap_destroy_session(&aap_h) == 0);
+    assert(oc_test_wireless_diag_writes() == 0u);
+    {
+        struct stat st;
+        assert(lstat(sym_diag, &st) != 0 && errno == ENOENT);
+        char cbuf[16] = {0};
+        int cfd = open(canary, O_RDONLY);
+        assert(cfd >= 0);
+        assert(read(cfd, cbuf, sizeof(cbuf)) == 4);
+        close(cfd);
+        assert(memcmp(cbuf, "SAFE", 4) == 0);
+    }
+    unlink(sym_tmp);
+
+    /* 3. Unwritable/nonexistent directory never blocks supervisor start/stop. */
+    oc_test_wireless_set_diag_paths("/nonexistent_oc_wdiag_dir/aa-wireless.diag",
+                                    "/nonexistent_oc_wdiag_dir/aa-wireless.diag.tmp");
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    usleep(30000);
+    assert(aap_destroy_session(&aap_h) == 0);
+    assert(oc_test_wireless_diag_writes() == 0u);
+
+    /* 4. AddMatch failures (required OpenConnectCtl + best-effort SetDeviceSettings) & recovery. */
+    char dpath[256], dtmp[256];
+    snprintf(dpath, sizeof(dpath), "%s/aa-wireless.diag", dir);
+    snprintf(dtmp, sizeof(dtmp), "%s/aa-wireless.diag.tmp", dir);
+    oc_test_wireless_reset_diag();
+    oc_test_wireless_set_diag_paths(dpath, dtmp);
+    pthread_mutex_lock(&g_mu);
+    g_fail_ctl_match = 1;
+    g_fail_eavesdrop_match = 1;
+    g_dbus_open_ok = 0;
+    g_prewarm_should_start = 1;
+    g_ap_creds_ready = 0;
+    pthread_mutex_unlock(&g_mu);
+
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    diag_vals_t dv;
+    wait_diag(dpath, dtmp, pred_amf_ge1, &dv, __LINE__);
+    uint32_t amf_before_recover = dv.add_match_fail;
+    assert(amf_before_recover >= 1u);
+
+    /* Allow required rules to succeed while eavesdrop rule still fails -> +1 add_match_fail. */
+    pthread_mutex_lock(&g_mu);
+    g_fail_ctl_match = 0;
+    pthread_mutex_unlock(&g_mu);
+    wait_diag(dpath, dtmp, pred_amf_ge2, &dv, __LINE__);
+    assert(dv.add_match_fail >= amf_before_recover + 1u);
+    uint32_t amf_total = dv.add_match_fail;
+
+    /* 5. AP prewarm transitions: prewarm 0 -> 1 (AP start) -> 2 (creds pushed). */
+    wait_diag(dpath, dtmp, pred_prewarm1, &dv, __LINE__);
+    pthread_mutex_lock(&g_mu);
+    g_ap_creds_ready = 1;
+    g_clock_ms += 1500u;
+    pthread_mutex_unlock(&g_mu);
+    {
+        char wb = 1;
+        assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+    }
+    wait_diag(dpath, dtmp, pred_prewarm2, &dv, __LINE__);
+    assert(dv.prewarm == 2u);
+
+    /* 6. Wireless AA activation, A2DP block, bt_ready, lock_add, normal disconnect unlock_add. */
+    test_bds_event_t hfp = {0};
+    hfp.msg_type = 130u;
+    hfp.device_id = 3u;
+    hfp.service_id = 1u;
+    hfp.status = 100u;
+    memcpy(hfp.bd_addr, (uint8_t[6]){0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01}, 6);
+    strcpy(hfp.bd_addr_str, "AA:BB:CC:DD:EE:01");
+    push_ev(&hfp);
+    usleep(20000);
+
+    uint32_t tcp_conn[2] = {0x0303u, 0u};
+    uint32_t tcp_disc[2] = {0x0300u, 0u};
+    uint8_t start_info[64] = {0};
+
+    g_status_cb(NULL, tcp_conn);
+    wait_diag(dpath, dtmp, pred_wifi_active, &dv, __LINE__);
+    assert(dv.bt_ready == 0u && dv.add_held == 0u && dv.lock_add == 0u && dv.unlock_add == 0u);
+
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa",
+                                 "NotifyBTConnectionComplete") == &g_sig_dummy);
+    wait_diag(dpath, dtmp, pred_bt_locked, &dv, __LINE__);
+    assert(dv.lock_add == 1u && dv.unlock_add == 0u && dv.a2dp_blk == 1u);
+
+    g_status_cb(NULL, tcp_disc);
+    wait_diag(dpath, dtmp, pred_disc_unlocked, &dv, __LINE__);
+    assert(dv.lock_add == 1u && dv.unlock_add == 1u);
+
+    /* 7. CarPlay wireless handoff & yield: LockAdd drops add_held WITHOUT calling unlock_add. */
+    g_status_cb(NULL, tcp_conn);
+    wait_diag(dpath, dtmp, pred_wifi_active, &dv, __LINE__);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa",
+                                 "NotifyBTConnectionComplete") == &g_sig_dummy);
+    wait_diag(dpath, dtmp, pred_bt_locked2, &dv, __LINE__);
+
+    test_bds_event_t cp_lk = {0};
+    cp_lk.msg_type = 1001u;
+    push_ev(&cp_lk);
+    wait_diag(dpath, dtmp, pred_cp_lock_yield, &dv, __LINE__);
+    assert(dv.unlock_add == 1u); /* MUST NOT unlock jciBCA underneath CarPlay */
+    assert(dv.a2dp_blk == 0u);
+
+    test_bds_event_t cp_unlk = {0};
+    cp_unlk.msg_type = 1002u;
+    push_ev(&cp_unlk);
+    wait_diag(dpath, dtmp, pred_cp_unlock, &dv, __LINE__);
+
+    /* wdev_2 -> wdev_3 (with active CarPlay) -> wdev_2 -> wdev_4 -> wdev_2 -> wdev_1 */
+    test_bds_event_t wdev = {0};
+    wdev.msg_type = 1005u;
+    wdev.status = 2u;
+    push_ev(&wdev);
+    pthread_mutex_lock(&g_mu);
+    g_cp_active = 1;
+    pthread_mutex_unlock(&g_mu);
+    wdev.status = 3u;
+    push_ev(&wdev);
+    usleep(20000);
+    pthread_mutex_lock(&g_mu);
+    g_cp_active = 0;
+    pthread_mutex_unlock(&g_mu);
+    wdev.status = 2u;
+    push_ev(&wdev);
+    wdev.status = 4u;
+    push_ev(&wdev);
+    wdev.status = 2u;
+    push_ev(&wdev);
+    wdev.status = 1u;
+    push_ev(&wdev);
+    wait_diag(dpath, dtmp, pred_wdev_all, &dv, __LINE__);
+
+    /* 8. Rapid counter-only burst is throttled/coalesced cleanly. */
+    uint32_t writes_before_burst = oc_test_wireless_diag_writes();
+    for (int i = 0; i < 5; ++i) {
+        wdev.status = 1u;
+        push_ev(&wdev);
+    }
+    wait_diag(dpath, dtmp, pred_wdev1_burst, &dv, __LINE__);
+    uint32_t burst_writes = oc_test_wireless_diag_writes() - writes_before_burst;
+    assert(burst_writes >= 1u && burst_writes <= 2u);
+
+    /* 9. Wired USB CarPlay yield (cdrp_1 -> cp_usb_yield=1, cdrp_0 -> cp_usb_yield=0). */
+    g_status_cb(NULL, tcp_conn);
+    wait_diag(dpath, dtmp, pred_wifi_only, &dv, __LINE__);
+    test_bds_event_t cdrp = {0};
+    cdrp.msg_type = 1008u;
+    cdrp.status = 1u;
+    strcpy(cdrp.serial, "IPHONE_DIAG");
+    push_ev(&cdrp);
+    wait_diag(dpath, dtmp, pred_cdrp_yield, &dv, __LINE__);
+    cdrp.status = 0u;
+    push_ev(&cdrp);
+    wait_diag(dpath, dtmp, pred_cdrp_clear, &dv, __LINE__);
+
+    /* 10. Manual disconnect & connect control (ctl_disc -> man_disc=1, ctl_conn -> man_disc=0). */
+    g_status_cb(NULL, tcp_conn);
+    wait_diag(dpath, dtmp, pred_wifi_only, &dv, __LINE__);
+    test_bds_event_t ctl = {0};
+    ctl.msg_type = 1006u;
+    push_ev(&ctl);
+    wait_diag(dpath, dtmp, pred_man_disc, &dv, __LINE__);
+
+    memset(&ctl, 0, sizeof(ctl));
+    ctl.msg_type = 1007u;
+    ctl.device_id = 3u;
+    ctl.status = 1u;
+    memcpy(ctl.bd_addr, hfp.bd_addr, 6);
+    strcpy(ctl.bd_addr_str, hfp.bd_addr_str);
+    push_ev(&ctl);
+    wait_diag(dpath, dtmp, pred_ctl_conn, &dv, __LINE__);
+
+    /* 11. Wired USB AA attach & detach (wired=1 -> 0). */
+    uint8_t wired_info[2184] = {0};
+    void *wired_h = (void *)(uintptr_t)0xdeadbeefu;
+    memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
+    uint8_t detach_cause[8] = {0};
+    g_wrapped_en(dm_h, wired_info, g_dm_ctx_saved);
+    wait_diag(dpath, dtmp, pred_wired_on, &dv, __LINE__);
+    g_wrapped_dis(dm_h, wired_info, detach_cause, g_dm_ctx_saved);
+    wait_diag(dpath, dtmp, pred_wired_off, &dv, __LINE__);
+
+    /* 12. Shutdown flush on aap_destroy_session writes final clean state synchronously. */
+    g_status_cb(NULL, tcp_conn);
+    wait_diag(dpath, dtmp, pred_wifi_active, &dv, __LINE__);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa",
+                                 "NotifyBTConnectionComplete") == &g_sig_dummy);
+    wait_diag(dpath, dtmp, pred_bt_locked3, &dv, __LINE__);
+
+    uint32_t writes_before_stop = oc_test_wireless_diag_writes();
+    assert(aap_destroy_session(&aap_h) == 0);
+    assert(oc_test_wireless_diag_writes() > writes_before_stop);
+    assert_no_tmp(dtmp);
+
+    char final_raw[512];
+    assert(read_diag_file(dpath, &dv, final_raw));
+    assert(dv.wifi == 0u && dv.wired == 0u && dv.bt_ready == 0u && dv.add_held == 0u);
+    assert(dv.cp_add_lock == 0u && dv.cp_yield == 0u && dv.cp_usb_yield == 0u);
+    assert(dv.man_disc == 0u && dv.a2dp_blk == 0u && dv.prewarm == 2u);
+    assert(dv.lock_add == 3u && dv.unlock_add == 2u);
+    assert(dv.wdev_1 == 6u && dv.wdev_2 == 3u && dv.wdev_3 == 1u && dv.wdev_4 == 1u);
+    assert(dv.cdrp_1 == 1u && dv.cdrp_0 == 1u);
+    assert(dv.ctl_conn == 1u && dv.ctl_disc == 1u);
+    assert(dv.add_match_fail == amf_total);
+
+    close(g_dbus_pipe[0]);
+    close(g_dbus_pipe[1]);
+    puts("AA_WIRELESS_DIAG_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_wireless_diag_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_TOUCH_HOST_TEST",
+            "-DOC_AA_WIRELESS_HOST_TEST",
+            "-DOC_AA_WIRELESS_DIAG_THROTTLE_MS=60u",
+            "-fsanitize=address,undefined",
+            str(ROOT / "cmu/features/aa/touch.c"),
+            str(ROOT / "cmu/features/aa/wireless.c"),
+            str(harness),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+
+        res = subprocess.run(
+            [str(exe), str(self.folder)], capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "AA_WIRELESS_DIAG_OK")

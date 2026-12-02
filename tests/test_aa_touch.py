@@ -1199,6 +1199,7 @@ int main(int argc, char **argv) {
     assert(max_len > 0 && max_len <= 511u);
     assert(max_buf[max_len - 1u] == '\n');
     assert(strstr(max_buf, "open_ok=4294967295") != NULL);
+    assert(strstr(max_buf, "b50=4294967295 b100=4294967295 b100p=4294967295") != NULL);
     assert(strstr(max_buf, "ready_ok=1 ts_ms=4294967295\n") != NULL);
 
     /* 2. O_NOFOLLOW protection: symlink at .tmp must NEVER overwrite target canary. */
@@ -1220,7 +1221,7 @@ int main(int argc, char **argv) {
     char fake_proc[256], p_aap[256], p_task[256], p_tid[256], p_comm[256], p_t100[256];
     snprintf(fake_proc, sizeof(fake_proc), "%s/proc", argv[1]);
     snprintf(p_aap, sizeof(p_aap), "%s/200", fake_proc);
-    snprintf(p_task, sizeof(p_aap), "%s/task", p_aap);
+    snprintf(p_task, sizeof(p_task), "%s/task", p_aap);
     snprintf(p_tid, sizeof(p_tid), "%s/205", p_task);
     snprintf(p_comm, sizeof(p_comm), "%s/comm", p_aap);
     snprintf(p_t100, sizeof(p_t100), "%s/comm", p_tid);
@@ -1326,13 +1327,21 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(3, __LINE__);
 
+    /* 70 ms MOVE -> b100. */
+    pthread_mutex_lock(&g_ev_mu);
+    g_touch_delay_ms = 70;
+    pthread_mutex_unlock(&g_ev_mu);
+    emit(fifo_fd, 3, 0x35, 2900);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(4, __LINE__);
+
     /* 110 ms MOVE -> b100p. */
     pthread_mutex_lock(&g_ev_mu);
     g_touch_delay_ms = 110;
     pthread_mutex_unlock(&g_ev_mu);
     emit(fifo_fd, 3, 0x35, 3000);
     emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(4, __LINE__);
+    wait_ev_count(5, __LINE__);
 
     /* Failed aap_send_touch_input (rc = 0x106) -> send_err++ (NOT sent++). */
     pthread_mutex_lock(&g_ev_mu);
@@ -1341,7 +1350,7 @@ int main(int argc, char **argv) {
     pthread_mutex_unlock(&g_ev_mu);
     emit(fifo_fd, 3, 0x35, 3200);
     emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(5, __LINE__);
+    wait_ev_count(6, __LINE__);
 
     pthread_mutex_lock(&g_ev_mu);
     g_touch_rc = 0;
@@ -1350,7 +1359,7 @@ int main(int argc, char **argv) {
     /* SYN_DROPPED releases active finger (sent++) and bumps syn_drop. */
     emit(fifo_fd, 0, 3, 0);
     emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(6, __LINE__);
+    wait_ev_count(7, __LINE__);
 
     /* TUI suppression counter: 2 owned calls suppressed, 1 foreign call passed through. */
     test_aap_touch_t dup = {0};
@@ -1370,12 +1379,12 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x35, 500);
     emit(fifo_fd, 3, 0x36, 500);
     emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(8, __LINE__);
+    wait_ev_count(9, __LINE__);
     /* Burst of 6 rapid MOVEs over ~60 ms (< PERIOD_MS=300 ms) must NOT spam diag writes. */
     for (int k = 0; k < 6; ++k) {
         emit(fifo_fd, 3, 0x35, 600 + k * 200);
         emit(fifo_fd, 0, 0, 0);
-        wait_ev_count(9 + k, __LINE__);
+        wait_ev_count(10 + k, __LINE__);
         usleep(10000);
     }
     assert(oc_test_touch_diag_writes() == w_drag0);
@@ -1387,11 +1396,34 @@ int main(int argc, char **argv) {
     uint32_t w_before_up = oc_test_touch_diag_writes();
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(15, __LINE__);
+    wait_ev_count(16, __LINE__);
     wait_writes(w_before_up + 1u, __LINE__);
 
+    /* 5b. Isolated tap after >= PERIOD_MS (300 ms in test, 5 s prod) idle must NOT flush
+     *     on DOWN or MOVE, and must write strictly ONCE on gesture-end UP debounce. */
+    usleep(350000);
+    uint32_t w_idle = oc_test_touch_diag_writes();
+    emit(fifo_fd, 3, 0x2f, 0);
+    emit(fifo_fd, 3, 0x39, 35);
+    emit(fifo_fd, 3, 0x35, 1200);
+    emit(fifo_fd, 3, 0x36, 1200);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(17, __LINE__);
+    usleep(20000);
+    assert(oc_test_touch_diag_writes() == w_idle);
+    emit(fifo_fd, 3, 0x35, 1400);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(18, __LINE__);
+    usleep(20000);
+    assert(oc_test_touch_diag_writes() == w_idle);
+    emit(fifo_fd, 3, 0x39, -1);
+    emit(fifo_fd, 0, 0, 0);
+    wait_ev_count(19, __LINE__);
+    wait_writes(w_idle + 1u, __LINE__);
+    usleep(120000); /* settle past UP_DEBOUNCE_MS=80 ms; must stay at exactly 1 write */
+    assert(oc_test_touch_diag_writes() == w_idle + 1u);
+
     /* Close ev_fd -> triggers dev_err++; provide new pipe with wait_btn_up (ioctl mode 2). */
-    usleep(100000); /* past UP_DEBOUNCE_MS so dev_err flushes immediately */
     g_mock_ioctl_mode = 2;
     uint32_t w_before_err = oc_test_touch_diag_writes();
     close(fifo_fd);
@@ -1413,7 +1445,7 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x36, 2000);
     emit(fifo_fd, 1, 0x14a, 1);
     emit(fifo_fd, 0, 0, 0);
-    wait_ev_count(16, __LINE__);
+    wait_ev_count(20, __LINE__);
 
     /* Final TUI suppress right before destroy -> synchronous teardown flush MUST capture it! */
     assert(aap_send_touch_input(&handle, &dup) == 0);
@@ -1442,6 +1474,7 @@ int main(int argc, char **argv) {
     uint32_t b10 = parse_u32_field(buf, "b10");
     uint32_t b25 = parse_u32_field(buf, "b25");
     uint32_t b50 = parse_u32_field(buf, "b50");
+    uint32_t b100 = parse_u32_field(buf, "b100");
     uint32_t b100p = parse_u32_field(buf, "b100p");
     uint32_t tui_supp = parse_u32_field(buf, "tui_supp");
     uint32_t ready_ms = parse_u32_field(buf, "ready_ms");
@@ -1454,15 +1487,16 @@ int main(int argc, char **argv) {
     assert(syn_drop == 1u);
     assert(wait_rel == 2u);
     assert(wait_btn == 2u);
-    assert(frames >= 20u);
+    assert(frames >= 24u);
     assert(coal == 2u);
     assert(dedup == 1u);
-    assert(sent == 15u); /* +1 DOWN from wait_btn sync tap, +1 UP from destroy release_sent_pointers */
+    assert(sent == 19u); /* +1 b100 MOVE, +3 isolated tap, +1 wait_btn sync tap, +1 destroy UP */
     assert(send_err == 1u);
-    assert(b10 + b25 + b50 + b100p == sent);
-    assert(b10 >= 10u);
+    assert(b10 + b25 + b50 + b100 + b100p == sent);
+    assert(b10 >= 13u);
     assert(b25 >= 1u);
     assert(b50 >= 1u);
+    assert(b100 >= 1u);
     assert(b100p >= 1u);
     assert(ipc_max >= 100u);
     assert(ipc_sum >= ipc_max);

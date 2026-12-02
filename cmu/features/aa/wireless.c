@@ -391,9 +391,10 @@ static void *real_jcidbus_sig_create;
 /*
  * Lock order (strictly acyclic):
  *   g_sup_life_lock -> g_dm_cb_lock -> g_wlock
- *   g_sup_life_lock -> (join) -> g_wdiag_lock -> g_wlock
- * g_wdiag_lock serializes aa-wireless.diag atomic writes; NEVER acquired
- * while holding g_dm_cb_lock or g_wlock. g_wlock is NEVER held across I/O.
+ *   g_sup_life_lock -> (join) -> g_wdiag_lock
+ * g_wdiag_lock is a leaf mutex serializing aa-wireless.diag atomic writes;
+ * NEVER acquired while holding g_dm_cb_lock or g_wlock. g_wlock is NEVER
+ * held across I/O.
  */
 static oc_wmutex_t g_sup_life_lock;
 static oc_wmutex_t g_dm_cb_lock;
@@ -529,7 +530,7 @@ static uint32_t wdiag_now_ms(void) {
 #else
     oc_timespec_t ts;
     if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    uint32_t ns = (uint32_t)ts.tv_nsec;
+    uint32_t ns = (ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L) ? (uint32_t)ts.tv_nsec : 0u;
     uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
     return (uint32_t)ts.tv_sec * 1000u + ms;
 #endif

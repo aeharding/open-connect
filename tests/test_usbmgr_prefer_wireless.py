@@ -2244,7 +2244,7 @@ DIAG_HARNESS = textwrap.dedent(
         assert(udev_monitor_receive_device(&m) == NULL);
 
         /* Refill token bucket before checking AOA error cases so every flush lands immediately. */
-        usleep(120000);
+        usleep(180000);
 
         /* AOA open EACCES -> aoa_err=1, aoa_errno=EACCES, alw=3. */
         g_aoa_raw = -1;
@@ -2269,11 +2269,23 @@ DIAG_HARNESS = textwrap.dedent(
         assert(parse_i32_field(buf, "aoa_errno") == ETIMEDOUT);
         assert(parse_i32_field(buf, "alw") == 4);
 
+        /* Benign non-AOA EP0 STALL (EPIPE) must NOT increment aoa_err or clobber aoa_errno. */
+        g_aoa_raw = -2;
+        g_aoa_err = EPIPE;
+        err_dev.syspath = "/sys/devices/usb1/1-1/1-1.8";
+        g_next_dev = &err_dev;
+        assert(udev_monitor_receive_device(&m) == &err_dev);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "aoa_err") == 2);
+        assert(parse_i32_field(buf, "aoa_errno") == ETIMEDOUT);
+        assert(parse_i32_field(buf, "alw") == 5);
+        assert(parse_i32_field(buf, "exp_cnt") == 3);
+
         /* Clean non-AOA proto=0 keeps aoa_errno sticky at ETIMEDOUT and does NOT bump aoa_err. */
         g_aoa_raw = 1;
         g_aoa_proto = 0;
         g_aoa_err = 0;
-        err_dev.syspath = "/sys/devices/usb1/1-1/1-1.8";
+        err_dev.syspath = "/sys/devices/usb1/1-1/1-1.9";
         g_next_dev = &err_dev;
         assert(udev_monitor_receive_device(&m) == &err_dev);
         read_file_str(diag_path, buf, sizeof(buf));
@@ -2284,8 +2296,8 @@ DIAG_HARNESS = textwrap.dedent(
         assert(parse_i32_field(buf, "sup_aa") == 2);
         assert(parse_i32_field(buf, "aoa_err") == 2);
         assert(parse_i32_field(buf, "aoa_errno") == ETIMEDOUT);
-        assert(parse_i32_field(buf, "alw") == 5);
-        assert(parse_i32_field(buf, "exp_cnt") == 3);
+        assert(parse_i32_field(buf, "alw") == 6);
+        assert(parse_i32_field(buf, "exp_cnt") == 4);
 
         /* 4. Hotplug burst throttling: 20 back-to-back attaches must cap diag writes <= BURST,
          *    then after refill window expires the next attach flushes the updated count. */

@@ -311,6 +311,7 @@ typedef struct {
     uint32_t b10;
     uint32_t b25;
     uint32_t b50;
+    uint32_t b100;
     uint32_t b100p;
     uint32_t tui_supp;
     uint32_t ready_ms;
@@ -542,7 +543,7 @@ static int touch_mono_ms(uint32_t *out) {
     oc_timespec_t ts;
     if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0;
     /* Exact for 0..999999999 without pulling in libgcc division helpers. */
-    uint32_t ns = (uint32_t)ts.tv_nsec;
+    uint32_t ns = (ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L) ? (uint32_t)ts.tv_nsec : 0u;
     uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
     *out = (uint32_t)ts.tv_sec * 1000u + ms;
     return 1;
@@ -566,6 +567,7 @@ static size_t format_touch_diag(char buf[512], const oc_aa_touch_diag_t *d, uint
     pos = oc_aa_diag_kv(buf, 512u, pos, "b10", d->b10);
     pos = oc_aa_diag_kv(buf, 512u, pos, "b25", d->b25);
     pos = oc_aa_diag_kv(buf, 512u, pos, "b50", d->b50);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "b100", d->b100);
     pos = oc_aa_diag_kv(buf, 512u, pos, "b100p", d->b100p);
     pos = oc_aa_diag_kv(buf, 512u, pos, "tui_supp", d->tui_supp);
     pos = oc_aa_diag_kv(buf, 512u, pos, "ready_ms", d->ready_ms);
@@ -655,6 +657,7 @@ size_t oc_test_touch_format_max(char buf[512]) {
     d.b10 = 0xffffffffu;
     d.b25 = 0xffffffffu;
     d.b50 = 0xffffffffu;
+    d.b100 = 0xffffffffu;
     d.b100p = 0xffffffffu;
     d.tui_supp = 0xffffffffu;
     d.ready_ms = 0xffffffffu;
@@ -998,10 +1001,11 @@ static int send_aap_touch_direct(aap_touch_fn fn, void *sess,
         g_diag.sent++;
         g_diag.ipc_sum += dt;
         if (dt > g_diag.ipc_max) g_diag.ipc_max = dt;
-        /* Latency buckets: <10 ms, 10..24 ms, 25..99 ms, >=100 ms. */
+        /* Latency buckets: <10 ms, 10..24 ms, 25..49 ms, 50..99 ms, >=100 ms. */
         if (dt < 10u) g_diag.b10++;
         else if (dt < 25u) g_diag.b25++;
-        else if (dt < 100u) g_diag.b50++;
+        else if (dt < 50u) g_diag.b50++;
+        else if (dt < 100u) g_diag.b100++;
         else g_diag.b100p++;
     } else {
         g_diag.send_err++;
@@ -1274,6 +1278,7 @@ typedef struct {
     int dirty;
     int open_err_reported;
     uint32_t last_ms;
+    uint32_t dirty_since_ms;
     uint32_t deadline_ms;
     uint32_t flushed_seq;
     uint32_t flushed_err_seq;
@@ -1288,19 +1293,27 @@ static void touch_diag_maybe_flush(oc_touch_diag_sched_t *ds, int force_now, int
 
     uint32_t now = 0u;
     (void)touch_mono_ms(&now);
-    int dirty = ds->dirty || (seq != ds->flushed_seq);
+    int has_new = (seq != ds->flushed_seq);
     int err_changed = (eseq != ds->flushed_err_seq);
 
     if (!force_now && !ds->written) force_now = 1;
-    if (!force_now && !dirty && !err_changed) return;
+    if (!force_now && !ds->dirty && !has_new && !err_changed) return;
 
-    int32_t elapsed = ds->written ? (int32_t)(now - ds->last_ms)
-                                  : (int32_t)OC_AA_TOUCH_DIAG_PERIOD_MS;
+    int was_dirty = ds->dirty;
+    if (!was_dirty && (has_new || err_changed)) {
+        ds->dirty_since_ms = now;
+    }
+
+    int32_t since_last = ds->written ? (int32_t)(now - ds->last_ms)
+                                     : (int32_t)OC_AA_TOUCH_DIAG_PERIOD_MS;
+    int32_t since_dirty = (was_dirty || has_new || err_changed)
+                              ? (int32_t)(now - ds->dirty_since_ms)
+                              : 0;
     int due_now = force_now ||
-                  (elapsed >= (int32_t)OC_AA_TOUCH_DIAG_PERIOD_MS) ||
-                  (ds->dirty && (int32_t)(now - ds->deadline_ms) >= 0) ||
+                  (since_dirty >= (int32_t)OC_AA_TOUCH_DIAG_PERIOD_MS) ||
+                  (was_dirty && (int32_t)(now - ds->deadline_ms) >= 0) ||
                   ((gesture_end || err_changed) &&
-                   elapsed >= (int32_t)OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS);
+                   since_last >= (int32_t)OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS);
     if (due_now) {
         touch_diag_flush(&ds->flushed_seq, &ds->flushed_err_seq);
         ds->written = 1;
@@ -1309,11 +1322,10 @@ static void touch_diag_maybe_flush(oc_touch_diag_sched_t *ds, int force_now, int
         return;
     }
 
-    uint32_t wait_win = (gesture_end || err_changed)
-                            ? (uint32_t)OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS
-                            : (uint32_t)OC_AA_TOUCH_DIAG_PERIOD_MS;
-    uint32_t target = ds->last_ms + wait_win;
-    if (!ds->dirty || (int32_t)(target - ds->deadline_ms) < 0) {
+    uint32_t target = (gesture_end || err_changed)
+                          ? (ds->last_ms + (uint32_t)OC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS)
+                          : (ds->dirty_since_ms + (uint32_t)OC_AA_TOUCH_DIAG_PERIOD_MS);
+    if (!was_dirty || (int32_t)(target - ds->deadline_ms) < 0) {
         ds->deadline_ms = target;
     }
     ds->dirty = 1;

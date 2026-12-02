@@ -1396,7 +1396,9 @@ static int should_suppress_udev_device(struct udev_device *dev) {
         diag_aoa_ok = 1;
     } else if (aoa == 0) {
         cache_allow = 1;
-        if (aoa_raw < 0) {
+        /* Benign non-AOA USB devices reject AOA_GET_PROTOCOL with an EP0 STALL (EPIPE);
+         * only genuine open/ioctl failures count toward aoa_err / aoa_errno. */
+        if (aoa_raw < 0 && !(aoa_raw == -2 && aoa_err_val == OC_EPIPE)) {
             diag_aoa_err = 1;
             diag_aoa_errno = (int32_t)aoa_err_val;
         }

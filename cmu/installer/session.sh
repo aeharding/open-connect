@@ -62,7 +62,7 @@ if test "${1:-}" = --diag-body; then
         {
             p = index($0, "("); q = 0
             for (i = length($0); i > p; i--) if (substr($0, i, 1) == ")") { q = i; break }
-            if (!p || !q) next
+            if (p < 3 || !q) next
             pid = substr($0, 1, p - 2)
             comm = substr($0, p + 1, q - p - 1)
             rest = substr($0, q + 2)
@@ -108,7 +108,7 @@ if test "${1:-}" = --diag-body; then
     printf '%s\n' '--- wlan_arp ---'
     awk '$NF == "wlan0" && $1 ~ /^192\.168\.100\./' /proc/net/arp 2>/dev/null || :
 
-    redact='serialnumber|serial=|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token|devicename|friendlyname|btname|vin=|imei|udid'
+    redact='serialnumber|serial[=:]|serialid|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token|devicename|friendlyname|btname|vin[=:]|(^|[^a-z])imei|udid'
 
     printf '=== WIRELESS ===\n--- iw_info ---\n'
     timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null |

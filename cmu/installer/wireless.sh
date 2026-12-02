@@ -15,7 +15,9 @@ write_status() {
     test ! -L "$S" && test ! -L "$S.tmp" && test ! -d "$S" && test ! -d "$S.tmp" || return 0
     rm -f "$S.tmp" 2>/dev/null || :
     if (set -C; printf '%s\n' "$1" > "$S.tmp") 2>/dev/null; then
-        mv "$S.tmp" "$S" 2>/dev/null || rm -f "$S.tmp" 2>/dev/null || :
+        mv -f "$S.tmp" "$S" 2>/dev/null || rm -f "$S.tmp" 2>/dev/null || :
+    else
+        rm -f "$S.tmp" 2>/dev/null || :
     fi
 }
 uuid() {
@@ -324,7 +326,8 @@ while test "$a" -lt 10; do
     if IFS= read -r -t 1 acknowledged <&3; then break; fi
     a=$((a+1))
 done
-test "$acknowledged" = "$worker" && step=worker_stat
+test "$acknowledged" = "$worker" || exit 1
+step=worker_stat
 read -r process_stat 2>/dev/null < "/proc/$worker/stat"
 set -- ${process_stat##*) }
 test "$#" -ge 4

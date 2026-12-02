@@ -323,13 +323,56 @@ class InstallerWireless(unittest.TestCase):
 
     def test_truncated_process_stat_does_not_bypass_set_e(self):
         lines = self.script.read_text().splitlines(keepends=True)
-        idx = next(i for i, line in enumerate(lines) if 'test "$acknowledged" = "$worker"' in line)
-        lines[idx + 1] = 'process_stat="$worker (worker) S $$"\n'
+        matches = [
+            i
+            for i, line in enumerate(lines)
+            if line.startswith(("read -r process_stat", "process_stat=$("))
+        ]
+        self.assertEqual(len(matches), 1)
+        lines[matches[0]] = 'process_stat="$worker (worker) S $$"\n'
         self.script.write_text("".join(lines))
         result = self.run_helper()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.target.read_bytes(), XML)
         self.assert_released(0)
+
+    def test_forged_or_missing_worker_ack_fails_closed(self):
+        saved_script = self.script.read_text()
+        try:
+            for label, patch in (
+                (
+                    "forged_ack",
+                    lambda s: s.replace("printf '%s\\n' \"$$\" >&3", "printf '999999\\n' >&3", 1),
+                ),
+                (
+                    "missing_ack",
+                    lambda s: s.replace("printf '%s\\n' \"$$\" >&3", ":", 1).replace(
+                        'while test "$a" -lt 10;', 'while test "$a" -lt 1;', 1
+                    ),
+                ),
+            ):
+                with self.subTest(case=label):
+                    self._reset_wireless_run()
+                    (self.feature / "wireless.on").write_text("1\n")
+                    patched = patch(saved_script)
+                    self.assertNotEqual(patched, saved_script)
+                    self.script.write_text(patched)
+                    result = self.run_helper()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stderr, "")
+                    self.assertEqual(self.target.read_bytes(), XML)
+                    self.assert_released(0)
+                    st = self.read_devmgr_status()
+                    self.assertEqual(st["status"], "fail_open")
+                    self.assertEqual(st["reason"], "setup_error")
+                    self.assertEqual(st["wireless"], "1")
+                    self.assertEqual(st["applied"], "0")
+                    self.assertEqual(st["step"], "worker_ack")
+                    self.assertEqual(st["devmgr"], "skipped")
+                    self.assertEqual(st["aa_prep"], "0")
+                    self.assertEqual(st["tune"], "0")
+        finally:
+            self.script.write_text(saved_script)
 
     def replace_awk(self, after):
         script = self.tools / "awk"
@@ -446,6 +489,12 @@ class InstallerWireless(unittest.TestCase):
         marker = self.root / "waiting"
         self.replace_awk("touch " + shlex.quote(str(marker)) + "\nsleep 10\n")
         self.assertEqual(self.interrupt_at(marker, 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_run")
+        self.assertEqual(st["devmgr"], "incomplete")
 
     def pause_launcher(self, after_session):
         marker = self.root / "launcher-waiting"
@@ -458,9 +507,21 @@ class InstallerWireless(unittest.TestCase):
 
     def test_positive_pid_termination_before_session_does_not_authorize_preparation(self):
         self.assertEqual(self.interrupt_at(self.pause_launcher(False), 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_ack")
+        self.assertEqual(st["devmgr"], "skipped")
 
     def test_positive_pid_termination_after_session_before_ack_does_not_authorize_preparation(self):
         self.assertEqual(self.interrupt_at(self.pause_launcher(True), 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_ack")
+        self.assertEqual(st["devmgr"], "skipped")
 
     def test_positive_pid_termination_before_xml_rename_cannot_publish_later(self):
         marker = self.root / "before-rename"
@@ -475,6 +536,12 @@ class InstallerWireless(unittest.TestCase):
         )
         wrapper.chmod(0o700)
         self.assertEqual(self.interrupt_at(marker, 0), XML)
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "fail_open")
+        self.assertEqual(st["reason"], "interrupted")
+        self.assertEqual(st["applied"], "0")
+        self.assertEqual(st["step"], "worker_run")
+        self.assertEqual(st["devmgr"], "incomplete")
 
     def test_positive_pid_termination_after_xml_rename_reports_applied_policy(self):
         marker = self.root / "after-rename"
@@ -501,6 +568,12 @@ class InstallerWireless(unittest.TestCase):
                 b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
             ),
         )
+        st = self.read_devmgr_status()
+        self.assertEqual(st["status"], "degraded")
+        self.assertEqual(st["reason"], "interrupted_after_apply")
+        self.assertEqual(st["applied"], "1")
+        self.assertEqual(st["step"], "worker_run")
+        self.assertEqual(st["devmgr"], "incomplete")
 
     def test_early_failure_before_worker_launch_releases_device_manager_without_unbound_var(self):
         # Pre-existing wireless-ack triggers EXIT trap before background worker launches ($! unset).
@@ -1507,10 +1580,13 @@ class InstallerWireless(unittest.TestCase):
         saved_script = self.script.read_text()
         try:
             lines = saved_script.splitlines(keepends=True)
-            idx = next(
-                i for i, line in enumerate(lines) if 'test "$acknowledged" = "$worker"' in line
-            )
-            lines[idx + 1] = 'process_stat="$worker (worker) S $$"\n'
+            matches = [
+                i
+                for i, line in enumerate(lines)
+                if line.startswith(("read -r process_stat", "process_stat=$("))
+            ]
+            self.assertEqual(len(matches), 1)
+            lines[matches[0]] = 'process_stat="$worker (worker) S $$"\n'
             self.script.write_text("".join(lines))
             r_stat = self.run_helper()
             self.assertEqual(r_stat.returncode, 0, r_stat.stderr)
@@ -1529,6 +1605,7 @@ class InstallerWireless(unittest.TestCase):
         outside = self.root / "outside-keep"
         outside.write_text("keep\n")
         status_path = self.root / "devmgr-status"
+        status_tmp = self.root / "devmgr-status.tmp"
         status_path.unlink(missing_ok=True)
         status_path.symlink_to(outside)
         r_sym = self.run_helper()
@@ -1536,6 +1613,54 @@ class InstallerWireless(unittest.TestCase):
         self.assert_released(1)
         self.assertTrue(status_path.is_symlink())
         self.assertEqual(outside.read_text(), "keep\n")
+        status_path.unlink()
+
+        # 6) Symlinked devmgr-status.tmp is never overwritten or followed, and wireless.sh releases.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        outside_tmp = self.root / "outside-tmp-keep"
+        outside_tmp.write_text("keep-tmp\n")
+        status_tmp.unlink(missing_ok=True)
+        status_tmp.symlink_to(outside_tmp)
+        r_sym_tmp = self.run_helper()
+        self.assertEqual(r_sym_tmp.returncode, 0, r_sym_tmp.stderr)
+        self.assert_released(1)
+        self.assertTrue(status_tmp.is_symlink())
+        self.assertEqual(outside_tmp.read_text(), "keep-tmp\n")
+        self.assertFalse(status_path.exists() or status_path.is_symlink())
+        status_tmp.unlink()
+
+        # 7) Pre-existing directory devmgr-status is preserved without leaking devmgr-status.tmp.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        status_path.mkdir(mode=0o700)
+        (status_path / "keep").write_text("dir-keep\n")
+        r_dir = self.run_helper()
+        self.assertEqual(r_dir.returncode, 0, r_dir.stderr)
+        self.assert_released(1)
+        self.assertTrue(status_path.is_dir() and not status_path.is_symlink())
+        self.assertEqual((status_path / "keep").read_text(), "dir-keep\n")
+        self.assertFalse(status_tmp.exists() or status_tmp.is_symlink())
+        shutil.rmtree(status_path)
+
+        # 8) Failed printf inside write_status() cleans up devmgr-status.tmp and releases cleanly.
+        self._reset_wireless_run()
+        (self.feature / "wireless.on").write_text("1\n")
+        try:
+            patched = saved_script.replace(
+                'printf \'%s\\n\' "$1" > "$S.tmp"',
+                '{ printf \'%s\\n\' "$1"; false; } > "$S.tmp"',
+                1,
+            )
+            self.assertNotEqual(patched, saved_script)
+            self.script.write_text(patched)
+            r_wfail = self.run_helper()
+            self.assertEqual(r_wfail.returncode, 0, r_wfail.stderr)
+            self.assert_released(1)
+            self.assertFalse(status_tmp.exists() or status_tmp.is_symlink())
+            self.assertFalse(status_path.exists() or status_path.is_symlink())
+        finally:
+            self.script.write_text(saved_script)
 
     def test_devmgr_status_records_bind_composed_mount_and_validation_failures(self):
         pkg_dir = self.composed_root / ("1" * 64)

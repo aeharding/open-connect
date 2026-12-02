@@ -386,6 +386,7 @@ var OpenConnectMaintenanceStart = function (entry) {
   var shown = false;
   var probing = false;
   var ready = false;
+  var lastReclaim = null;
   var originUSB = usb;
   var requests = [];
 
@@ -474,6 +475,7 @@ var OpenConnectMaintenanceStart = function (entry) {
     if (window[slot] === client) {
       window[slot] = null;
     }
+    lastReclaim = null;
     if (window.ocCarPlay) {
       ocCarPlay.pump();
     }
@@ -753,6 +755,49 @@ var OpenConnectMaintenanceStart = function (entry) {
     send();
   }
 
+  function activeJob() {
+    return !!(job && job.phase !== "unresolved");
+  }
+
+  function reclaimOverlay(fw) {
+    if (!activeJob() || !fw || typeof fw.sendEventToMmui !== "function") {
+      return false;
+    }
+    var app = "";
+    try {
+      app = typeof fw.getCurrentApp === "function" ? fw.getCurrentApp() : "";
+    } catch (e) {
+      return false;
+    }
+    var top = fw._focusStack && fw._focusStack[0] && fw._focusStack[0].id;
+    if (
+      app === "backupparking" ||
+      top === "backupparking" ||
+      app === "phone" ||
+      top === "phone" ||
+      app === "mobile911" ||
+      top === "mobile911"
+    ) {
+      return false;
+    }
+    if (app === "carplay" || top === "carplay" || app === "androidauto" || top === "androidauto") {
+      if (window.ocCarPlay) {
+        ocCarPlay.cancel();
+      }
+      var now = Date.now();
+      if (lastReclaim === null || now - lastReclaim >= 1000) {
+        lastReclaim = now;
+        try {
+          fw.sendEventToMmui("common", "Global.IntentHome");
+        } catch (e) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return false;
+  }
+
   function paint() {
     var action =
       job.phase === "restart"
@@ -765,8 +810,12 @@ var OpenConnectMaintenanceStart = function (entry) {
       view = null;
     }
     if (!view) {
-      view = ui.progress(framework, action, warning, function () {
+      view = ui.progress(framework, action, warning, function (reason) {
         view = null;
+        if (reason === "suspend" && !dead && activeJob()) {
+          clearTimeout(timer);
+          timer = setTimeout(wake, 50);
+        }
       });
     }
     return !!view;
@@ -775,6 +824,7 @@ var OpenConnectMaintenanceStart = function (entry) {
   function end() {
     job = null;
     busy = false;
+    lastReclaim = null;
     endView();
     release();
   }
@@ -789,6 +839,7 @@ var OpenConnectMaintenanceStart = function (entry) {
     } else {
       job = null;
       busy = false;
+      lastReclaim = null;
       release();
     }
     message(
@@ -988,7 +1039,15 @@ var OpenConnectMaintenanceStart = function (entry) {
         return;
       }
     }
-    if (!window.framework || !framework._browserShown) {
+    if (!window.framework) {
+      timer = setTimeout(wake, 250);
+      return;
+    }
+    if (reclaimOverlay(framework)) {
+      timer = setTimeout(wake, 250);
+      return;
+    }
+    if (!framework._browserShown) {
       timer = setTimeout(wake, 250);
       return;
     }

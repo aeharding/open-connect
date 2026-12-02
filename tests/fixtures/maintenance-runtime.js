@@ -624,4 +624,110 @@ f.nativeSettings();assert.equal(f.dialog,undefined);
 f.advance(1000);
 assert.equal(f.ctx.OpenConnectCompletion,null,'visiting Settings suppresses completion locally');
 assert.equal(f.operation('dismiss').length,0);
+
+// Native CarPlay taking over screen (CarPlayUI + _browserShown=false) while an active USB upgrade
+// is running must be reclaimed via Global.IntentHome (throttled) so progress repaints and restart runs (#378).
+f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64)});
+f.pick('install');
+assert.equal(f.operation('install').length,1);
+const callsBeforeCp=f.calls.length;
+f.fw._browserShown=false;
+f.fw._focusStack=[{id:'carplay'}];
+f.fw.getCurrentApp=()=>'carplay';
+f.fw.getCurrCtxtId=()=>'CarPlayUI';
+f.fw.common.getCommonTransitionData();
+assert.equal(f.dialog,undefined,'transition tears down progress overlay');
+f.advance(250);
+const homeCalls=f.calls.slice(callsBeforeCp).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome');
+assert.equal(homeCalls.length,1,'active upgrade sends Global.IntentHome to reclaim screen from CarPlayUI');
+f.advance(250);
+const homeCallsThrottled=f.calls.slice(callsBeforeCp).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome');
+assert.equal(homeCallsThrottled.length,1,'Global.IntentHome reclaim is rate-limited');
+// Simulate MMUI returning HomeScreen -> progress repaints and completed install proceeds to restart.
+f.fw._browserShown=true;
+f.fw._focusStack=[{id:'system'}];
+f.fw.getCurrentApp=()=>'system';
+f.fw.getCurrCtxtId=()=>'HomeScreen';
+f.advance(300);
+assert.equal(f.dialog.props.contentStyle,'style27','progress overlay repaints on HomeScreen');
+f.reply(f.operation('install')[0],commit(f));
+assert.equal(f.operation('restart').length,1,'reclaimed upgrade proceeds cleanly to restart');
+
+// Safety: reverse camera (backupparking), phone call, mobile911, and mixed carplay+backupparking
+// during active upgrade must NEVER trigger Global.IntentHome.
+for (const [label, curApp, topApp] of [
+  ['reverse camera', 'backupparking', 'backupparking'],
+  ['phone call', 'phone', 'phone'],
+  ['mobile911', 'mobile911', 'mobile911'],
+  ['carplay behind backupparking', 'carplay', 'backupparking'],
+  ['carplay behind mobile911', 'carplay', 'mobile911'],
+]) {
+  f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64)});
+  f.pick('install');
+  const before=f.calls.length;
+  f.fw._focusStack=[{id:topApp}];
+  f.fw.getCurrentApp=()=>curApp;
+  f.fw.getCurrCtxtId=()=>'Active';
+  f.fw.common.getCommonTransitionData();
+  f.advance(1500);
+  assert.equal(
+    f.calls.slice(before).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,
+    0,
+    `${label} must never be interrupted during upgrade`
+  );
+}
+
+// Android Auto overlay is also reclaimed, second reclaim fires after the 1000 ms throttle window,
+// and an exception from getCurrentApp/sendEventToMmui does not kill the wake retry loop.
+f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64)});
+f.pick('install');
+const callsBeforeAa=f.calls.length;
+f.fw._browserShown=false;
+f.fw._focusStack=[{id:'androidauto'}];
+let throwOnce=true;
+f.fw.getCurrentApp=()=>{if(throwOnce){throwOnce=false;throw new Error('transient');}return 'androidauto';};
+f.fw.getCurrCtxtId=()=>'AndroidAutoUI';
+f.fw.common.getCommonTransitionData();
+f.advance(50);
+assert.equal(f.calls.slice(callsBeforeAa).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,0,'first wake survived throw');
+f.advance(250);
+assert.equal(f.calls.slice(callsBeforeAa).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,1,'androidauto reclaimed after wake retry');
+f.advance(1000);
+assert.equal(f.calls.slice(callsBeforeAa).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,2,'second reclaim fires after 1000 ms throttle');
+
+// Non-interference: unresolved phase and OpenConnectCompletion must NOT reclaim CarPlay.
+f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64)});
+f.pick('install');
+f.reply(f.operation('install')[0],null);
+assert.equal(f.operation('install').length,1);
+f.advance(25000);
+assert.match(f.dialog.props.title,/Unable to confirm/);
+const callsBeforeUnres=f.calls.length;
+f.fw._browserShown=false;
+f.fw._focusStack=[{id:'carplay'}];
+f.fw.getCurrentApp=()=>'carplay';
+f.fw.getCurrCtxtId=()=>'CarPlayUI';
+f.fw.common.getCommonTransitionData();
+f.advance(2000);
+assert.equal(
+  f.calls.slice(callsBeforeUnres).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,
+  0,
+  'unresolved phase must not reclaim CarPlay'
+);
+
+f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64),
+  completion:{action:'install',version:'0.3.0-dev.34',revision:'b'.repeat(64)}});
+const callsBeforeComp=f.calls.length;
+f.fw._browserShown=false;
+f.fw._focusStack=[{id:'carplay'}];
+f.fw.getCurrentApp=()=>'carplay';
+f.fw.getCurrCtxtId=()=>'CarPlayUI';
+f.fw.common.getCommonTransitionData();
+f.advance(2000);
+assert.equal(
+  f.calls.slice(callsBeforeComp).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,
+  0,
+  'OpenConnectCompletion must not reclaim CarPlay'
+);
+
 console.log('Preemption recovery: USB chooser, unresolved modal, feedback and completion suspend/re-queue passed');

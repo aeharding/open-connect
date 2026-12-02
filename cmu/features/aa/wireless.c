@@ -314,7 +314,7 @@ enum {
 #define OC_MAX_WIRED_HANDLES 4u
 
 /* Verified 700-byte AAP_UpdateInfo struct for aap_update_info(). */
-typedef struct {
+typedef struct oc_aap_update_info {
     uint32_t type;
     char ip_address[128];
     uint32_t port;
@@ -327,7 +327,7 @@ typedef struct {
     uint32_t tcp_recv_wind;
 } oc_aap_update_info_t;
 
-typedef struct {
+typedef struct oc_ap_creds {
     char ssid[128];
     char passphrase[256];
     char bssid[32];
@@ -335,7 +335,7 @@ typedef struct {
     int ready;
 } oc_ap_creds_t;
 
-typedef struct {
+typedef struct oc_bds_event {
     uint32_t msg_type;
     uint8_t bd_addr[6];
     char bd_addr_str[18];
@@ -594,7 +594,11 @@ void oc_test_wireless_set_diag_paths(const char *path, const char *tmp_path) {
 }
 
 uint32_t oc_test_wireless_diag_writes(void) {
-    return __atomic_load_n(&g_test_wdiag_writes, __ATOMIC_ACQUIRE);
+    ensure_wsync();
+    pthread_mutex_lock(&g_wdiag_lock);
+    uint32_t n = __atomic_load_n(&g_test_wdiag_writes, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_wdiag_lock);
+    return n;
 }
 
 void oc_test_wireless_reset_diag(void) {

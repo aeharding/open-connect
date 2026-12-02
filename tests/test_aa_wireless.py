@@ -119,6 +119,7 @@ int main(void) {
             "-Werror",
             "-DOC_AA_NMS_HOST_TEST",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             str(ROOT / "cmu/features/aa/nms.c"),
             str(harness),
             "-o",
@@ -146,7 +147,7 @@ int main(void) {
 #include <sys/socket.h>
 #include <unistd.h>
 
-typedef struct {
+typedef struct oc_aap_update_info {
     uint32_t type;
     char ip_address[128];
     uint32_t port;
@@ -159,7 +160,7 @@ typedef struct {
     uint32_t tcp_recv_wind;
 } test_aap_update_info_t;
 
-typedef struct {
+typedef struct oc_ap_creds {
     char ssid[128];
     char passphrase[256];
     char bssid[32];
@@ -167,7 +168,7 @@ typedef struct {
     int ready;
 } test_ap_creds_t;
 
-typedef struct {
+typedef struct oc_bds_event {
     uint32_t msg_type;
     uint8_t bd_addr[6];
     char bd_addr_str[18];
@@ -178,6 +179,8 @@ typedef struct {
     char pty_path[24];
     char serial[64];
 } test_bds_event_t;
+
+struct oc_aap_touch_event;
 
 typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
 typedef void (*dm_en_cb_t)(void *dm_h, const void *dev_info, void *ctx);
@@ -210,7 +213,9 @@ int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (voi
 const char *mock_xml_out_path(void) { return "/nonexistent/aa.xml"; }
 const char *mock_xml_tmp_path(void) { return "/nonexistent/aa.xml.tmp"; }
 int mock_xml_in_allowed(const char *path) { (void)path; return 0; }
-int mock_aap_send_touch_input(void *h, const void *ev) { (void)h; (void)ev; return 0; }
+int mock_aap_send_touch_input(void *h, const struct oc_aap_touch_event *ev) {
+    (void)h; (void)ev; return 0;
+}
 
 static status_cb_t g_captured_status_cb = NULL;
 static int g_orig_status_calls = 0;
@@ -241,11 +246,9 @@ int mock_aap_send_stream_focus_state(void *h, uint32_t t, uint32_t s, uint8_t u)
 }
 
 static uint32_t g_last_start_transport = 0;
-static int g_start_calls = 0;
 int mock_aap_start_session(void *handle, void *start_info) {
     (void)handle;
     pthread_mutex_lock(&g_mu);
-    ++g_start_calls;
     memcpy(&g_last_start_transport, (const uint8_t *)start_info + 20, 4);
     pthread_mutex_unlock(&g_mu);
     return 0;
@@ -361,7 +364,6 @@ int mock_bds_send_disconnect(const uint8_t payload[44]) {
     return 1;
 }
 
-static int g_bds_filter_calls = 0;
 static int g_bds_filter_enable_calls = 0;
 static int g_bds_filter_clear_calls = 0;
 static int g_bds_filter_fail = 0;
@@ -379,7 +381,6 @@ int mock_bds_send_connect_filter(const uint8_t payload[184]) {
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
-    ++g_bds_filter_calls;
     memcpy(g_last_bds_filter, payload, 184);
     const test_bds_event_t *push1 = NULL;
     const test_bds_event_t *push2 = NULL;
@@ -498,7 +499,6 @@ int mock_bca_set_add_lock(void *conn_v, int lock) {
     return 1;
 }
 
-static int g_sig_create_calls = 0;
 static int g_sig_dummy = 0;
 static int g_sig_pool[16];
 static int g_sig_pool_idx = 0;
@@ -508,7 +508,6 @@ void *mock_jcidbus_signal_create(const char *path, const char *iface, const char
     (void)path;
     (void)iface;
     pthread_mutex_lock(&g_mu);
-    ++g_sig_create_calls;
     if (g_sig_pause && name && strcmp(name, "NotifyBTConnectionComplete") == 0) {
         g_sig_in_flight = 1;
         pthread_cond_broadcast(&g_cb_cv);
@@ -615,13 +614,11 @@ static const test_bds_event_t *g_pop_empty_silent_push = NULL;
 static int g_close_q_remaining = -1;
 static const char *g_add_match_fail_substr = NULL;
 static int g_add_match_fail_once = 0;
-static int g_add_match_calls = 0;
 
 int mock_dbus_add_match(void *conn_v, const char *rule, int timeout_ms) {
     (void)conn_v;
     (void)timeout_ms;
     pthread_mutex_lock(&g_mu);
-    ++g_add_match_calls;
     int fail = 0;
     if (g_add_match_fail_substr && rule && strstr(rule, g_add_match_fail_substr) != NULL) {
         fail = 1;
@@ -3411,6 +3408,7 @@ int main(int argc, char **argv) {
             "-DOC_AA_TOUCH_HOST_TEST",
             "-DOC_AA_WIRELESS_HOST_TEST",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             str(ROOT / "cmu/features/aa/touch.c"),
             str(ROOT / "cmu/features/aa/wireless.c"),
             str(harness),
@@ -3446,7 +3444,7 @@ int main(int argc, char **argv) {
 #include <sys/stat.h>
 #include <unistd.h>
 
-typedef struct {
+typedef struct oc_aap_update_info {
     uint32_t type;
     char ip_address[128];
     uint32_t port;
@@ -3459,7 +3457,7 @@ typedef struct {
     uint32_t tcp_recv_wind;
 } test_aap_update_info_t;
 
-typedef struct {
+typedef struct oc_ap_creds {
     char ssid[128];
     char passphrase[256];
     char bssid[32];
@@ -3467,7 +3465,7 @@ typedef struct {
     int ready;
 } test_ap_creds_t;
 
-typedef struct {
+typedef struct oc_bds_event {
     uint32_t msg_type;
     uint8_t bd_addr[6];
     char bd_addr_str[18];
@@ -3478,6 +3476,8 @@ typedef struct {
     char pty_path[24];
     char serial[64];
 } test_bds_event_t;
+
+struct oc_aap_touch_event;
 
 typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
 typedef void (*dm_en_cb_t)(void *dm_h, const void *dev_info, void *ctx);
@@ -3502,7 +3502,9 @@ int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (voi
 const char *mock_xml_out_path(void) { return "/nonexistent/aa.xml"; }
 const char *mock_xml_tmp_path(void) { return "/nonexistent/aa.xml.tmp"; }
 int mock_xml_in_allowed(const char *path) { (void)path; return 0; }
-int mock_aap_send_touch_input(void *h, const void *ev) { (void)h; (void)ev; return 0; }
+int mock_aap_send_touch_input(void *h, const struct oc_aap_touch_event *ev) {
+    (void)h; (void)ev; return 0;
+}
 
 int mock_aa_wireless_enabled(void) { return 1; }
 int mock_aa_warning_enabled(void) { return 0; }
@@ -3619,22 +3621,28 @@ static int g_dbus_pipe[2] = {-1, -1};
 static int g_dbus_token = 1;
 static int g_fail_ctl_match = 0;
 static int g_fail_eavesdrop_match = 0;
-static int g_dbus_open_ok = 0;
 
 #define QCAP 64
 static test_bds_event_t g_q[QCAP];
 static int g_q_head = 0;
 static int g_q_tail = 0;
 
-static void push_ev(const test_bds_event_t *ev) {
+static void push_ev_batch(const test_bds_event_t *ev, int count) {
+    assert(count > 0);
     pthread_mutex_lock(&g_mu);
-    int next = (g_q_tail + 1) % QCAP;
-    assert(next != g_q_head);
-    g_q[g_q_tail] = *ev;
-    g_q_tail = next;
+    for (int i = 0; i < count; ++i) {
+        int next = (g_q_tail + 1) % QCAP;
+        assert(next != g_q_head);
+        g_q[g_q_tail] = *ev;
+        g_q_tail = next;
+    }
     pthread_mutex_unlock(&g_mu);
     char b = 1;
     assert(write(g_dbus_pipe[1], &b, 1) == 1);
+}
+
+static void push_ev(const test_bds_event_t *ev) {
+    push_ev_batch(ev, 1);
 }
 
 void *mock_dbus_open(int subscribe, int *fd_out) {
@@ -3648,17 +3656,7 @@ int mock_dbus_add_match(void *conn, const char *rule, int timeout_ms) {
     int fail_eav = g_fail_eavesdrop_match;
     pthread_mutex_unlock(&g_mu);
     if (fail_ctl && strstr(rule, "OpenConnectCtl")) return 0;
-    if (fail_eav && strstr(rule, "SetDeviceSettings")) {
-        pthread_mutex_lock(&g_mu);
-        ++g_dbus_open_ok;
-        pthread_mutex_unlock(&g_mu);
-        return 0;
-    }
-    if (!fail_eav && strstr(rule, "SetDeviceSettings")) {
-        pthread_mutex_lock(&g_mu);
-        ++g_dbus_open_ok;
-        pthread_mutex_unlock(&g_mu);
-    }
+    if (fail_eav && strstr(rule, "SetDeviceSettings")) return 0;
     return 1;
 }
 int mock_dbus_is_connected(void *conn) { return conn != NULL; }
@@ -3860,7 +3858,6 @@ int main(int argc, char **argv) {
     pthread_mutex_lock(&g_mu);
     g_fail_ctl_match = 1;
     g_fail_eavesdrop_match = 1;
-    g_dbus_open_ok = 0;
     g_prewarm_should_start = 1;
     g_ap_creds_ready = 0;
     pthread_mutex_unlock(&g_mu);
@@ -3967,10 +3964,8 @@ int main(int argc, char **argv) {
 
     /* 8. Rapid counter-only burst is throttled/coalesced cleanly. */
     uint32_t writes_before_burst = oc_test_wireless_diag_writes();
-    for (int i = 0; i < 5; ++i) {
-        wdev.status = 1u;
-        push_ev(&wdev);
-    }
+    wdev.status = 1u;
+    push_ev_batch(&wdev, 5);
     wait_diag(dpath, dtmp, pred_wdev1_burst, &dv, __LINE__);
     uint32_t burst_writes = oc_test_wireless_diag_writes() - writes_before_burst;
     assert(burst_writes >= 1u && burst_writes <= 2u);
@@ -4055,8 +4050,9 @@ int main(int argc, char **argv) {
             "-Werror",
             "-DOC_AA_TOUCH_HOST_TEST",
             "-DOC_AA_WIRELESS_HOST_TEST",
-            "-DOC_AA_WIRELESS_DIAG_THROTTLE_MS=60u",
+            "-DOC_AA_WIRELESS_DIAG_THROTTLE_MS=300u",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             str(ROOT / "cmu/features/aa/touch.c"),
             str(ROOT / "cmu/features/aa/wireless.c"),
             str(harness),

@@ -194,7 +194,7 @@ typedef struct {
     int32_t value;
 } test_ev_t;
 
-typedef struct {
+typedef struct oc_aap_touch_event {
     uint32_t device_type;
     uint32_t finger_count;
     uint32_t x[10];
@@ -964,6 +964,7 @@ int main(int argc, char **argv) {
             "-Werror",
             "-DOC_AA_TOUCH_HOST_TEST",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             str(ROOT / "cmu/features/aa/touch.c"),
             str(harness),
             "-pthread",
@@ -1005,7 +1006,7 @@ typedef struct {
     int32_t value;
 } test_ev_t;
 
-typedef struct {
+typedef struct oc_aap_touch_event {
     uint32_t device_type;
     uint32_t finger_count;
     uint32_t x[10];
@@ -1538,6 +1539,7 @@ int main(int argc, char **argv) {
             "-DOC_AA_TOUCH_DIAG_PERIOD_MS=300u",
             "-DOC_AA_TOUCH_DIAG_UP_DEBOUNCE_MS=80u",
             "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
             str(ROOT / "cmu/features/aa/touch.c"),
             str(harness),
             "-pthread",

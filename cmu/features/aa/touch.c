@@ -200,7 +200,7 @@ enum {
 #define OC_DISPLAY_H 480u
 #define OC_RAW_DIV 4099u
 
-typedef struct {
+typedef struct oc_aap_touch_event {
     uint32_t device_type;
     uint32_t finger_count;
     uint32_t x[OC_MAX_FINGERS];

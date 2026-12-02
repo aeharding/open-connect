@@ -463,5 +463,398 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(plan["sends_bytes"])
 
 
+class SessionDiagBodyTests(unittest.TestCase):
+    """Focused unit tests for cmu/installer/session.sh --diag-body hardening."""
+
+    SESSION_SH = ROOT / "cmu/installer/session.sh"
+
+    def _make_tools(self, td: Path) -> Path:
+        tools = td / "tools"
+        tools.mkdir(mode=0o700, exist_ok=True)
+        timeout_bin = tools / "timeout"
+        timeout_bin.write_text(
+            f"#!{sys.executable}\nimport os, sys\n"
+            "a = sys.argv[1:]\n"
+            "if len(a) >= 2 and a[0] == '-t':\n"
+            "    a = a[2:]\n"
+            "os.execvp(a[0], a)\n"
+        )
+        timeout_bin.chmod(0o700)
+        return tools
+
+    def _run_diag(
+        self,
+        td: Path,
+        replacements: dict[str, str],
+        reason: str = "periodic",
+        extra_tools: Path | None = None,
+    ) -> str:
+        src = self.SESSION_SH.read_text()
+        for old, new in replacements.items():
+            self.assertIn(old, src, f"expected {old!r} in session.sh")
+            src = src.replace(old, new)
+        script = td / f"session-{reason}.sh"
+        script.write_text(src)
+        script.chmod(0o700)
+        tools = extra_tools or self._make_tools(td)
+        env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ.get("PATH", "")}
+        res = subprocess.run(
+            ["sh", str(script), "--diag-body", reason],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        return res.stdout
+
+    def test_sysctl_single_read_cat_and_cpufreq_fields(self):
+        src = self.SESSION_SH.read_text()
+        self.assertIn('val=$(cat "$p" 2>/dev/null)', src)
+        self.assertNotIn('read -r val < "$p"', src)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp).resolve()
+            tools = self._make_tools(td)
+            cat_log = td / "cat.log"
+            cat_spy = tools / "cat"
+            cat_spy.write_text(
+                f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                f"with Path({str(cat_log)!r}).open('a') as f:\n"
+                "    f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+                "for p in sys.argv[1:]:\n"
+                "    sys.stdout.buffer.write(Path(p).read_bytes())\n"
+            )
+            cat_spy.chmod(0o700)
+
+            f_rmem = td / "tcp_rmem"
+            f_rmem.write_text("4096\t262144\t1048576\n")
+            f_ll = td / "tcp_low_latency"
+            f_ll.write_text("1")
+            f_khz = td / "scaling_cur_freq"
+            f_khz.write_text("792000\n396000\n")
+            f_gov = td / "scaling_governor"
+            f_gov.write_text("")
+            f_load = td / "loadavg"
+            f_load.write_text("5.28 5.97 6.03 5/1327 1234\n")
+            fake_proc = td / "proc"
+            fake_proc.mkdir()
+
+            out = self._run_diag(
+                td,
+                {
+                    "/proc/loadavg": str(f_load),
+                    "/proc/sys/net/ipv4/tcp_low_latency": str(f_ll),
+                    "/proc/sys/net/ipv4/tcp_rmem": str(f_rmem),
+                    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq": str(f_khz),
+                    "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": str(f_gov),
+                    "/sys/class/thermal/thermal_zone0/temp": str(td / "missing_thermal"),
+                    "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                    "/var/log/running_log/log": str(td / "missing_log"),
+                    "/tmp/devmgr_debug.txt": str(td / "missing_devmgr"),
+                    "/usr/sbin/iw": str(td / "missing_iw"),
+                    "/usr/sbin/iptables": str(td / "missing_ipt"),
+                    "/bin/busybox": str(td / "missing_bb"),
+                },
+                reason="periodic",
+                extra_tools=tools,
+            )
+            self.assertIn("loadavg=5.28 5.97 6.03 5/1327 1234\n", out)
+            self.assertIn("tcp_low_latency=1\n", out)
+            self.assertIn("tcp_rmem=4096\t262144\t1048576\n", out)
+            self.assertIn("cpu0_khz=792000\n", out)
+            self.assertNotIn("396000", out)
+            self.assertIn("cpu0_gov=<unavailable>\n", out)
+            self.assertIn("thermal_c=<unavailable>\n", out)
+            cat_calls = cat_log.read_text().splitlines()
+            self.assertIn(str(f_rmem), cat_calls)
+            self.assertIn(str(f_ll), cat_calls)
+
+    def test_single_pass_proc_collection_all_daemons_dstate_wchan_and_top12(self):
+        src = self.SESSION_SH.read_text()
+        self.assertEqual(src.count("/proc/[0-9]*"), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp).resolve()
+            fake_proc = td / "proc"
+            fake_proc.mkdir()
+
+            daemons = [
+                ("ipoddev_full_au", 3, "45000 kB", "8192 kB", 4),
+                ("jci-linux_imx6_", 5, "90000 kB", "24000 kB", 0),
+                ("bds", 7, "62000 kB", "11000 kB", 2),
+                ("BdsMainThread", 1, "62000 kB", "11000 kB", None),
+                ("L_jciBTHF", 2, "30000 kB", "5000 kB", 1),
+                ("L_jciBTAUDIO", 2, "31000 kB", "5100 kB", 1),
+                ("audio_manager", 4, "48000 kB", "7200 kB", 3),
+                ("devicemanager", 6, "55000 kB", "9500 kB", 5),
+                ("L_jciCDRP", 2, "25000 kB", "4100 kB", 1),
+                ("L_blm_nms_svc", 3, "29000 kB", "4800 kB", 2),
+                ("udhcpd", 1, "2400 kB", "600 kB", 2),
+                ("syslog-ng", 2, "12000 kB", "2200 kB", 6),
+            ]
+            for idx, (name, thr, vsz, rss, n_fds) in enumerate(daemons, start=100):
+                pdir = fake_proc / str(idx)
+                pdir.mkdir()
+                (pdir / "comm").write_text(f"{name}\n")
+                (pdir / "stat").write_text(
+                    f"{idx} ({name}) S 1 1 1 0 -1 0 0 0 0 0 {idx} 10 0 0 20 0 {thr} 0 10\n"
+                )
+                (pdir / "status").write_text(
+                    f"Name:\t{name}\nThreads:\t{thr}\nVmSize:\t  {vsz}\nVmRSS:\t  {rss}\n"
+                )
+                if n_fds is not None:
+                    (pdir / "fd").mkdir()
+                    for j in range(n_fds):
+                        # Include a dangling symlink FD to verify -L counting matches /proc/pid/fd.
+                        if j == 0 and n_fds == 4:
+                            (pdir / "fd" / str(j)).symlink_to(td / "dangling-socket")
+                        else:
+                            (pdir / "fd" / str(j)).write_text("")
+
+            # 17-char untracked name must NOT match --- procs --- (Linux TASK_COMM_LEN is 15).
+            bad_comm = fake_proc / "199"
+            bad_comm.mkdir()
+            (bad_comm / "comm").write_text("ipoddev_full_auth\n")
+            (bad_comm / "stat").write_text(
+                "199 (ipoddev_full_auth) S 1 1 1 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 10\n"
+            )
+
+            # High child-CPU spawner (low self utime+stime, huge cutime+cstime) must rank #1 in top_procs.
+            spawner = fake_proc / "300"
+            spawner.mkdir()
+            (spawner / "comm").write_text("fork_spawner\n")
+            (spawner / "stat").write_text(
+                "300 (fork_spawner) S 1 1 1 0 -1 0 0 0 0 0 5 5 9000 1000 20 0 3 0 10\n"
+            )
+
+            # 26 D-state tasks with wchan -> verifies wchan output and exact 24-entry cap.
+            for idx in range(26):
+                pid = 500 + idx
+                d_dir = fake_proc / str(pid)
+                d_dir.mkdir()
+                (d_dir / "comm").write_text(f"kworker/{idx}\n")
+                (d_dir / "stat").write_text(
+                    f"{pid} (kworker/{idx}) D 2 0 0 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 10\n"
+                )
+                (d_dir / "wchan").write_text(f"mmc_wait_{idx}\n")
+
+            out = self._run_diag(
+                td,
+                {
+                    "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                    "/var/log/running_log/log": str(td / "missing_log"),
+                    "/tmp/devmgr_debug.txt": str(td / "missing_devmgr"),
+                    "/usr/sbin/iw": str(td / "missing_iw"),
+                    "/usr/sbin/iptables": str(td / "missing_ipt"),
+                    "/bin/busybox": str(td / "missing_bb"),
+                },
+                reason="periodic",
+            )
+
+            procs_block = out.split("--- procs ---\n", 1)[1].split("--- d_state_procs ---", 1)[0]
+            for name, thr, vsz, rss, n_fds in daemons:
+                expected_frag = f"comm={name} "
+                self.assertIn(expected_frag, procs_block)
+                line = next(ln for ln in procs_block.splitlines() if expected_frag in ln)
+                self.assertIn(f"threads={thr}", line)
+                self.assertIn(f"vsize={vsz}", line)
+                self.assertIn(f"rss={rss}", line)
+                if n_fds is not None:
+                    self.assertIn(f"fds={n_fds}", line)
+                else:
+                    self.assertNotIn("fds=", line)
+            self.assertNotIn("ipoddev_full_auth", procs_block)
+
+            dstate_block = out.split("--- d_state_procs ---\n", 1)[1].split("--- top_procs ---", 1)[
+                0
+            ]
+            dstate_lines = [ln for ln in dstate_block.splitlines() if ln.startswith("pid=")]
+            self.assertEqual(len(dstate_lines), 24)
+            self.assertTrue(all("wchan=mmc_wait_" in ln for ln in dstate_lines))
+
+            top_block = out.split("--- top_procs ---\n", 1)[1].split("\n===", 1)[0]
+            top_lines = [ln for ln in top_block.splitlines() if ln.startswith("pid=")]
+            self.assertEqual(len(top_lines), 12)
+            self.assertEqual(
+                top_lines[0],
+                "pid=300 comm=fork_spawner nice=0 utime=5 stime=5 cutime=9000 cstime=1000 threads=3",
+            )
+            totals = []
+            for ln in top_lines:
+                m = re.search(r"utime=(\d+) stime=(\d+) cutime=(\d+) cstime=(\d+)", ln)
+                self.assertIsNotNone(m, ln)
+                assert m is not None
+                totals.append(sum(int(g) for g in m.groups()))
+            self.assertEqual(totals, sorted(totals, reverse=True))
+
+    def test_syslog_caps_compact_stat_meminfo_df_dmesg_and_acc_off_fast_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp).resolve()
+            tools = self._make_tools(td)
+            fake_proc = td / "proc"
+            fake_proc.mkdir()
+
+            fake_stat = td / "stat"
+            fake_stat.write_text(
+                "cpu  100 0 50 900 0 1 2 0 0 0\n"
+                "intr 424242" + (" 0" * 500) + "\n"
+                "ctxt 99999\n"
+                "btime 1700000000\n"
+                "processes 12345\n"
+                "procs_running 1\n"
+                "procs_blocked 4\n"
+                "softirq 7777 0 100 0 0 0 0 0 0 0 0\n"
+            )
+            fake_meminfo = td / "meminfo"
+            fake_meminfo.write_text(
+                "MemTotal: 782336 kB\n"
+                "MemFree: 280000 kB\n"
+                "Buffers: 10000 kB\n"
+                "Cached: 150000 kB\n"
+                "Active: 200000 kB\n"
+                "Inactive: 100000 kB\n"
+                "Dirty: 4 kB\n"
+                "Writeback: 0 kB\n"
+                "AnonPages: 230000 kB\n"
+                "Shmem: 8192 kB\n"
+                "Slab: 32000 kB\n"
+                "SReclaimable: 12000 kB\n"
+                "SUnreclaim: 20000 kB\n"
+                "PageTables: 3400 kB\n"
+                "VmallocTotal: 524288 kB\n"
+            )
+            fake_input = td / "input_devices"
+            fake_input.write_text('N: Name="synaptics_ts"\nH: Handlers=event0\nP: Phys=i2c-0\n')
+            fake_interrupts = td / "interrupts"
+            fake_interrupts.write_text("           CPU0 CPU1\n 55: 100 0 GIC usdhc2\n")
+            fake_devmgr_dbg = td / "devmgr_debug.txt"
+            fake_devmgr_dbg.write_text("devmgr debug tail line\n")
+            fake_arp = td / "arp"
+            fake_arp.write_text(
+                "IP address HW type Flags HW address Mask Device\n"
+                "192.168.100.100 0x1 0x2 aa:bb:cc:dd:ee:ff * wlan0\n"
+            )
+
+            iw_marker = td / "iw.ran"
+            ipt_marker = td / "ipt.ran"
+            ping_marker = td / "ping.ran"
+            fake_iw = tools / "fake-iw"
+            fake_iw.write_text(
+                f"#!{sys.executable}\nfrom pathlib import Path\n"
+                f"Path({str(iw_marker)!r}).write_text('1')\n"
+                "print('Interface wlan0\\n\\tchannel 6 (2437 MHz)')\n"
+            )
+            fake_iw.chmod(0o700)
+            fake_ipt = tools / "fake-ipt"
+            fake_ipt.write_text(
+                f"#!{sys.executable}\nfrom pathlib import Path\n"
+                f"Path({str(ipt_marker)!r}).write_text('1')\n"
+                "print('Chain POSTROUTING')\n"
+            )
+            fake_ipt.chmod(0o700)
+            fake_bb = tools / "fake-bb"
+            fake_bb.write_text(
+                f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'ping':\n"
+                f"    Path({str(ping_marker)!r}).write_text('1')\n"
+                "    print('64 bytes from 192.168.100.100: time=5.0 ms')\n"
+                "elif len(sys.argv) > 1 and sys.argv[1] == 'dmesg':\n"
+                "    for i in range(1, 261):\n"
+                "        print(f'[{i:6.2f}] kernel msg #{i:03d}')\n"
+                "        if i % 4 == 0:\n"
+                "            print(f'[{i:6.2f}] Attention: Writing register 0x1A internally.')\n"
+                "        if i % 25 == 0:\n"
+                "            print(f'[{i:6.2f}] GpioChip.c: Failed to find a pin named: Reverse')\n"
+            )
+            fake_bb.chmod(0o700)
+
+            # Build a 300-event syslog plus benign/interleaved PlatformAudio lines at the newest end.
+            log_lines = [f"CarPlay event #{i:03d}" for i in range(1, 297)]
+            log_lines.extend(
+                [
+                    "00:36:50.246 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
+                    "00:46:00.228 Std[] Info (: )  TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
+                    "00:46:00.229 Std[] Info (: ) tuireader flush [PlatformAudio] ### CarPlayAudioStop called",
+                    "00:46:00.230 Std[] Info (: ) errno=5 [PlatformAudio] ### CarPlayAudioPrepare - audioType=0",
+                    "00:46:00.231 Std[] Error (: ) [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Success failed",
+                ]
+            )
+            fake_log = td / "running.log"
+            fake_log.write_text("\n".join(log_lines) + "\n")
+
+            repl = {
+                "/proc/[0-9]*": f"{fake_proc}/[0-9]*",
+                "/proc/stat": str(fake_stat),
+                "/proc/meminfo": str(fake_meminfo),
+                "/proc/interrupts": str(fake_interrupts),
+                "/proc/bus/input/devices": str(fake_input),
+                "/proc/net/arp": str(fake_arp),
+                "/tmp/devmgr_debug.txt": str(fake_devmgr_dbg),
+                "/var/log/running_log/log": str(fake_log),
+                "/usr/sbin/iw": str(fake_iw),
+                "/usr/sbin/iptables": str(fake_ipt),
+                "/bin/busybox": str(fake_bb),
+            }
+
+            out_per = self._run_diag(td, repl, reason="periodic", extra_tools=tools)
+            self.assertIn("--- df ---\n", out_per)
+            mem_out = out_per.split("--- meminfo ---\n", 1)[1].split("--- stat ---", 1)[0]
+            for key in ("Shmem:", "Slab:", "SReclaimable:", "SUnreclaim:", "PageTables:"):
+                self.assertIn(key, mem_out)
+            self.assertNotIn("VmallocTotal:", mem_out)
+            stat_out = out_per.split("--- stat ---\n", 1)[1].split("--- interrupts ---", 1)[0]
+            self.assertIn("intr 424242\n", stat_out)
+            self.assertNotIn("intr 424242 0", stat_out)
+            self.assertIn("procs_blocked 4\n", stat_out)
+            self.assertIn("softirq 7777", stat_out)
+            self.assertIn("--- input_devices ---\n", out_per)
+            self.assertIn('N: Name="synaptics_ts"\n', out_per)
+            self.assertIn("=== WIRELESS ===\n", out_per)
+            self.assertIn("--- devmgr_debug (non-ping tail) ---\n", out_per)
+            self.assertTrue(iw_marker.exists() and ipt_marker.exists() and ping_marker.exists())
+
+            dmesg_lines = (
+                out_per.split("=== DMESG (tail) ===\n", 1)[1]
+                .split("=== SYSTEM LOG (filtered) ===", 1)[0]
+                .splitlines()
+            )
+            self.assertEqual(len(dmesg_lines), 200)
+            self.assertIn("kernel msg #061", dmesg_lines[0])
+            self.assertIn("kernel msg #260", dmesg_lines[-1])
+            self.assertFalse(any("Writing register" in ln or "Reverse" in ln for ln in dmesg_lines))
+
+            sys_per = out_per.split("=== SYSTEM LOG (filtered) ===\n", 1)[1].splitlines()
+            self.assertEqual(len(sys_per), 220)
+            # 296 numbered + 4 preserved interleaved/error [PlatformAudio] = 300 kept -> newest 220 start at #081.
+            self.assertEqual(sys_per[0], "CarPlay event #081")
+            self.assertIn("TUI reader thread: errno = 2822839", sys_per[-4])
+            self.assertIn("tuireader flush", sys_per[-3])
+            self.assertIn("errno=5", sys_per[-2])
+            self.assertIn("Notify Success failed", sys_per[-1])
+            self.assertFalse(any("12:32:27.867962 AM [PlatformAudio]" in ln for ln in sys_per))
+
+            # Fast-path acc_off skips interrupts, input_devices, WIRELESS (iw/iptables/ping),
+            # devmgr_debug, and caps newest syslog to 150 lines.
+            iw_marker.unlink()
+            ipt_marker.unlink()
+            ping_marker.unlink()
+            out_acc = self._run_diag(td, repl, reason="acc_off", extra_tools=tools)
+            self.assertFalse(iw_marker.exists())
+            self.assertFalse(ipt_marker.exists())
+            self.assertFalse(ping_marker.exists())
+            for absent in (
+                "--- interrupts ---",
+                "--- input_devices ---",
+                "=== WIRELESS ===",
+                "--- devmgr_debug (non-ping tail) ---",
+            ):
+                self.assertNotIn(absent, out_acc)
+            sys_acc = out_acc.split("=== SYSTEM LOG (filtered) ===\n", 1)[1].splitlines()
+            self.assertEqual(len(sys_acc), 150)
+            self.assertEqual(sys_acc[0], "CarPlay event #151")
+            self.assertIn("Notify Success failed", sys_acc[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

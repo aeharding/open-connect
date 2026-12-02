@@ -5,9 +5,13 @@ set -eu
 if test "${1:-}" = --diag-body; then
     diag_reason=${2:-}
     printf '=== SYSTEM ===\n'
+    nl='
+'
     for kv in \
         loadavg:/proc/loadavg \
         thermal_c:/sys/class/thermal/thermal_zone0/temp \
+        cpu0_khz:/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq \
+        cpu0_gov:/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor \
         ap_ch_is_dominant:/sys/module/wl12xx/parameters/ap_ch_is_dominant \
         bt_coex_state:/sys/devices/platform/sdhci-esdhc-imx.1/mmc_host/mmc0/mmc0:0001/mmc0:0001:2/wl12xx/bt_coex_state \
         tcp_low_latency:/proc/sys/net/ipv4/tcp_low_latency \
@@ -15,7 +19,12 @@ if test "${1:-}" = --diag-body; then
         usb_role_mode:/proc/driver/usbroleswitch/0/mode; do
         p=${kv#*:}
         val=
-        if test -r "$p" && { read -r val < "$p" || test -n "$val"; } 2>/dev/null; then
+        if test -r "$p" && val=$(cat "$p" 2>/dev/null); then
+            val=${val%%"$nl"*}
+        else
+            val=
+        fi
+        if test -n "$val"; then
             printf '%s=%s\n' "${kv%%:*}" "$val"
         else
             printf '%s=<unavailable>\n' "${kv%%:*}"
@@ -24,75 +33,153 @@ if test "${1:-}" = --diag-body; then
 
     printf '%s\n' '--- mounts ---'
     head -n 40 /proc/self/mounts 2>/dev/null || :
+    df_paths=
+    for dp in /tmp /tmp/mnt/data_persist; do
+        if test -d "$dp"; then
+            df_paths="$df_paths $dp"
+        fi
+    done
+    if test -n "$df_paths"; then
+        printf '%s\n' '--- df ---'
+        # shellcheck disable=SC2086
+        df -k $df_paths 2>/dev/null || :
+    fi
     printf '%s\n' '--- meminfo ---'
-    head -n 18 /proc/meminfo 2>/dev/null || :
+    awk '/^(MemTotal|MemFree|Buffers|Cached|Active|Inactive|Dirty|Writeback|AnonPages|Shmem|Slab|SReclaimable|SUnreclaim|PageTables):/' /proc/meminfo 2>/dev/null || :
     printf '%s\n' '--- stat ---'
-    head -n 8 /proc/stat 2>/dev/null || :
-    printf '%s\n' '--- interrupts ---'
-    awk '
-        NR == 1 { ncpu = NF; print; next }
-        {
-            s = 0
-            for (i = 2; i <= NF && i <= ncpu + 1; i++) {
-                if ($i ~ /^[0-9]+$/) s += $i
-                else break
+    awk '/^(cpu|ctxt|processes|procs_|softirq)/ { print } /^intr / { print $1, $2 }' /proc/stat 2>/dev/null || :
+    if test "$diag_reason" != acc_off; then
+        printf '%s\n' '--- interrupts ---'
+        awk '
+            NR == 1 { ncpu = NF; print; next }
+            {
+                s = 0
+                for (i = 2; i <= NF && i <= ncpu + 1; i++) {
+                    if ($i ~ /^[0-9]+$/) s += $i
+                    else break
+                }
+                if (s > 0) print
             }
-            if (s > 0) print
-        }
-    ' /proc/interrupts 2>/dev/null | head -n 60 || :
+        ' /proc/interrupts 2>/dev/null | head -n 60 || :
+    fi
 
-    printf '%s\n' '--- procs ---'
     for proc_dir in /proc/[0-9]*; do
-        read -r comm 2>/dev/null < "$proc_dir/comm" || continue
+        pid=${proc_dir##*/}
+        case "$pid" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        test -r "$proc_dir/stat" || continue
+        comm=
+        if test -r "$proc_dir/comm"; then
+            IFS= read -r comm < "$proc_dir/comm" 2>/dev/null || :
+        fi
+        fds=-
         case "$comm" in
-            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|L_jciBCA|jcinavi|lvds_service|opera|ignition|hostapd|aap_service|ipoddev_full_auth|dmserver)
-                printf 'pid=%s comm=%s ' "${proc_dir##*/}" "$comm"
-                awk '{ sub(/^.*\) /, ""); printf "nice=%s utime=%s stime=%s ", $17, $12, $13 }' \
-                    "$proc_dir/stat" 2>/dev/null || :
-                awk '/^VmRSS:/ { printf "rss=%s %s", $2, $3 }' "$proc_dir/status" 2>/dev/null || :
-                printf '\n'
+            carplayd|L_jciCARPLAY|L_jciAAPA|L_jciUSBMGR|L_jciVBS|L_jciNAVI|L_jciMMUI|L_jciBCA|jci-linux_imx6_|lvds_service|opera|ignition|hostapd|aap_service|ipoddev_full_au|dmserver|bds|BdsMainThread|L_jciBTHF|L_jciBTAUDIO|audio_manager|devicemanager|L_jciCDRP|L_blm_nms_svc|udhcpd|syslog-ng)
+                if test -d "$proc_dir/fd" && test -r "$proc_dir/fd"; then
+                    set -- "$proc_dir"/fd/*
+                    if test -e "$1" || test -L "$1"; then
+                        fds=$#
+                    else
+                        fds=0
+                    fi
+                fi
                 ;;
         esac
-    done
-
-    printf '%s\n' '--- d_state_procs ---'
-    for proc_stat in /proc/[0-9]*/stat; do
-        read -r line 2>/dev/null < "$proc_stat" && printf '%s\n' "$line"
-    done | awk '
-        {
-            p = index($0, "("); q = 0
-            for (i = length($0); i > p; i--) if (substr($0, i, 1) == ")") { q = i; break }
-            if (p < 3 || !q) next
-            pid = substr($0, 1, p - 2)
-            comm = substr($0, p + 1, q - p - 1)
-            rest = substr($0, q + 2)
-            n = split(rest, f, " ")
-            if (n < 2 || f[1] != "D") next
-            printf "pid=%s ppid=%s comm=%s state=%s", pid, f[2], comm, f[1]
-            if (n >= 17) printf " nice=%s utime=%s stime=%s", f[17], f[12], f[13]
-            printf "\n"
+        printf '%s\t%s\n' "$proc_dir" "$fds"
+    done | awk -F '\t' '
+        BEGIN {
+            n_t = split("carplayd L_jciCARPLAY L_jciAAPA L_jciUSBMGR L_jciVBS L_jciNAVI L_jciMMUI L_jciBCA jci-linux_imx6_ lvds_service opera ignition hostapd aap_service ipoddev_full_au dmserver bds BdsMainThread L_jciBTHF L_jciBTAUDIO audio_manager devicemanager L_jciCDRP L_blm_nms_svc udhcpd syslog-ng", t_arr, " ")
+            for (i = 1; i <= n_t; i++) tracked[t_arr[i]] = 1
         }
-    ' 2>/dev/null | head -n 24 || :
-
-    printf '%s\n' '--- top_procs ---'
-    for proc_stat in /proc/[0-9]*/stat; do
-        read -r line 2>/dev/null < "$proc_stat" && printf '%s\n' "$line"
-    done | awk '
         {
-            p = index($0, "("); q = 0
-            for (i = length($0); i > p; i--) if (substr($0, i, 1) == ")") { q = i; break }
-            if (!p || !q) next
-            pid = substr($0, 1, p - 2)
-            comm = substr($0, p + 1, q - p - 1)
-            rest = substr($0, q + 2)
+            pdir = $1
+            fds = $2
+            stpath = pdir "/stat"
+            rc = (getline line < stpath)
+            close(stpath)
+            if (rc <= 0) next
+            p = index(line, "(")
+            if (p < 3) next
+            q = 0
+            for (i = length(line); i > p; i--) {
+                if (substr(line, i, 1) == ")") { q = i; break }
+            }
+            if (!q) next
+            pid = substr(line, 1, p - 2)
+            comm = substr(line, p + 1, q - p - 1)
+            rest = substr(line, q + 2)
             n = split(rest, f, " ")
-            if (n < 17) next
-            tot = f[12] + f[13]
-            if (tot > 0) printf "%012d pid=%s comm=%s nice=%s utime=%s stime=%s\n", tot, pid, comm, f[17], f[12], f[13]
-        }
-    ' 2>/dev/null | sort -r | head -n 12 | sed 's/^[0-9]* //' || :
+            if (n < 2) next
 
-    if test -r /proc/bus/input/devices; then
+            if (comm in tracked) {
+                thr = (n >= 18) ? f[18] : ""
+                vsz = ""
+                rss = ""
+                spath = pdir "/status"
+                while ((getline sl < spath) > 0) {
+                    if (sl ~ /^Threads:[ \t]/) {
+                        split(sl, sf, " ")
+                        thr = sf[2]
+                    } else if (sl ~ /^VmSize:[ \t]/) {
+                        ns = split(sl, sf, " ")
+                        vsz = sf[2] (ns >= 3 ? " " sf[3] : "")
+                    } else if (sl ~ /^VmRSS:[ \t]/) {
+                        ns = split(sl, sf, " ")
+                        rss = sf[2] (ns >= 3 ? " " sf[3] : "")
+                    }
+                }
+                close(spath)
+                pl = sprintf("pid=%s comm=%s", pid, comm)
+                if (n >= 17) pl = pl sprintf(" nice=%s utime=%s stime=%s", f[17], f[12], f[13])
+                if (thr != "") pl = pl " threads=" thr
+                if (vsz != "") pl = pl " vsize=" vsz
+                if (rss != "") pl = pl " rss=" rss
+                if (fds != "" && fds != "-") pl = pl " fds=" fds
+                p_lines[++p_cnt] = pl
+            }
+
+            if (f[1] == "D" && d_cnt < 24) {
+                wpath = pdir "/wchan"
+                wchan = ""
+                if ((getline wchan < wpath) > 0) gsub(/[ \t\r\n]+/, "", wchan)
+                close(wpath)
+                dl = sprintf("pid=%s ppid=%s comm=%s state=%s", pid, f[2], comm, f[1])
+                if (n >= 17) dl = dl sprintf(" nice=%s utime=%s stime=%s", f[17], f[12], f[13])
+                if (wchan != "") dl = dl " wchan=" wchan
+                d_lines[++d_cnt] = dl
+            }
+
+            if (n >= 17) {
+                tot = f[12] + f[13] + f[14] + f[15]
+                if (tot > 0) {
+                    pos = top_n + 1
+                    while (pos > 1 && tot > top_tot[pos - 1]) {
+                        if (pos <= 12) {
+                            top_tot[pos] = top_tot[pos - 1]
+                            top_line[pos] = top_line[pos - 1]
+                        }
+                        pos--
+                    }
+                    if (pos <= 12) {
+                        top_tot[pos] = tot
+                        top_line[pos] = sprintf("pid=%s comm=%s nice=%s utime=%s stime=%s cutime=%s cstime=%s threads=%s", pid, comm, f[17], f[12], f[13], f[14], f[15], (n >= 18 ? f[18] : "?"))
+                        if (top_n < 12) top_n++
+                    }
+                }
+            }
+        }
+        END {
+            print "--- procs ---"
+            for (i = 1; i <= p_cnt; i++) print p_lines[i]
+            print "--- d_state_procs ---"
+            for (i = 1; i <= d_cnt; i++) print d_lines[i]
+            print "--- top_procs ---"
+            for (i = 1; i <= top_n; i++) print top_line[i]
+        }
+    ' 2>/dev/null || :
+
+    if test "$diag_reason" != acc_off && test -r /proc/bus/input/devices; then
         printf '%s\n' '--- input_devices ---'
         awk '/^(N: Name=|H: Handlers=)/' /proc/bus/input/devices 2>/dev/null | head -n 40 || :
     fi
@@ -110,15 +197,14 @@ if test "${1:-}" = --diag-body; then
 
     redact='serialnumber|serial[=:]|serialid|product:|manufacturer:|ssid|passphrase|psk|password|ocusb[|]|token|devicename|friendlyname|btname|vin[=:]|(^|[^a-z])imei|udid'
 
-    printf '=== WIRELESS ===\n--- iw_info ---\n'
-    timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null |
-        awk -v d="$redact" 'tolower($0) !~ d' | head -n 20 || :
-    printf '%s\n' '--- iw_station_dump ---'
-    timeout -t 2 /usr/sbin/iw dev wlan0 station dump 2>/dev/null | head -n 60 || :
-    printf '%s\n' '--- iptables_dscp ---'
-    timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head -n 30 || :
-
     if test "$diag_reason" != acc_off; then
+        printf '=== WIRELESS ===\n--- iw_info ---\n'
+        timeout -t 2 /usr/sbin/iw dev wlan0 info 2>/dev/null |
+            awk -v d="$redact" 'tolower($0) !~ d' | head -n 20 || :
+        printf '%s\n' '--- iw_station_dump ---'
+        timeout -t 2 /usr/sbin/iw dev wlan0 station dump 2>/dev/null | head -n 60 || :
+        printf '%s\n' '--- iptables_dscp ---'
+        timeout -t 2 /usr/sbin/iptables -t mangle -L POSTROUTING -nv 2>/dev/null | head -n 30 || :
         ip=$(awk '
             $NF == "wlan0" && $1 ~ /^192\.168\.100\.[1-9][0-9]*$/ && $3 ~ /^0x[1-9a-fA-F]/ {
                 split($1, octets, ".")
@@ -144,24 +230,33 @@ if test "${1:-}" = --diag-body; then
         grep -E 'NaviSupported|NaviCompId|NativeNaviSupported|bWifiSupport|bOOBSupport|uiIAPRestartChargingThreshold' \
             /tmp/devmgr_config_edit.xml 2>/dev/null | head -n 16 || :
     fi
-    if test -f /tmp/devmgr_debug.txt && test ! -L /tmp/devmgr_debug.txt; then
+    if test "$diag_reason" != acc_off && test -f /tmp/devmgr_debug.txt && test ! -L /tmp/devmgr_debug.txt; then
         printf '%s\n' '--- devmgr_debug (non-ping tail) ---'
         tail -n 1000 /tmp/devmgr_debug.txt 2>/dev/null |
             awk -v d="$redact" '!/Ping handler Called/ && tolower($0) !~ d' | tail -n 80 || :
     fi
 
     printf '=== DMESG (tail) ===\n'
-    timeout -t 2 /bin/busybox dmesg 2>/dev/null | tail -n 250 |
-        awk -v d="$redact" 'tolower($0) !~ d' || :
+    timeout -t 2 /bin/busybox dmesg 2>/dev/null |
+        awk -v d="$redact" '!/Attention: Writing register 0x.*internally\.|Failed to find a pin named: Reverse/ && tolower($0) !~ d' |
+        tail -n 200 || :
 
     if test -f /var/log/running_log/log && test ! -L /var/log/running_log/log; then
         printf '=== SYSTEM LOG (filtered) ===\n'
-        tail -n 6000 /var/log/running_log/log 2>/dev/null |
+        if test "$diag_reason" = acc_off; then
+            log_scan=2000
+            log_cap=150
+        else
+            log_scan=6000
+            log_cap=220
+        fi
+        tail -n "$log_scan" /var/log/running_log/log 2>/dev/null |
             awk -v d="$redact|phonebook|contact|gps|lat=|lon=|nmea" '
-                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch/ &&
-                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|\[PlatformAudio\]|LimitedUI not change|AudioFocusChangeNotify.*not support/ &&
+                /CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch|BTHF|BTAUDIO|A2DP|AVRCP|SCO|AudioManagement|audio_manager|audioMgr|AudioFocus|ALSA|xrun|underrun|PowerMgr|Shutdown|Watchdog|OOM|Out of memory|SIGSEGV|segfault|sm_svclauncher/ &&
+                !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|LimitedUI not change|AudioFocusChangeNotify.*not support|Ignore this event\. because the same entityType\.|ScreenResourceState\.cpp:432 SelectDevice.*not support/ &&
+                (!/Info .*\[PlatformAudio\] ### CarPlayAudio(Prepare|Start|Stop|ConnectionStatus Notify Success)/ || /TUI|tuireader|errno|Error/) &&
                 tolower($0) !~ d
-            ' | tail -n 400 || :
+            ' | tail -n "$log_cap" || :
     fi
     exit 0
 fi

@@ -1082,15 +1082,21 @@ static __attribute__((noinline)) int oc_handle_export_diag(OcApiCtx *c) {
         static const char *const vnames[4]={"sda1","sdb1","sdc1","sdd1"};
         long mnt=oc_beneath(c->root,"tmp/mnt",OC_DIRECTORY,0);
         if (mnt<0) return api_err(c,"usb_not_found");
-        unsigned vcnt=0;
+        unsigned vcnt=0, tcnt=0;
         for (unsigned i=0; i<4; ++i) {
             if (oc_absent_at((int)mnt,vnames[i])) continue;
             char vabs[32];
-            if (oc_join(vabs,sizeof vabs,"/tmp/mnt/",vnames[i]) && oc_vfat_mount_mode(c->root,vabs)) ++vcnt;
+            if (!oc_join(vabs,sizeof vabs,"/tmp/mnt/",vnames[i]) || !oc_vfat_mount_mode(c->root,vabs)) continue;
+            long vd=oc_openat((int)mnt,vnames[i],OC_DIRECTORY,0);
+            if (vd<0) continue;
+            ++vcnt;
+            OcMeta tm={0};
+            if (oc_metadata((int)vd,"open-connect-log",&tm)>=0 && (tm.mode&OC_TYPE)==OC_REGULAR) ++tcnt;
+            (void)oc_close((int)vd);
         }
         (void)oc_close((int)mnt);
         if (vcnt==0) return api_err(c,"usb_not_found");
-        if (vcnt>1) return api_err(c,"multiple_usb_volumes");
+        if (vcnt>1 && tcnt!=1) return api_err(c,"multiple_usb_volumes");
     }
 
     OcManifest pmf;
@@ -1134,7 +1140,7 @@ static __attribute__((noinline)) int oc_handle_export_diag(OcApiCtx *c) {
     char *i_argv[]={inst_path,"--write-diag","manual",0};
     int rc=oc_run_cmd_io(inst_path,i_argv,(int)tfd,-1,ebuf,sizeof ebuf,-1);
 #else
-    char *i_argv[]={"/bin/busybox","timeout","-t","15",inst_path,"--write-diag","manual",0};
+    char *i_argv[]={"/bin/busybox","timeout","-t","30",inst_path,"--write-diag","manual",0};
     int rc=oc_run_cmd_io("/bin/busybox",i_argv,(int)tfd,-1,ebuf,sizeof ebuf,-1);
 #endif
     (void)oc_close((int)tfd);

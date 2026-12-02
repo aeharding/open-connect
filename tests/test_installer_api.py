@@ -1597,3 +1597,164 @@ esac
                     timeout=10,
                 )
                 self.assertIn(b"400 Bad Request", r.stdout)
+
+    def test_export_diag_dual_usb_tiebreaker_and_timeout(self):
+        """oc_handle_export_diag uses 30 s --write-diag timeout and breaks dual-USB ties via open-connect-log."""
+        api_src = (ASSETS / "core/oc-api.c").read_text()
+        self.assertIn('"-t","30",inst_path,"--write-diag","manual"', api_src)
+        self.assertNotIn('"-t","15",inst_path,"--write-diag","manual"', api_src)
+
+        api_bin = host_api()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ram = root / "tmp/open-connect"
+            data = root / "tmp/mnt/data_persist/open-connect"
+            sess = ram / "sessions/session-dg0001"
+            vol1 = root / "tmp/mnt/sda1"
+            vol2 = root / "tmp/mnt/sdb1"
+            for d in (
+                ram,
+                sess,
+                data,
+                data / "packages",
+                data / "snapshots",
+                root / "proc/self",
+                vol1,
+                vol2,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+            for d in (ram, ram / "sessions", sess, data, data / "packages", data / "snapshots"):
+                d.chmod(0o700)
+            (ram / "lock").write_bytes(b"")
+            (ram / "lock").chmod(0o600)
+            (ram / "runtime").symlink_to(sess)
+
+            invoked = root / "install.invoked"
+            pkg_dir = data / "packages/.pkg"
+            pkg_dir.mkdir(mode=0o700)
+            for name in ("VERSION", "services.tsv"):
+                shutil.copyfile(ASSETS / name, pkg_dir / name)
+                (pkg_dir / name).chmod(0o600)
+            (pkg_dir / "session.sh").write_text("#!/bin/sh\nprintf 'stub-body\\n'\n")
+            (pkg_dir / "session.sh").chmod(0o600)
+            (pkg_dir / "install").write_text(
+                f'#!/bin/sh\nprintf "%s\\n" "$*" > "{invoked}"\nexit 0\n'
+            )
+            (pkg_dir / "install").chmod(0o700)
+            pmf = "".join(
+                f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+                for p in sorted(pkg_dir.iterdir())
+            )
+            (pkg_dir / "files.sha256").write_text(pmf)
+            (pkg_dir / "files.sha256").chmod(0o600)
+            pkg_id = hashlib.sha256(pmf.encode()).hexdigest()
+            pkg = data / "packages" / pkg_id
+            pkg_dir.rename(pkg)
+            shutil.copyfile(pkg / "files.sha256", sess / "files.sha256")
+            shutil.copyfile(pkg / "VERSION", sess / "VERSION")
+
+            snap_work = data / "snapshots/.snap"
+            snap_work.mkdir(mode=0o700)
+            cfg = (
+                f"OC2\nbase=0\ncarplay-autoshow=0\nmetadata=755:{os.getuid()}:{os.getgid()}\n"
+                f"nvram=absent\npackage={pkg_id}\nservice-ids=android-auto,pandora,siriusxm\n"
+                "service.android-auto=1\nservice.pandora=1\nservice.siriusxm=1\n"
+                "touch=0\nwarning=0\nwireless=0\n"
+            )
+            (snap_work / "config").write_text(cfg)
+            (snap_work / "config").chmod(0o600)
+            smf = f"{hashlib.sha256(cfg.encode()).hexdigest()}  config\n"
+            (snap_work / "files.sha256").write_text(smf)
+            (snap_work / "files.sha256").chmod(0o600)
+            snap_id = hashlib.sha256(smf.encode()).hexdigest()
+            snap_work.rename(data / "snapshots" / snap_id)
+
+            (data / "record").write_text(
+                f"OC1|active|{'1' * 32}|{pkg_id}|{snap_id}|{snap_id}|-|-|-|3|-|-|-\n"
+            )
+            (data / "record").chmod(0o600)
+            (ram / "selected").write_text(snap_id + "\n")
+            (ram / "selected").chmod(0o600)
+
+            base_mounts = (
+                "rootfs / rootfs rw 0 0\n"
+                "/dev/ffx01p1 / relfs ro,noatime 0 0\n"
+                "/dev/mmcblk0p2 /tmp/mnt/data_persist relfs rw,noatime 0 0\n"
+            )
+            mounts_p = root / "proc/self/mounts"
+            env = {
+                **os.environ,
+                "OC_HOST_ROOT": str(root),
+                "OC_HOST_NONROOT": "1",
+                "OC_HOST_SKIP_FW_GUARD": "1",
+                "OC_HOST_WIRELESS_FILE": str(root / "no-wireless"),
+            }
+
+            def export_diag():
+                invoked.unlink(missing_ok=True)
+                proc = subprocess.run(
+                    [str(api_bin), "--handle", str(sess), snap_id, "export", "diag", "-", "-"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env=env,
+                )
+                return proc, json.loads(proc.stdout)
+
+            # 0 vfat mounts -> usb_not_found without invoking install.
+            mounts_p.write_text(base_mounts)
+            p, r = export_diag()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(r["error"], "usb_not_found")
+            self.assertFalse(invoked.exists())
+
+            # 2 vfat mounts, 0 triggers -> multiple_usb_volumes.
+            dual_mounts = (
+                base_mounts
+                + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+                + "/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime 0 0\n"
+            )
+            mounts_p.write_text(dual_mounts)
+            p, r = export_diag()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(r["error"], "multiple_usb_volumes")
+            self.assertFalse(invoked.exists())
+
+            # 2 vfat mounts, symlink or directory open-connect-log -> still multiple_usb_volumes.
+            outside = root / "outside-trig"
+            outside.write_text("")
+            (vol2 / "open-connect-log").symlink_to(outside)
+            p, r = export_diag()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(r["error"], "multiple_usb_volumes")
+            self.assertFalse(invoked.exists())
+            (vol2 / "open-connect-log").unlink()
+
+            (vol2 / "open-connect-log").mkdir()
+            p, r = export_diag()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(r["error"], "multiple_usb_volumes")
+            self.assertFalse(invoked.exists())
+            (vol2 / "open-connect-log").rmdir()
+
+            # 2 vfat mounts, unique regular open-connect-log -> passes pre-check and invokes install.
+            (vol2 / "open-connect-log").write_text("")
+            p, r = export_diag()
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            self.assertTrue(r["ok"])
+            self.assertEqual(invoked.read_text().strip(), "--write-diag manual")
+
+            # 2 vfat mounts, both carrying regular open-connect-log -> multiple_usb_volumes.
+            (vol1 / "open-connect-log").write_text("")
+            p, r = export_diag()
+            self.assertNotEqual(p.returncode, 0)
+            self.assertEqual(r["error"], "multiple_usb_volumes")
+            self.assertFalse(invoked.exists())
+
+            # Single vfat mount without trigger -> passes pre-check and invokes install.
+            (vol1 / "open-connect-log").unlink()
+            mounts_p.write_text(base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n")
+            p, r = export_diag()
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            self.assertTrue(r["ok"])
+            self.assertEqual(invoked.read_text().strip(), "--write-diag manual")

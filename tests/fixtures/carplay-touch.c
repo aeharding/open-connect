@@ -2,6 +2,7 @@
 /* Host multi-threaded behavioral fixture for cmu/features/carplay/touch.c. */
 #include <assert.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +16,9 @@ typedef int (*hid_post_report_fn)(void *, const void *, size_t);
 typedef void (*ap_cmd_completion_fn)(int, void *, void *);
 typedef int (*ap_send_cmd_fn)(void *, void *, ap_cmd_completion_fn, void *);
 typedef void (*ap_set_delegate_fn)(void *, const void *);
+typedef int (*socket_read_data_fn)(int, void *, size_t, size_t *);
+typedef int (*socket_transport_read_fn)(void *, size_t, size_t *, void *);
+typedef int (*netsocket_read_internal_fn)(void *, size_t, size_t, void *, size_t *, int, int32_t);
 typedef size_t (*format_max_fn)(char buf[512]);
 
 /* Exported mock CoreFoundation Data helpers resolved by carplay-touch.so */
@@ -47,7 +51,69 @@ static ap_send_cmd_fn g_sym_send_cmd;
 static hid_set_prop_fn g_sym_set_prop;
 static hid_deregister_fn g_sym_dereg;
 static ap_set_delegate_fn g_sym_set_del;
+static socket_read_data_fn g_sym_socket_read_data;
+static socket_transport_read_fn g_sym_socket_transport_read;
+static netsocket_read_internal_fn g_sym_netsocket_read_internal;
 static format_max_fn g_sym_format_max;
+
+static int g_quickack_rc;
+static int g_quickack_calls;
+static int g_quickack_last_fd = -999;
+static int g_srd_rc;
+static size_t g_srd_delta;
+static int g_str_rc;
+static size_t g_str_out;
+static int g_nsr_rc;
+static size_t g_nsr_out;
+static int g_ns_native_fd = -1;
+
+int oc_test_set_quickack(int fd) {
+    pthread_mutex_lock(&g_m);
+    int rc = g_quickack_rc;
+    g_quickack_calls++;
+    g_quickack_last_fd = fd;
+    pthread_mutex_unlock(&g_m);
+    return rc;
+}
+
+static int mock_socket_read_data(int fd, void *buf, size_t len, size_t *io_offset) {
+    (void)fd; (void)buf; (void)len;
+    pthread_mutex_lock(&g_m);
+    int rc = g_srd_rc;
+    size_t delta = g_srd_delta;
+    pthread_mutex_unlock(&g_m);
+    if (io_offset != NULL) *io_offset += delta;
+    return rc;
+}
+
+static int mock_socket_transport_read(void *buf, size_t max_len, size_t *out_len, void *ctx) {
+    (void)buf; (void)max_len; (void)ctx;
+    pthread_mutex_lock(&g_m);
+    int rc = g_str_rc;
+    size_t out = g_str_out;
+    pthread_mutex_unlock(&g_m);
+    if (rc == 0 && out_len != NULL) *out_len = out;
+    return rc;
+}
+
+static int mock_netsocket_read_internal(void *sock, size_t min_len, size_t max_len, void *buf,
+                                        size_t *out_len, int flags, int32_t timeout_secs) {
+    (void)sock; (void)min_len; (void)max_len; (void)buf; (void)flags; (void)timeout_secs;
+    pthread_mutex_lock(&g_m);
+    int rc = g_nsr_rc;
+    size_t out = g_nsr_out;
+    pthread_mutex_unlock(&g_m);
+    if (out_len != NULL) *out_len = out;
+    return rc;
+}
+
+static int mock_netsocket_get_native(void *sock) {
+    (void)sock;
+    pthread_mutex_lock(&g_m);
+    int fd = g_ns_native_fd;
+    pthread_mutex_unlock(&g_m);
+    return fd;
+}
 
 static int g_set_prop_calls;
 static int g_dereg_calls;
@@ -190,6 +256,10 @@ void *cp_lookup(void *handle, const char *name) {
     if (strcmp(name, "HIDDevicePostReport") == 0) return (void *)mock_hid_post_report;
     if (strcmp(name, "AirPlayReceiverSessionSendCommand") == 0) return (void *)mock_ap_send_cmd;
     if (strcmp(name, "AirPlayReceiverSessionSetDelegate") == 0) return (void *)mock_ap_set_delegate;
+    if (strcmp(name, "SocketReadData") == 0) return (void *)mock_socket_read_data;
+    if (strcmp(name, "SocketTransportRead") == 0) return (void *)mock_socket_transport_read;
+    if (strcmp(name, "NetSocket_ReadInternal") == 0) return (void *)mock_netsocket_read_internal;
+    if (strcmp(name, "NetSocket_GetNative") == 0) return (void *)mock_netsocket_get_native;
     return NULL;
 }
 
@@ -319,7 +389,7 @@ static void assert_diag_max_len_fits(void) {
     assert(strstr(max_buf, "mt=1 ") != NULL);
     assert(strstr(max_buf, " dedup=4294967295 ") != NULL);
     assert(strstr(max_buf, " rtt1_cnt=4294967295 rtt1_sum=4294967295 rtt1_max=4294967295 ") != NULL);
-    assert(strstr(max_buf, " ts_ms=4294967295\n") != NULL);
+    assert(strstr(max_buf, " qa=4294967295 ts_ms=4294967295\n") != NULL);
 }
 
 static void run_rtt1_separation(const char *diag_path, const char *diag_tmp) {
@@ -919,6 +989,159 @@ static void run_sustained_drag(const char *diag_path, const char *diag_tmp) {
     printf("sustained_drag passed\n");
 }
 
+static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA108;
+    void *fake_sock = (void *)0x50C0;
+    uint8_t io_buf[64];
+    char buf[512];
+    size_t off = 0;
+    size_t out_len = 0;
+
+    assert_diag_max_len_fits();
+
+    /* Phase 1: Pre-init safety (before HIDDeviceSetProperty starts flusher_main or sync init). */
+    pthread_mutex_lock(&g_m);
+    g_quickack_rc = 0;
+    g_quickack_calls = 0;
+    g_quickack_last_fd = -999;
+    g_srd_rc = -6708; /* partial read before EWOULDBLOCK still arms quickack */
+    g_srd_delta = 16;
+    pthread_mutex_unlock(&g_m);
+    off = 4;
+    errno = EAGAIN;
+    assert(g_sym_socket_read_data(17, io_buf, sizeof(io_buf), &off) == -6708);
+    assert(errno == EAGAIN);
+    assert(off == 20);
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_calls == 1 && g_quickack_last_fd == 17);
+    pthread_mutex_unlock(&g_m);
+
+    /* Register device so flusher_main starts and publishes touch-cp.diag with qa=1. */
+    set_send_mode(0, 0);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "qa", 1u, 1000, buf, sizeof(buf));
+
+    /* Phase 2: Positive reads across all three CoreUtils read entry points. */
+    pthread_mutex_lock(&g_m);
+    g_str_rc = 0;
+    g_str_out = 24;
+    pthread_mutex_unlock(&g_m);
+    out_len = 0;
+    assert(g_sym_socket_transport_read(io_buf, sizeof(io_buf), &out_len, (void *)(intptr_t)23) == 0);
+    assert(out_len == 24);
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_calls == 2 && g_quickack_last_fd == 23);
+    pthread_mutex_unlock(&g_m);
+
+    pthread_mutex_lock(&g_m);
+    g_nsr_rc = 0;
+    g_nsr_out = 32;
+    g_ns_native_fd = 31;
+    pthread_mutex_unlock(&g_m);
+    out_len = 0;
+    assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
+    assert(out_len == 32);
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_calls == 3 && g_quickack_last_fd == 31);
+    pthread_mutex_unlock(&g_m);
+
+    /* NetSocket_ReadInternal with out_len == NULL, rc == 0, min_len > 0 still arms quickack. */
+    pthread_mutex_lock(&g_m);
+    g_nsr_rc = 0;
+    g_ns_native_fd = 37;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, NULL, 0, 5) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_calls == 4 && g_quickack_last_fd == 37);
+    pthread_mutex_unlock(&g_m);
+
+    /* Phase 3: Zero-byte, error, NULL, and negative-fd reads must NOT call quickack. */
+    pthread_mutex_lock(&g_m);
+    g_srd_rc = -6708;
+    g_srd_delta = 0;
+    pthread_mutex_unlock(&g_m);
+    off = 8;
+    assert(g_sym_socket_read_data(17, io_buf, sizeof(io_buf), &off) == -6708);
+    assert(g_sym_socket_read_data(17, io_buf, sizeof(io_buf), NULL) == -6708);
+    pthread_mutex_lock(&g_m);
+    g_srd_rc = 0;
+    g_srd_delta = 8;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_read_data(-1, io_buf, sizeof(io_buf), &off) == 0);
+
+    pthread_mutex_lock(&g_m);
+    g_str_rc = -6708;
+    g_str_out = 10;
+    pthread_mutex_unlock(&g_m);
+    out_len = 99;
+    assert(g_sym_socket_transport_read(io_buf, sizeof(io_buf), &out_len, (void *)(intptr_t)23) == -6708);
+    pthread_mutex_lock(&g_m);
+    g_str_rc = 0;
+    g_str_out = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_transport_read(io_buf, sizeof(io_buf), &out_len, (void *)(intptr_t)23) == 0);
+    assert(g_sym_socket_transport_read(io_buf, sizeof(io_buf), NULL, (void *)(intptr_t)23) == 0);
+    pthread_mutex_lock(&g_m);
+    g_str_out = 12;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_transport_read(io_buf, sizeof(io_buf), &out_len, (void *)(intptr_t)-1) == 0);
+
+    pthread_mutex_lock(&g_m);
+    g_nsr_rc = 0;
+    g_nsr_out = 16;
+    g_ns_native_fd = 31;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_netsocket_read_internal(NULL, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
+    pthread_mutex_lock(&g_m);
+    g_nsr_out = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
+    assert(g_sym_netsocket_read_internal(fake_sock, 0, sizeof(io_buf), io_buf, NULL, 0, 5) == 0);
+    pthread_mutex_lock(&g_m);
+    g_nsr_rc = -6700;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, NULL, 0, 5) == -6700);
+    pthread_mutex_lock(&g_m);
+    g_nsr_rc = 0;
+    g_nsr_out = 12;
+    g_ns_native_fd = -1;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
+
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_calls == 4);
+    pthread_mutex_unlock(&g_m);
+
+    /* Phase 4: Non-TCP socket failure (setsockopt returns -1) must not increment qa or alter rc/errno. */
+    pthread_mutex_lock(&g_m);
+    g_quickack_rc = -1;
+    g_srd_rc = 0;
+    g_srd_delta = 10;
+    pthread_mutex_unlock(&g_m);
+    off = 0;
+    errno = ENOENT;
+    assert(g_sym_socket_read_data(41, io_buf, sizeof(io_buf), &off) == 0);
+    assert(errno == ENOENT);
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_calls == 5 && g_quickack_last_fd == 41);
+    pthread_mutex_unlock(&g_m);
+
+    /* Phase 5: Periodic diag refresh on (n & 1023) == 0 without any touch event (4 + 1020 = 1024). */
+    pthread_mutex_lock(&g_m);
+    g_quickack_rc = 0;
+    g_srd_rc = 0;
+    g_srd_delta = 1;
+    pthread_mutex_unlock(&g_m);
+    for (int i = 0; i < 1020; ++i) {
+        off = 0;
+        assert(g_sym_socket_read_data(17, io_buf, sizeof(io_buf), &off) == 0);
+    }
+    wait_diag_kv(diag_path, diag_tmp, "qa", 1024u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "calls") == 0u);
+
+    printf("tcp_quickack passed\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 4 || argc == 5);
     void *so = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -929,9 +1152,13 @@ int main(int argc, char **argv) {
     g_sym_post = (hid_post_report_fn)dlsym(so, "HIDDevicePostReport");
     g_sym_send_cmd = (ap_send_cmd_fn)dlsym(so, "AirPlayReceiverSessionSendCommand");
     g_sym_set_del = (ap_set_delegate_fn)dlsym(so, "AirPlayReceiverSessionSetDelegate");
+    g_sym_socket_read_data = (socket_read_data_fn)dlsym(so, "SocketReadData");
+    g_sym_socket_transport_read = (socket_transport_read_fn)dlsym(so, "SocketTransportRead");
+    g_sym_netsocket_read_internal = (netsocket_read_internal_fn)dlsym(so, "NetSocket_ReadInternal");
     g_sym_format_max = (format_max_fn)dlsym(so, "oc_test_carplay_touch_format_max");
     assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del &&
-           g_sym_format_max);
+           g_sym_socket_read_data && g_sym_socket_transport_read &&
+           g_sym_netsocket_read_internal && g_sym_format_max);
 
     if (argc == 5 && strcmp(argv[4], "all") != 0) {
         if (strcmp(argv[4], "move_gap") == 0) {
@@ -956,6 +1183,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[4], "idle_dedup") == 0) {
             run_idle_dedup(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "tcp_quickack") == 0) {
+            run_tcp_quickack(argv[2], argv[3]);
             return 0;
         }
         assert(0 && "unknown scenario mode");

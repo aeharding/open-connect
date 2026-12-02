@@ -1117,10 +1117,10 @@ static __attribute__((noinline)) int oc_handle_export_diag(OcApiCtx *c) {
     long tfd=oc_openat(c->ram,"diag-body.tmp",OC_RW|OC_CREATE|OC_TRUNC,0600);
     if (tfd<0) return api_err(c,"export_failed");
 #ifdef OC_HOST
-    char *s_argv[]={"/bin/sh",sess_path,"--diag-body",0};
+    char *s_argv[]={"/bin/sh",sess_path,"--diag-body","manual",0};
     (void)oc_run_cmd("/bin/sh",s_argv,(int)tfd,0,0,-1);
 #else
-    char *s_argv[]={"/bin/busybox","timeout","-t","15","/bin/sh",sess_path,"--diag-body",0};
+    char *s_argv[]={"/bin/busybox","timeout","-t","15","/bin/sh",sess_path,"--diag-body","manual",0};
     (void)oc_run_cmd("/bin/busybox",s_argv,(int)tfd,0,0,-1);
 #endif
     if (oc_seek_set((int)tfd,0)<0) {

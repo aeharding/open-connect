@@ -2123,10 +2123,14 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         }
     }
 
-    int remounted=0, ok=0, wrote_root=0;
+    int remounted=0, blocked=0, ok=0, wrote_root=0;
     oc_cut("diag_before_remount");
     if (oc_block()<0) goto done;
-    if (was_ro) { if (!oc_usb_remount(root,mnt_path,1)) goto done; remounted=1; }
+    blocked=1;
+    if (was_ro) {
+        if (!oc_usb_remount(root,mnt_path,1)) { oc_cut("diag_remount_rw_fail"); goto done; }
+        remounted=1;
+    }
     oc_cut("diag_rw");
     {
         wrote_root=dg_write_atomic(vfd,"open-connect-diagnostics.txt.tmp",
@@ -2162,9 +2166,11 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
 done:
     if (lfd>=0 && oc_close(lfd)<0) ok=0;
     (void)oc_close(vfd);
-    if (remounted && !oc_usb_remount(root,mnt_path,0)) ok=0;
+    if ((remounted || (was_ro && oc_vfat_mount_mode(root,mnt_path)==1)) &&
+        !oc_usb_remount(root,mnt_path,0)) ok=0;
     if (dlfd>=0) (void)oc_close(dlfd);
     if (ram>=0) (void)oc_close(ram);
+    if (blocked) (void)oc_unblock();
     if (ok && err_out) *err_out=0;
     return ok;
 }

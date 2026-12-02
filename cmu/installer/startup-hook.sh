@@ -128,25 +128,27 @@
                                 acc=
                                 read -r acc < /sys/class/gpio/ACC_Sense/value 2>/dev/null || :
                                 if [ "$has_usb" = 1 ]; then
-                                    if [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
-                                        boot_tries=$((boot_tries + 1))
-                                        ticks=0
-                                        if oc_diag_run boot; then
-                                            usb_seen=1
-                                        fi
-                                    fi
-                                    if [ "$acc" = 1 ]; then
-                                        acc_on=1
-                                        acc_off_sent=0
-                                        ticks=$((ticks + 1))
-                                        if [ "$ticks" -ge 12 ]; then
-                                            ticks=0
-                                            oc_diag_run periodic || :
-                                        fi
-                                    elif [ "$acc" = 0 ] && [ "$acc_on" = 1 ] && [ "$acc_off_sent" = 0 ]; then
+                                    if [ "$acc" = 0 ] && [ "$acc_on" = 1 ] && [ "$acc_off_sent" = 0 ]; then
                                         acc_off_sent=1
                                         ticks=0
                                         oc_diag_run acc_off || :
+                                    else
+                                        if [ "$usb_seen" = 0 ] && [ "$boot_tries" -lt 5 ]; then
+                                            boot_tries=$((boot_tries + 1))
+                                            ticks=0
+                                            if oc_diag_run boot; then
+                                                usb_seen=1
+                                            fi
+                                        fi
+                                        if [ "$acc" = 1 ]; then
+                                            acc_on=1
+                                            acc_off_sent=0
+                                            ticks=$((ticks + 1))
+                                            if [ "$ticks" -ge 12 ]; then
+                                                ticks=0
+                                                oc_diag_run periodic || :
+                                            fi
+                                        fi
                                     fi
                                 else
                                     usb_seen=0

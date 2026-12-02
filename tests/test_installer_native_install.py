@@ -3231,7 +3231,8 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
 
             # 8a2) SIGTERM before remount kills cleanly (USB stays ro); SIGTERM mid-write
-            #      is blocked across remount,rw -> remount,ro so USB is never stranded rw.
+            #      is blocked across remount,rw -> remount,ro so USB is never stranded rw,
+            #      then symmetrically unblocked on exit (both normal and remount,rw error).
             os.utime(mounts_p, (1, 1))
             r_term_pre = subprocess.run(
                 [str(inst_bin), "--write-diag", "periodic"],
@@ -3253,10 +3254,59 @@ class NativeInstall(unittest.TestCase):
                 text=True,
                 timeout=10,
             )
-            self.assertEqual(r_term_rw.returncode, 0, r_term_rw.stderr)
+            self.assertEqual(r_term_rw.returncode, -signal.SIGTERM)
             self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
             self.assertFalse((vol / "open-connect-diagnostics.txt.tmp").exists())
             self.assertIn("survived-term-body\n", diag_p.read_text())
+
+            # Error exit on remount,rw failure unblocks pending SIGTERM cleanly.
+            os.utime(mounts_p, (1, 1))
+            r_term_rw_fail = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="remount-fail-body\n",
+                env={
+                    **env,
+                    "OC_HOST_USB_REMOUNT_FAIL": "1",
+                    "OC_BOOT_TERM": "diag_remount_rw_fail",
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_term_rw_fail.returncode, -signal.SIGTERM)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertNotIn("remount-fail-body", diag_p.read_text())
+
+            # Late-failing remount,rw (flipped mount rw before returning failure) still
+            # remounts back to ro on cleanup before unblocking pending signals.
+            r_rw_late = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="rw-late-body\n",
+                env={**env, "OC_HOST_USB_REMOUNT_FAIL": "rw_late"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_rw_late.returncode, 0)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertNotIn("rw-late-body", diag_p.read_text())
+
+            r_rw_late_term = subprocess.run(
+                [str(inst_bin), "--write-diag", "periodic"],
+                input="rw-late-term-body\n",
+                env={
+                    **env,
+                    "OC_HOST_USB_REMOUNT_FAIL": "rw_late",
+                    "OC_BOOT_TERM": "diag_remount_rw_fail",
+                },
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_rw_late_term.returncode, -signal.SIGTERM)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            self.assertNotIn("rw-late-term-body", diag_p.read_text())
 
             # 8a3) Hitting the 128 KiB oc_diag_out cap (either raw stdin > 128 KiB or
             #      header + stdin > 128 KiB) appends an explicit [TRUNCATED] marker.

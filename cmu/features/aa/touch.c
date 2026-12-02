@@ -326,6 +326,10 @@ static uint32_t g_diag_err_seq;
 static char g_test_touch_diag_path[256];
 static char g_test_touch_diag_tmp[256];
 static uint32_t g_test_touch_diag_writes;
+static uint32_t g_test_touch_dispatched;
+static uint32_t g_test_touch_mono_offset_ms;
+static uint32_t g_test_touch_mono_frozen;
+static uint32_t g_test_touch_mono_frozen_ms;
 #endif
 
 void oc_aa_zero(void *dst, size_t n) {
@@ -540,12 +544,22 @@ static void ensure_sync(void) {
 }
 
 static int touch_mono_ms(uint32_t *out) {
+#ifdef OC_AA_TOUCH_HOST_TEST
+    if (__atomic_load_n(&g_test_touch_mono_frozen, __ATOMIC_ACQUIRE)) {
+        *out = __atomic_load_n(&g_test_touch_mono_frozen_ms, __ATOMIC_ACQUIRE)
+               + __atomic_load_n(&g_test_touch_mono_offset_ms, __ATOMIC_ACQUIRE);
+        return 1;
+    }
+#endif
     oc_timespec_t ts;
     if (clock_gettime(OC_CLOCK_MONOTONIC, &ts) != 0) return 0;
     /* Exact for 0..999999999 without pulling in libgcc division helpers. */
     uint32_t ns = (ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L) ? (uint32_t)ts.tv_nsec : 0u;
     uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
     *out = (uint32_t)ts.tv_sec * 1000u + ms;
+#ifdef OC_AA_TOUCH_HOST_TEST
+    *out += __atomic_load_n(&g_test_touch_mono_offset_ms, __ATOMIC_ACQUIRE);
+#endif
     return 1;
 }
 
@@ -624,7 +638,32 @@ void oc_test_touch_set_diag_paths(const char *path, const char *tmp_path) {
 }
 
 uint32_t oc_test_touch_diag_writes(void) {
-    return __atomic_load_n(&g_test_touch_diag_writes, __ATOMIC_ACQUIRE);
+    ensure_sync();
+    pthread_mutex_lock(&g_diag_lock);
+    uint32_t n = __atomic_load_n(&g_test_touch_diag_writes, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_diag_lock);
+    return n;
+}
+
+uint32_t oc_test_touch_dispatched(void) {
+    return __atomic_load_n(&g_test_touch_dispatched, __ATOMIC_ACQUIRE);
+}
+
+void oc_test_touch_advance_mono_ms(uint32_t delta_ms) {
+    __atomic_add_fetch(&g_test_touch_mono_offset_ms, delta_ms, __ATOMIC_ACQ_REL);
+}
+
+void oc_test_touch_freeze_mono(int freeze) {
+    if (freeze) {
+        __atomic_store_n(&g_test_touch_mono_frozen, 0u, __ATOMIC_RELEASE);
+        uint32_t now = 0u;
+        (void)touch_mono_ms(&now);
+        uint32_t off = __atomic_load_n(&g_test_touch_mono_offset_ms, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_test_touch_mono_frozen_ms, now - off, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_test_touch_mono_frozen, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_test_touch_mono_frozen, 0u, __ATOMIC_RELEASE);
+    }
 }
 
 void oc_test_touch_reset_diag(void) {
@@ -636,6 +675,10 @@ void oc_test_touch_reset_diag(void) {
     g_diag_err_seq = 0u;
     pthread_mutex_unlock(&g_lock);
     __atomic_store_n(&g_test_touch_diag_writes, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_touch_dispatched, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_touch_mono_offset_ms, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_touch_mono_frozen, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_test_touch_mono_frozen_ms, 0u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_diag_lock);
 }
 
@@ -1530,11 +1573,17 @@ static void *touch_reader_main(void *arg) {
                                 copy_mem(&last_dispatched, &pending_move,
                                          sizeof(last_dispatched));
                                 has_pending_move = 0;
+#ifdef OC_AA_TOUCH_HOST_TEST
+                                __atomic_add_fetch(&g_test_touch_dispatched, 1u, __ATOMIC_RELEASE);
+#endif
                             }
                             int prev_active = last_dispatched.n_active;
                             dispatch_mt_frame(&cur, prev_active,
                                               &wait_release, &wait_btn_up, &seen_gen);
                             copy_mem(&last_dispatched, &cur, sizeof(last_dispatched));
+#ifdef OC_AA_TOUCH_HOST_TEST
+                            __atomic_add_fetch(&g_test_touch_dispatched, 1u, __ATOMIC_RELEASE);
+#endif
                             if (prev_active > 0 && cur.n_active == 0) {
                                 batch_gesture_end = 1;
                             }
@@ -1547,6 +1596,9 @@ static void *touch_reader_main(void *arg) {
                                   &wait_release, &wait_btn_up, &seen_gen);
                 copy_mem(&last_dispatched, &pending_move, sizeof(last_dispatched));
                 has_pending_move = 0;
+#ifdef OC_AA_TOUCH_HOST_TEST
+                __atomic_add_fetch(&g_test_touch_dispatched, 1u, __ATOMIC_RELEASE);
+#endif
             }
             if (!dev_err) {
                 touch_diag_maybe_flush(&ds, 0, batch_gesture_end);

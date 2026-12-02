@@ -32,10 +32,15 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <time.h>
 #include <unistd.h>
 #define OC_HERRNO errno
 #define OC_HO_RDONLY O_RDONLY
+#define OC_HO_WRONLY O_WRONLY
+#define OC_HO_CREAT O_CREAT
+#define OC_HO_TRUNC O_TRUNC
+#define OC_HO_NOFOLLOW O_NOFOLLOW
 #define OC_HO_CLOEXEC O_CLOEXEC
 #define OC_HF_GETFL F_GETFL
 #define OC_HF_SETFL F_SETFL
@@ -115,9 +120,12 @@ extern int close(int fd);
 extern int fcntl(int fd, int cmd, ...);
 extern oc_hssize_t read(int fd, void *buf, size_t count);
 extern oc_hssize_t write(int fd, const void *buf, size_t count);
+extern int rename(const char *oldpath, const char *newpath);
+extern int unlink(const char *path);
 extern int pipe(int fds[2]);
 extern int poll(oc_hpollfd_t *fds, unsigned long nfds, int timeout);
 extern int clock_gettime(int clk_id, oc_htimespec_t *tp);
+#endif
 
 /* Minimal libdbus-1.so.3 ABI declarations (same subset already in aa.so). */
 typedef struct DBusConnection DBusConnection;
@@ -136,28 +144,39 @@ typedef struct {
 } oc_hdbus_iter_t;
 
 #define OC_HDBUS_TYPE_BYTE   ((int)'y')
+#define OC_HDBUS_TYPE_INT32  ((int)'i')
 #define OC_HDBUS_TYPE_UINT16 ((int)'q')
 #define OC_HDBUS_TYPE_UINT32 ((int)'u')
 #define OC_HDBUS_TYPE_STRING ((int)'s')
 #define OC_HDBUS_TYPE_STRUCT ((int)'r')
 
+#define OC_HDBUS_MSG_METHOD_RETURN 2
+#define OC_HDBUS_MSG_ERROR         3
+#define OC_VBS_OK                  100u
+
+extern uint32_t dbus_connection_get_is_connected(DBusConnection *conn);
+extern uint32_t dbus_connection_has_messages_to_send(DBusConnection *conn);
+extern uint32_t dbus_connection_read_write(DBusConnection *conn, int timeout_ms);
+extern DBusMessage *dbus_connection_pop_message(DBusConnection *conn);
+extern uint32_t dbus_connection_get_unix_fd(DBusConnection *conn, int *fd);
+extern int dbus_message_get_type(DBusMessage *msg);
+extern void dbus_message_unref(DBusMessage *msg);
+extern uint32_t dbus_message_iter_init(DBusMessage *msg, oc_hdbus_iter_t *iter);
+extern int dbus_message_iter_get_arg_type(oc_hdbus_iter_t *iter);
+extern void dbus_message_iter_get_basic(oc_hdbus_iter_t *iter, void *val);
+
+#ifndef OC_AA_HUD_HOST_TEST
 extern void dbus_error_init(oc_hdbus_error_t *err);
 extern void dbus_error_free(oc_hdbus_error_t *err);
 extern uint32_t dbus_error_is_set(const oc_hdbus_error_t *err);
 extern DBusConnection *dbus_connection_open_private(const char *addr, oc_hdbus_error_t *err);
-extern uint32_t dbus_connection_get_is_connected(DBusConnection *conn);
 extern void dbus_connection_close(DBusConnection *conn);
 extern void dbus_connection_unref(DBusConnection *conn);
 extern uint32_t dbus_connection_send(DBusConnection *conn, DBusMessage *msg, uint32_t *serial);
 extern DBusMessage *dbus_connection_send_with_reply_and_block(
     DBusConnection *conn, DBusMessage *msg, int timeout_ms, oc_hdbus_error_t *err);
-extern uint32_t dbus_connection_has_messages_to_send(DBusConnection *conn);
-extern uint32_t dbus_connection_read_write(DBusConnection *conn, int timeout_ms);
-extern DBusMessage *dbus_connection_pop_message(DBusConnection *conn);
-extern uint32_t dbus_connection_get_unix_fd(DBusConnection *conn, int *fd);
 extern DBusMessage *dbus_message_new_method_call(
     const char *dest, const char *path, const char *iface, const char *method);
-extern void dbus_message_unref(DBusMessage *msg);
 extern void dbus_message_iter_init_append(DBusMessage *msg, oc_hdbus_iter_t *iter);
 extern uint32_t dbus_message_iter_append_basic(oc_hdbus_iter_t *iter, int type, const void *val);
 extern uint32_t dbus_message_iter_open_container(
@@ -170,6 +189,9 @@ extern void dbus_message_iter_abandon_container(oc_hdbus_iter_t *iter, oc_hdbus_
 #define OC_HUD_COALESCE_MS 50u
 #ifndef OC_HUD_RECONNECT_MS
 #define OC_HUD_RECONNECT_MS 2000u
+#endif
+#ifndef OC_HUD_DIAG_THROTTLE_MS
+#define OC_HUD_DIAG_THROTTLE_MS 3000u
 #endif
 
 /* Verified Mazda v74 libaap_interface.so nav_cb event IDs (0x500..0x502). */
@@ -296,10 +318,14 @@ extern int mock_hud_send_msg2(const char *street, uint8_t sync_bit);
  *   g_hud_life_lock — outer mutex serializing worker start/stop/join.
  *   g_hud_lock      — strict inner leaf mutex protecting desired HUD state,
  *                     original callback pointer, and wake pipe write fd.
- *                     NEVER held across D-Bus I/O, OEM callbacks, or join.
+ *                     NEVER held across D-Bus I/O, file I/O, OEM callbacks, or join.
+ *   g_hud_diag_lock — standalone leaf mutex serializing .diag snapshots and atomic
+ *                     .diag.tmp writes; NEVER acquired while holding g_hud_lock or
+ *                     g_hud_life_lock.
  */
 static oc_hmutex_t g_hud_life_lock;
 static oc_hmutex_t g_hud_lock;
+static oc_hmutex_t g_hud_diag_lock;
 static int g_hud_sync_state;
 static int g_hud_enabled_cache;
 
@@ -330,22 +356,75 @@ static uint32_t g_diag_ev_status;
 static uint32_t g_diag_ev_turn;
 static uint32_t g_diag_ev_dist;
 static uint32_t g_diag_last_status;
+static uint32_t g_diag_turn_ev;
+static uint32_t g_diag_side;
+static int32_t g_diag_angle = -1;
+static int32_t g_diag_num = -1;
+static uint32_t g_diag_road_len;
+static int32_t g_diag_dist_m = -1;
+static int32_t g_diag_dist_e3 = -1;
+static uint32_t g_diag_aa_unit;
 static uint32_t g_diag_vbs_ok;
 static uint32_t g_diag_vbs_err;
+static uint32_t g_diag_vbs_derr;
+static int32_t g_diag_vbs_rc = -1;
+static uint32_t g_diag_vbs_rc_err;
 static uint32_t g_diag_last_icon;
 static uint32_t g_diag_last_dist;
 static uint32_t g_diag_last_unit;
 static uint32_t g_diag_last_sync;
 int oc_aa_hud_enabled(void);
+static void hud_ensure_sync(void);
+
+#ifdef OC_AA_HUD_HOST_TEST
+static char g_test_hud_diag_path[256];
+static char g_test_hud_diag_tmp[256];
+static uint32_t g_test_hud_diag_writes;
+
+void oc_test_hud_set_diag_paths(const char *path, const char *tmp_path) {
+    hud_ensure_sync();
+    pthread_mutex_lock(&g_hud_diag_lock);
+    oc_aa_strlcpy(g_test_hud_diag_path, path ? path : "", sizeof(g_test_hud_diag_path));
+    oc_aa_strlcpy(g_test_hud_diag_tmp, tmp_path ? tmp_path : "", sizeof(g_test_hud_diag_tmp));
+    __atomic_store_n(&g_test_hud_diag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_hud_diag_lock);
+}
+
+uint32_t oc_test_hud_diag_writes(void) {
+    return __atomic_load_n(&g_test_hud_diag_writes, __ATOMIC_ACQUIRE);
+}
+#endif
+
+static int hud_write_atomic_file(const char *tmp_path, const char *dst_path,
+                                 const char *buf, size_t len) {
+    int fd = open(tmp_path,
+                  OC_HO_WRONLY | OC_HO_CREAT | OC_HO_TRUNC | OC_HO_NOFOLLOW | OC_HO_NONBLOCK |
+                      OC_HO_CLOEXEC,
+                  0644);
+    if (fd < 0) return 0;
+    size_t off = 0u;
+    int ok = 1;
+    while (off < len) {
+        oc_hssize_t n = write(fd, buf + off, len - off);
+        if (n < 0 && OC_HERRNO == OC_HEINTR) continue;
+        if (n <= 0) {
+            ok = 0;
+            break;
+        }
+        off += (size_t)n;
+    }
+    if (close(fd) < 0) ok = 0;
+    if (!ok || rename(tmp_path, dst_path) != 0) {
+        (void)unlink(tmp_path);
+        return 0;
+    }
+    return 1;
+}
 
 static void hud_diag_write(void) {
-#ifdef OC_AA_HUD_HOST_TEST
-    (void)g_diag_wrap_cnt; (void)g_diag_sess_cnt; (void)g_diag_ev_status; (void)g_diag_ev_turn;
-    (void)g_diag_ev_dist; (void)g_diag_last_status; (void)g_diag_vbs_ok; (void)g_diag_vbs_err;
-    (void)g_diag_last_icon; (void)g_diag_last_dist; (void)g_diag_last_unit; (void)g_diag_last_sync;
-    return;
-#else
-    char buf[256];
+    hud_ensure_sync();
+    pthread_mutex_lock(&g_hud_diag_lock);
+    char buf[512];
     size_t pos = 0u;
     oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, oc_aa_hud_enabled() ? 1u : 0u);
@@ -361,10 +440,32 @@ static void hud_diag_write(void) {
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_ev_turn, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " ev_ds=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_ev_dist, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nturn_ev=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_turn_ev, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " side=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_side, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " angle=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_angle, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " num=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_num, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " road_len=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_road_len, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " dist_m=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_dist_m, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " dist_e3=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_dist_e3, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " aa_unit=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_aa_unit, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\nvbs_ok=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_err=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_derr=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_derr, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_rc=");
+    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_rc, __ATOMIC_RELAXED));
+    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_rc_err=");
+    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_rc_err, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " icon=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_icon, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, " dist=");
@@ -374,16 +475,19 @@ static void hud_diag_write(void) {
     oc_hud_buf_str(buf, sizeof(buf), &pos, " sync=");
     oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
     oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
-    static const char kDiag[] = "/tmp/open-connect/hud-aa.diag";
-    int fd = open(kDiag,
-                  OC_HO_WRONLY | OC_HO_CREAT | OC_HO_TRUNC | OC_HO_NOFOLLOW | OC_HO_NONBLOCK |
-                      OC_HO_CLOEXEC,
-                  0644);
-    if (fd >= 0) {
-        (void)write(fd, buf, pos);
-        close(fd);
+
+#ifdef OC_AA_HUD_HOST_TEST
+    if (g_test_hud_diag_path[0] && g_test_hud_diag_tmp[0]) {
+        if (hud_write_atomic_file(g_test_hud_diag_tmp, g_test_hud_diag_path, buf, pos)) {
+            __atomic_add_fetch(&g_test_hud_diag_writes, 1u, __ATOMIC_RELEASE);
+        }
     }
+#else
+    static const char kDiag[] = "/tmp/open-connect/hud-aa.diag";
+    static const char kDiagTmp[] = "/tmp/open-connect/hud-aa.diag.tmp";
+    (void)hud_write_atomic_file(kDiagTmp, kDiag, buf, pos);
 #endif
+    pthread_mutex_unlock(&g_hud_diag_lock);
 }
 
 static void hud_ensure_sync(void) {
@@ -393,6 +497,7 @@ static void hud_ensure_sync(void) {
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         pthread_mutex_init(&g_hud_life_lock, NULL);
         pthread_mutex_init(&g_hud_lock, NULL);
+        pthread_mutex_init(&g_hud_diag_lock, NULL);
         __atomic_store_n(&g_hud_sync_state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_hud_sync_state, __ATOMIC_ACQUIRE) != 2) {}
@@ -594,11 +699,17 @@ static void oc_aa_nav_cb(void *ctx, const void *data) {
         }
     } else if (ev->event_type == OC_AAP_NAV_EV_TURN) {
         __atomic_add_fetch(&g_diag_ev_turn, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_turn_ev, ev->turn.turn_event, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_side, ev->turn.turn_side, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_angle, ev->turn.turn_angle, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_num, ev->turn.turn_number, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_road_len, ev->turn.road_len, __ATOMIC_RELAXED);
         uint32_t icon = map_aa_turn(ev->turn.turn_event, ev->turn.turn_side,
                                     ev->turn.turn_angle, ev->turn.turn_number);
         char new_street[OC_HUD_STREET_CAP];
         copy_road_bounded(new_street, ev->turn.road, ev->turn.road_len);
 
+        int had_turn = g_have_turn;
         int changed = (!g_have_turn || icon != g_desired_maneuver ||
                        !oc_aa_streq(new_street, g_desired_street));
         g_nav_active = 1;
@@ -606,18 +717,27 @@ static void oc_aa_nav_cb(void *ctx, const void *data) {
         g_desired_maneuver = icon;
         oc_aa_strlcpy(g_desired_street, new_street, sizeof(g_desired_street));
         if (changed) {
-            /* New maneuver: drop stale distance from prior step and wait briefly
-             * (50 ms) for the paired 0x502 distance event so HUD updates atomically. */
-            g_have_dist = 0;
-            g_desired_dist_tenths = 0u;
-            g_desired_dist_unit = OC_HUD_UNIT_NONE;
-            g_waiting_dist = 1;
-            g_wait_dist_until_ms = now + OC_HUD_COALESCE_MS;
+            if (had_turn || !g_have_dist) {
+                /* New maneuver: drop stale distance from prior step and wait briefly
+                 * (50 ms) for the paired 0x502 distance event so HUD updates atomically. */
+                g_have_dist = 0;
+                g_desired_dist_tenths = 0u;
+                g_desired_dist_unit = OC_HUD_UNIT_NONE;
+                g_waiting_dist = 1;
+                g_wait_dist_until_ms = now + OC_HUD_COALESCE_MS;
+            } else {
+                /* Initial 0x0502 arrived ahead of the first 0x0501: preserve it and
+                 * emit immediately without blanking distance. */
+                g_waiting_dist = 0;
+            }
             ++g_desired_seq;
             hud_wake_locked();
         }
     } else if (ev->event_type == OC_AAP_NAV_EV_DISTANCE) {
         __atomic_add_fetch(&g_diag_ev_dist, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_dist_m, ev->dist.distance_meters, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_dist_e3, ev->dist.display_distance_e3, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_aa_unit, ev->dist.display_distance_unit, __ATOMIC_RELAXED);
         uint16_t tenths = 0u;
         uint8_t unit = OC_HUD_UNIT_NONE;
         map_aa_distance(ev->dist.distance_meters, ev->dist.display_distance_e3,
@@ -638,7 +758,6 @@ static void oc_aa_nav_cb(void *ctx, const void *data) {
     pthread_mutex_unlock(&g_hud_lock);
 }
 
-#ifndef OC_AA_HUD_HOST_TEST
 static int hdbus_wait_writable(DBusConnection *conn, int timeout_ms) {
     if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
     int fd = -1;
@@ -663,6 +782,40 @@ static int hdbus_wait_writable(DBusConnection *conn, int timeout_ms) {
     }
 }
 
+static void hdbus_inspect_msg(DBusMessage *in) {
+    int mtype = dbus_message_get_type(in);
+    if (mtype == OC_HDBUS_MSG_ERROR) {
+        __atomic_add_fetch(&g_diag_vbs_derr, 1u, __ATOMIC_RELAXED);
+    } else if (mtype == OC_HDBUS_MSG_METHOD_RETURN) {
+        oc_hdbus_iter_t it;
+        if (dbus_message_iter_init(in, &it)) {
+            int arg_t = dbus_message_iter_get_arg_type(&it);
+            int have_rc = 0;
+            uint8_t rc = 0u;
+            if (arg_t == OC_HDBUS_TYPE_BYTE) {
+                dbus_message_iter_get_basic(&it, &rc);
+                have_rc = 1;
+            } else if (arg_t == OC_HDBUS_TYPE_UINT32) {
+                uint32_t rc32 = 0u;
+                dbus_message_iter_get_basic(&it, &rc32);
+                rc = (rc32 <= 255u) ? (uint8_t)rc32 : 255u;
+                have_rc = 1;
+            } else if (arg_t == OC_HDBUS_TYPE_INT32) {
+                int32_t rci = 0;
+                dbus_message_iter_get_basic(&it, &rci);
+                rc = (rci >= 0 && rci <= 255) ? (uint8_t)rci : 255u;
+                have_rc = 1;
+            }
+            if (have_rc) {
+                __atomic_store_n(&g_diag_vbs_rc, (int32_t)rc, __ATOMIC_RELAXED);
+                if (rc != OC_VBS_OK) {
+                    __atomic_add_fetch(&g_diag_vbs_rc_err, 1u, __ATOMIC_RELAXED);
+                }
+            }
+        }
+    }
+}
+
 static int hdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
     if (!conn || !dbus_connection_get_is_connected(conn)) return 0;
     uint32_t deadline = hud_now_ms() + (uint32_t)timeout_ms;
@@ -678,10 +831,22 @@ static int hdbus_flush_bounded(DBusConnection *conn, int timeout_ms) {
     for (;;) {
         DBusMessage *in = dbus_connection_pop_message(conn);
         if (!in) break;
+        hdbus_inspect_msg(in);
         dbus_message_unref(in);
     }
     return dbus_connection_get_is_connected(conn) ? 1 : 0;
 }
+
+#ifdef OC_AA_HUD_HOST_TEST
+int oc_test_hud_flush_bounded(DBusConnection *conn, int timeout_ms) {
+    return hdbus_flush_bounded(conn, timeout_ms);
+}
+void oc_test_hud_diag_write(void) {
+    hud_diag_write();
+}
+#endif
+
+#ifndef OC_AA_HUD_HOST_TEST
 
 static DBusConnection *hdbus_open(void) {
     static const char kAddr[] = "unix:path=/tmp/dbus_service_socket";
@@ -868,6 +1033,11 @@ static void hud_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retr
         ok2 = mock_hud_send_msg2(street, sync_bit);
     }
     if (ok1 && ok2) {
+        __atomic_add_fetch(&g_diag_vbs_ok, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_icon, maneuver, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_dist, dist_tenths, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_unit, dist_unit, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_diag_last_sync, sync_bit, __ATOMIC_RELAXED);
         *retry_pending_io = 0;
         *sync_counter = next_sync;
         last_sent->maneuver = maneuver;
@@ -881,6 +1051,7 @@ static void hud_emit_frame(void **conn_io, int *retry_pending_io, uint32_t *retr
         g_hud_ever_sent = *has_sent_io;
         pthread_mutex_unlock(&g_hud_lock);
     } else {
+        __atomic_add_fetch(&g_diag_vbs_err, 1u, __ATOMIC_RELAXED);
         if (ok1 && !is_clear) {
             *has_sent_io = 1;
             *last_valid_io = 0;
@@ -962,6 +1133,12 @@ uint32_t oc_test_hud_worker_iters(void) {
 }
 #endif
 
+static int hud_min_timeout(int cur, int cand) {
+    if (cand < 0) return cur;
+    if (cur < 0 || cand < cur) return cand;
+    return cur;
+}
+
 static void *hud_worker_main(void *arg) {
     const oc_hud_worker_arg_t *wa = (const oc_hud_worker_arg_t *)arg;
     int stop_fd = wa->stop_fd;
@@ -976,6 +1153,21 @@ static void *hud_worker_main(void *arg) {
     oc_hud_frame_t last_sent;
     oc_aa_zero(&last_sent, sizeof(last_sent));
     uint32_t seen_seq = 0u;
+
+    int diag_written = 0;
+    uint32_t diag_last_ms = 0u;
+    int diag_dirty = 0;
+    int diag_prev_active = 0;
+    int diag_prev_have_turn = 0;
+    int diag_prev_has_sent = 0;
+    uint32_t diag_prev_icon = 0u;
+    uint16_t diag_prev_dist = 0u;
+    uint8_t diag_prev_unit = 0u;
+    char diag_prev_street[OC_HUD_STREET_CAP];
+    diag_prev_street[0] = '\0';
+    uint32_t diag_prev_status = 0u;
+    uint32_t diag_prev_err_sum = 0u;
+    uint32_t diag_prev_tick_sum = 0u;
 
     while (!hud_stop_requested(stop_fd)) {
 #ifdef OC_AA_HUD_HOST_TEST
@@ -1036,8 +1228,53 @@ static void *hud_worker_main(void *arg) {
             }
         }
 
+        {
+            uint32_t cur_status = __atomic_load_n(&g_diag_last_status, __ATOMIC_RELAXED);
+            uint32_t cur_err_sum =
+                __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_derr, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_rc_err, __ATOMIC_RELAXED);
+            uint32_t cur_tick_sum =
+                __atomic_load_n(&g_diag_ev_status, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_ev_turn, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_ev_dist, __ATOMIC_RELAXED) +
+                __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED);
+            int tick_changed = (cur_tick_sum != diag_prev_tick_sum ||
+                                last_sent.dist_tenths != diag_prev_dist ||
+                                last_sent.dist_unit != diag_prev_unit);
+            int immediate = (!diag_written || active != diag_prev_active ||
+                             have_turn != diag_prev_have_turn || has_sent != diag_prev_has_sent ||
+                             last_sent.maneuver != diag_prev_icon ||
+                             !oc_aa_streq(last_sent.street, diag_prev_street) ||
+                             cur_status != diag_prev_status ||
+                             cur_err_sum != diag_prev_err_sum);
+            uint32_t now_d = hud_now_ms();
+            if (immediate || diag_dirty || tick_changed) {
+                if (immediate ||
+                    (int32_t)(now_d - diag_last_ms) >= (int32_t)OC_HUD_DIAG_THROTTLE_MS) {
+                    hud_diag_write();
+                    diag_written = 1;
+                    diag_dirty = 0;
+                    diag_last_ms = now_d;
+                    diag_prev_active = active;
+                    diag_prev_have_turn = have_turn;
+                    diag_prev_has_sent = has_sent;
+                    diag_prev_icon = last_sent.maneuver;
+                    diag_prev_dist = last_sent.dist_tenths;
+                    diag_prev_unit = last_sent.dist_unit;
+                    oc_aa_strlcpy(diag_prev_street, last_sent.street, sizeof(diag_prev_street));
+                    diag_prev_status = cur_status;
+                    diag_prev_err_sum = cur_err_sum;
+                    diag_prev_tick_sum = cur_tick_sum;
+                } else {
+                    diag_dirty = 1;
+                    int32_t rem = (int32_t)(diag_last_ms + OC_HUD_DIAG_THROTTLE_MS - now_d);
+                    timeout_ms = hud_min_timeout(timeout_ms, (rem > 0) ? (int)rem : 1);
+                }
+            }
+        }
+
         oc_hpollfd_t pfds[2];
-        hud_diag_write();
         pfds[0].fd = stop_fd;
         pfds[0].events = OC_HPOLLIN;
         pfds[0].revents = 0;
@@ -1064,6 +1301,7 @@ static void *hud_worker_main(void *arg) {
                        &last_sent, &sync_counter, OC_HUD_ICON_NONE, 0u,
                        OC_HUD_UNIT_NONE, empty, 1);
     }
+    hud_diag_write();
 #ifndef OC_AA_HUD_HOST_TEST
     if (conn) {
         dbus_connection_close((DBusConnection *)conn);
@@ -1122,7 +1360,11 @@ static void stop_hud_worker_locked(void) {
 void *oc_aa_hud_wrap_cbs(void *cbs, void *buf[OC_AAP_CBS_WORDS], void **prev_cb_out) {
     hud_ensure_sync();
     if (prev_cb_out) *prev_cb_out = NULL;
-    if (!cbs || !oc_aa_hud_enabled()) return cbs;
+    if (!oc_aa_hud_enabled()) return cbs;
+    if (!cbs) {
+        hud_diag_write();
+        return cbs;
+    }
 
     if (cbs != (void *)buf) {
         oc_aa_copy(buf, cbs, OC_AAP_CBS_WORDS * sizeof(void *));
@@ -1143,6 +1385,9 @@ void oc_aa_hud_restore_cb(void *prev_cb) {
     pthread_mutex_lock(&g_hud_lock);
     g_orig_nav_cb = (aap_nav_cb_t)prev_cb;
     pthread_mutex_unlock(&g_hud_lock);
+    if (oc_aa_hud_enabled()) {
+        hud_diag_write();
+    }
 }
 
 void oc_aa_hud_after_create(void *handle) {
@@ -1157,12 +1402,14 @@ void oc_aa_hud_after_create(void *handle) {
     int wp[2] = {-1, -1};
     if (pipe(sp) != 0) {
         pthread_mutex_unlock(&g_hud_life_lock);
+        hud_diag_write();
         return;
     }
     if (pipe(wp) != 0) {
         close(sp[0]);
         close(sp[1]);
         pthread_mutex_unlock(&g_hud_life_lock);
+        hud_diag_write();
         return;
     }
     set_pipe_flags(sp);
@@ -1193,9 +1440,11 @@ void oc_aa_hud_after_create(void *handle) {
     int rc = pthread_create(&g_hud_thread, have_attr ? &attr : NULL, hud_worker_main,
                             &g_hud_worker_arg);
     if (have_attr) (void)pthread_attr_destroy(&attr);
+    int failed = 0;
     if (rc == 0) {
         g_hud_thread_alive = 1;
     } else {
+        failed = 1;
         pthread_mutex_lock(&g_hud_lock);
         close(sp[0]);
         close(sp[1]);
@@ -1209,6 +1458,7 @@ void oc_aa_hud_after_create(void *handle) {
         pthread_mutex_unlock(&g_hud_lock);
     }
     pthread_mutex_unlock(&g_hud_life_lock);
+    if (failed) hud_diag_write();
 }
 
 void oc_aa_hud_on_stop(void *handle) {

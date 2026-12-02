@@ -42,6 +42,97 @@ extern void oc_test_hud_map_distance(int32_t dist_meters, int32_t dist_e3, uint3
                                      uint16_t *tenths_out, uint8_t *unit_out);
 extern void oc_test_hud_copy_road(char dst[OC_HUD_STREET_CAP], const char *src, uint32_t len);
 extern uint32_t oc_test_hud_worker_iters(void);
+extern void oc_test_hud_set_diag_paths(const char *path, const char *tmp_path);
+extern uint32_t oc_test_hud_diag_writes(void);
+extern void oc_test_hud_diag_write(void);
+
+typedef struct DBusConnection {
+    int connected;
+    int fd;
+    int has_outgoing;
+} DBusConnection;
+
+typedef struct DBusMessage {
+    int mtype;
+    int arg_type;
+    uint8_t u8;
+    uint32_t u32;
+    int32_t i32;
+} DBusMessage;
+
+typedef struct {
+    void *p[16];
+    uint32_t u[16];
+} t_dbus_iter_t;
+
+extern int oc_test_hud_flush_bounded(DBusConnection *conn, int timeout_ms);
+
+static DBusMessage g_dbus_q[16];
+static int g_dbus_q_head;
+static int g_dbus_q_tail;
+static int g_dbus_unrefs;
+
+static void dbus_mock_reset(void) {
+    g_dbus_q_head = 0;
+    g_dbus_q_tail = 0;
+    g_dbus_unrefs = 0;
+}
+
+static void dbus_mock_push(int mtype, int arg_type, uint8_t u8, uint32_t u32, int32_t i32) {
+    assert(g_dbus_q_tail < 16);
+    DBusMessage *m = &g_dbus_q[g_dbus_q_tail++];
+    m->mtype = mtype;
+    m->arg_type = arg_type;
+    m->u8 = u8;
+    m->u32 = u32;
+    m->i32 = i32;
+}
+
+uint32_t dbus_connection_get_is_connected(DBusConnection *conn) {
+    return (conn && conn->connected) ? 1u : 0u;
+}
+uint32_t dbus_connection_has_messages_to_send(DBusConnection *conn) {
+    return (conn && conn->has_outgoing) ? 1u : 0u;
+}
+uint32_t dbus_connection_read_write(DBusConnection *conn, int timeout_ms) {
+    (void)timeout_ms;
+    if (!conn || !conn->connected) return 0u;
+    conn->has_outgoing = 0;
+    return 1u;
+}
+DBusMessage *dbus_connection_pop_message(DBusConnection *conn) {
+    (void)conn;
+    if (g_dbus_q_head >= g_dbus_q_tail) return NULL;
+    return &g_dbus_q[g_dbus_q_head++];
+}
+uint32_t dbus_connection_get_unix_fd(DBusConnection *conn, int *fd) {
+    if (!conn || !fd) return 0u;
+    *fd = conn->fd;
+    return 1u;
+}
+int dbus_message_get_type(DBusMessage *msg) {
+    return msg ? msg->mtype : 0;
+}
+void dbus_message_unref(DBusMessage *msg) {
+    if (msg) ++g_dbus_unrefs;
+}
+uint32_t dbus_message_iter_init(DBusMessage *msg, t_dbus_iter_t *iter) {
+    memset(iter, 0, sizeof(*iter));
+    iter->p[0] = msg;
+    return (msg && msg->arg_type != 0) ? 1u : 0u;
+}
+int dbus_message_iter_get_arg_type(t_dbus_iter_t *iter) {
+    DBusMessage *m = (DBusMessage *)iter->p[0];
+    return m ? m->arg_type : 0;
+}
+void dbus_message_iter_get_basic(t_dbus_iter_t *iter, void *val) {
+    DBusMessage *m = (DBusMessage *)iter->p[0];
+    assert(m != NULL && val != NULL);
+    assert(m->arg_type == (int)'y' || m->arg_type == (int)'u' || m->arg_type == (int)'i');
+    if (m->arg_type == (int)'y') *(uint8_t *)val = m->u8;
+    else if (m->arg_type == (int)'u') *(uint32_t *)val = m->u32;
+    else if (m->arg_type == (int)'i') *(int32_t *)val = m->i32;
+}
 
 /* Public symbols exported by touch.c */
 extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
@@ -802,7 +893,8 @@ static void test_retry_backoff_partial_emit_and_edge_cases(void) {
     assert(g_recs[5].kind == 2 && g_recs[5].street[0] == '\0');
     wrapped = (nav_cb_fn)g_captured_cbs[10];
 
-    /* 5. Distance-before-turn ordering: Active -> Distance -> Turn flushes after coalesce */
+    /* 5. M3: Initial 0x0502 ahead of first 0x0501 preserves distance immediately;
+     *    subsequent 0x0501 (had_turn == 1) still drops stale distance and coalesces. */
     t_nav_status_t st_act = { 0x0500u, 1u };
     wrapped(NULL, &st_act);
     wrapped(NULL, &d1);
@@ -811,10 +903,19 @@ static void test_retry_backoff_partial_emit_and_edge_cases(void) {
     wrapped(NULL, &t1);
     assert(wait_recs(8, 1000) == 8);
     assert(g_recs[6].kind == 1 && g_recs[6].maneuver == OC_HUD_ICON_TURN_LEFT &&
-           g_recs[6].dist_unit == OC_HUD_UNIT_NONE && g_recs[6].sync_bit == 1u);
+           g_recs[6].dist_tenths == 4000u && g_recs[6].dist_unit == OC_HUD_UNIT_M &&
+           g_recs[6].sync_bit == 1u);
     assert(g_recs[7].kind == 2 && strcmp(g_recs[7].street, "Retry Rd") == 0);
+    /* Subsequent turn without paired 0x0502 clears stale 400 m and flushes after coalesce */
+    t_nav_turn_t t2 = { 0x0501u, "Second Rd", 9u, 2u, 4u, NULL, 0u, -1, -1 };
+    wrapped(NULL, &t2);
+    assert(wait_recs(10, 1000) == 10);
+    assert(g_recs[8].kind == 1 && g_recs[8].maneuver == OC_HUD_ICON_TURN_RIGHT &&
+           g_recs[8].dist_tenths == 0u && g_recs[8].dist_unit == OC_HUD_UNIT_NONE &&
+           g_recs[8].sync_bit == 2u);
+    assert(g_recs[9].kind == 2 && strcmp(g_recs[9].street, "Second Rd") == 0);
     assert(aap_destroy_session(&h2) == 0);
-    assert(g_rec_count == 10);
+    assert(g_rec_count == 12);
 
     /* 6. Partial emit failure on FIRST maneuver (msg1 succeeds, msg2 fails):
      *    immediate aap_destroy_session BEFORE retry expires MUST still emit zero-clear! */
@@ -886,6 +987,156 @@ static void test_retry_backoff_partial_emit_and_edge_cases(void) {
     assert(aap_destroy_session(&h5) == 0);
 }
 
+static int wait_diag_contains(const char *path, uint32_t min_writes, const char *needle,
+                              char *buf, size_t cap, int timeout_ms) {
+    uint32_t waited = 0u;
+    for (;;) {
+        uint32_t w = oc_test_hud_diag_writes();
+        if (w >= min_writes && access(path, F_OK) == 0) {
+            read_file_str(path, buf, cap);
+            if (!needle || strstr(buf, needle) != NULL) return 1;
+        }
+        if (waited >= (uint32_t)timeout_ms) return 0;
+        sleep_ms(2);
+        waited += 2u;
+    }
+}
+
+static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
+    char diag_path[256];
+    char diag_tmp[256];
+    char diag_buf[1024];
+    snprintf(diag_path, sizeof(diag_path), "%s/hud-aa.diag", dir);
+    snprintf(diag_tmp, sizeof(diag_tmp), "%s/hud-aa.diag.tmp", dir);
+    oc_test_hud_set_diag_paths(diag_path, diag_tmp);
+
+    void *cbs[OC_AAP_CBS_WORDS];
+    memset(cbs, 0, sizeof(cbs));
+    cbs[10] = (void *)orig_nav_cb;
+    g_hud_on = 1;
+    g_touch_on = 0;
+    reset_recs();
+
+    /* 1. Early wrap/create failure flushes atomic hud-aa.diag immediately */
+    g_create_rc = -1;
+    void *h_fail = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h_fail) == -1);
+    g_create_rc = 0;
+    assert(access(diag_path, F_OK) == 0);
+    assert(access(diag_tmp, F_OK) != 0);
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "en=1 wrap=") != NULL);
+
+    /* 2. D1: hdbus_flush_bounded inspects BYTE/UINT32/INT32/ERROR and ignores SIGNAL/empty/'s' */
+    DBusConnection fake_conn = { 1, -1, 0 };
+    dbus_mock_reset();
+    dbus_mock_push(4, 0, 0u, 0u, 0);               /* SIGNAL -> ignored */
+    dbus_mock_push(2, (int)'y', 100u, 0u, 0);      /* METHOD_RETURN byte 100 (VBS_OK) */
+    dbus_mock_push(2, 0, 0u, 0u, 0);               /* empty METHOD_RETURN -> ignored */
+    dbus_mock_push(2, (int)'s', 0u, 0u, 0);        /* non-integer METHOD_RETURN -> ignored */
+    dbus_mock_push(2, (int)'y', 7u, 0u, 0);        /* non-100 -> vbs_rc=7, vbs_rc_err=1 */
+    dbus_mock_push(3, 0, 0u, 0u, 0);               /* ERROR -> vbs_derr=1 */
+    dbus_mock_push(2, (int)'y', 0u, 0u, 0);        /* non-100 -> vbs_rc=0, vbs_rc_err=2 */
+    dbus_mock_push(3, 0, 0u, 0u, 0);               /* ERROR -> vbs_derr=2 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    assert(g_dbus_unrefs == 8);
+    oc_test_hud_diag_write();
+    assert(access(diag_tmp, F_OK) != 0);
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=0 vbs_rc_err=2") != NULL);
+
+    /* UINT32 ('u') ok & >255 clamping */
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'u', 0u, 100u, 0);      /* UINT32 100 -> vbs_rc=100, vbs_rc_err=2 */
+    dbus_mock_push(2, (int)'u', 0u, 500u, 0);      /* UINT32 >255 -> clamped 255, vbs_rc_err=3 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    assert(g_dbus_unrefs == 2);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=255 vbs_rc_err=3") != NULL);
+
+    /* INT32 ('i') ok, <0 clamping, >255 clamping, valid non-100, and trailing 's' ignored */
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'i', 0u, 0u, 100);      /* INT32 100 -> vbs_rc=100, vbs_rc_err=3 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=100 vbs_rc_err=3") != NULL);
+
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'i', 0u, 0u, -5);       /* INT32 <0 -> clamped 255, vbs_rc_err=4 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=255 vbs_rc_err=4") != NULL);
+
+    dbus_mock_reset();
+    dbus_mock_push(2, (int)'i', 0u, 0u, 300);      /* INT32 >255 -> clamped 255, vbs_rc_err=5 */
+    dbus_mock_push(2, (int)'i', 0u, 0u, 42);       /* INT32 42 -> vbs_rc=42, vbs_rc_err=6 */
+    dbus_mock_push(2, (int)'s', 0u, 0u, 0);        /* non-integer -> ignored, leaves vbs_rc=42 */
+    assert(oc_test_hud_flush_bounded(&fake_conn, 50) == 1);
+    assert(g_dbus_unrefs == 3);
+    oc_test_hud_diag_write();
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "vbs_derr=2 vbs_rc=42 vbs_rc_err=6") != NULL);
+
+    DBusConnection dead_conn = { 0, -1, 0 };
+    assert(oc_test_hud_flush_bounded(&dead_conn, 50) == 0);
+
+    /* 3. D3 + L2 throttling: roundabout turn + rapid distance ticks */
+    void *h = NULL;
+    assert(aap_create_session(g_xml_in, NULL, cbs, &h) == 0);
+    nav_cb_fn wrapped = (nav_cb_fn)g_captured_cbs[10];
+    uint32_t w_turn = oc_test_hud_diag_writes();
+    t_nav_status_t st_act = { 0x0500u, 1u };
+    t_nav_turn_t tn = { 0x0501u, "Oak Ave", 7u, 2u, 13u, NULL, 0u, 270, 3 };
+    t_nav_dist_t ds = { 0x0502u, 250, 15, 250000, 1u };
+    wrapped(NULL, &st_act);
+    wrapped(NULL, &tn);
+    wrapped(NULL, &ds);
+    assert(wait_recs(2, 1000) == 2);
+    assert(wait_diag_contains(diag_path, w_turn + 1u, "icon=46 dist=2500 unit=1 sync=1", diag_buf,
+                              sizeof(diag_buf), 1000));
+    assert(access(diag_tmp, F_OK) != 0);
+    assert(strstr(diag_buf, "turn_ev=13 side=2 angle=270 num=3 road_len=7 ") != NULL);
+    assert(strstr(diag_buf, "dist_m=250 dist_e3=250000 aa_unit=1") != NULL);
+
+    uint32_t writes_before = oc_test_hud_diag_writes();
+    for (int i = 0; i < 5; ++i) {
+        t_nav_dist_t tick = { 0x0502u, 240 - i * 10, 10, (240 - i * 10) * 1000, 1u };
+        wrapped(NULL, &tick);
+        assert(wait_recs(2 + i + 1, 1000) == 2 + i + 1);
+    }
+    uint32_t writes_after_burst = oc_test_hud_diag_writes();
+    assert(writes_after_burst - writes_before <= 1u); /* throttled! */
+    assert(wait_diag_contains(diag_path, writes_before + 1u, "dist=2000 unit=1 ", diag_buf,
+                              sizeof(diag_buf), 1000));
+
+    /* Regression: 1.2 mi -> 1.0 mi (-2 dist_tenths drop alongside +1 ev_dist +1 vbs_ok)
+     * must NOT cancel out in tick change detection; delayed .diag flush must land! */
+    uint32_t w_mi = oc_test_hud_diag_writes();
+    t_nav_dist_t ds_12 = { 0x0502u, 1931, 60, 1200, 5u }; /* 1.2 mi -> dist=12 unit=2 */
+    wrapped(NULL, &ds_12);
+    assert(wait_recs(8, 1000) == 8);
+    assert(wait_diag_contains(diag_path, w_mi + 1u, "dist=12 unit=2 ", diag_buf, sizeof(diag_buf),
+                              1000));
+
+    uint32_t w_drop = oc_test_hud_diag_writes();
+    t_nav_dist_t ds_10 = { 0x0502u, 1609, 50, 1000, 5u }; /* 1.0 mi -> dist=10 unit=2 */
+    wrapped(NULL, &ds_10);
+    assert(wait_recs(9, 1000) == 9);
+    assert(wait_diag_contains(diag_path, w_drop + 1u, "dist=10 unit=2 ", diag_buf, sizeof(diag_buf),
+                              1000));
+
+    /* 4. Post-loop teardown zero-clear flushes atomic hud-aa.diag before returning */
+    assert(aap_destroy_session(&h) == 0);
+    assert(access(diag_tmp, F_OK) != 0);
+    read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+    assert(strstr(diag_buf, "icon=0 dist=0 unit=0 sync=0") != NULL);
+
+    oc_test_hud_set_diag_paths(NULL, NULL);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2);
     test_turn_and_distance_mapping();
@@ -894,6 +1145,7 @@ int main(int argc, char **argv) {
     test_nav_cb_lifecycle_coalescing_and_asan_road();
     test_combined_wireless_hud_wrap_and_rollback();
     test_retry_backoff_partial_emit_and_edge_cases();
+    test_l2_d1_d3_atomic_diag_throttle_and_teardown(argv[1]);
     puts("AA HUD host tests PASSED");
     return 0;
 }
@@ -914,6 +1166,7 @@ int main(int argc, char **argv) {
                 "-DOC_AA_WIRELESS_HOST_TEST",
                 "-DOC_AA_HUD_HOST_TEST",
                 "-DOC_HUD_RECONNECT_MS=80u",
+                "-DOC_HUD_DIAG_THROTTLE_MS=250u",
                 f"-I{ROOT / 'cmu/features/aa'}",
                 str(harness),
                 str(ROOT / "cmu/features/aa/hud.c"),

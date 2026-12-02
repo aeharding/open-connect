@@ -740,6 +740,58 @@ f.connect();
 assert.equal(f.ctx.ocCarPlay.holding,false,'stale holding cleared when Disclaimer button is gone');
 assert.equal(f.count(),1,'CarPlay autoshow not permanently suppressed after missed mouseup');
 
+// Pressing physical Home during Mazda's 'Connecting to CarPlay' loading alerts
+// (system/SourceReconnect CarPlay, carplay/ConnectingDevice, btpairing/ConnectingDevice)
+// skips autoshow for that connection even with no DOM event, then re-arms after disconnect (#379).
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:10,params:{payload:{audioSource:'CarPlay'}}});
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:11});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),0,'physical Home during system/SourceReconnect(CarPlay) skips autoshow');
+f.session(false);
+f.connect(true);
+assert.equal(f.count(),1,'disconnect after Home-skip re-arms CarPlay autoshow');
+
+f=fixture();
+f.native('carplay','ConnectingDevice');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:12});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),0,'physical Home during carplay/ConnectingDevice skips autoshow');
+f.session(false);
+f.connect(true);
+assert.equal(f.count(),1,'disconnect after ConnectingDevice Home-skip re-arms autoshow');
+
+f=fixture();
+f.native('btpairing','ConnectingDevice');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:13});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),0,'physical Home during btpairing/ConnectingDevice skips autoshow');
+
+// Non-CarPlay SourceReconnect (e.g. BTAudio) -> Home must NOT suppress CarPlay autoshow.
+f=fixture();
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:14,params:{payload:{audioSource:'BTAudio'}}});
+f.focus('system');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:15});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),1,'non-CarPlay SourceReconnect does not suppress CarPlay autoshow');
+
+// Clicking on-screen Home (Global.IntentHome) during ConnectingDevice on a reconnect
+// (where firstConnection=false) also skips autoshow for that connection.
+f=fixture();
+f.connect(true);assert.equal(f.count(),1);
+f.session(false);
+f.native('carplay','ConnectingDevice');
+f.fw.sendEventToMmui('common','Global.IntentHome');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:16});
+f.focus('system');
+f.connect(true);
+assert.equal(f.count(),1,'Global.IntentHome during ConnectingDevice skips reconnect autoshow');
+
 }
 backgroundReplay();
 if(process.argv[3]) {

@@ -624,4 +624,48 @@ f.nativeSettings();assert.equal(f.dialog,undefined);
 f.advance(1000);
 assert.equal(f.ctx.OpenConnectCompletion,null,'visiting Settings suppresses completion locally');
 assert.equal(f.operation('dismiss').length,0);
+
+// Native CarPlay taking over screen (CarPlayUI + _browserShown=false) while an active USB upgrade
+// is running must be reclaimed via Global.IntentHome (throttled) so progress repaints and restart runs (#378).
+f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64)});
+f.pick('install');
+assert.equal(f.operation('install').length,1);
+const callsBeforeCp=f.calls.length;
+f.fw._browserShown=false;
+f.fw._focusStack=[{id:'carplay'}];
+f.fw.getCurrentApp=()=>'carplay';
+f.fw.getCurrCtxtId=()=>'CarPlayUI';
+f.fw.common.getCommonTransitionData();
+assert.equal(f.dialog,undefined,'transition tears down progress overlay');
+f.advance(250);
+const homeCalls=f.calls.slice(callsBeforeCp).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome');
+assert.equal(homeCalls.length,1,'active upgrade sends Global.IntentHome to reclaim screen from CarPlayUI');
+f.advance(250);
+const homeCallsThrottled=f.calls.slice(callsBeforeCp).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome');
+assert.equal(homeCallsThrottled.length,1,'Global.IntentHome reclaim is rate-limited');
+// Simulate MMUI returning HomeScreen -> progress repaints and completed install proceeds to restart.
+f.fw._browserShown=true;
+f.fw._focusStack=[{id:'system'}];
+f.fw.getCurrentApp=()=>'system';
+f.fw.getCurrCtxtId=()=>'HomeScreen';
+f.advance(300);
+assert.equal(f.dialog.props.contentStyle,'style27','progress overlay repaints on HomeScreen');
+f.reply(f.operation('install')[0],commit(f));
+assert.equal(f.operation('restart').length,1,'reclaimed upgrade proceeds cleanly to restart');
+
+// Safety: reverse camera (backupparking) during active upgrade must NEVER trigger Global.IntentHome.
+f=fresh();metadata(f,{installed:true,installedVersion:'0.3.0-dev.34',revision:'b'.repeat(64)});
+f.pick('install');
+const callsBeforeRev=f.calls.length;
+f.fw._focusStack=[{id:'backupparking'}];
+f.fw.getCurrentApp=()=>'backupparking';
+f.fw.getCurrCtxtId=()=>'BackupParking';
+f.fw.common.getCommonTransitionData();
+f.advance(1500);
+assert.equal(
+ f.calls.slice(callsBeforeRev).filter(c=>c[0]==='common'&&c[1]==='Global.IntentHome').length,
+ 0,
+ 'reverse camera must never be interrupted during upgrade'
+);
+
 console.log('Preemption recovery: USB chooser, unresolved modal, feedback and completion suspend/re-queue passed');

@@ -1244,9 +1244,58 @@ def _run_lifecycle_suite(
             cmu.wait_for_screen_settle(quiet_sec=1.0, timeout=10.0)
             _assert_offer_and_no_legacy_nav(cmu, nav_before_upd)
 
+            # E2E repro (#378): CarPlay natively presenting on top while an active USB Update
+            # is running must be reclaimed via Global.IntentHome so progress stays visible and
+            # restart completes cleanly instead of stalling behind CarPlayUI (_browserShown=false).
+            repro378_arm = _eval_opera_probe(
+                cmu,
+                "var fw=window.framework;"
+                "window.__oc378={inj:0,rec:0,origSend:fw.sendEventToMmui,iv:null};"
+                "fw.sendEventToMmui=function(u,ev){"
+                "if(window.__oc378&&window.__oc378.inj&&!window.__oc378.rec&&u==='common'&&ev==='Global.IntentHome'){"
+                "window.__oc378.rec=1;"
+                "fw._browserShown=true;"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:89});"
+                "fw.routeMmuiMsg({msgType:'focusStack',appIdList:[{id:'system'}]});"
+                "return;"
+                "}"
+                "return window.__oc378.origSend.apply(this,arguments);"
+                "};"
+                "var t0=Date.now();"
+                "window.__oc378.iv=setInterval(function(){"
+                "var m=window.OpenConnectMaintenance;"
+                "if(Date.now()-t0>20000){clearInterval(window.__oc378.iv);return;}"
+                "if(m&&m.busy&&m.busy()&&!window.__oc378.inj){"
+                "window.__oc378.inj=1;"
+                "clearInterval(window.__oc378.iv);"
+                "fw._browserShown=false;"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:88});"
+                "fw.routeMmuiMsg({msgType:'focusStack',appIdList:[{id:'carplay'}]});"
+                "}"
+                "},25);"
+                "return 'armed=1';",
+                timeout=15.0,
+            )
+            assert repro378_arm.get("armed") == "1", (
+                f"Failed to arm #378 CarPlay-over-upgrade probe: {repro378_arm!r}"
+            )
+
             # button2 = "Update" (cw + select)
             _confirm_dialog_button2(cmu, poll_frame, trigger=False)
-            assert cmu.wait_for_reboot_request(timeout=90.0), "USB Update did not request reboot"
+            assert cmu.wait_for_reboot_request(timeout=60.0), (
+                "USB Update did not request reboot (stalled behind CarPlayUI? #378)"
+            )
+            repro378_res = _eval_opera_probe(
+                cmu,
+                "var s=window.__oc378||{};"
+                "if(s.iv){clearInterval(s.iv);}"
+                "if(s.origSend){window.framework.sendEventToMmui=s.origSend;}"
+                "return 'inj='+(s.inj?1:0)+';rec='+(s.rec?1:0);",
+                timeout=15.0,
+            )
+            assert repro378_res.get("inj") == "1" and repro378_res.get("rec") == "1", (
+                f"Active USB Update did not reclaim screen from CarPlayUI (#378): {repro378_res!r}"
+            )
 
             cmu.eject_usb("sda1")
             cmu.reboot(ready_timeout=boot_timeout, keep_usb=False, auto_agree=False)
@@ -2139,7 +2188,11 @@ def _run_features_suite(
             # Live async Opera 12 behavioral probe (runs right before --boot-recover reboot):
             # 1) Routes real CarPlay connect/menu/SBN MMUI messages -> asserts ocCarPlay dispatches
             #    SelectCarPlay, disconnect re-arms oc107:<boot>:A, and user input cancels edge.
-            # 2) Verifies system-hook.js no longer auto-clicks carplay/androidauto NoteOnUseData
+            # 2) Verifies pressing Home (physical MMUI HomeScreen transition) during Mazda's
+            #    'Connecting to CarPlay' loading alerts (system/SourceReconnect CarPlay and
+            #    carplay/ConnectingDevice) skips CarPlay autoshow for that connection, then
+            #    re-arms cleanly after disconnect (#379).
+            # 3) Verifies system-hook.js no longer auto-clicks carplay/androidauto NoteOnUseData
             #    in Opera (#300 moved consent bypass to native carplay-dialog.so / aa.so).
             async_probe = _eval_opera_probe(
                 cmu,
@@ -2148,7 +2201,8 @@ def _run_features_suite(
                 "var boot=tok?tok.getAttribute('data-boot'):'';"
                 "var origSend=fw.sendEventToMmui;"
                 "var gotAuto=0,gotCpNote=0,gotAaNote=0,cpRearm=0,cpCancel=0;"
-                "var t0=Date.now(),timer=null;"
+                "var cpHomeSr=0,cpHomeCd=0,cpRearmAfterSkip=0;"
+                "var t0=Date.now(),timer=null,phase=0,phaseAt=0,baseAuto=0;"
                 "var st0=String(fw._frameworkState||'none');"
                 "var dEd=0,dMd=0,dRd=0,dHld=0;"
                 "function cleanup(){"
@@ -2159,12 +2213,14 @@ def _run_features_suite(
                 "var st1=String(fw._frameworkState||'none');"
                 "cleanup();"
                 "done('cp_auto='+gotAuto+';cp_rearm='+cpRearm+';cp_cancel='+cpCancel+"
+                "';cp_home_sr='+cpHomeSr+';cp_home_cd='+cpHomeCd+"
+                "';cp_rearm_skip='+cpRearmAfterSkip+"
                 "';cp_note='+gotCpNote+';aa_note='+gotAaNote+"
                 "';st0='+st0+';st1='+st1+';ed='+dEd+';md='+dMd+';rd='+dRd+';hld='+dHld);"
                 "}"
                 "try{"
                 "fw.sendEventToMmui=function(u,ev){"
-                "if(u==='system'&&ev==='SelectCarPlay'){gotAuto=1;return;}"
+                "if(u==='system'&&ev==='SelectCarPlay'){gotAuto++;return;}"
                 "if(u==='carplay'&&ev==='SelectAgree'){gotCpNote=1;return;}"
                 "if(u==='androidauto'&&ev==='SelectAndroidAuto'){gotAaNote=1;return;}"
                 "return origSend.apply(this,arguments);"
@@ -2178,7 +2234,7 @@ def _run_features_suite(
                 "timer=setInterval(function(){"
                 "try{"
                 "var now=Date.now();"
-                "if(gotAuto||now-t0>10000){"
+                "if(phase===0&&(gotAuto||now-t0>10000)){"
                 "var e0=cp.edge();"
                 "dEd=e0&&e0.delivered?1:0;"
                 "dMd=e0&&e0.menu&&e0.menu._cp&&e0.menu._cp.delivered?1:0;"
@@ -2197,6 +2253,61 @@ def _run_features_suite(
                 "if(hadEdge&&!cp.edge())cpCancel=1;"
                 "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
                 "params:{payload:{state:false}}});"
+                "baseAuto=gotAuto;"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',"
+                "contextSeq:91,params:{payload:{audioSource:'CarPlay'}}});"
+                "fw.routeMmuiMsg({msgType:'focusStack',appIdList:[{id:'system'}]});"
+                "phase=1;phaseAt=now;"
+                "}else if(phase===1&&now-phaseAt>=120){"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:92});"
+                "fw.routeMmuiMsg({msgType:'focusStack',appIdList:[{id:'system'}]});"
+                "phase=2;phaseAt=now;"
+                "}else if(phase===2&&now-phaseAt>=120){"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:true,serialId:'oc-sim-sr1'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'system',msgId:'StatusMenuCarPlayWifi',"
+                "params:{payload:{appName:'carplay',appStatus:'Available'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',"
+                "msgId:'TimedSbn_CarplayConnected',params:{payload:{}}});"
+                "phase=3;phaseAt=now;"
+                "}else if(phase===3&&now-phaseAt>=450){"
+                "cpHomeSr=(gotAuto===baseAuto)?1:0;"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:false}}});"
+                "baseAuto=gotAuto;"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'ConnectingDevice',contextSeq:93});"
+                "fw.routeMmuiMsg({msgType:'focusStack',appIdList:[{id:'carplay'}]});"
+                "phase=4;phaseAt=now;"
+                "}else if(phase===4&&now-phaseAt>=120){"
+                "fw.routeMmuiMsg({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:94});"
+                "fw.routeMmuiMsg({msgType:'focusStack',appIdList:[{id:'system'}]});"
+                "phase=5;phaseAt=now;"
+                "}else if(phase===5&&now-phaseAt>=120){"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:true,serialId:'oc-sim-cd1'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'system',msgId:'StatusMenuVisibleCarPlay',"
+                "params:{payload:{appName:'carplay',state:'Visible'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',"
+                "msgId:'TimedSbn_CarplayConnected',params:{payload:{}}});"
+                "phase=6;phaseAt=now;"
+                "}else if(phase===6&&now-phaseAt>=450){"
+                "cpHomeCd=(gotAuto===baseAuto)?1:0;"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:false}}});"
+                "baseAuto=gotAuto;"
+                "phase=7;phaseAt=now;"
+                "}else if(phase===7&&now-phaseAt>=120){"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:true,serialId:'oc-sim-rearm2'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'system',msgId:'StatusMenuVisibleCarPlay',"
+                "params:{payload:{appName:'carplay',state:'Visible'}}});"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',"
+                "msgId:'TimedSbn_CarplayConnected',params:{payload:{}}});"
+                "phase=8;phaseAt=now;"
+                "}else if(phase===8&&(gotAuto>baseAuto||now-phaseAt>=3000)){"
+                "cpRearmAfterSkip=(gotAuto>baseAuto)?1:0;"
+                "fw.routeMmuiMsg({msgType:'msg',uiaId:'carplay',msgId:'SendCPSessionState',"
+                "params:{payload:{state:false}}});"
                 "finish();"
                 "}"
                 "}catch(e){cleanup();done('err=1');}"
@@ -2206,12 +2317,15 @@ def _run_features_suite(
                 async_mode=True,
             )
             assert (
-                async_probe.get("cp_auto") == "1"
+                async_probe.get("cp_auto") == "2"
                 and async_probe.get("cp_rearm") == "1"
                 and async_probe.get("cp_cancel") == "1"
+                and async_probe.get("cp_home_sr") == "1"
+                and async_probe.get("cp_home_cd") == "1"
+                and async_probe.get("cp_rearm_skip") == "1"
                 and async_probe.get("cp_note") == "0"
                 and async_probe.get("aa_note") == "0"
-            ), f"Live Opera 12 ocCarPlay probe failed: {async_probe!r}"
+            ), f"Live Opera 12 ocCarPlay probe failed (#379): {async_probe!r}"
 
             # Verify warning.on flag and real Mazda v74 glibc 2.13 dynamic-linker resolution
             # (including -rpath) on every staged ARMv7 shared library.

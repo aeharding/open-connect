@@ -1040,6 +1040,7 @@ extern void oc_test_touch_set_diag_paths(const char *path, const char *tmp_path)
 extern uint32_t oc_test_touch_diag_writes(void);
 extern uint32_t oc_test_touch_dispatched(void);
 extern void oc_test_touch_advance_mono_ms(uint32_t delta_ms);
+extern void oc_test_touch_freeze_mono(int freeze);
 extern void oc_test_touch_reset_diag(void);
 extern size_t oc_test_touch_format_max(char buf[512]);
 
@@ -1168,7 +1169,10 @@ static void wait_ev_count(int want, int line) {
     pthread_mutex_lock(&g_ev_mu);
     while (g_ev_count < want) {
         int rc = pthread_cond_timedwait(&g_ev_cv, &g_ev_mu, &dl);
-        if (rc == ETIMEDOUT) break;
+        if (rc != 0) {
+            assert(rc == ETIMEDOUT);
+            break;
+        }
     }
     int cur = g_ev_count;
     pthread_mutex_unlock(&g_ev_mu);
@@ -1199,26 +1203,28 @@ static void wait_dispatched(uint32_t want, int line) {
 }
 
 static void wait_open_ok(int want, int line) {
+    int last = 0;
     for (int i = 0; i < 2000; ++i) {
         pthread_mutex_lock(&g_dev_mu);
-        int cur = g_open_ok_calls;
+        last = g_open_ok_calls;
         pthread_mutex_unlock(&g_dev_mu);
-        if (cur >= want) return;
+        if (last >= want) return;
         usleep(2000);
     }
-    fprintf(stderr, "line %d: expected open_ok >= %d, got %d\n", line, want, g_open_ok_calls);
+    fprintf(stderr, "line %d: expected open_ok >= %d, got %d\n", line, want, last);
     assert(0);
 }
 
 static void wait_open_err(int want, int line) {
+    int last = 0;
     for (int i = 0; i < 2000; ++i) {
         pthread_mutex_lock(&g_dev_mu);
-        int cur = g_open_err_calls;
+        last = g_open_err_calls;
         pthread_mutex_unlock(&g_dev_mu);
-        if (cur >= want) return;
+        if (last >= want) return;
         usleep(2000);
     }
-    fprintf(stderr, "line %d: expected open_err_calls >= %d, got %d\n", line, want, g_open_err_calls);
+    fprintf(stderr, "line %d: expected open_err_calls >= %d, got %d\n", line, want, last);
     assert(0);
 }
 
@@ -1264,7 +1270,7 @@ static void write_file_str(const char *path, const char *s) {
 }
 
 static void *delayed_t100(void *arg) {
-    sleep_ms(80u);
+    sleep_ms(200u);
     write_file_str((const char *)arg, "THREAD_100\n");
     return NULL;
 }
@@ -1342,9 +1348,11 @@ int main(int argc, char **argv) {
     assert(unsetenv("OC_AA_TEST_PROC_ROOT") == 0);
     assert(unsetenv("OC_AA_TEST_AAP_WAIT_MS") == 0);
 
-    /* Reader has no ev_fd yet -> first open_err flushes immediately, repeats rate-limited. */
+    /* Reader has no ev_fd yet -> first open_err flushes immediately, repeats rate-limited.
+     * Wait for 4 open_err attempts (~300 ms, well below PERIOD_MS=600 ms) so at least 3
+     * touch_diag_maybe_flush() calls have completed before asserting w_open_err <= 2u. */
     wait_writes(1u, __LINE__);
-    wait_open_err(3, __LINE__);
+    wait_open_err(4, __LINE__);
     uint32_t w_open_err = oc_test_touch_diag_writes();
     assert(w_open_err >= 1u && w_open_err <= 2u);
     read_file_str(diag_path, buf, sizeof(buf));
@@ -1395,7 +1403,10 @@ int main(int argc, char **argv) {
     wait_dispatched(5u, __LINE__);
     assert(g_ev_count == 1);
 
-    /* 3 back-to-back pure-MOVE frames in one atomic write -> coal += 2, sent += 1 (b25 via 11 ms clock step). */
+    /* 3 back-to-back pure-MOVE frames in one atomic write -> coal += 2, sent += 1 (b25 via 11 ms clock step).
+     * Freeze the test monotonic base across the three bounded bucket probes (b25/b50/b100) so OS preemption
+     * between t0 and t1 can never overflow a bucket, then unfreeze before the real 110 ms b100p sleep. */
+    oc_test_touch_freeze_mono(1);
     pthread_mutex_lock(&g_ev_mu);
     g_touch_fake_ms = 11u;
     pthread_mutex_unlock(&g_ev_mu);
@@ -1427,6 +1438,7 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(4, __LINE__);
     wait_dispatched(8u, __LINE__);
+    oc_test_touch_freeze_mono(0);
 
     /* 110 ms real sleep MOVE -> b100p + exercises real clock_gettime(CLOCK_MONOTONIC) math. */
     pthread_mutex_lock(&g_ev_mu);
@@ -1504,6 +1516,7 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x39, -1);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(16, __LINE__);
+    wait_dispatched(18u, __LINE__);
     wait_writes(w_before_up + 1u, __LINE__);
 
     /* 5b. Isolated tap after >= PERIOD_MS (600 ms in test, 5 s prod) idle must NOT flush
@@ -1516,11 +1529,13 @@ int main(int argc, char **argv) {
     emit(fifo_fd, 3, 0x36, 1200);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(17, __LINE__);
+    wait_dispatched(19u, __LINE__);
     sleep_ms(20u);
     assert(oc_test_touch_diag_writes() == w_idle);
     emit(fifo_fd, 3, 0x35, 1400);
     emit(fifo_fd, 0, 0, 0);
     wait_ev_count(18, __LINE__);
+    wait_dispatched(20u, __LINE__);
     sleep_ms(20u);
     assert(oc_test_touch_diag_writes() == w_idle);
     emit(fifo_fd, 3, 0x39, -1);

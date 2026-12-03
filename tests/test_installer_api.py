@@ -1758,3 +1758,151 @@ esac
             self.assertEqual(p.returncode, 0, (r, p.stderr))
             self.assertTrue(r["ok"])
             self.assertEqual(invoked.read_text().strip(), "--write-diag manual")
+
+    def test_aa_transport_endpoint(self):
+        """Verify lock-free aa|transport|-|- endpoint auth, gating, parsing, and fail-closed checks (#392)."""
+        api = host_api()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram = root / "tmp/open-connect"
+            sess = ram / "sessions/session-tr0001"
+            usb_sess = ram / "sessions/session-usbtr1"
+            feat = ram / "feature"
+            for d in (sess, usb_sess, feat):
+                d.mkdir(parents=True, mode=0o700)
+            ram.chmod(0o700)
+            (ram / "sessions").chmod(0o700)
+            tok = "a" * 32
+            (sess / "token").write_text(tok + "\n")
+            (usb_sess / "token").write_text(tok + "\n")
+            (ram / "runtime").symlink_to(sess)
+            (ram / "usb-runtime").symlink_to(usb_sess)
+            (feat / "aa-wireless.on").write_text("")
+            env = {
+                **os.environ,
+                "OC_HOST_ROOT": str(root),
+                "OC_HOST_NONROOT": "1",
+            }
+
+            def post_raw(tok_path, body):
+                req = (
+                    f"POST /control HTTP/1.0\r\nContent-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n{body}"
+                ).encode()
+                r = subprocess.run(
+                    [str(api), str(tok_path)],
+                    input=req,
+                    capture_output=True,
+                    env=env,
+                    timeout=5,
+                )
+                head, _, raw_body = r.stdout.partition(b"\r\n\r\n")
+                return r.returncode, head.decode(), json.loads(raw_body.decode())
+
+            unknown_resp = {"ok": True, "transport": "unknown", "active": False, "gen": 0}
+            tr_path = ram / "aa-transport"
+
+            # 1. Wrong token -> 403 Forbidden.
+            rc, head, data = post_raw(sess / "token", f"{'b' * 32}|-|aa|transport|-|-")
+            self.assertNotEqual(rc, 0)
+            self.assertIn("403 Forbidden", head)
+            self.assertEqual(data, {"ok": False, "error": "unauthorized"})
+
+            # 2. Malformed args / non-dash revision -> 400 Bad Request.
+            for bad_body in (
+                f"{tok}|-|aa|transport|1|-",
+                f"{tok}|-|aa|transport|-|1",
+                f"{tok}|{'b' * 32}|aa|transport|-|-",
+            ):
+                rc, head, _ = post_raw(sess / "token", bad_body)
+                self.assertNotEqual(rc, 0)
+                self.assertIn("400 Bad Request", head)
+
+            # 3. Missing aa-transport file -> unknown/false/0.
+            rc, head, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertIn("200 OK", head)
+            self.assertEqual(data, unknown_resp)
+
+            # 4. Valid states (wired/wireless/unknown, active 0/1, u32 boundary).
+            for raw_text, expected in (
+                (
+                    "active=1 transport=wired gen=1\n",
+                    {"ok": True, "transport": "wired", "active": True, "gen": 1},
+                ),
+                (
+                    "active=0 transport=wired gen=1\n",
+                    {"ok": True, "transport": "wired", "active": False, "gen": 1},
+                ),
+                (
+                    "active=1 transport=wireless gen=4294967295\n",
+                    {"ok": True, "transport": "wireless", "active": True, "gen": 4294967295},
+                ),
+                (
+                    "active=0 transport=unknown gen=0\n",
+                    unknown_resp,
+                ),
+            ):
+                with self.subTest(raw=raw_text):
+                    tr_path.write_text(raw_text)
+                    rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(data, expected)
+
+            # 5. Closed session, missing aa-wireless.on, and USB session are refused.
+            (sess / "closed").write_text("1\n")
+            rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+            (sess / "closed").unlink()
+
+            (feat / "aa-wireless.on").unlink()
+            rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+            (feat / "aa-wireless.on").write_text("")
+
+            rc, _, data = post_raw(usb_sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+
+            # 6. Symlink, directory, and FIFO fail closed without blocking.
+            tr_path.unlink()
+            real_target = root / "real-tr"
+            real_target.write_text("active=1 transport=wireless gen=9\n")
+            tr_path.symlink_to(real_target)
+            rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, unknown_resp)
+            tr_path.unlink()
+
+            tr_path.mkdir()
+            rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, unknown_resp)
+            tr_path.rmdir()
+
+            os.mkfifo(tr_path)
+            rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, unknown_resp)
+            tr_path.unlink()
+
+            # 7. Malformed, truncated, oversized, NUL-containing, or extra-token contents -> unknown.
+            for bad_bytes in (
+                b"",
+                b"active=1 transport=wired gen=1",
+                b"active=1 transport=wired gen=1\nextra\n",
+                b"active=2 transport=wired gen=1\n",
+                b"active=1 transport=bt gen=1\n",
+                b"active=1 transport=wired gen=01\n",
+                b"active=1 transport=wired gen=4294967296\n",
+                b"active=1 transport=wired gen=1 extra\n",
+                b"active=1 transport=wired gen=\x001\n",
+                b"active=1 transport=wired gen=" + b"1" * 120 + b"\n",
+            ):
+                with self.subTest(bad=bad_bytes):
+                    tr_path.write_bytes(bad_bytes)
+                    rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(data, unknown_resp)

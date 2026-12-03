@@ -4073,3 +4073,368 @@ int main(int argc, char **argv) {
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "AA_WIRELESS_DIAG_OK")
+
+    def test_aa_transport_state_file(self):
+        """Verify atomic /tmp/open-connect/aa-transport writes across wired, wireless, preemption, stop, reset, and symlink rejection (#392)."""
+        harness = self.folder / "aa_transport_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+struct oc_aap_touch_event;
+typedef struct {
+    uint32_t type;
+    char ip_address[128];
+    uint32_t port;
+    char bssid[128];
+    char ssid[128];
+    char passphrase[256];
+    uint32_t security_mode;
+    uint32_t num_channels;
+    uint32_t channels[10];
+    uint32_t tcp_recv_wind;
+} test_aap_update_info_t;
+
+typedef struct {
+    char ssid[128];
+    char passphrase[256];
+    char bssid[32];
+    uint32_t freq_mhz;
+    int ready;
+} test_ap_creds_t;
+
+typedef struct {
+    uint32_t msg_type;
+    uint8_t bd_addr[6];
+    char bd_addr_str[18];
+    uint32_t device_id;
+    uint32_t service_id;
+    uint32_t service_type;
+    uint32_t status;
+    char pty_path[24];
+    char serial[64];
+} test_bds_event_t;
+
+extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
+extern int aap_start_session(void *handle, void *start_info);
+extern int aap_stop_session(void *handle);
+extern int aap_destroy_session(void *handle);
+extern int eDevMgrRegisterProcess(void **out_handle, uint32_t cap, void *cb_struct, void *ctx);
+extern void oc_test_wireless_set_transport_paths(const char *path, const char *tmp_path);
+extern uint32_t oc_test_wireless_transport_writes(void);
+
+typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
+typedef void (*dm_en_cb_t)(void *dm_h, const void *info, void *ctx);
+typedef void (*dm_dis_cb_t)(void *dm_h, const void *info, const void *cause, void *ctx);
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static int g_wireless_on = 1;
+static int g_start_rc = 0;
+static uint32_t g_last_start_transport = 0;
+static status_cb_t g_status_cb = NULL;
+static dm_en_cb_t g_wrapped_en = NULL;
+static dm_dis_cb_t g_wrapped_dis = NULL;
+static void *g_dm_ctx = NULL;
+static int g_en_calls = 0;
+static int g_dis_calls = 0;
+static int g_dbus_pipe[2] = {-1, -1};
+static int g_dbus_tok = 1;
+
+static void orig_status_cb(void *ctx, const uint32_t *info) { (void)ctx; (void)info; }
+static void orig_dm_en(void *dm_h, const void *info, void *ctx) {
+    (void)dm_h; (void)info; (void)ctx;
+    pthread_mutex_lock(&g_mu);
+    ++g_en_calls;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+static void orig_dm_dis(void *dm_h, const void *info, const void *c, void *ctx) {
+    (void)dm_h; (void)info; (void)c; (void)ctx;
+    pthread_mutex_lock(&g_mu);
+    ++g_dis_calls;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+int mock_open_touch_dev(void) { return -1; }
+int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (void)arg; return -1; }
+const char *mock_xml_out_path(void) { return "/nonexistent/aa.xml"; }
+const char *mock_xml_tmp_path(void) { return "/nonexistent/aa.xml.tmp"; }
+int mock_xml_in_allowed(const char *path) { (void)path; return 0; }
+int mock_aap_send_touch_input(void *h, const struct oc_aap_touch_event *ev) { (void)h; (void)ev; return 0; }
+int mock_aa_wireless_enabled(void) { return g_wireless_on; }
+int mock_aa_warning_enabled(void) { return 0; }
+int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
+    (void)xml; (void)a1;
+    void **arr = (void **)cbs;
+    pthread_mutex_lock(&g_mu);
+    g_status_cb = arr ? (status_cb_t)arr[1] : NULL;
+    pthread_mutex_unlock(&g_mu);
+    *(uintptr_t *)handle_out = 0x55aa2001u;
+    return 0;
+}
+int mock_aap_start_session(void *h, void *si) {
+    (void)h;
+    uint32_t tr = 0;
+    memcpy(&tr, (const uint8_t *)si + 20, sizeof(tr));
+    pthread_mutex_lock(&g_mu);
+    g_last_start_transport = tr;
+    int rc = g_start_rc;
+    pthread_mutex_unlock(&g_mu);
+    return rc;
+}
+int mock_aap_stop_session(void *h) { (void)h; return 0; }
+int mock_aap_destroy_session(void *h) { (void)h; return 0; }
+int mock_aap_send_stream_focus_state(void *h, uint32_t t, uint32_t s, uint8_t u) {
+    (void)h; (void)t; (void)s; (void)u; return 0;
+}
+int mock_aap_update_info(void *h, const test_aap_update_info_t *info) { (void)h; (void)info; return 0; }
+int mock_dm_register_process(void **out_handle, uint32_t cap, void *cb_struct, void *ctx) {
+    (void)cap;
+    void **cb = (void **)cb_struct;
+    void **tbl = (void **)cb[3];
+    g_wrapped_en = (dm_en_cb_t)tbl[0];
+    g_wrapped_dis = (dm_dis_cb_t)tbl[1];
+    g_dm_ctx = ctx;
+    if (out_handle) *out_handle = (void *)(uintptr_t)0xdd000002u;
+    return 1;
+}
+int mock_dm_get_device_settings(void *dm_h, void *dev_h, uint32_t *s) { (void)dm_h; (void)dev_h; (void)s; return 1; }
+static int g_sig_dummy = 0;
+void *mock_jcidbus_signal_create(const char *p, const char *i, const char *n) { (void)p; (void)i; (void)n; return &g_sig_dummy; }
+int mock_aa_send_agree(void) { return 1; }
+int mock_jcidbus_add_boolean_param(void *c, int v) { (void)c; (void)v; return 0; }
+int mock_jcidbus_signal_send(void *c, void *s) { (void)c; (void)s; return 0; }
+void mock_jcidbus_signal_free(void *s) { (void)s; }
+int mock_nms_should_prewarm_ap(void) { return 0; }
+int mock_nms_start_ap(void) { return 1; }
+int mock_nms_get_ap_creds(test_ap_creds_t *out) { memset(out, 0, sizeof(*out)); return 0; }
+int mock_bds_send_connect(const uint8_t p[44]) { (void)p; return 1; }
+int mock_bds_send_disconnect(const uint8_t p[44]) { (void)p; return 1; }
+int mock_bds_send_connect_filter(const uint8_t p[184]) { (void)p; return 1; }
+int mock_bca_set_add_lock(void *c, int l) { (void)c; (void)l; return 1; }
+int mock_carplay_is_active(void) { return 0; }
+int mock_open_pty(const char *p) { (void)p; return -1; }
+uint32_t mock_now_ms(void) { return 10000u; }
+void *mock_dbus_open(int subscribe, int *fd_out) {
+    if (fd_out) *fd_out = subscribe ? g_dbus_pipe[0] : -1;
+    return &g_dbus_tok;
+}
+int mock_dbus_add_match(void *c, const char *r, int t) { (void)c; (void)r; (void)t; return 1; }
+int mock_dbus_is_connected(void *c) { (void)c; return 1; }
+void mock_dbus_close(void *c) { (void)c; }
+int mock_dbus_pop_bds_event(void *c, test_bds_event_t *out) {
+    (void)c; (void)out;
+    char drain[16];
+    while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
+    return 0;
+}
+
+static void read_exact(const char *path, char out[128]) {
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t n = read(fd, out, 127);
+    close(fd);
+    assert(n > 0);
+    out[n] = '\0';
+}
+
+static void assert_no_file(const char *path) {
+    struct stat st;
+    assert(lstat(path, &st) != 0 && errno == ENOENT);
+}
+
+static void wait_int(int *counter, int target) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 3;
+    pthread_mutex_lock(&g_mu);
+    while (*counter < target) {
+        int rc = pthread_cond_timedwait(&g_cv, &g_mu, &ts);
+        assert(rc == 0);
+    }
+    pthread_mutex_unlock(&g_mu);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    const char *dir = argv[1];
+    assert(pipe(g_dbus_pipe) == 0);
+    fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK);
+
+    void *dm_tbl[3] = {(void *)orig_dm_en, (void *)orig_dm_dis, NULL};
+    void *dm_cb[5] = {NULL, NULL, NULL, dm_tbl, NULL};
+    void *dm_h = NULL;
+    assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cb, (void *)(uintptr_t)0x5678u) == 1);
+
+    void *aap_cbs[19] = {0};
+    aap_cbs[1] = (void *)orig_status_cb;
+    void *aap_h = NULL;
+
+    char tpath[256], ttmp[256], buf[128];
+    snprintf(tpath, sizeof(tpath), "%s/aa-transport", dir);
+    snprintf(ttmp, sizeof(ttmp), "%s/aa-transport.tmp", dir);
+    oc_test_wireless_set_transport_paths(tpath, ttmp);
+
+    /* 1. after_create resets aa-transport atomically to active=0 transport=unknown gen=0. */
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    assert(oc_test_wireless_transport_writes() == 1u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=0 transport=unknown gen=0\n") == 0);
+    assert_no_file(ttmp);
+
+    /* 2. Failed aap_start_session (rc != 0) does NOT update aa-transport. */
+    uint8_t start_info[64] = {0};
+    uint32_t usb_tr = 1u;
+    memcpy(start_info + 20, &usb_tr, sizeof(usb_tr));
+    g_start_rc = 0x101;
+    assert(aap_start_session(&aap_h, start_info) == 0x101);
+    assert(oc_test_wireless_transport_writes() == 1u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=0 transport=unknown gen=0\n") == 0);
+
+    /* 3. Unmatched handle does NOT write aa-transport. */
+    g_start_rc = 0;
+    void *other_h = NULL;
+    assert(aap_start_session(&other_h, start_info) == 0);
+    assert(oc_test_wireless_transport_writes() == 1u);
+
+    /* 4. Successful wired aap_start_session writes active=1 transport=wired gen=1. */
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 1u);
+    assert(oc_test_wireless_transport_writes() == 2u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=1 transport=wired gen=1\n") == 0);
+    assert_no_file(ttmp);
+
+    /* 5. aap_stop_session sets active=0 while preserving last transport & gen. */
+    assert(aap_stop_session(&aap_h) == 0);
+    assert(oc_test_wireless_transport_writes() == 3u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=0 transport=wired gen=1\n") == 0);
+    assert_no_file(ttmp);
+
+    /* 6. Wireless session (TCP 0x0303 -> aap_start_session) writes active=1 transport=wireless gen=2. */
+    uint32_t tcp_conn[2] = {0x0303u, 0u};
+    g_status_cb(NULL, tcp_conn);
+    wait_int(&g_en_calls, 1);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 2u);
+    assert(oc_test_wireless_transport_writes() == 4u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=1 transport=wireless gen=2\n") == 0);
+    assert_no_file(ttmp);
+
+    /* 7. Failed wireless aap_start_session leaves previous aa-transport intact. */
+    g_start_rc = 0x102;
+    assert(aap_start_session(&aap_h, start_info) == 0x102);
+    assert(oc_test_wireless_transport_writes() == 4u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=1 transport=wireless gen=2\n") == 0);
+    g_start_rc = 0;
+
+    /* 8. Wired USB preemption stops wireless and starts wired -> gen bumps to 3. */
+    uint8_t wired_info[2184] = {0};
+    void *wired_h = (void *)(uintptr_t)0xdead0001u;
+    memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
+    g_wrapped_en(dm_h, wired_info, g_dm_ctx);
+    wait_int(&g_dis_calls, 1);
+    wait_int(&g_en_calls, 2);
+    assert(aap_stop_session(&aap_h) == 0);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=0 transport=wireless gen=2\n") == 0);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(g_last_start_transport == 1u);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=1 transport=wired gen=3\n") == 0);
+    uint8_t detach_cause[8] = {0};
+    g_wrapped_dis(dm_h, wired_info, detach_cause, g_dm_ctx);
+    assert(aap_destroy_session(&aap_h) == 0);
+
+    /* 9. Fresh aap_create_session resets transport to unknown gen=0. */
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    read_exact(tpath, buf);
+    assert(strcmp(buf, "active=0 transport=unknown gen=0\n") == 0);
+    assert(aap_destroy_session(&aap_h) == 0);
+
+    /* 10. O_NOFOLLOW symlink rejection on .tmp never clobbers canary or creates destination. */
+    char canary[256], sym_tmp[256], sym_tr[256];
+    snprintf(canary, sizeof(canary), "%s/tr-canary.txt", dir);
+    snprintf(sym_tmp, sizeof(sym_tmp), "%s/sym-tr.tmp", dir);
+    snprintf(sym_tr, sizeof(sym_tr), "%s/sym-tr", dir);
+    {
+        int cfd = open(canary, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        assert(cfd >= 0 && write(cfd, "KEEP", 4) == 4);
+        close(cfd);
+    }
+    assert(symlink(canary, sym_tmp) == 0);
+    oc_test_wireless_set_transport_paths(sym_tr, sym_tmp);
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(oc_test_wireless_transport_writes() == 0u);
+    assert_no_file(sym_tr);
+    {
+        char cbuf[8] = {0};
+        int cfd = open(canary, O_RDONLY);
+        assert(cfd >= 0 && read(cfd, cbuf, sizeof(cbuf)) == 4);
+        close(cfd);
+        assert(memcmp(cbuf, "KEEP", 4) == 0);
+    }
+    assert(aap_destroy_session(&aap_h) == 0);
+    unlink(sym_tmp);
+
+    /* 11. wireless_enabled() == 0 performs zero aa-transport writes. */
+    g_wireless_on = 0;
+    oc_test_wireless_set_transport_paths(tpath, ttmp);
+    unlink(tpath);
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+    assert(aap_start_session(&aap_h, start_info) == 0);
+    assert(aap_stop_session(&aap_h) == 0);
+    assert(aap_destroy_session(&aap_h) == 0);
+    assert(oc_test_wireless_transport_writes() == 0u);
+    assert_no_file(tpath);
+
+    close(g_dbus_pipe[0]);
+    close(g_dbus_pipe[1]);
+    puts("AA_TRANSPORT_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_transport_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_TOUCH_HOST_TEST",
+            "-DOC_AA_WIRELESS_HOST_TEST",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            str(ROOT / "cmu/features/aa/touch.c"),
+            str(ROOT / "cmu/features/aa/wireless.c"),
+            str(harness),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+
+        res = subprocess.run(
+            [str(exe), str(self.folder)], capture_output=True, text=True, timeout=20
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "AA_TRANSPORT_OK")

@@ -71,6 +71,48 @@ static int aa_dev_id_ok(const char *s) {
     for(;s[n];++n)if(s[n]<'0'||s[n]>'9'||n>=2)return 0;
     return n>0;
 }
+static void aa_transport_reply(const char *token_path) {
+    char path[512], buf[128], gen_buf[24];
+    unsigned home=parent_len(token_path,oc_length(token_path));
+    unsigned root=parent_len(token_path,parent_len(token_path,home));
+    if(!root||!path_join(path,sizeof path,token_path,root,"/aa-transport"))goto unknown;
+    long fd=oc_openat(OC_CWD,path,OC_READ,0);
+    if(fd<0)goto unknown;
+    OcMeta m;
+    int n=-1;
+    if(oc_stat((int)fd,&m)>=0&&(m.mode&OC_TYPE)==OC_REGULAR&&
+       m.uid==(unsigned)oc_owner()&&m.gid==(unsigned)oc_group()&&
+       m.size>0&&m.size<sizeof buf)
+        n=oc_text_fd((int)fd,buf,sizeof buf);
+    (void)oc_close((int)fd);
+    if(n<=0||!oc_one_line(buf))goto unknown;
+    const char *p=buf;
+    int active=0;
+    if(oc_prefix(p,"active=1 "))active=1;
+    else if(oc_prefix(p,"active=0 "))active=0;
+    else goto unknown;
+    p+=9;
+    const char *tr=0;
+    if(oc_prefix(p,"transport=wired ")){tr="wired";p+=16;}
+    else if(oc_prefix(p,"transport=wireless ")){tr="wireless";p+=19;}
+    else if(oc_prefix(p,"transport=unknown ")){tr="unknown";p+=18;}
+    else goto unknown;
+    if(!oc_prefix(p,"gen="))goto unknown;
+    p+=4;
+    oc_u64 gen=0;
+    if((p[0]=='0'&&p[1])||!oc_decimal(p,&gen)||gen>0xffffffffULL)goto unknown;
+    oc_u64_dec(gen,gen_buf);
+    send_text("{\"ok\":true,\"transport\":\"");
+    send_text(tr);
+    send_text("\",\"active\":");
+    send_text(active?"true":"false");
+    send_text(",\"gen\":");
+    send_text(gen_buf);
+    send_text("}\n");
+    return;
+unknown:
+    send_text("{\"ok\":true,\"transport\":\"unknown\",\"active\":false,\"gen\":0}\n");
+}
 /* Discovery only: the runner offers one immutable pair after its final entry
  * checks. The installed listener never executes shell or takes the writer lock.
  * Capture one canonical session, then fence the pointer before returning it. */
@@ -177,7 +219,7 @@ static int run(int argc,char **argv) {
            !(touch?oc_touch_mode(fields[5]):oc_bit(fields[5])))goto bad;
     }else if(oc_equal(op,"aa")){
         if(!oc_equal(fields[1],"-"))goto bad;
-        if(oc_equal(fields[3],"devices")){
+        if(oc_equal(fields[3],"devices")||oc_equal(fields[3],"transport")){
             if(!oc_equal(fields[4],"-")||!oc_equal(fields[5],"-"))goto bad;
         }else if(oc_equal(fields[3],"connect")||oc_equal(fields[3],"disconnect")){
             if(!aa_dev_id_ok(fields[4])||!oc_equal(fields[5],"-"))goto bad;
@@ -205,6 +247,7 @@ static int run(int argc,char **argv) {
             send_text("{\"ok\":false,\"error\":\"invalid_request\"}\n");
             return 0;
         }
+        if(oc_equal(fields[3],"transport")) { aa_transport_reply(argv[1]); return 0; }
         return oc_aa_ctl_handle(fields[3],fields[4])?0:1;
     }
     int handled=oc_api_handle(argv[1],fields[1],op,fields[3],fields[4],fields[5]);

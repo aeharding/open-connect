@@ -45,6 +45,21 @@ class OfflineRunnerTests(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
 
+        tests_dir = str(run_offline.ROOT / "tests")
+        with (
+            mock.patch.dict(os.environ, {"OC_WORKSPACE": str(run_offline.ROOT)}),
+            mock.patch.object(
+                run_offline.sys, "path", [tests_dir, str(run_offline.ROOT), *run_offline.sys.path]
+            ),
+        ):
+            suite = unittest.defaultTestLoader.discover(
+                tests_dir, top_level_dir=str(run_offline.ROOT)
+            )
+        expected = sorted(case.id() for case in run_offline._iter_cases(suite))
+
+        runs_dir = run_offline.ROOT / "runs/tests"
+        before_runs = sorted(p.name for p in runs_dir.iterdir()) if runs_dir.exists() else None
+
         bufs: list[str] = []
         for idx in range(1, 5):
             buf = io.StringIO()
@@ -52,7 +67,11 @@ class OfflineRunnerTests(unittest.TestCase):
                 rc = run_offline.main(["--shard", f"{idx}/4", "--list-tests"])
             self.assertEqual(rc, 0)
             bufs.extend(line for line in buf.getvalue().splitlines() if line)
+
+        after_runs = sorted(p.name for p in runs_dir.iterdir()) if runs_dir.exists() else None
+        self.assertEqual(after_runs, before_runs)
         self.assertEqual(len(bufs), len(set(bufs)))
+        self.assertEqual(sorted(bufs), expected)
         self.assertTrue(any(line.startswith("tests.test_boot.") for line in bufs))
 
     def test_failed_test_cases_preserved_directly_without_reload(self):

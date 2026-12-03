@@ -40,8 +40,8 @@ prepare_sources() {
       cp /etc/apt/sources.list.d/ubuntu.sources "$dir/sources.list.d/ubuntu.sources"
     else
       sed -E \
-        -e 's|mirror\+file:[^[:space:]]+|http://archive.ubuntu.com/ubuntu/|g' \
-        -e 's|https?://azure\.archive\.ubuntu\.com/ubuntu/?|http://archive.ubuntu.com/ubuntu/|g' \
+        -e 's#mirror\+file:[^[:space:]]+#http://archive.ubuntu.com/ubuntu/#g' \
+        -e 's#https?://azure\.archive\.ubuntu\.com/ubuntu/?([[:space:]]|$)#http://archive.ubuntu.com/ubuntu/\1#g' \
         /etc/apt/sources.list.d/ubuntu.sources > "$dir/sources.list.d/ubuntu.sources"
     fi
   elif [ -f /etc/apt/sources.list ]; then
@@ -49,8 +49,8 @@ prepare_sources() {
       cp /etc/apt/sources.list "$dir/sources.list"
     else
       sed -E \
-        -e 's|mirror\+file:[^[:space:]]+|http://archive.ubuntu.com/ubuntu/|g' \
-        -e 's|https?://azure\.archive\.ubuntu\.com/ubuntu/?|http://archive.ubuntu.com/ubuntu/|g' \
+        -e 's#mirror\+file:[^[:space:]]+#http://archive.ubuntu.com/ubuntu/#g' \
+        -e 's#https?://azure\.archive\.ubuntu\.com/ubuntu/?([[:space:]]|$)#http://archive.ubuntu.com/ubuntu/\1#g' \
         /etc/apt/sources.list > "$dir/sources.list"
     fi
   else
@@ -107,19 +107,20 @@ attempt_download() {
 
   ACTIVE_OPTS=("${opts[@]}")
 
-  "${SUDO[@]}" timeout --kill-after=10 "$update_timeout" \
+  "${SUDO[@]}" timeout -v --kill-after=10 "$update_timeout" \
     apt-get "${opts[@]}" update -qq || return 1
 
   resolve_packages "${opts[@]}"
 
-  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout --kill-after=10 "$download_timeout" \
+  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive timeout -v --kill-after=10 "$download_timeout" \
     apt-get "${opts[@]}" install -y --no-install-recommends --download-only "${RESOLVED_PKGS[@]}" || return 1
 }
 
 ACTIVE_OPTS=()
 if ! attempt_download primary 30 45; then
   echo "::warning::Primary Ubuntu apt mirror failed or timed out; retrying via archive.ubuntu.com" >&2
-  "${SUDO[@]}" rm -f /var/cache/apt/archives/partial/*.deb /var/lib/apt/lists/partial/* || true
+  "${SUDO[@]}" find /var/cache/apt/archives/partial /var/lib/apt/lists/partial \
+    -mindepth 1 -maxdepth 1 -type f -delete || true
   attempt_download fallback 45 90
 fi
 

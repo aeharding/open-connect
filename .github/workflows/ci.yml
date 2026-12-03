@@ -142,7 +142,8 @@ jobs:
           command -v ld.lld >/dev/null || missing+=(lld)
           command -v llvm-objcopy >/dev/null || missing+=(llvm)
           command -v busybox >/dev/null || missing+=(busybox)
-          if python tests/run_offline.py --shard "${{ matrix.shard }}" --list-tests | grep -E '^tests\.test_boot\.' >/dev/null; then
+          shard_tests="$(python tests/run_offline.py --shard "${{ matrix.shard }}" --list-tests)"
+          if grep -Eq '^tests\.test_boot\.' <<< "$shard_tests"; then
             if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
               missing+=(ffmpeg)
             fi

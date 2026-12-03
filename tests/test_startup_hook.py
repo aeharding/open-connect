@@ -1307,6 +1307,339 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
+    def test_diag_watcher_arms_disarms_and_handles_mark_req_security_cooldown_and_ticks_reset(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        hook_src = (ASSETS / "startup-hook.sh").read_text()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram = root / "ram"
+            (ram / "ignition").mkdir(parents=True)
+            ram.chmod(0o700)
+            (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+            mnt_sda1 = root / "mnt/sda1"
+            mnt_sda1.mkdir(parents=True)
+            sentinel = mnt_sda1 / "open-connect-log"
+            acc_val = root / "acc_value"
+            acc_val.write_text("1\n")
+            uptime = root / "uptime"
+            uptime.write_text("100.00 50.00\n")
+            canary = root / "canary.txt"
+            canary.write_text("KEEP")
+            bad_owner_flag = root / "bad_owner.flag"
+
+            # Pre-seed stale diag-armed and diag-mark.req while has_usb=0.
+            (ram / "diag-armed").write_text("")
+            (ram / "diag-armed").chmod(0o600)
+            (ram / "diag-mark.req").write_text("1\n")
+            (ram / "diag-mark.req").chmod(0o600)
+
+            tools = root / "tools"
+            tools.mkdir(mode=0o700)
+            logger_log = root / "logger.log"
+            (tools / "stat").write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "a = sys.argv[1:]\n"
+                "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
+                "p = Path(a[-1])\n"
+                "st = p.lstat()\n"
+                f"bad_owner = Path({str(bad_owner_flag)!r}).exists() and p.name == 'diag-mark.req'\n"
+                "vals = {\n"
+                "    'a': format(st.st_mode & 0o777, 'o'),\n"
+                "    'u': 1000 if bad_owner else 0,\n"
+                "    'g': 1000 if bad_owner else 0,\n"
+                "}\n"
+                "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
+                "print(fmt)\n"
+            )
+            (tools / "stat").chmod(0o700)
+            (tools / "logger").write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"with open({str(logger_log)!r}, 'a') as f:\n"
+                "    f.write('|'.join(sys.argv[1:]) + '\\n')\n"
+            )
+            (tools / "logger").chmod(0o700)
+
+            events_log = root / "events.log"
+            checks_log = root / "checks.log"
+            step_file = root / "step.count"
+            step_file.write_text("0\n")
+            pid_file = root / "watcher.pid"
+
+            step_sleep = root / "step-sleep"
+            step_sleep.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"ram = Path({str(ram)!r})\n"
+                f"sentinel = Path({str(sentinel)!r})\n"
+                f"uptime = Path({str(uptime)!r})\n"
+                f"canary = Path({str(canary)!r})\n"
+                f"bad_owner = Path({str(bad_owner_flag)!r})\n"
+                f"checks = Path({str(checks_log)!r})\n"
+                f"step_f = Path({str(step_file)!r})\n"
+                "s = int(step_f.read_text().strip())\n"
+                "armed = ram / 'diag-armed'\n"
+                "req = ram / 'diag-mark.req'\n"
+                "if s == 0:\n"
+                "    assert not armed.exists() and not armed.is_symlink(), 'stale diag-armed kept'\n"
+                "    assert not req.exists() and not req.is_symlink(), 'stale diag-mark.req kept'\n"
+                "    armed.symlink_to(canary)\n"
+                "    sentinel.write_text('')\n"
+                "    checks.open('a').write('s0:disarmed_clean\\n')\n"
+                "elif s == 1:\n"
+                "    assert armed.is_file() and not armed.is_symlink()\n"
+                "    assert (armed.lstat().st_mode & 0o777) == 0o600\n"
+                "    assert canary.read_text() == 'KEEP'\n"
+                "    req.symlink_to(canary)\n"
+                "    checks.open('a').write('s1:armed_0600\\n')\n"
+                "elif s == 2:\n"
+                "    assert not req.exists() and not req.is_symlink()\n"
+                "    assert canary.read_text() == 'KEEP'\n"
+                "    req.write_text('2\\n')\n"
+                "    req.chmod(0o644)\n"
+                "    checks.open('a').write('s2:symlink_rejected\\n')\n"
+                "elif s == 3:\n"
+                "    assert not req.exists()\n"
+                "    req.write_text('3\\n')\n"
+                "    req.chmod(0o600)\n"
+                "    bad_owner.write_text('1')\n"
+                "    checks.open('a').write('s3:mode644_rejected\\n')\n"
+                "elif s == 4:\n"
+                "    assert not req.exists()\n"
+                "    bad_owner.unlink(missing_ok=True)\n"
+                "    checks.open('a').write('s4:owner_rejected\\n')\n"
+                "elif s == 28:\n"
+                "    uptime.write_text('200.00 50.00\\n')\n"
+                "    req.write_text('200000\\n')\n"
+                "    req.chmod(0o600)\n"
+                "elif s == 29:\n"
+                "    assert not req.exists()\n"
+                "    checks.open('a').write('s29:mark1_done\\n')\n"
+                "elif s == 30:\n"
+                "    uptime.write_text('215.00 50.00\\n')\n"
+                "    req.write_text('215000\\n')\n"
+                "    req.chmod(0o600)\n"
+                "elif s == 31:\n"
+                "    assert not req.exists()\n"
+                "    uptime.write_text('220.00 50.00\\n')\n"
+                "    req.write_text('220000\\n')\n"
+                "    req.chmod(0o600)\n"
+                "    checks.open('a').write('s31:cooldown_suppressed\\n')\n"
+                "elif s == 32:\n"
+                "    assert not req.exists()\n"
+                "    sentinel.unlink()\n"
+                "    req.write_text('stale\\n')\n"
+                "    req.chmod(0o600)\n"
+                "    checks.open('a').write('s32:mark2_done\\n')\n"
+                "elif s == 33:\n"
+                "    assert not armed.exists() and not armed.is_symlink()\n"
+                "    assert not req.exists() and not req.is_symlink()\n"
+                "    checks.open('a').write('s33:unplug_disarmed\\n')\n"
+                "    (ram / 'boot-id').unlink()\n"
+                "step_f.write_text(f'{s + 1}\\n')\n"
+            )
+            step_sleep.chmod(0o700)
+
+            start = hook_src.index("oc_finish_selection() {")
+            end = hook_src.index('\n        if test "$oc_result" = 95', start)
+            fn_src = hook_src[start:end]
+            fn_src = fn_src.replace(
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                f"PATH={shlex.quote(str(tools))}:/usr/bin:/bin:/usr/sbin:/sbin",
+            )
+            fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+            fn_src = fn_src.replace(
+                "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+            )
+            fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+            fn_src = fn_src.replace("/proc/uptime", str(uptime))
+            fn_src = fn_src.replace("sleep 2", f"{shlex.quote(str(step_sleep))} 2")
+            fn_src = fn_src.replace("sleep 1", f"{shlex.quote(str(step_sleep))} 1")
+            fn_src = fn_src.replace(
+                "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+            )
+            stub = (
+                "oc_diag_run() {\n"
+                f"  read -r s < {shlex.quote(str(step_file))}\n"
+                f'  if [ "$1" = mark ] && [ -e {shlex.quote(str(ram / "diag-mark.req"))} ]; then\n'
+                f'    printf "mark@%s:STILL_EXISTS\\n" "$s" >> {shlex.quote(str(events_log))}\n'
+                "  else\n"
+                f'    printf "%s@%s\\n" "$1" "$s" >> {shlex.quote(str(events_log))}\n'
+                "  fi\n"
+                "  return 0\n"
+                "}\n"
+            )
+            driver = root / "watch.sh"
+            driver.write_text(stub + "oc_result=0\n" + fn_src + "\noc_finish_selection\n")
+            res = subprocess.run([*shell, str(driver)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            wpid = int(pid_file.read_text().strip())
+            try:
+                deadline = time.monotonic() + 5.0
+                exited = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(wpid, 0)
+                    except ProcessLookupError:
+                        exited = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(exited, f"watcher pid {wpid} did not exit cleanly")
+                self.assertEqual(
+                    checks_log.read_text().splitlines(),
+                    [
+                        "s0:disarmed_clean",
+                        "s1:armed_0600",
+                        "s2:symlink_rejected",
+                        "s3:mode644_rejected",
+                        "s4:owner_rejected",
+                        "s29:mark1_done",
+                        "s31:cooldown_suppressed",
+                        "s32:mark2_done",
+                        "s33:unplug_disarmed",
+                    ],
+                )
+                # Note: step 29 mark reset ticks=0, so no spurious periodic at step 30!
+                self.assertEqual(
+                    events_log.read_text().splitlines(),
+                    ["boot@1", "mark@29", "mark@32"],
+                )
+                self.assertEqual(
+                    logger_log.read_text().splitlines(),
+                    [
+                        "-t|open-connect|diag_mark reason=mark",
+                        "-t|open-connect|diag_mark reason=mark",
+                    ],
+                )
+            finally:
+                try:
+                    os.kill(wpid, 9)
+                except ProcessLookupError:
+                    pass
+
+    def test_diag_watcher_acc_off_preempts_diag_mark_req(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        hook_src = (ASSETS / "startup-hook.sh").read_text()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram = root / "ram"
+            (ram / "ignition").mkdir(parents=True)
+            ram.chmod(0o700)
+            (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+            mnt_sda1 = root / "mnt/sda1"
+            mnt_sda1.mkdir(parents=True)
+            (mnt_sda1 / "open-connect-log").write_text("")
+            acc_val = root / "acc_value"
+            acc_val.write_text("1\n")
+            uptime = root / "uptime"
+            uptime.write_text("100.00 50.00\n")
+            tools = root / "tools"
+            tools.mkdir(mode=0o700)
+            logger_log = root / "logger.log"
+            (tools / "stat").write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "a = sys.argv[1:]\n"
+                "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
+                "st = Path(a[-1]).lstat()\n"
+                "vals = {'a': format(st.st_mode & 0o777, 'o'), 'u': 0, 'g': 0}\n"
+                "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
+                "print(fmt)\n"
+            )
+            (tools / "stat").chmod(0o700)
+            (tools / "logger").write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"with open({str(logger_log)!r}, 'a') as f:\n"
+                "    f.write('|'.join(sys.argv[1:]) + '\\n')\n"
+            )
+            (tools / "logger").chmod(0o700)
+
+            events_log = root / "events.log"
+            step_file = root / "step.count"
+            step_file.write_text("0\n")
+            pid_file = root / "watcher.pid"
+
+            step_sleep = root / "step-sleep"
+            step_sleep.write_text(
+                "#!/bin/sh\n"
+                'if [ "$1" = 1 ]; then exit 0; fi\n'
+                f"read -r s < {shlex.quote(str(step_file))}\n"
+                "s=$((s + 1))\n"
+                f'printf "%s\\n" "$s" > {shlex.quote(str(step_file))}\n'
+                'if [ "$s" -eq 1 ]; then\n'
+                f'  printf "0\\n" > {shlex.quote(str(acc_val))}\n'
+                f'  printf "100000\\n" > {shlex.quote(str(ram / "diag-mark.req"))}\n'
+                f"  chmod 600 {shlex.quote(str(ram / 'diag-mark.req'))}\n"
+                'elif [ "$s" -ge 3 ]; then\n'
+                f"  rm -f {shlex.quote(str(ram / 'boot-id'))}\n"
+                "fi\n"
+            )
+            step_sleep.chmod(0o700)
+
+            start = hook_src.index("oc_finish_selection() {")
+            end = hook_src.index('\n        if test "$oc_result" = 95', start)
+            fn_src = hook_src[start:end]
+            fn_src = fn_src.replace(
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                f"PATH={shlex.quote(str(tools))}:/usr/bin:/bin:/usr/sbin:/sbin",
+            )
+            fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+            fn_src = fn_src.replace(
+                "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+            )
+            fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+            fn_src = fn_src.replace("/proc/uptime", str(uptime))
+            fn_src = fn_src.replace("sleep 2", f"{shlex.quote(str(step_sleep))} 2")
+            fn_src = fn_src.replace("sleep 1", f"{shlex.quote(str(step_sleep))} 1")
+            fn_src = fn_src.replace(
+                "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+            )
+            stub = (
+                "oc_diag_run() {\n"
+                f"  read -r s < {shlex.quote(str(step_file))}\n"
+                f'  printf "%s@%s\\n" "$1" "$s" >> {shlex.quote(str(events_log))}\n'
+                "  return 0\n"
+                "}\n"
+            )
+            driver = root / "watch.sh"
+            driver.write_text(stub + "oc_result=0\n" + fn_src + "\noc_finish_selection\n")
+            res = subprocess.run([*shell, str(driver)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            wpid = int(pid_file.read_text().strip())
+            try:
+                deadline = time.monotonic() + 5.0
+                exited = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(wpid, 0)
+                    except ProcessLookupError:
+                        exited = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(exited, f"watcher pid {wpid} did not exit cleanly")
+                self.assertEqual(events_log.read_text().splitlines(), ["boot@0", "acc_off@1"])
+                self.assertFalse(logger_log.exists())
+                # diag-mark.req was NOT consumed while acc=0.
+                self.assertTrue((ram / "diag-mark.req").is_file())
+            finally:
+                try:
+                    os.kill(wpid, 9)
+                except ProcessLookupError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3741,6 +3741,7 @@ class NativeInstall(unittest.TestCase):
             sample_log = root / "running.log"
             sample_log.write_text(
                 "CMU_NATIVE_BYPASS QuickStart ok\n"
+                "open-connect diag_mark reason=mark\n"
                 "open-connect OCUSB|0123456789abcdef0123456789abcdef|start\n"
                 "open-connect session token=abcdef0123456789\n"
                 "CarPlay ssid=MyHomeWiFi psk=secret123\n"
@@ -4159,6 +4160,7 @@ class NativeInstall(unittest.TestCase):
             sys_log_out = flt.stdout.split("=== SYSTEM LOG (filtered) ===\n", 1)[1]
             for expected_log in (
                 "CMU_NATIVE_BYPASS QuickStart ok",
+                "open-connect diag_mark reason=mark",
                 "wlcore tx_retries=42 ok",
                 "TouchScreen event rate=50Hz",
                 "TUI reader thread: errno = 2",
@@ -4278,6 +4280,128 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("=== NETWORK ===\n", flt_acc.stdout)
             self.assertIn("=== DMESG (tail) ===\n", flt_acc.stdout)
             self.assertIn("=== SYSTEM LOG (filtered) ===\n", flt_acc.stdout)
+
+            # 10) Quick "Mark moment" export (--write-diag mark):
+            #     strictly requires regular non-symlink open-connect-log BEFORE RW remount,
+            #     writes reason=mark to root open-connect-diagnostics.txt, diag-NNN.txt,
+            #     index.txt, and pinned manual-NNN.txt (surviving periodic ring rotation),
+            #     enforces symlink guards before RW remount, and keeps tight-space pinning best-effort.
+            #     Also verify session.sh --diag-body mark captures full wireless/input/syslog sections.
+            flt_mark = subprocess.run(
+                ["sh", str(sess_log_test), "--diag-body", "mark"],
+                env=s_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=True,
+            )
+            self.assertIn("--- interrupts ---", flt_mark.stdout)
+            self.assertIn("=== WIRELESS ===\n", flt_mark.stdout)
+            self.assertIn("--- devmgr_debug (non-ping tail) ---", flt_mark.stdout)
+            self.assertIn("open-connect diag_mark reason=mark", flt_mark.stdout)
+
+            # 10a) Without open-connect-log -> refused BEFORE RW remount (unlike manual!).
+            (vol / "open-connect-log").unlink()
+            mounts_p.write_text(base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n")
+            os.utime(mounts_p, (1, 1))
+            r_mark_no = run_diag("mark", "mark-no-trigger\n")
+            self.assertNotEqual(r_mark_no.returncode, 0)
+            self.assertEqual(r_mark_no.stdout.strip(), "usb_not_found")
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+
+            # 10b) Symlink open-connect-log -> refused BEFORE RW remount.
+            (vol / "open-connect-log").symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_mark_sym = run_diag("mark", "mark-sym-trigger\n")
+            self.assertNotEqual(r_mark_sym.returncode, 0)
+            self.assertEqual(r_mark_sym.stdout.strip(), "usb_not_found")
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            (vol / "open-connect-log").unlink()
+
+            # 10c) Regular open-connect-log on RO VFAT (even alongside a 2nd non-trigger USB drive)
+            #      writes reason=mark to root open-connect-diagnostics.txt, diag-NNN.txt,
+            #      index.txt, and pinned manual-NNN.txt, then restores RO.
+            mounts_p.write_text(
+                base_mounts
+                + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+                + "/dev/sdb1 /tmp/mnt/sdb1 vfat ro,noatime 0 0\n"
+            )
+            (vol / "open-connect-log").write_text("")
+            mark_slot, mark_seq = (int(x) for x in (log_dir / "index.txt").read_text().split())
+            r_mark_ok = run_diag("mark", "mark-moment-body\n")
+            self.assertEqual(r_mark_ok.returncode, 0, r_mark_ok.stderr)
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
+            mark_text = diag_p.read_text()
+            self.assertIn("reason=mark\n", mark_text)
+            self.assertIn(f"ring_slot={mark_slot}\n", mark_text)
+            self.assertIn(f"ring_seq={mark_seq}\n", mark_text)
+            self.assertIn("mark-moment-body\n", mark_text)
+            mark_diag_p = log_dir / f"diag-{mark_slot:03d}.txt"
+            mark_pin_p = log_dir / f"manual-{mark_slot:03d}.txt"
+            self.assertEqual(mark_diag_p.read_text(), mark_text)
+            self.assertEqual(mark_pin_p.read_text(), mark_text)
+            self.assertFalse((log_dir / "manual.tmp").exists())
+            self.assertFalse((vol / "open-connect-diagnostics.txt.tmp").exists())
+            self.assertEqual(
+                (log_dir / "index.txt").read_text(), f"{(mark_slot + 1) % 720} {mark_seq + 1}\n"
+            )
+
+            # Subsequent periodic snapshot (including wrapping over diag-{mark_slot}) leaves
+            # pinned manual-{mark_slot}.txt and root open-connect-diagnostics.txt intact!
+            (log_dir / "index.txt").write_text(f"{mark_slot} {mark_seq + 720}\n")
+            r_mark_wrap = run_diag("periodic", "wrapped-periodic-body\n")
+            self.assertEqual(r_mark_wrap.returncode, 0, r_mark_wrap.stderr)
+            self.assertIn("wrapped-periodic-body\n", mark_diag_p.read_text())
+            self.assertEqual(mark_pin_p.read_text(), mark_text)
+            self.assertEqual(diag_p.read_text(), mark_text)
+
+            # 10d) Symlinked manual-NNN.txt, manual.tmp, open-connect-diagnostics.txt, and .tmp
+            #      are all refused BEFORE RW remount on reason=mark.
+            next_mark_slot = (mark_slot + 1) % 720
+            for sym_path in (
+                log_dir / f"manual-{next_mark_slot:03d}.txt",
+                log_dir / "manual.tmp",
+                vol / "open-connect-diagnostics.txt.tmp",
+            ):
+                with self.subTest(mark_symlink=sym_path.name):
+                    sym_path.symlink_to(outside)
+                    os.utime(mounts_p, (1, 1))
+                    r_sym = run_diag("mark", "nope-mark-sym\n")
+                    self.assertNotEqual(r_sym.returncode, 0)
+                    self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+                    self.assertEqual(outside.read_text(), "keep\n")
+                    sym_path.unlink()
+
+            diag_p.unlink()
+            diag_p.symlink_to(outside)
+            os.utime(mounts_p, (1, 1))
+            r_sym_mroot = run_diag("mark", "nope-mark-root\n")
+            self.assertNotEqual(r_sym_mroot.returncode, 0)
+            self.assertEqual(mounts_p.stat().st_mtime_ns, 1_000_000_000)
+            self.assertEqual(outside.read_text(), "keep\n")
+            diag_p.unlink()
+            diag_p.write_text(mark_text)
+
+            # 10e) Tight-space failure while pinning manual-NNN.txt stays best-effort,
+            #      cleans up manual.tmp, still writes root + diag-NNN + index.txt, restores RO.
+            pin_fail_name = f"manual-{next_mark_slot:03d}.txt"
+            r_mark_nospace = subprocess.run(
+                [str(inst_bin), "--write-diag", "mark"],
+                input="mark-nospace-body\n",
+                env={**env, "OC_HOST_DIAG_WRITE_FAIL": pin_fail_name},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_mark_nospace.returncode, 0, r_mark_nospace.stderr)
+            self.assertFalse((log_dir / "manual.tmp").exists())
+            self.assertFalse((log_dir / pin_fail_name).exists())
+            self.assertIn("reason=mark\n", diag_p.read_text())
+            self.assertIn("mark-nospace-body\n", diag_p.read_text())
+            self.assertIn(
+                "mark-nospace-body\n", (log_dir / f"diag-{next_mark_slot:03d}.txt").read_text()
+            )
+            self.assertIn("/tmp/mnt/sda1 vfat ro,noatime", mounts_p.read_text())
 
     def test_fresh_install_preflight_console_and_startup_refusals(self):
         with tempfile.TemporaryDirectory() as td:

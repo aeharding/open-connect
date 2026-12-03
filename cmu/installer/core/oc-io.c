@@ -89,6 +89,15 @@ void oc_sleep_ms(unsigned ms) {
     ts.tv_nsec=(long)(ms%1000u)*1000000L;
     (void)nanosleep(&ts,0);
 }
+int oc_mono_ms(oc_u64 *out) {
+    struct timespec ts;
+    if (!out || clock_gettime(CLOCK_MONOTONIC,&ts)!=0) return 0;
+    if (ts.tv_sec<0 || ts.tv_nsec<0 || ts.tv_nsec>=1000000000L) return 0;
+    oc_u32 x=(oc_u32)ts.tv_nsec>>6;
+    oc_u32 ms=(oc_u32)(((oc_u64)x*70368745ULL)>>40);
+    *out=(oc_u64)ts.tv_sec*1000ULL+(oc_u64)ms;
+    return 1;
+}
 long oc_fork(void) { pid_t p=fork(); return p<0?-errno:(long)p; }
 long oc_waitpid_sync(int pid, int *status) {
     for (;;) {
@@ -331,6 +340,16 @@ void oc_sleep_ms(unsigned ms) {
     while (ms>=1000u) { __asm__ volatile("" : "+r"(ms)); ms-=1000u; ++sec; }
     struct { long sec, nsec; } ts={(long)sec,(long)ms*1000000L};
     (void)oc_syscall4(162,(long)&ts,0,0,0);
+}
+int oc_mono_ms(oc_u64 *out) {
+    struct { long tv_sec, tv_nsec; } ts;
+    _Static_assert(sizeof(ts)==8,"ARM timespec layout");
+    if (!out || oc_syscall4(263,1,(long)&ts,0,0)<0) return 0;
+    if (ts.tv_sec<0 || ts.tv_nsec<0 || ts.tv_nsec>=1000000000L) return 0;
+    oc_u32 x=(oc_u32)ts.tv_nsec>>6;
+    oc_u32 ms=(oc_u32)(((oc_u64)x*70368745ULL)>>40);
+    *out=(oc_u64)(oc_u32)ts.tv_sec*1000ULL+(oc_u64)ms;
+    return 1;
 }
 long oc_fork(void) { return oc_syscall4(2,0,0,0,0); }
 long oc_waitpid_sync(int pid, int *status) {

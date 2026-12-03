@@ -103,6 +103,7 @@ While mounted, Open Connect writes sanitized `OCDIAG1` snapshots (up to 128 KiB 
 
 - **On boot or USB plug-in** (`reason=boot`) — runs on normal and stock-fallback boots (`budget=0`) and updates `boot.txt`.
 - **Every ~60 seconds while driving** (`reason=periodic`, `ACC_Sense=1`) — records live CarPlay, Wi-Fi, network, input, CPU, and log state.
+- **Quick "Mark moment" shortcut** (`reason=mark`) — hold the Commander **Back** button alone for **2.5 seconds** (no other key pressed, so combos like **Back + Nav + Mute** are unaffected) to capture an immediate snapshot, update `open-connect-diagnostics.txt`, and pin `open-connect-logs/manual-NNN.txt` so it survives ring rotation (20-second cooldown; armed only while the `open-connect-log` USB drive is mounted).
 - **On ignition off** (`reason=acc_off`) — captures one final snapshot before power-down.
 - **On installer USB insertion** (`reason=usb`) — captures once when an installer drive also contains `open-connect-log`.
 

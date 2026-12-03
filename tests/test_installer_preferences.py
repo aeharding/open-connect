@@ -1105,6 +1105,75 @@ class InstallerPreferences(unittest.TestCase):
                 self.assertEqual(jobs["jciAAPA"].get("path"), expected_aa)
                 self.assertEqual(jobs["jciCARPLAY"].get("path"), expected_cp)
 
+    def test_touch_3_carplay_limited_ui_sm_profile_matrix(self):
+        cp_stock = "/jci/carplay/blmjcicarplay.so"
+        cp_enh = "/tmp/open-connect/feature/blmjcicarplay.so"
+        cp_dlg = "/tmp/open-connect/feature/carplay-dialog.so"
+        for wcp, touch, warn, hud, ce in itertools.product(
+            (False, True), ("0", "1", "2", "3"), ("0", "1"), ("0", "1"), ("0", "1")
+        ):
+            with self.subTest(wcp=wcp, touch=touch, warning=warn, hud_nav=hud, carplay_enhanced=ce):
+                cfg = self.fresh(
+                    **{
+                        "touch": touch,
+                        "warning": warn,
+                        "hud-nav": hud,
+                        "carplay-enhanced": ce,
+                        "carplay-hd": "0",
+                        "wireless": "0",
+                    }
+                )
+                res = self.compose(self.profile(wcp), cfg)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                jobs = {n.get("name"): n for n in ET.fromstring(res.stdout)}
+                want_dlg = warn == "1" or hud == "1" or touch == "3"
+                expected_cp = cp_dlg if want_dlg else (cp_enh if ce == "1" else cp_stock)
+                self.assertEqual(jobs["jciCARPLAY"].get("path"), expected_cp)
+                self.assertEqual(
+                    jobs["jciCARPLAY"].get("sched_priority"), "-15" if ce == "1" else None
+                )
+                self.assertEqual(
+                    jobs["carplayd"].get("path"),
+                    "/tmp/open-connect/feature/carplayd" if ce == "1" else "/usr/bin/carplayd",
+                )
+                self.assertEqual("open_connect_nng" in jobs, touch == "3")
+                self.assertEqual(
+                    jobs["devices"].get("path"),
+                    "/tmp/open-connect/feature/touch-disable.so"
+                    if touch == "2"
+                    else "/jci/devices/svc-com-jci-cpp-devices.so",
+                )
+        # touch=3 + carplay-hd=1 with warning=0, hud-nav=0 still routes via carplay-dialog.so
+        cfg_t3_hd = self.fresh(
+            **{
+                "touch": "3",
+                "warning": "0",
+                "hud-nav": "0",
+                "carplay-enhanced": "0",
+                "carplay-hd": "1",
+            }
+        )
+        res_hd = self.compose(self.profile(False), cfg_t3_hd)
+        self.assertEqual(res_hd.returncode, 0, res_hd.stderr)
+        jobs_hd = {n.get("name"): n for n in ET.fromstring(res_hd.stdout)}
+        self.assertEqual(jobs_hd["jciCARPLAY"].get("path"), cp_dlg)
+        # Fail closed when stock jciCARPLAY path is unexpected under touch=3 alone.
+        cfg_t3_only = self.fresh(
+            **{
+                "touch": "3",
+                "warning": "0",
+                "hud-nav": "0",
+                "carplay-enhanced": "0",
+                "carplay-hd": "0",
+            }
+        )
+        self.assertNotEqual(
+            self.compose(
+                self.profile(False).replace(cp_stock, "/wrong.so"), cfg_t3_only
+            ).returncode,
+            0,
+        )
+
 
 @unittest.skipUnless(BUSYBOX, "BusyBox awk required")
 class InstallerBusyboxPreferences(InstallerPreferences):

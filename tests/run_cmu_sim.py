@@ -1979,6 +1979,10 @@ def _run_features_suite(
             # directly against stock /jci/nng/NNG_debugging_OFF.ini) plus every staged artifact.
             feat_checks = (
                 ("nng-speed.sh staged", "test -f /tmp/open-connect/feature/nng-speed.sh"),
+                (
+                    "cp-unlimited-ui.on staged",
+                    "test -f /tmp/open-connect/feature/cp-unlimited-ui.on",
+                ),
                 ("stock NNG ini present", "test -f /jci/nng/NNG_debugging_OFF.ini"),
                 ("aa.so staged", "test -f /tmp/open-connect/feature/aa.so"),
                 ("aa-touch.on staged", "test -f /tmp/open-connect/feature/aa-touch.on"),
@@ -2456,6 +2460,7 @@ def _run_features_suite(
                     (
                         "/tmp/open-connect/feature/blmjcicarplay.so",
                         "libjcidbus.so",
+                        "libCarPlayClient.so",
                         "libdbus-1.so.3",
                     ),
                 ),

@@ -128,9 +128,10 @@ stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and `aa-tcp.so`
 positive `recv()` reads without disrupting pthread cancellation), and
 `features/carplay/` holds the CarPlay multi-touch shim (`carplay-touch.so`) and
 the `jciCARPLAY` interposer (`carplay-dialog.so`, linking `dialog.c` for native
-`DisplayDialogSignal` consent bypass gated on `warning.on` and `hud.c` + shared
+`DisplayDialogSignal` consent bypass gated on `warning.on`, `hud.c` + shared
 `features/hud/vbs-hud.h` for CarPlay iAP2 RouteGuidance HUD forwarding gated on
-`hud-nav.on`), and
+`hud-nav.on`, and `limited-ui.c` for Apple CarPlay `LimitedUI` speed-restriction
+unlock gated on `cp-unlimited-ui.on` when `touch=3`), and
 `features/usbmgr/` builds `usbmgr.so` (boot-scoped `jciUSBMGR` interposer loaded
 only when `prefer-wireless=1`, keeping paired Wireless CarPlay iPhones and
 AOA-capable Android phones charge-only on USB so active wireless sessions are

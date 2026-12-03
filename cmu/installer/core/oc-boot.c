@@ -191,17 +191,19 @@ static int oc_stage(OcBoot *b) {
     if (b->stage<0||!oc_copy_input(b,"current/sm-normal.conf",b->stage,"sm.conf",0600)||
         !oc_copy_input(b,"current/sm-wcp.conf",b->stage,"sm_WCP.conf",0600)) return 0;
     if (oc_equal(b->flags[1],"2") && !oc_package_copy(b,"touch-disable.so",b->stage,"touch-disable.so",0755)) return 0;
-    if (oc_equal(b->flags[1],"3") && !oc_package_copy(b,"nng-speed.sh",b->stage,"nng-speed.sh",0600)) return 0;
+    int t3=oc_equal(b->flags[1],"3");
+    if (t3 && !oc_package_copy(b,"nng-speed.sh",b->stage,"nng-speed.sh",0600)) return 0;
     int warn=oc_equal(b->flags[2],"1");
     int aa_svc=oc_equal(b->flags[15],"1");
     int aa_t=oc_equal(b->flags[14],"1") && aa_svc;
     int aa_w=oc_equal(b->flags[16],"1") && aa_svc;
     int hud_on=oc_equal(b->flags[18],"1");
     int aa_h=hud_on && aa_svc;
-    if (warn||hud_on) {
+    if (warn||hud_on||t3) {
         if (!oc_package_copy(b,"carplay-dialog.so",b->stage,"carplay-dialog.so",0755)) return 0;
         if (warn && !oc_new_text(b->stage,"warning.on","1\n",0600)) return 0;
         if (hud_on && !oc_new_text(b->stage,"hud-nav.on","1\n",0600)) return 0;
+        if (t3 && !oc_new_text(b->stage,"cp-unlimited-ui.on","1\n",0600)) return 0;
     }
     if (aa_t||aa_w||aa_h||(warn&&aa_svc)) {
         if (!oc_package_copy(b,"aa.so",b->stage,"aa.so",0755)) return 0;

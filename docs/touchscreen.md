@@ -34,7 +34,7 @@ Choose how Mazda Connect responds to touch while parked or driving. The Commande
 
 - **Applies:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup.
 - **Ghost-touch panels:** **Always disabled** turns off touch input while keeping the Commander knob active. To re-enable touch later, use the Commander knob to pick another mode and run [Apply changes](apply-changes.md). On NA bench tests, it adds +4 KiB of temporary runtime storage and +8 KiB of input-service memory (PSS) vs a matched **Always enabled** boot (+28 KiB vs a post-install boot) only while selected; boot timing is unmeasured (see [Performance evidence](performance.md) and [implementation notes](reverse-engineering.md#boot-scoped-touchscreen-disable-on-v74)). If expected input libraries differ during an interrupted switch, Open Connect reverts to your previous choice.
-- **Menus & nav while moving:** **Always enabled (menus & nav)** unlocks speed-restricted Mazda Connect menus, keyboards, and built-in navigation in memory without modifying navigation files on storage.
+- **Menus & nav while moving:** **Always enabled (menus & nav)** unlocks speed-restricted Mazda Connect menus, keyboards, built-in navigation, and Apple CarPlay lists/keyboards (`LimitedUI`) in memory without modifying navigation or CarPlay files on storage.
 - **Status:** Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR**. Live NA bench tests verified **Always enabled**, **Always disabled**, and Commander-only recovery; **Factory behavior**, **Always enabled (menus & nav)**, and EU/ADR are verified via simulator, offline, and emulator checks. Real-car driving, physical ghost-touch panels, and physical Commander hardware remain pending.
 
 ## Options
@@ -44,7 +44,7 @@ Choose how Mazda Connect responds to touch while parked or driving. The Commande
 | **Factory behavior** | Uses Mazda’s original speed-lock touchscreen setting. |
 | **Always enabled** (default) | Keeps touch enabled while moving. |
 | **Always disabled** | Blocks touchscreen input while keeping the Commander knob working. |
-| **Always enabled (menus & nav)** | Keeps touch enabled while moving and unlocks speed-restricted menus, keyboards, and built-in navigation (shown as **Unrestricted** in the main list). |
+| **Always enabled (menus & nav)** | Keeps touch enabled while moving and unlocks speed-restricted menus, keyboards, built-in navigation, and Apple CarPlay lists/keyboards (shown as **Unrestricted** in the main list). |
 
 ## Upgrading or using older USB drives
 

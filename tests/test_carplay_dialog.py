@@ -53,6 +53,7 @@ class CarPlayDialogInterposer(unittest.TestCase):
                 "blmjcicarplay.so",
                 "libjcidbus.so",
                 "libdevmgr_interface.so",
+                "libCarPlayClient.so",
                 "libdbus-1.so.3",
                 "librt.so.1",
                 "libdl.so.2",
@@ -91,6 +92,8 @@ class CarPlayDialogInterposer(unittest.TestCase):
                 "eDevMgrSessionStatusUpdate",
                 "eDevMgrCloseDevice",
                 "eDevMgrDeRegisterProcess",
+                "CarPlayStart",
+                "CarPlayInputSetLimitedUI",
             },
         )
 

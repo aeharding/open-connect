@@ -3170,12 +3170,18 @@ class NativeBootSelection(unittest.TestCase):
         self.assertEqual(
             (feat / "nng-speed.sh").read_bytes(), (self.package / "nng-speed.sh").read_bytes()
         )
+        self.assertTrue((feat / "carplay-dialog.so").is_file())
+        self.assertEqual((feat / "carplay-dialog.so").stat().st_mode & 0o777, 0o755)
+        self.assertTrue((feat / "cp-unlimited-ui.on").is_file())
+        self.assertEqual((feat / "cp-unlimited-ui.on").stat().st_mode & 0o777, 0o600)
+        self.assertEqual((feat / "cp-unlimited-ui.on").read_text(), "1\n")
         self.assertFalse((feat / "touch-disable.so").exists())
 
-        # 2. touch=1 must NOT stage nng-speed.sh.
+        # 2. touch=1 must NOT stage nng-speed.sh or cp-unlimited-ui.on.
         self.setUp()
         self.assertEqual(self.invoke().returncode, 0)
         self.assertFalse((self.ram / "feature/nng-speed.sh").exists())
+        self.assertFalse((self.ram / "feature/cp-unlimited-ui.on").exists())
 
         # 3. Direct behavioral check of nng-speed.sh: exact stock NNG_debugging_OFF.ini SHA-256
         #    writes nng-speed.ini (0644) and invokes mount -n -o bind; tampered/symlinked/existing dst
@@ -3282,6 +3288,7 @@ class NativeBootSelection(unittest.TestCase):
         res_bad_nv = self.invoke()
         self.assertEqual(res_bad_nv.returncode, 95, res_bad_nv.stderr)
         self.assertFalse((self.ram / "feature/nng-speed.sh").exists())
+        self.assertFalse((self.ram / "feature/cp-unlimited-ui.on").exists())
         self.assertFalse((self.ram / "selected").exists())
 
         # 5. Budget exhaustion (budget=0) with touch=3 requires baseline NVRAM (absent):
@@ -3295,6 +3302,7 @@ class NativeBootSelection(unittest.TestCase):
         res_b0_dis = self.invoke()
         self.assertEqual(res_b0_dis.returncode, 95, res_b0_dis.stderr)
         self.assertFalse((self.ram / "feature/nng-speed.sh").exists())
+        self.assertFalse((self.ram / "feature/cp-unlimited-ui.on").exists())
 
         self.setUp()
         cfg_t3_abs = (
@@ -3606,3 +3614,55 @@ class NativeBootSelection(unittest.TestCase):
                     self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)
                 else:
                     self.assertFalse(aa_so.exists())
+
+    def test_carplay_dialog_and_flag_staging_matrix_across_touch_warning_hud_enhanced(self):
+        import itertools
+
+        for touch, warn, hud, ce in itertools.product(("0", "1", "2", "3"), (0, 1), (0, 1), (0, 1)):
+            with self.subTest(touch=touch, warning=warn, hud_nav=hud, carplay_enhanced=ce):
+                self.setUp()
+                if touch == "2":
+                    for name, path, data, _ in self.TOUCH_INPUTS:
+                        self.put(path, data)
+                        self.inputs.append(("touch/devices/" + name, path, sha(data.encode())))
+                nvram_val = "disable" if touch in ("1", "3") else "absent"
+                if nvram_val == "absent":
+                    (self.root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").unlink()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("base=0\n", f"base=0\ncarplay-enhanced={ce}\n", 1)
+                    .replace("metadata=", f"hud-nav={hud}\nmetadata=", 1)
+                    .replace("nvram=disable\n", f"nvram={nvram_val}\n", 1)
+                    .replace("touch=1\n", f"touch={touch}\n", 1)
+                    .replace("\nwarning=1\n", f"\nwarning={warn}\n", 1)
+                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                feat = self.ram / "feature"
+                want_cp_dlg = bool(warn or hud or touch == "3")
+                cp_dlg = feat / "carplay-dialog.so"
+                self.assertEqual(cp_dlg.is_file(), want_cp_dlg)
+                if want_cp_dlg:
+                    self.assertEqual(cp_dlg.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        cp_dlg.read_bytes(), (self.package / "carplay-dialog.so").read_bytes()
+                    )
+                for flag_name, want_flag in (
+                    ("warning.on", bool(warn)),
+                    ("hud-nav.on", bool(hud)),
+                    ("cp-unlimited-ui.on", touch == "3"),
+                ):
+                    flag_path = feat / flag_name
+                    self.assertEqual(flag_path.is_file(), want_flag, flag_name)
+                    if want_flag:
+                        self.assertEqual(flag_path.stat().st_mode & 0o777, 0o600)
+                        self.assertEqual(flag_path.read_text(), "1\n")
+                self.assertEqual((feat / "nng-speed.sh").is_file(), touch == "3")
+                self.assertEqual((feat / "touch-disable.so").is_file(), touch == "2")
+                self.assertEqual((feat / "blmjcicarplay.so").is_symlink(), bool(ce))
+                self.assertEqual((feat / "carplay.xml").is_file(), bool(ce))
+                self.assertEqual((feat / "carplay-touch.so").is_file(), bool(ce))
+                self.assertEqual((feat / "carplayd").is_file(), bool(ce))

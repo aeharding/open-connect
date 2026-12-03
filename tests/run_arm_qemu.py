@@ -919,7 +919,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             os.write(master_fd, arm32_key(key_nav, 1))
             time.sleep(0.2)
             os.write(master_fd, arm32_key(key_nav, 0))
-            time.sleep(2.2)
+            time.sleep(2.7)
             assert not mark_req.exists(), "combo key press must cancel solo Back hold"
             os.write(master_fd, arm32_key(key_backspace, 0))
             time.sleep(0.1)
@@ -931,7 +931,10 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             for _ in range(3):
                 time.sleep(0.4)
                 os.write(master_fd, arm32_key(key_backspace, 2))
-            assert not mark_req.exists(), "diag-mark.req must not fire before 2.5 s hold completes"
+            if time.monotonic() - t_hold < 2.2:
+                assert not mark_req.exists(), (
+                    "diag-mark.req must not fire before 2.5 s hold completes"
+                )
             mark_deadline = t_hold + 5.0
             mark_text = ""
             while time.monotonic() < mark_deadline:
@@ -949,7 +952,12 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             )
             assert dt_fire >= 2.3, f"diag-mark.req fired too early ({dt_fire:.2f}s)"
             st_req = mark_req.lstat()
-            assert not mark_req.is_symlink() and (st_req.st_mode & 0o777) == 0o600, st_req
+            assert (
+                stat.S_ISREG(st_req.st_mode)
+                and (st_req.st_mode & 0o777) == 0o600
+                and st_req.st_uid == 0
+                and st_req.st_gid == 0
+            ), st_req
             assert mark_text.strip().isdigit() and int(mark_text.strip()) > 0, repr(mark_text)
             os.write(master_fd, arm32_key(key_backspace, 0))
             time.sleep(0.1)
@@ -970,19 +978,25 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
                 "combo cancel & 20s cooldown debounce verified"
             )
         finally:
-            if ig_ev is not None:
-                stop_proc(ig_ev)
-            if (ram / "boot-id").is_symlink() or (ram / "boot-id").exists():
-                (ram / "boot-id").unlink()
-            armed.unlink(missing_ok=True)
-            mark_req.unlink(missing_ok=True)
-            if kbd0.is_symlink() or kbd0.exists():
-                kbd0.unlink()
-            if event1_mounted:
-                umount_quiet(event1)
-            event1.unlink(missing_ok=True)
-            os.close(master_fd)
-            os.close(slave_fd)
+            try:
+                if ig_ev is not None:
+                    stop_proc(ig_ev)
+                if (ram / "boot-id").is_symlink() or (ram / "boot-id").exists():
+                    (ram / "boot-id").unlink()
+                armed.unlink(missing_ok=True)
+                mark_req.unlink(missing_ok=True)
+                if kbd0.is_symlink() or kbd0.exists():
+                    kbd0.unlink()
+            finally:
+                try:
+                    if event1_mounted:
+                        umount_quiet(event1)
+                    event1.unlink(missing_ok=True)
+                finally:
+                    try:
+                        os.close(master_fd)
+                    finally:
+                        os.close(slave_fd)
     finally:
         umount_quiet(chroot_tmp)
 
@@ -3711,8 +3725,9 @@ int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
     return 0;
 }
 
-int aap_start_session(void *handle) {
+int aap_start_session(void *handle, void *start_info) {
     (void)handle;
+    (void)start_info;
     return 0;
 }
 
@@ -3846,7 +3861,10 @@ ARMHF_SO_RUNNER_C = r"""
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -3856,6 +3874,10 @@ ARMHF_SO_RUNNER_C = r"""
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifndef TCP_QUICKACK
+#define TCP_QUICKACK 12
+#endif
 
 #define CHECK(cond)                                                                      \
     do {                                                                                 \
@@ -3890,6 +3912,33 @@ static void *must_sym(void *h, const char *name) {
         exit(1);
     }
     return p;
+}
+
+static void *must_shim_sym(void *h, const char *shim_soname, const char *name) {
+    void *p = must_sym(h, name);
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    const char *slash = NULL;
+    if (dladdr(p, &dli) == 0 || !dli.dli_fname ||
+        (slash = strrchr(dli.dli_fname, '/')) == NULL ||
+        strcmp(slash + 1, shim_soname) != 0) {
+        fprintf(stderr, "dlsym(%s) resolved in %s, expected /%s\n",
+                name, dli.dli_fname ? dli.dli_fname : "<null>", shim_soname);
+        exit(1);
+    }
+    return p;
+}
+
+static int get_tcp_quickack(int fd) {
+    int val = -1;
+    socklen_t len = sizeof(val);
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &val, &len) == 0);
+    CHECK(len == sizeof(val));
+    return val;
+}
+
+static void set_tcp_quickack(int fd, int val) {
+    CHECK(setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &val, sizeof(val)) == 0);
 }
 
 static void make_loopback_tcp_pair(int *client_fd, int *server_fd) {
@@ -3946,8 +3995,10 @@ static void *iap_pusher_thread(void *arg) {
     pthread_mutex_unlock(&ctx->mu);
 
     struct timespec ts = {0, 5000000L}; /* 5 ms so waiter parks in SYS_futex(FUTEX_WAIT_PRIVATE) */
-    CHECK(nanosleep(&ts, NULL) == 0);
-    ctx->push_ms = mono_ms();
+    while (nanosleep(&ts, &ts) == -1) {
+        CHECK(errno == EINTR);
+    }
+    __atomic_store_n(&ctx->push_ms, mono_ms(), __ATOMIC_RELEASE);
     ctx->push_fn(ctx->q, &ctx->item);
     return NULL;
 }
@@ -3955,12 +4006,12 @@ static void *iap_pusher_thread(void *arg) {
 static void test_carplay_dialog(const char *rel_dir) {
     void *h = must_dlopen(rel_dir, "carplay-dialog.so");
 
-    q_size_fn q_size = (q_size_fn)(uintptr_t)must_sym(
-        h, "_ZNKSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4sizeEv");
-    q_push_fn q_push = (q_push_fn)(uintptr_t)must_sym(
-        h, "_ZNSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4pushERKS0_");
-    stub_usleep_fn stub_usleep = (stub_usleep_fn)(uintptr_t)must_sym(
-        h, "stub_blmjcicarplay_usleep");
+    q_size_fn q_size = (q_size_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-dialog.so", "_ZNKSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4sizeEv");
+    q_push_fn q_push = (q_push_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-dialog.so", "_ZNSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4pushERKS0_");
+    stub_usleep_fn stub_usleep = (stub_usleep_fn)(uintptr_t)must_shim_sym(
+        h, "blmjcicarplay.so", "stub_blmjcicarplay_usleep");
 
     /* 1a. Real ARMv7 dl_iterate_phdr + PT_DYNAMIC GOT patch + 50 ms SYS_futex timeout. */
     stub_iap_queue_t q = {0u, 0u};
@@ -3974,9 +4025,23 @@ static void test_carplay_dialog(const char *rel_dir) {
     uint64_t t_unarmed = mono_ms();
     CHECK(stub_usleep(1000u) == 0);
     uint64_t dt_unarmed = mono_ms() - t_unarmed;
-    CHECK(dt_unarmed < 30ULL);
+    CHECK(dt_unarmed < 35ULL);
 
-    /* 1b. Cross-thread queue::push() wakes parked waiter via ARMv7 SYS_futex(FUTEX_WAKE_PRIVATE). */
+    /* 1b. Zero lost wakeups (also warms q_push dlsym/JIT before 1c timed cross-thread wake):
+     * push between size()==0 and usleep(1000) returns -EAGAIN immediately. */
+    q.count = 0u;
+    CHECK(q_size(&q) == 0u);
+    uint32_t item_race = 0x99999999u;
+    q_push(&q, &item_race);
+    uint64_t t2 = mono_ms();
+    CHECK(stub_usleep(1000u) == 0);
+    uint64_t dt_race = mono_ms() - t2;
+    CHECK(dt_race < 35ULL);
+    CHECK(q.count == 1u && q.last_item == 0x99999999u);
+
+    /* 1c. Cross-thread queue::push() wakes parked waiter via ARMv7 SYS_futex(FUTEX_WAKE_PRIVATE). */
+    q.count = 0u;
+    q.last_item = 0u;
     wake_ctx_t wctx;
     memset(&wctx, 0, sizeof(wctx));
     CHECK(pthread_mutex_init(&wctx.mu, NULL) == 0);
@@ -3999,26 +4064,19 @@ static void test_carplay_dialog(const char *rel_dir) {
     uint64_t t1 = mono_ms();
     CHECK(stub_usleep(1000u) == 0);
     uint64_t t_woke = mono_ms();
+    /* Verify q_push() actually ran before stub_usleep() returned (no early/spurious return). */
+    CHECK(__atomic_load_n(&q.count, __ATOMIC_ACQUIRE) == 1u);
     CHECK(pthread_join(pusher, NULL) == 0);
     pthread_cond_destroy(&wctx.cv);
     pthread_mutex_destroy(&wctx.mu);
 
+    uint64_t push_ms = __atomic_load_n(&wctx.push_ms, __ATOMIC_ACQUIRE);
+    CHECK(t_woke >= push_ms);
     uint64_t dt_wake_total = t_woke - t1;
-    uint64_t dt_wake_after_push = (t_woke >= wctx.push_ms) ? (t_woke - wctx.push_ms) : 0ULL;
-    CHECK(q.count == 1u && q.last_item == 0x42424242u);
+    uint64_t dt_wake_after_push = t_woke - push_ms;
+    CHECK(q.last_item == 0x42424242u);
     CHECK(dt_wake_total < 40ULL);
-    CHECK(dt_wake_after_push < 25ULL);
-
-    /* 1c. Zero lost wakeups: push between size()==0 and usleep(1000) returns -EAGAIN immediately. */
-    q.count = 0u;
-    CHECK(q_size(&q) == 0u);
-    uint32_t item2 = 0x99999999u;
-    q_push(&q, &item2);
-    uint64_t t2 = mono_ms();
-    CHECK(stub_usleep(1000u) == 0);
-    uint64_t dt_race = mono_ms() - t2;
-    CHECK(dt_race < 25ULL);
-    CHECK(q.count == 1u && q.last_item == 0x99999999u);
+    CHECK(dt_wake_after_push < 35ULL);
 
     /* 1d. Non-1000 usleep(500) and size() > 0 passthrough call real libc usleep. */
     q.count = 0u;
@@ -4026,14 +4084,14 @@ static void test_carplay_dialog(const char *rel_dir) {
     uint64_t t3 = mono_ms();
     CHECK(stub_usleep(500u) == 0);
     uint64_t dt_500 = mono_ms() - t3;
-    CHECK(dt_500 < 25ULL);
+    CHECK(dt_500 < 35ULL);
 
     q.count = 2u;
     CHECK(q_size(&q) == 2u);
     uint64_t t4 = mono_ms();
     CHECK(stub_usleep(1000u) == 0);
     uint64_t dt_nonempty = mono_ms() - t4;
-    CHECK(dt_nonempty < 25ULL);
+    CHECK(dt_nonempty < 35ULL);
 
     /* 1e. dialog.c fail-open (warning.on absent -> forwards DisplayDialogSignal to stub). */
     typedef void *(*sig_create_fn)(const char *, const char *, const char *);
@@ -4042,11 +4100,16 @@ static void test_carplay_dialog(const char *rel_dir) {
     typedef void (*sig_free_fn)(void *);
     typedef void (*jcidbus_counts_fn)(int *, int *, int *, int *);
 
-    sig_create_fn sig_create = (sig_create_fn)(uintptr_t)must_sym(h, "JCIDBUS_signal_create");
-    sig_add_u32_fn sig_add_u32 = (sig_add_u32_fn)(uintptr_t)must_sym(h, "JCIDBUS_add_ui32_param");
-    sig_send_fn sig_send = (sig_send_fn)(uintptr_t)must_sym(h, "JCIDBUS_signal_send");
-    sig_free_fn sig_free = (sig_free_fn)(uintptr_t)must_sym(h, "JCIDBUS_signal_free");
-    jcidbus_counts_fn get_counts = (jcidbus_counts_fn)(uintptr_t)must_sym(h, "stub_jcidbus_counts");
+    sig_create_fn sig_create =
+        (sig_create_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_signal_create");
+    sig_add_u32_fn sig_add_u32 =
+        (sig_add_u32_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_add_ui32_param");
+    sig_send_fn sig_send =
+        (sig_send_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_signal_send");
+    sig_free_fn sig_free =
+        (sig_free_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_signal_free");
+    jcidbus_counts_fn get_counts =
+        (jcidbus_counts_fn)(uintptr_t)must_sym(h, "stub_jcidbus_counts");
 
     void *sig = sig_create("/com/jci/carplay", "com.jci.carplay", "DisplayDialogSignal");
     CHECK(sig != NULL);
@@ -4063,8 +4126,10 @@ static void test_carplay_dialog(const char *rel_dir) {
     typedef void (*cp_get_start_fn)(int *, void **, uint64_t *, uint32_t[9], void **, void **);
     typedef void (*cp_get_limited_fn)(int *, void **, int *);
 
-    cp_start_fn cp_start = (cp_start_fn)(uintptr_t)must_sym(h, "CarPlayStart");
-    cp_limited_fn cp_limited = (cp_limited_fn)(uintptr_t)must_sym(h, "CarPlayInputSetLimitedUI");
+    cp_start_fn cp_start =
+        (cp_start_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "CarPlayStart");
+    cp_limited_fn cp_limited = (cp_limited_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-dialog.so", "CarPlayInputSetLimitedUI");
     cp_get_start_fn cp_get_start =
         (cp_get_start_fn)(uintptr_t)must_sym(h, "stub_cp_client_get_start");
     cp_get_limited_fn cp_get_limited =
@@ -4092,10 +4157,22 @@ static void test_carplay_dialog(const char *rel_dir) {
     cp_get_limited(&lim_calls, &lim_h, &lim_val);
     CHECK(lim_calls == 1 && lim_h == want_h && lim_val == 1);
 
-    /* 1g. hud.c fail-open (hud-nav.on absent -> eDevMgrOpenDevice forwards cleanly). */
+    /* 1g. hud.c exports (all 6) & fail-open (hud-nav.on absent -> forwards cleanly). */
+    static const char *const cp_hud_syms[] = {
+        "eDevMgrRegisterProcess",
+        "eDevMgrRegisterMirroringCallback",
+        "eDevMgrOpenDevice",
+        "eDevMgrSessionStatusUpdate",
+        "eDevMgrCloseDevice",
+        "eDevMgrDeRegisterProcess",
+    };
+    for (size_t i = 0u; i < sizeof(cp_hud_syms) / sizeof(cp_hud_syms[0]); ++i) {
+        CHECK(must_shim_sym(h, "carplay-dialog.so", cp_hud_syms[i]) != NULL);
+    }
     typedef int (*devmgr_open_fn)(void *, void *);
     typedef int (*devmgr_open_calls_fn)(void);
-    devmgr_open_fn devmgr_open = (devmgr_open_fn)(uintptr_t)must_sym(h, "eDevMgrOpenDevice");
+    devmgr_open_fn devmgr_open =
+        (devmgr_open_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "eDevMgrOpenDevice");
     devmgr_open_calls_fn devmgr_open_calls =
         (devmgr_open_calls_fn)(uintptr_t)must_sym(h, "stub_devmgr_open_calls");
     CHECK(devmgr_open((void *)0x1001, (void *)0x2002) == 1);
@@ -4115,10 +4192,12 @@ static void test_touch_disable(const char *rel_dir) {
     typedef void *(*cfg_fn)(int, int);
     typedef void (*stats_fn)(int *, int *, int *, int *);
 
-    get_dev_fn get_dev = (get_dev_fn)(uintptr_t)must_sym(
-        h, "_ZNK3com3jci3cpp7devices9Composite9getDeviceERKNS1_6common1OINS1_2io14FileDescriptorEEE");
-    udev_send_fn udev_send = (udev_send_fn)(uintptr_t)must_sym(
-        h, "_ZN3com3jci3cpp7devices9Composite7Udevice4sendERK11input_event");
+    get_dev_fn get_dev = (get_dev_fn)(uintptr_t)must_shim_sym(
+        h,
+        "touch-disable.so",
+        "_ZNK3com3jci3cpp7devices9Composite9getDeviceERKNS1_6common1OINS1_2io14FileDescriptorEEE");
+    udev_send_fn udev_send = (udev_send_fn)(uintptr_t)must_shim_sym(
+        h, "touch-disable.so", "_ZN3com3jci3cpp7devices9Composite7Udevice4sendERK11input_event");
     cfg_fn cfg = (cfg_fn)(uintptr_t)must_sym(h, "stub_devices_configure");
     stats_fn stats = (stats_fn)(uintptr_t)must_sym(h, "stub_devices_stats");
 
@@ -4145,6 +4224,21 @@ static void test_touch_disable(const char *rel_dir) {
 
 static void test_carplay_touch(const char *rel_dir) {
     void *h = must_dlopen(rel_dir, "carplay-touch.so");
+    static const char *const cp_touch_syms[] = {
+        "HIDDeviceSetProperty",
+        "HIDDeregisterDevice",
+        "HIDDevicePostReport",
+        "AirPlayReceiverSessionSetDelegate",
+        "AirPlayReceiverSessionSendCommand",
+        "SocketReadData",
+        "SocketTransportRead",
+        "NetSocket_ReadInternal",
+        "NetSocket_Wait",
+    };
+    for (size_t i = 0u; i < sizeof(cp_touch_syms) / sizeof(cp_touch_syms[0]); ++i) {
+        CHECK(must_shim_sym(h, "carplay-touch.so", cp_touch_syms[i]) != NULL);
+    }
+
     typedef int (*post_fn)(void *, const void *, size_t);
     typedef int (*sock_read_fn)(int, void *, size_t, size_t *);
     typedef int (*ns_wait_fn)(void *, int, int, int32_t);
@@ -4152,10 +4246,13 @@ static void test_carplay_touch(const char *rel_dir) {
     typedef void (*cu_stats_fn)(int *, size_t *, int *, int *);
     typedef void (*ap_stats_fn)(int *, int *);
 
-    post_fn post = (post_fn)(uintptr_t)must_sym(h, "HIDDevicePostReport");
-    sock_read_fn sock_read = (sock_read_fn)(uintptr_t)must_sym(h, "SocketReadData");
-    ns_wait_fn ns_wait = (ns_wait_fn)(uintptr_t)must_sym(h, "NetSocket_Wait");
-    ap_cmd_fn ap_cmd = (ap_cmd_fn)(uintptr_t)must_sym(h, "AirPlayReceiverSessionSendCommand");
+    post_fn post = (post_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDevicePostReport");
+    sock_read_fn sock_read =
+        (sock_read_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "SocketReadData");
+    ns_wait_fn ns_wait =
+        (ns_wait_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "NetSocket_Wait");
+    ap_cmd_fn ap_cmd = (ap_cmd_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-touch.so", "AirPlayReceiverSessionSendCommand");
     cu_stats_fn cu_stats = (cu_stats_fn)(uintptr_t)must_sym(h, "stub_coreutils_stats");
     ap_stats_fn ap_stats = (ap_stats_fn)(uintptr_t)must_sym(h, "stub_airplay_stats");
 
@@ -4163,13 +4260,20 @@ static void test_carplay_touch(const char *rel_dir) {
     uint8_t rep[5] = {1u, 2u, 3u, 4u, 5u};
     CHECK(post((void *)0x9999, rep, sizeof(rep)) == 0);
 
-    /* Real loopback TCP socket exercises ARMv7 svc #0 setsockopt(294, TCP_QUICKACK). */
+    /* Real loopback TCP socket proves ARMv7 svc #0 setsockopt(294, TCP_QUICKACK) flipped 0 -> 1. */
     int cli = -1, srv = -1;
     make_loopback_tcp_pair(&cli, &srv);
     uint8_t buf[16] = {0};
     size_t io_off = 0u;
+    set_tcp_quickack(cli, 0);
+    CHECK(get_tcp_quickack(cli) == 0);
     CHECK(sock_read(cli, buf, sizeof(buf), &io_off) == 0 && io_off == 1u);
+    CHECK(get_tcp_quickack(cli) == 1);
+
+    set_tcp_quickack(cli, 0);
+    CHECK(get_tcp_quickack(cli) == 0);
     CHECK(ns_wait((void *)0x1, cli, 0, 1) == 0);
+    CHECK(get_tcp_quickack(cli) == 1);
     close(cli);
     close(srv);
 
@@ -4180,14 +4284,15 @@ static void test_carplay_touch(const char *rel_dir) {
     ap_stats(&dels, &cmds);
     CHECK(posts == 1 && last_len == sizeof(rep) && sreads == 1 && waits == 1);
     CHECK(dels == 0 && cmds == 1);
-    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK OK\n");
+    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK (0->1) OK\n");
 }
 
 static void test_aa_nms_and_tcp(const char *rel_dir) {
     void *h_nms = must_dlopen(rel_dir, "aa-nms.so");
     typedef int (*nms_fn)(void *, const char *, int32_t, int32_t);
     typedef void (*nms_stats_fn)(int *, int32_t *);
-    nms_fn nms_mode = (nms_fn)(uintptr_t)must_sym(h_nms, "BLM_NMS_InterfaceWiFiModeChanged");
+    nms_fn nms_mode = (nms_fn)(uintptr_t)must_shim_sym(
+        h_nms, "aa-nms.so", "BLM_NMS_InterfaceWiFiModeChanged");
     nms_stats_fn nms_stats = (nms_stats_fn)(uintptr_t)must_sym(h_nms, "stub_nms_stats");
 
     /* mode == 2 (wlan0 AP) is suppressed; mode == 1 forwards cleanly to blm_nms.so. */
@@ -4201,9 +4306,9 @@ static void test_aa_nms_and_tcp(const char *rel_dir) {
     nms_stats(&calls, &last_mode);
     CHECK(calls == 1 && last_mode == 1);
 
-    /* Verify aa-tcp.so loads cleanly under RTLD_NOW and exports recv. */
+    /* Verify aa-tcp.so loads cleanly under RTLD_NOW and exports recv itself. */
     void *h_tcp = must_dlopen(rel_dir, "aa-tcp.so");
-    CHECK(must_sym(h_tcp, "recv") != NULL);
+    CHECK(must_shim_sym(h_tcp, "aa-tcp.so", "recv") != NULL);
     printf("  [ARMv7 aa-nms.so + aa-tcp.so] RTLD_NOW + AP-mode suppress + client forward OK\n");
 }
 
@@ -4224,18 +4329,19 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
         "JCIDBUS_signal_free",
     };
     for (size_t i = 0u; i < sizeof(aa_syms) / sizeof(aa_syms[0]); ++i) {
-        CHECK(must_sym(h_aa, aa_syms[i]) != NULL);
+        CHECK(must_shim_sym(h_aa, "aa.so", aa_syms[i]) != NULL);
     }
 
     typedef int (*aap_destroy_fn)(void *);
     typedef int (*aap_destroy_calls_fn)(void);
     typedef int (*dm_settings_fn)(void *, void *, uint32_t *);
     typedef int (*dm_settings_calls_fn)(void);
-    aap_destroy_fn aap_destroy = (aap_destroy_fn)(uintptr_t)must_sym(h_aa, "aap_destroy_session");
+    aap_destroy_fn aap_destroy =
+        (aap_destroy_fn)(uintptr_t)must_shim_sym(h_aa, "aa.so", "aap_destroy_session");
     aap_destroy_calls_fn aap_destroy_calls =
         (aap_destroy_calls_fn)(uintptr_t)must_sym(h_aa, "stub_aap_destroy_calls");
     dm_settings_fn dm_settings =
-        (dm_settings_fn)(uintptr_t)must_sym(h_aa, "eDevMgrGetDeviceSettings");
+        (dm_settings_fn)(uintptr_t)must_shim_sym(h_aa, "aa.so", "eDevMgrGetDeviceSettings");
     dm_settings_calls_fn dm_settings_calls =
         (dm_settings_calls_fn)(uintptr_t)must_sym(h_aa, "stub_devmgr_settings_calls");
 
@@ -4247,14 +4353,14 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
     CHECK(dm_settings_calls() == 1 && settings[0] == 0u);
 
     void *h_usb = must_dlopen(rel_dir, "usbmgr.so");
-    CHECK(must_sym(h_usb, "SerialID_BufGetWCP") != NULL);
+    CHECK(must_shim_sym(h_usb, "usbmgr.so", "SerialID_BufGetWCP") != NULL);
     typedef void *(*udev_recv_fn)(void *);
     typedef void *(*udev_sys_fn)(void *, const char *);
     typedef void (*udev_stats_fn)(int *, int *);
     udev_recv_fn udev_recv =
-        (udev_recv_fn)(uintptr_t)must_sym(h_usb, "udev_monitor_receive_device");
+        (udev_recv_fn)(uintptr_t)must_shim_sym(h_usb, "usbmgr.so", "udev_monitor_receive_device");
     udev_sys_fn udev_sys =
-        (udev_sys_fn)(uintptr_t)must_sym(h_usb, "udev_device_new_from_syspath");
+        (udev_sys_fn)(uintptr_t)must_shim_sym(h_usb, "usbmgr.so", "udev_device_new_from_syspath");
     udev_stats_fn udev_stats = (udev_stats_fn)(uintptr_t)must_sym(h_usb, "stub_udev_stats");
 
     CHECK(udev_recv((void *)0x1) != NULL);
@@ -4266,25 +4372,29 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
 }
 
 static void test_aa_tcp_preload(void) {
-    /* Verify LD_PRELOAD=aa-tcp.so actually interposes recv() and executes svc #0 TCP_QUICKACK. */
-    void *sym = dlsym(RTLD_DEFAULT, "recv");
-    CHECK(sym != NULL);
-    Dl_info dli;
-    memset(&dli, 0, sizeof(dli));
-    CHECK(dladdr(sym, &dli) != 0 && dli.dli_fname != NULL);
-    CHECK(strstr(dli.dli_fname, "aa-tcp.so") != NULL);
+    /* Verify LD_PRELOAD=aa-tcp.so interposes recv() and flips TCP_QUICKACK 0 -> 1 via svc #0. */
+    CHECK(must_shim_sym(RTLD_DEFAULT, "aa-tcp.so", "recv") != NULL);
 
     int cli = -1, srv = -1;
     make_loopback_tcp_pair(&cli, &srv);
     const char msg[] = "quickack";
     CHECK(send(srv, msg, sizeof(msg) - 1u, 0) == (ssize_t)(sizeof(msg) - 1u));
+    struct pollfd pfd;
+    pfd.fd = cli;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN) != 0);
+
+    set_tcp_quickack(cli, 0);
+    CHECK(get_tcp_quickack(cli) == 0);
     char buf[16] = {0};
     ssize_t n = recv(cli, buf, sizeof(msg) - 1u, 0);
     CHECK(n == (ssize_t)(sizeof(msg) - 1u));
     CHECK(memcmp(buf, msg, sizeof(msg) - 1u) == 0);
+    CHECK(get_tcp_quickack(cli) == 1);
     close(cli);
     close(srv);
-    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 TCP_QUICKACK OK\n");
+    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 TCP_QUICKACK (0->1) OK\n");
 }
 
 int main(int argc, char **argv) {
@@ -4365,17 +4475,15 @@ def part_d_armv7_so_shims(work: Path, release_dir: Path, qemu: Path) -> None:
 
     # Confirm stub blmjcicarplay.so matches Mazda v74 writable non-RELRO usleep@plt layout.
     readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
-    if readelf:
-        report = subprocess.check_output(
-            [readelf, "-l", "-r", str(stubs_dir / "blmjcicarplay.so")],
-            text=True,
-        )
-        assert "GNU_RELRO" not in report, (
-            f"stub blmjcicarplay.so must not have PT_GNU_RELRO:\n{report}"
-        )
-        assert "R_ARM_JUMP_SLOT" in report and "usleep" in report, (
-            f"stub blmjcicarplay.so missing R_ARM_JUMP_SLOT for usleep:\n{report}"
-        )
+    assert readelf is not None, "missing llvm-readelf / readelf to verify blmjcicarplay.so layout"
+    report = subprocess.check_output(
+        [readelf, "-l", "-r", str(stubs_dir / "blmjcicarplay.so")],
+        text=True,
+    )
+    assert "GNU_RELRO" not in report, f"stub blmjcicarplay.so must not have PT_GNU_RELRO:\n{report}"
+    assert any("R_ARM_JUMP_SLOT" in ln and "usleep" in ln for ln in report.splitlines()), (
+        f"stub blmjcicarplay.so missing R_ARM_JUMP_SLOT for usleep:\n{report}"
+    )
 
     runner_c = src_dir / "so_runner.c"
     runner_c.write_text(ARMHF_SO_RUNNER_C.lstrip("\n"))

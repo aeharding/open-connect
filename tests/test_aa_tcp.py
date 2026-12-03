@@ -61,7 +61,7 @@ class AATcpInterposer(unittest.TestCase):
         self.assertIn("Library rpath: [/usr/lib:/lib]", report)
         self.assertEqual(
             re.findall(r"Shared library: \[([^\]]+)\]", report),
-            ["libdl.so.2", "libc.so.6"],
+            ["libdl.so.2"],
         )
         exports = set(
             re.findall(r"FUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+(\S+)", report),

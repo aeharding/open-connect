@@ -193,24 +193,30 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    and marking outgoing `wlan0` traffic `DSCP EF` (`0x2e`, WMM `AC_VO`) via
    `iptable_mangle` + `xt_DSCP` prioritizes HID input and TCP ACKs over
    background contention.
-3. **TCP buffering and service scheduling:** Setting `tcp_low_latency=1`,
-   bounding `tcp_rmem` to `4096 262144 1048576` (down from stock 17–40 MiB),
-   and setting `sched_priority="-15"` on `carplayd` and `jciCARPLAY` reduce
-   queuing jitter. (`sched_priority="-15"` also applies when **Enhanced
-   CarPlay** is enabled, including on wired CarPlay.)
+3. **TCP buffering, quick-ACK, and service scheduling:** Setting
+   `tcp_low_latency=1`, bounding `tcp_rmem` to `4096 262144 1048576` (down from
+   stock 17–40 MiB), raising default `tcp_wmem` to `4096 65536 770048`,
+   enabling thin-stream recovery (`tcp_slow_start_after_idle=0`,
+   `tcp_thin_dupack=1`, `tcp_thin_linear_timeouts=1`, `tcp_no_metrics_save=1`),
+   re-arming `TCP_QUICKACK` on `carplayd`'s CoreUtils reads and read-side
+   `NetSocket_Wait` calls inside `carplay-touch.so` (avoiding Linux 3.0.35's
+   40 ms delayed ACK vs iOS's ~15–25 ms Tail Loss Probe), and setting
+   `sched_priority="-15"` on `carplayd` and `jciCARPLAY` reduce queuing jitter
+   and spurious retransmissions. (`sched_priority="-15"` and `carplay-touch.so`
+   also apply when **Enhanced CarPlay** is enabled, including on wired CarPlay.)
 
 **Observed hardware limit:** TI `wl1285q` firmware supports only 3 simultaneous
 RX Block-Ack (`BA_RX`) sessions across all associated stations. Keeping a
 second idle iPhone associated to the CarPlay AP can occupy 2 slots and starve
 the active phone's video `TID 04` session.
 
-This tuning applies only when Open Connect's Wireless CarPlay option
-(`wireless=1`) is enabled. `tcp_low_latency` and `tcp_rmem` run after the v74
-Device Manager/EEM hashes pass, while the RAM-only `/jci/nms/ap_profiles.xml`
-and `/jci/scripts/start_wifi.sh` bind-mounts (`mount -n -o bind` from
-`/tmp/open-connect/feature`) are additionally gated on their exact stock and
-post-transform v74 SHA-256 hashes (ordered ahead of `start_wifi` in Service
-Manager) so unexpected files fall back cleanly to stock.
+This tuning applies whenever Open Connect's Wireless CarPlay (`wireless=1`) or
+Wireless Android Auto (`aa-wireless=1`) option is enabled. The TCP sysctls run
+in `wireless.sh`'s `tune_wireless()` helper, while the RAM-only
+`/jci/nms/ap_profiles.xml` and `/jci/scripts/start_wifi.sh` bind-mounts
+(`mount -n -o bind` from `/tmp/open-connect/feature`) are additionally gated on
+their exact stock and post-transform v74 SHA-256 hashes (ordered ahead of
+`start_wifi` in Service Manager) so unexpected files fall back cleanly to stock.
 
 ## Firmware source
 

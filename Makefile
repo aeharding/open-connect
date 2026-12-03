@@ -217,11 +217,11 @@ $(OUT)/aa-nms.so: $(OUT)/aa-nms.o $(OUT)/touch-stubs/blm_nms.so $(OUT)/touch-stu
 $(OUT)/aa-tcp.o: cmu/features/aa/tcp.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/aa-tcp.so: $(OUT)/aa-tcp.o $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/aa-tcp.so: $(OUT)/aa-tcp.o $(OUT)/touch-stubs/libdl.so.2
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /usr/lib:/lib -o "$@.tmp" "$<" \
-	    --no-as-needed "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libc.so.6"; \
+	    --no-as-needed "$(OUT)/touch-stubs/libdl.so.2"; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/usbmgr.o: cmu/features/usbmgr/prefer-wireless.c | $(OUT)

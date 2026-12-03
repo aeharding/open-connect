@@ -203,7 +203,8 @@ static int oc_stage(OcBoot *b) {
     int aa_w=oc_equal(b->flags[16],"1") && aa_svc;
     int hud_on=oc_equal(b->flags[18],"1");
     int aa_h=hud_on && aa_svc;
-    if (warn||hud_on||t3) {
+    int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
+    if (warn||hud_on||t3||cp_w) {
         if (!oc_package_copy(b,"carplay-dialog.so",b->stage,"carplay-dialog.so",0755)) return 0;
         if (warn && !oc_new_text(b->stage,"warning.on","1\n",0600)) return 0;
         if (hud_on && !oc_new_text(b->stage,"hud-nav.on","1\n",0600)) return 0;
@@ -220,7 +221,6 @@ static int oc_stage(OcBoot *b) {
                      !oc_composed_link(b,"jci-fw.sh"))) return 0;
     }
     if (!oc_ui_stage(b)) return 0;
-    int cp_e=oc_equal(b->flags[12],"1"), cp_h=oc_equal(b->flags[13],"1"), cp_w=oc_equal(b->flags[7],"1");
     if ((cp_w||aa_w) && (!oc_composed_link(b,"ap_profiles.xml")||
                          !oc_composed_link(b,"start_wifi.sh"))) return 0;
     if (aa_w && !cp_w && !oc_package_copy(b,"aa-nms.so",b->stage,"aa-nms.so",0755)) return 0;

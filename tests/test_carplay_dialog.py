@@ -94,6 +94,8 @@ class CarPlayDialogInterposer(unittest.TestCase):
                 "eDevMgrDeRegisterProcess",
                 "CarPlayStart",
                 "CarPlayInputSetLimitedUI",
+                "_ZNKSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4sizeEv",
+                "_ZNSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4pushERKS0_",
             },
         )
 

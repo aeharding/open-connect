@@ -844,7 +844,7 @@ class InstallerPreferences(unittest.TestCase):
                 self.assertEqual(
                     jobs["jciCARPLAY"].get("path"),
                     "/tmp/open-connect/feature/carplay-dialog.so"
-                    if warn
+                    if (warn or wl)
                     else (
                         "/tmp/open-connect/feature/blmjcicarplay.so"
                         if (ce or ch)
@@ -862,6 +862,9 @@ class InstallerPreferences(unittest.TestCase):
         cfg_ce = self.fresh(**{"carplay-enhanced": "1"})
         cfg_ch = self.fresh(**{"carplay-hd": "1"})
         cfg_cp_dlg = self.fresh(**{"warning": "1", "carplay-enhanced": "0", "carplay-hd": "0"})
+        cfg_cp_wl = self.fresh(
+            **{"wireless": "1", "warning": "0", "carplay-enhanced": "0", "carplay-hd": "0"}
+        )
         self.assertNotEqual(
             self.compose(
                 self.profile().replace("/jci/carplay/blmjcicarplay.so", "/wrong.so"), cfg_ch
@@ -871,6 +874,12 @@ class InstallerPreferences(unittest.TestCase):
         self.assertNotEqual(
             self.compose(
                 self.profile().replace("/jci/carplay/blmjcicarplay.so", "/wrong.so"), cfg_cp_dlg
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            self.compose(
+                self.profile().replace("/jci/carplay/blmjcicarplay.so", "/wrong.so"), cfg_cp_wl
             ).returncode,
             0,
         )

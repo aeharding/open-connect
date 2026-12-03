@@ -130,8 +130,10 @@ positive `recv()` reads without disrupting pthread cancellation), and
 the `jciCARPLAY` interposer (`carplay-dialog.so`, linking `dialog.c` for native
 `DisplayDialogSignal` consent bypass gated on `warning.on`, `hud.c` + shared
 `features/hud/vbs-hud.h` for CarPlay iAP2 RouteGuidance HUD forwarding gated on
-`hud-nav.on`, and `limited-ui.c` for Apple CarPlay `LimitedUI` speed-restriction
-unlock gated on `cp-unlimited-ui.on` when `touch=3`), and
+`hud-nav.on`, `limited-ui.c` for Apple CarPlay `LimitedUI` speed-restriction
+unlock gated on `cp-unlimited-ui.on` when `touch=3`, and `iap-idle.c` for
+lock-free `SYS_futex` idle waiting in `WifiTransportReadServer::run()` during
+Wireless CarPlay), and
 `features/usbmgr/` builds `usbmgr.so` (boot-scoped `jciUSBMGR` interposer loaded
 only when `prefer-wireless=1`, keeping paired Wireless CarPlay iPhones and
 AOA-capable Android phones charge-only on USB so active wireless sessions are

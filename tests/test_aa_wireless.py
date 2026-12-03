@@ -1845,9 +1845,9 @@ int main(int argc, char **argv) {
     g_captured_status_cb(NULL, tcp_conn);
     wait_cond(&g_en_calls, en_det + 1, __LINE__);
     assert(aap_start_session(&aap_h, start_info) == 0);
+    int lk_gap = g_bca_lock_calls;
     assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
            &g_sig_dummy);
-    int lk_gap = g_bca_lock_calls;
     wait_cond(&g_bca_lock_calls, lk_gap + 1, __LINE__);
     assert(g_bca_lock_state == 1);
     push_bds_event(&cp_lock);
@@ -2180,9 +2180,9 @@ int main(int argc, char **argv) {
         g_captured_status_cb(NULL, tcp_conn);
         wait_cond(&g_en_calls, en_6e + 4, __LINE__);
         assert(aap_start_session(&aap_h, start_info) == 0);
+        int lk_b2 = g_bca_lock_calls;
         assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
                &g_sig_dummy);
-        int lk_b2 = g_bca_lock_calls;
         wait_cond(&g_bca_lock_calls, lk_b2 + 1, __LINE__);
         assert(g_bca_lock_state == 1);
         int unlk_b2 = g_bca_unlock_calls;
@@ -2207,9 +2207,9 @@ int main(int argc, char **argv) {
         g_captured_status_cb(NULL, tcp_conn);
         wait_cond(&g_en_calls, en_6e + 5, __LINE__);
         assert(aap_start_session(&aap_h, start_info) == 0);
+        int lk_b1 = g_bca_lock_calls;
         assert(JCIDBUS_signal_create("/com/jci/aapa", "com.jci.aapa", "NotifyBTConnectionComplete") ==
                &g_sig_dummy);
-        int lk_b1 = g_bca_lock_calls;
         wait_cond(&g_bca_lock_calls, lk_b1 + 1, __LINE__);
         assert(g_bca_lock_state == 1);
         int unlk_b1 = g_bca_unlock_calls;

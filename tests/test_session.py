@@ -537,6 +537,8 @@ class SessionDiagBodyTests(unittest.TestCase):
             f_dupack.write_text("1\n")
             f_lin = td / "tcp_thin_linear_timeouts"
             f_lin.write_text("1")
+            f_nms = td / "tcp_no_metrics_save"
+            f_nms.write_text("1\n")
             f_txqlen = td / "wlan0_txqlen"
             f_txqlen.write_text("1000\n")
             f_ll = td / "tcp_low_latency"
@@ -560,6 +562,7 @@ class SessionDiagBodyTests(unittest.TestCase):
                     "/proc/sys/net/ipv4/tcp_slow_start_after_idle": str(f_ssai),
                     "/proc/sys/net/ipv4/tcp_thin_dupack": str(f_dupack),
                     "/proc/sys/net/ipv4/tcp_thin_linear_timeouts": str(f_lin),
+                    "/proc/sys/net/ipv4/tcp_no_metrics_save": str(f_nms),
                     "/sys/class/net/wlan0/tx_queue_len": str(f_txqlen),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq": str(f_khz),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": str(f_gov),
@@ -582,13 +585,14 @@ class SessionDiagBodyTests(unittest.TestCase):
             self.assertIn("tcp_slow_start_after_idle=0\n", out)
             self.assertIn("tcp_thin_dupack=1\n", out)
             self.assertIn("tcp_thin_linear_timeouts=1\n", out)
+            self.assertIn("tcp_no_metrics_save=1\n", out)
             self.assertIn("wlan0_txqlen=1000\n", out)
             self.assertIn("cpu0_khz=792000\n", out)
             self.assertNotIn("396000", out)
             self.assertIn("cpu0_gov=<unavailable>\n", out)
             self.assertIn("thermal_c=<unavailable>\n", out)
             cat_calls = cat_log.read_text().splitlines()
-            for expected_path in (f_rmem, f_wmem, f_ssai, f_dupack, f_lin, f_txqlen, f_ll):
+            for expected_path in (f_rmem, f_wmem, f_ssai, f_dupack, f_lin, f_nms, f_txqlen, f_ll):
                 self.assertIn(str(expected_path), cat_calls)
 
             # Missing new sysctl/net files fall back cleanly to <unavailable>.
@@ -840,11 +844,11 @@ class SessionDiagBodyTests(unittest.TestCase):
             log_lines.extend(
                 [
                     "00:36:50.245 UnrelatedApp DISCONNECT unrelated noise",
-                    "00:36:50.246 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
+                    "00:36:50.246 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Successr",
                     "00:46:00.227 AudioSvc HFP_SCO audio link opened",
-                    "00:46:00.228 Std[] Info (: )  TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
-                    "00:46:00.229 Std[] Info (: ) tuireader flush [PlatformAudio] ### CarPlayAudioStop called",
-                    "00:46:00.230 Std[] Info (: ) errno=5 [PlatformAudio] ### CarPlayAudioPrepare - audioType=0",
+                    "00:46:00.228 Std[] Info (: )  TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Success",
+                    "00:46:00.229 Std[] Info (: ) tuireader flush [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Success",
+                    "00:46:00.230 Std[] Info (: ) errno=5 [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Success",
                     "00:46:00.231 Std[] Error (: ) [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Success failed",
                 ]
             )
@@ -1053,12 +1057,14 @@ class SessionDiagBodyTests(unittest.TestCase):
                 "00:10:01.008 BLM HoldingAudio active",
                 "00:10:01.009 BLM MainHighAudio granted",
                 "00:10:01.010 Std[] Info (: ) [PlatformAudio] StreamRoute set=main",
+                "00:10:01.010 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioPrepare - audioType=0",
+                "00:10:01.010 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
+                "00:10:01.010 Std[] Info (: ) 1970-01-01 12:32:32.006552 AM [PlatformAudio] ### CarPlayAudioStop called me->audioType=0",
                 "00:10:01.011 xse>AM> Received TAU status:1",
                 "00:10:01.012 xse>AM> Received TAU status:0x2",
             ]
             benign_spam = [
-                "00:10:01.020 Std[] Info (: ) 1970-01-01 12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called me->input=0, me->audioType=0",
-                "00:10:01.021 Std[] Info (: ) 1970-01-01 12:32:32.006552 AM [PlatformAudio] ### CarPlayAudioStop called me->audioType=0",
+                "00:10:01.020 Std[] Info (: ) 1970-01-01 12:32:32.118740 AM [PlatformAudio] ### CarPlayAudioConnectionStatus Notify Successr",
                 "00:10:01.022 xse>AM> SourceSelect DeviceName=PrivatePhoneName",
                 "00:10:01.023 xse>AP> VolumeStatus VIN=JM1PRIVATE0000001",
             ]
@@ -1094,7 +1100,9 @@ class SessionDiagBodyTests(unittest.TestCase):
                     self.assertFalse(
                         any("PrivatePhoneName" in ln or "JM1PRIVATE" in ln for ln in sys_lines)
                     )
-                    self.assertFalse(any("CarPlayAudioStart called" in ln for ln in sys_lines))
+                    self.assertFalse(
+                        any("CarPlayAudioConnectionStatus Notify Success" in ln for ln in sys_lines)
+                    )
 
 
 if __name__ == "__main__":

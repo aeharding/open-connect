@@ -3943,6 +3943,8 @@ class NativeInstall(unittest.TestCase):
             fake_dupack.write_text("1\n")
             fake_lin = fake_proc / "tcp_thin_linear_timeouts"
             fake_lin.write_text("1\n")
+            fake_nms = fake_proc / "tcp_no_metrics_save"
+            fake_nms.write_text("1\n")
             fake_txqlen = fake_proc / "wlan0_txqlen"
             fake_txqlen.write_text("1000\n")
             fake_hostapd = root / "hostapd-wlan0.conf"
@@ -3987,6 +3989,7 @@ class NativeInstall(unittest.TestCase):
                 .replace("/proc/sys/net/ipv4/tcp_slow_start_after_idle", str(fake_ssai))
                 .replace("/proc/sys/net/ipv4/tcp_thin_dupack", str(fake_dupack))
                 .replace("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", str(fake_lin))
+                .replace("/proc/sys/net/ipv4/tcp_no_metrics_save", str(fake_nms))
                 .replace("/sys/class/net/wlan0/tx_queue_len", str(fake_txqlen))
                 .replace("/proc/driver/usbroleswitch/0/mode", str(fake_usb_role))
                 .replace(
@@ -4011,6 +4014,7 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("tcp_slow_start_after_idle=0\n", flt.stdout)
             self.assertIn("tcp_thin_dupack=1\n", flt.stdout)
             self.assertIn("tcp_thin_linear_timeouts=1\n", flt.stdout)
+            self.assertIn("tcp_no_metrics_save=1\n", flt.stdout)
             self.assertIn("wlan0_txqlen=1000\n", flt.stdout)
             self.assertIn("usb_role_mode=0\n", flt.stdout)
             self.assertIn("ap_ch_is_dominant=<unavailable>\n", flt.stdout)
@@ -4138,6 +4142,9 @@ class NativeInstall(unittest.TestCase):
                 "wlcore tx_retries=42 ok",
                 "TouchScreen event rate=50Hz",
                 "TUI reader thread: errno = 2",
+                "12:32:27.867962 AM [PlatformAudio] ### CarPlayAudioStart called",
+                "CarPlayAudioStop called",
+                "CarPlayAudioPrepare - audioType=0",
                 "TUI reader thread: errno = 2822839 AM [PlatformAudio] ### CarPlayAudioStart called",
                 "Error (: ) [PlatformAudio] ### CarPlayAudioStart failed rc=-1",
                 "L_jciBTHF HFP SCO audio link up",
@@ -4170,10 +4177,7 @@ class NativeInstall(unittest.TestCase):
                 "UnderSpeed",
                 "ExceedSpeed",
                 "Unknown context CarPlayUI",
-                "12:32:27.867962 AM [PlatformAudio]",
-                "CarPlayAudioStop called",
                 "CarPlayAudioConnectionStatus Notify Successr",
-                "CarPlayAudioPrepare - audioType=0",
                 "Ignore this event. because the same entityType.",
                 "ScreenResourceState.cpp:432 SelectDevice",
                 "LimitedUI not change",

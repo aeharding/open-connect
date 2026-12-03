@@ -157,6 +157,7 @@ class InstallerWireless(unittest.TestCase):
         self.tcp_ssai = self.root / "tcp_slow_start_after_idle"
         self.tcp_tdup = self.root / "tcp_thin_dupack"
         self.tcp_tlin = self.root / "tcp_thin_linear_timeouts"
+        self.tcp_nms = self.root / "tcp_no_metrics_save"
         self.tcp_sysctls = (
             self.tcp_ll,
             self.tcp_rm,
@@ -164,6 +165,7 @@ class InstallerWireless(unittest.TestCase):
             self.tcp_ssai,
             self.tcp_tdup,
             self.tcp_tlin,
+            self.tcp_nms,
         )
         self.ap_path = self.root / "ap_profiles.xml"
         self.sw_path = self.root / "start_wifi.sh"
@@ -182,6 +184,7 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/proc/sys/net/ipv4/tcp_slow_start_after_idle", str(self.tcp_ssai))
         source = source.replace("/proc/sys/net/ipv4/tcp_thin_dupack", str(self.tcp_tdup))
         source = source.replace("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", str(self.tcp_tlin))
+        source = source.replace("/proc/sys/net/ipv4/tcp_no_metrics_save", str(self.tcp_nms))
         source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
         source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
         self.composed_root = self.root / "data_persist/open-connect/composed"
@@ -652,6 +655,7 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.tcp_ssai.read_text(), "0\n")
         self.assertEqual(self.tcp_tdup.read_text(), "1\n")
         self.assertEqual(self.tcp_tlin.read_text(), "1\n")
+        self.assertEqual(self.tcp_nms.read_text(), "1\n")
         self.assertTrue(staged_ap.is_symlink())
         self.assertTrue(staged_sw.is_symlink())
         self.assertTrue(orig_ap.is_file() and orig_ap.stat().st_size == 0)
@@ -1117,6 +1121,7 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.tcp_ssai.read_text(), "0\n")
         self.assertEqual(self.tcp_tdup.read_text(), "1\n")
         self.assertEqual(self.tcp_tlin.read_text(), "1\n")
+        self.assertEqual(self.tcp_nms.read_text(), "1\n")
         staged_bds.unlink()
 
         # 2) wireless=1: applied_policy() must reject unrewritten/missing/duplicate threshold

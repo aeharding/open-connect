@@ -682,6 +682,9 @@ static size_t format_cp_diag(char buf[768], const oc_cp_diag_snap_t *s) {
 static char g_test_cp_diag_path[256];
 static char g_test_cp_diag_tmp[256];
 static uint32_t g_test_cp_diag_writes;
+static uint32_t g_test_cp_mono_offset_ms;
+static uint32_t g_test_cp_mono_frozen;
+static uint32_t g_test_cp_mono_frozen_ms;
 
 void oc_test_cp_hud_set_diag_paths(const char *path, const char *tmp_path) {
     cp_ensure_sync();
@@ -693,7 +696,11 @@ void oc_test_cp_hud_set_diag_paths(const char *path, const char *tmp_path) {
 }
 
 uint32_t oc_test_cp_hud_diag_writes(void) {
-    return __atomic_load_n(&g_test_cp_diag_writes, __ATOMIC_ACQUIRE);
+    cp_ensure_sync();
+    pthread_mutex_lock(&g_cp_diag_lock);
+    uint32_t n = __atomic_load_n(&g_test_cp_diag_writes, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_cp_diag_lock);
+    return n;
 }
 
 size_t oc_test_cp_hud_format_max(char buf[768]) {
@@ -828,11 +835,22 @@ static void cp_ensure_sync(void) {
 }
 
 static uint32_t cp_now_ms(void) {
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+    if (__atomic_load_n(&g_test_cp_mono_frozen, __ATOMIC_ACQUIRE)) {
+        return __atomic_load_n(&g_test_cp_mono_frozen_ms, __ATOMIC_ACQUIRE) +
+               __atomic_load_n(&g_test_cp_mono_offset_ms, __ATOMIC_ACQUIRE);
+    }
+#endif
     oc_chtimespec_t ts;
     if (clock_gettime(OC_CHCLOCK_MONOTONIC, &ts) != 0) return 0u;
     uint32_t ns = (ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L) ? (uint32_t)ts.tv_nsec : 0u;
     uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+    return (uint32_t)ts.tv_sec * 1000u + ms +
+           __atomic_load_n(&g_test_cp_mono_offset_ms, __ATOMIC_ACQUIRE);
+#else
     return (uint32_t)ts.tv_sec * 1000u + ms;
+#endif
 }
 
 static int cp_time_reached(uint32_t now, uint32_t target) {
@@ -2165,8 +2183,46 @@ static oc_cp_worker_arg_t g_cp_worker_arg;
 
 #ifdef OC_CARPLAY_HUD_HOST_TEST
 static uint32_t g_test_cp_worker_iters;
+static uint32_t g_test_cp_worker_done;
+static uint32_t g_test_cp_worker_seq;
+
 uint32_t oc_test_cp_hud_worker_iters(void) {
     return __atomic_load_n(&g_test_cp_worker_iters, __ATOMIC_ACQUIRE);
+}
+uint32_t oc_test_cp_hud_worker_done(void) {
+    return __atomic_load_n(&g_test_cp_worker_done, __ATOMIC_ACQUIRE);
+}
+uint32_t oc_test_cp_hud_worker_seq(void) {
+    return __atomic_load_n(&g_test_cp_worker_seq, __ATOMIC_ACQUIRE);
+}
+uint32_t oc_test_cp_hud_desired_seq(void) {
+    cp_ensure_sync();
+    pthread_mutex_lock(&g_cp_hud_lock);
+    uint32_t s = g_desired_seq;
+    pthread_mutex_unlock(&g_cp_hud_lock);
+    return s;
+}
+void oc_test_cp_hud_advance_mono_ms(uint32_t delta_ms) {
+    __atomic_add_fetch(&g_test_cp_mono_offset_ms, delta_ms, __ATOMIC_ACQ_REL);
+    cp_ensure_sync();
+    pthread_mutex_lock(&g_cp_hud_lock);
+    cp_wake_locked();
+    pthread_mutex_unlock(&g_cp_hud_lock);
+}
+void oc_test_cp_hud_freeze_mono(int freeze) {
+    if (freeze) {
+        if (__atomic_load_n(&g_test_cp_mono_frozen, __ATOMIC_ACQUIRE)) return;
+        uint32_t now = cp_now_ms();
+        uint32_t off = __atomic_load_n(&g_test_cp_mono_offset_ms, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&g_test_cp_mono_frozen_ms, now - off, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_test_cp_mono_frozen, 1u, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n(&g_test_cp_mono_frozen, 0u, __ATOMIC_RELEASE);
+        cp_ensure_sync();
+        pthread_mutex_lock(&g_cp_hud_lock);
+        cp_wake_locked();
+        pthread_mutex_unlock(&g_cp_hud_lock);
+    }
 }
 #endif
 
@@ -2332,6 +2388,10 @@ static void *cp_hud_worker_main(void *arg) {
             }
         }
 
+#ifdef OC_CARPLAY_HUD_HOST_TEST
+        __atomic_add_fetch(&g_test_cp_worker_done, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_test_cp_worker_seq, seq, __ATOMIC_RELEASE);
+#endif
         oc_chpollfd_t pfds[2];
         pfds[0].fd = stop_fd;
         pfds[0].events = OC_CHPOLLIN;

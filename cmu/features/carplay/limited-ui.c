@@ -123,10 +123,10 @@ static oc_cp_set_limited_ui_fn resolve_set_limited_ui(void) {
 }
 #endif
 
-static void cp_lu_copy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    for (size_t i = 0u; i < n; ++i) d[i] = s[i];
+static uint32_t cp_lu_load_u32(const uint8_t *s, size_t word_idx) {
+    size_t off = word_idx * 4u;
+    return (uint32_t)s[off] | ((uint32_t)s[off + 1u] << 8) |
+           ((uint32_t)s[off + 2u] << 16) | ((uint32_t)s[off + 3u] << 24);
 }
 
 __attribute__((visibility("default")))
@@ -134,9 +134,20 @@ int CarPlayStart(void *handle, uint64_t dev_id, const void *start_info, void *cb
     oc_cp_start_fn real_fn = resolve_carplay_start();
     if (!real_fn) return OC_CP_ERR_UNKNOWN;
     if (cp_unlimited_ui_enabled() && start_info != NULL) {
-        uint32_t copy[OC_CP_START_INFO_WORDS];
-        cp_lu_copy(copy, start_info, OC_CP_START_INFO_BYTES);
-        copy[OC_CP_START_INFO_LIMITED_UI_WORD] = 0u;
+        _Static_assert(OC_CP_START_INFO_WORDS == 9u && OC_CP_START_INFO_LIMITED_UI_WORD == 1u,
+                       "CarPlayStart copy initializer assumes 9 words with limitedUI at word 1");
+        const uint8_t *s = (const uint8_t *)start_info;
+        uint32_t copy[OC_CP_START_INFO_WORDS] = {
+            [0] = cp_lu_load_u32(s, 0u),
+            [OC_CP_START_INFO_LIMITED_UI_WORD] = 0u,
+            [2] = cp_lu_load_u32(s, 2u),
+            [3] = cp_lu_load_u32(s, 3u),
+            [4] = cp_lu_load_u32(s, 4u),
+            [5] = cp_lu_load_u32(s, 5u),
+            [6] = cp_lu_load_u32(s, 6u),
+            [7] = cp_lu_load_u32(s, 7u),
+            [8] = cp_lu_load_u32(s, 8u),
+        };
         return real_fn(handle, dev_id, copy, cb, ctx);
     }
     return real_fn(handle, dev_id, start_info, cb, ctx);

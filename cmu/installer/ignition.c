@@ -336,7 +336,6 @@ static int oc_ignition_main(int argc, char **argv) {
     if (lr<0) { rc=oc_is_wouldblock(lr)?0:1; goto out; }
 
     int seen_on=0, off_samples=0;
-    rc=0;
     const char *recorded="-";
     oc_u64 now=0, next_acc_ms=0;
     int have_mono=oc_mono_ms(&now);

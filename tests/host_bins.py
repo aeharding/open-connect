@@ -15,6 +15,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / "cmu/installer"
+_HARDEN_FLAGS = (
+    "-ftrivial-auto-var-init=zero",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-Wshadow",
+    "-Wformat=2",
+    "-Wundef",
+    "-Wstrict-prototypes",
+    "-Wold-style-definition",
+    "-Wnull-dereference",
+    "-Wimplicit-fallthrough",
+    "-Wdouble-promotion",
+    "-Wpointer-arith",
+    "-Wconditional-uninitialized",
+)
 _LOCAL_CACHE: Path | None = None
 _LOCAL_CACHE_PID: int | None = None
 
@@ -91,9 +107,7 @@ def host_flush() -> Path:
             "-O2",
             "-fsanitize=address,undefined",
             "-fno-omit-frame-pointer",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
+            *_HARDEN_FLAGS,
         ],
         extra_deps=[ASSETS / "core/oc-core.h"],
     )
@@ -128,9 +142,7 @@ def host_boot_select(*, extra_flags: tuple[str, ...] = ()) -> Path:
         "-DOC_HOST",
         "-D_GNU_SOURCE",
         "-std=c11",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
+        *_HARDEN_FLAGS,
         "-O2",
         "-fsanitize=address,undefined",
         "-fno-omit-frame-pointer",
@@ -171,9 +183,7 @@ def host_api() -> Path:
     headers = sorted(core_dir.glob("*.h"))
     flags = [
         "-DOC_HOST",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
+        *_HARDEN_FLAGS,
         "-O2",
         "-fsanitize=address,undefined",
         "-fno-omit-frame-pointer",
@@ -210,9 +220,7 @@ def host_install() -> Path:
     headers = sorted(core_dir.glob("*.h"))
     flags = [
         "-DOC_HOST",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
+        *_HARDEN_FLAGS,
         "-O2",
         "-fsanitize=address,undefined",
         "-fno-omit-frame-pointer",
@@ -234,9 +242,7 @@ def host_ignition() -> Path:
     headers = sorted(core_dir.glob("*.h"))
     flags = [
         "-DOC_HOST",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
+        *_HARDEN_FLAGS,
         "-O2",
         "-fsanitize=address,undefined",
         "-fno-omit-frame-pointer",

@@ -98,10 +98,11 @@ static int oc_run_awk_profile(const char *dbase, const char *pkg_id, const char 
         !oc_join(reg_arg,sizeof reg_arg,"region=",rname)) return 0;
     long ofd=oc_openat(out_dir,out_name,OC_WRITE|OC_CREATE|OC_EXCLUSIVE,0600);
     if (ofd<0) return 0;
-    const char *awk_bin="/bin/busybox";
 #ifdef OC_HOST
-    awk_bin=getenv("OC_HOST_AWK");
+    const char *awk_bin=getenv("OC_HOST_AWK");
     if (!awk_bin || !*awk_bin) awk_bin="/usr/bin/awk";
+#else
+    const char *awk_bin="/bin/busybox";
 #endif
     char *argv[28]; unsigned n=0;
     argv[n++]="awk"; argv[n++]="-v"; argv[n++]="operation=compose";
@@ -164,7 +165,7 @@ int oc_render_index_native(int pkg_fd, OcManifest *pkg_mf,
     OcHash th; oc_hash_init(&th);
     OcRStream st; st.fd=(int)tfd; st.at=st.filled=st.total=0; st.limit=262144; st.hash=&th;
     unsigned lg=0, hk=0, ap=0, tok_cnt=0;
-    int ok=1, had_nl=0, r;
+    int ok=1, had_nl=0, r=0;
     while (ok && (r=oc_rstream_line(&st,oc_rmem.line_buf,sizeof oc_rmem.line_buf,&had_nl))==1) {
         char *line=oc_rmem.line_buf;
         for (const char *s=line; *s; ++s) if (oc_prefix(s,"@TOKEN@")) ++tok_cnt;

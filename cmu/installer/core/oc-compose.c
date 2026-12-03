@@ -330,7 +330,7 @@ static int oc_replace_stream(int sfd, int dfd,
                              const char *old1, const char *new1,
                              const char *old2, const char *new2) {
     OcRStream st; st.hash=0; st.fd=sfd; st.at=st.filled=st.total=0; st.limit=524288;
-    int had_nl=0, r, ok=1;
+    int had_nl=0, r=0, ok=1;
     unsigned o1=oc_length(old1), n1=oc_length(new1), c1=0, c2=0;
     unsigned o2=old2?oc_length(old2):0, n2=new2?oc_length(new2):0;
     while (ok && (r=oc_rstream_line(&st,cm.line,sizeof cm.line,&had_nl))==1) {
@@ -376,7 +376,7 @@ static int oc_compose_index_tpl(int orig_fd, int work_fd) {
     long dfd=oc_openat(work_fd,"index-on.html",OC_WRITE|OC_CREATE|OC_EXCLUSIVE,0600);
     if (dfd<0) { (void)oc_close((int)sfd); return 0; }
     OcRStream st; st.hash=0; st.fd=(int)sfd; st.at=st.filled=st.total=0; st.limit=524288;
-    int in_comment=0, had_nl=0, r, ok=1;
+    int in_comment=0, had_nl=0, r=0, ok=1;
     unsigned head_n=0, body_n=0;
     while (ok && (r=oc_rstream_line(&st,cm.line,sizeof cm.line,&had_nl))==1) {
         char *ln=cm.line;
@@ -470,7 +470,7 @@ static int oc_compose_autostart(int pkg_fd, int orig_fd, int work_fd,
     long dfd=oc_openat(work_fd,"autostart",OC_WRITE|OC_CREATE|OC_EXCLUSIVE,0600);
     if (dfd<0) { (void)oc_close((int)sfd); return 0; }
     OcRStream st; st.hash=0; st.fd=(int)sfd; st.at=st.filled=st.total=0; st.limit=262144;
-    int had_nl=0, r, ok=1, prev_sleep1=0;
+    int had_nl=0, r=0, ok=1, prev_sleep1=0;
     unsigned hook_n=0, join_n=0, hb=0, jb=0;
     while (ok && (r=oc_rstream_line(&st,cm.line,sizeof cm.line,&had_nl))==1) {
         if (prev_sleep1 && oc_equal(cm.line,"                $(/jci/scripts/get_board_type.sh)")) {
@@ -642,7 +642,7 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
         ok=oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size);
     } else if (ok) {
         OcRStream st; st.hash=0; st.fd=(int)sfd; st.at=st.filled=st.total=0; st.limit=262144;
-        int had_nl=0, r;
+        int had_nl=0, r=0;
         while (ok && (r=oc_rstream_line(&st,cm.line,sizeof cm.line,&had_nl))==1) {
             if (idx==0) {
                 static const struct { const char *o, *n; } reps[5]={
@@ -1598,7 +1598,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (oc_rename(parent_fd,init_leaf,dleaf)<0 || oc_sync(parent_fd)<0) {
             ferr="state_publish_failed"; goto fail;
         }
-        init_leaf[0]=0; exists=1;
+        init_leaf[0]=0;
         data_fd=oc_open_data_dir(root);
         if (data_fd<0) { ferr="state_publish_failed"; goto fail; }
     } else {

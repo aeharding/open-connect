@@ -40,6 +40,12 @@ static void report(const char *s, unsigned n) { (void)write(2, s, n); }
 #error "Target build requires 32-bit ARM EABI"
 #endif
 /* Linux v3.0 arch/arm/include/asm/{unistd,fcntl}.h and asm-generic/fcntl.h. */
+void *memset(void *dst, int c, __SIZE_TYPE__ n) {
+    volatile unsigned char *d = (volatile unsigned char *)dst;
+    unsigned char b = (unsigned char)c;
+    while (n--) *d++ = b;
+    return dst;
+}
 static long syscall3(long number, long a, long b, long c) {
     register long r0 __asm__("r0") = a;
     register long r1 __asm__("r1") = b;
@@ -56,7 +62,7 @@ static long close_fd(int fd) { return syscall3(6, fd, 0, 0); }
 static long regular_fd(int fd) {
     /* ARM EABI stat64: 104 bytes, 8-byte alignment, mode at byte 16.
      * Same Linux v3.0 layout as boot-io.h; no other metadata is needed here. */
-    union { oc_u64 align; oc_u32 words[26]; } s;
+    union { oc_u64 align; oc_u32 words[26]; } s = {0};
     _Static_assert(sizeof(s) == 104, "ARM stat64 layout");
     long r = syscall3(197, fd, (long)&s, 0);
     return r < 0 ? r : ((s.words[4] & 0170000) == 0100000 ? 0 : -22);

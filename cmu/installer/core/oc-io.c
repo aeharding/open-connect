@@ -42,7 +42,7 @@ long oc_sync(int fd) { return fsync(fd)<0?-errno:0; }
 
 static long oc_metadata_raw(int fd, const char *path, OcMeta *m) {
     struct stat s;
-    if ((path?fstatat(fd,path,&s,AT_SYMLINK_NOFOLLOW):fstat(fd,&s))<0) return -errno;
+    if ((path?fstatat(fd,path,&s,AT_SYMLINK_NOFOLLOW):fstat(fd,&s))<0) { int e=errno; return e>0?-e:-5; }
     if (s.st_size<0) return -22;
     m->device=s.st_dev; m->inode=s.st_ino; m->size=(oc_u64)s.st_size;
     m->mode=s.st_mode; m->uid=s.st_uid; m->gid=s.st_gid;
@@ -268,8 +268,9 @@ void *memcpy(void *dst, const void *src, unsigned n) {
     return dst;
 }
 void *memset(void *dst, int c, unsigned n) {
-    unsigned char *d=(unsigned char *)dst;
-    while (n--) *d++=(unsigned char)c;
+    volatile unsigned char *d=(volatile unsigned char *)dst;
+    unsigned char b=(unsigned char)c;
+    while (n--) *d++=b;
     return dst;
 }
 static long oc_syscall4(long number, long a, long b, long c, long d) {
@@ -307,7 +308,7 @@ long oc_metadata(int fd, const char *path, OcMeta *m) {
         oc_u64 blocks;
         oc_u32 accessed, accessed_ns, modified, modified_ns, changed, changed_ns;
         oc_u64 inode;
-    } s;
+    } s={0};
     _Static_assert(sizeof(s)==104,"ARM stat64 layout");
     long r=path?oc_syscall4(327,fd,(long)path,(long)&s,256):oc_syscall4(197,fd,(long)&s,0,0);
     if (r<0) return r;
@@ -342,7 +343,7 @@ void oc_sleep_ms(unsigned ms) {
     (void)oc_syscall4(162,(long)&ts,0,0,0);
 }
 int oc_mono_ms(oc_u64 *out) {
-    struct { long tv_sec, tv_nsec; } ts;
+    struct { long tv_sec, tv_nsec; } ts={0};
     _Static_assert(sizeof(ts)==8,"ARM timespec layout");
     if (!out || oc_syscall4(263,1,(long)&ts,0,0)<0) return 0;
     if (ts.tv_sec<0 || ts.tv_nsec<0 || ts.tv_nsec>=1000000000L) return 0;
@@ -455,7 +456,7 @@ const char *oc_pin_digest(const char *key, const char *prod) {
 }
 #endif
 int oc_dir_iter(int folder, int (*cb)(const char *name, void *ctx), void *ctx) {
-    unsigned char buffer[4096];
+    unsigned char buffer[4096]={0};
     if (oc_syscall4(19,folder,0,0,0)<0) return 0;
     for (;;) {
         long n=oc_syscall4(217,folder,(long)buffer,sizeof buffer,0);
@@ -683,7 +684,7 @@ int oc_new_text(int folder, const char *name, const char *text, unsigned mode) {
 }
 
 int oc_random(int root, char out[33]) {
-    unsigned char bytes[16]; unsigned used=0;
+    unsigned char bytes[16]={0}; unsigned used=0;
     long fd=oc_openat(root,"dev/urandom",OC_READ,0);
     if (fd<0) return 0;
     while (used<sizeof bytes) {

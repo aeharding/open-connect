@@ -16,7 +16,14 @@ static void oc_hash_block(OcHash *h) {
         0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
         0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
     };
-    oc_u32 w[64], a=h->state[0], b=h->state[1], c=h->state[2], d=h->state[3];
+#if defined(__clang__)
+    /* All 64 words are unconditionally written below; skip per-block 256 B
+     * zeroing under -ftrivial-auto-var-init=zero on hot SHA-256 loops. */
+    oc_u32 w[64] __attribute__((uninitialized));
+#else
+    oc_u32 w[64];
+#endif
+    oc_u32 a=h->state[0], b=h->state[1], c=h->state[2], d=h->state[3];
     oc_u32 e=h->state[4], f=h->state[5], g=h->state[6], z=h->state[7];
     unsigned i;
     for (i=0; i<16; ++i) {

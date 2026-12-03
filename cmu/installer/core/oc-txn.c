@@ -90,7 +90,7 @@ int oc_txn_read_snap(int data_fd, const char *snap_id, OcTxnSnap *s) {
         if (oc_digest(&s->mf,"reset-count")) {
             char rbuf[32];
             ok=oc_saved_text(sdir,&s->mf,"reset-count",rbuf,sizeof rbuf) &&
-                oc_one_line(rbuf) && oc_decimal(rbuf,&s->reset_count);
+                oc_one_line(rbuf) && !(rbuf[0]=='0' && rbuf[1]) && oc_decimal(rbuf,&s->reset_count);
             if (ok) s->has_reset_count=1;
         } else if (!oc_absent_at(sdir,"reset-count")) {
             ok=0;
@@ -131,12 +131,11 @@ int oc_targets_match_ex(int root, int data_fd, const char *snap_id, const char *
                     "nvram_mismatch",s->nvram,0);
     } else if (!oc_equal(nv,s->nvram)) {
         int nv_ok=0;
-        if (allow_nvram_reset) {
-            if (oc_equal(nv,"absent")) nv_ok=1;
-            else if (base_snap && oc_hex(base_snap,64)) {
-                OcTxnSnap *bs=&oc_snap_pool[3];
-                if (oc_txn_read_snap(data_fd,base_snap,bs) && oc_equal(nv,bs->nvram)) nv_ok=1;
-            }
+        if (allow_nvram_reset>=OC_NVRAM_ALLOW_ABSENT && oc_equal(nv,"absent")) {
+            nv_ok=1;
+        } else if (allow_nvram_reset==OC_NVRAM_ALLOW_UNINSTALL && base_snap && oc_hex(base_snap,64)) {
+            OcTxnSnap *bs=&oc_snap_pool[3];
+            if (oc_txn_read_snap(data_fd,base_snap,bs) && oc_equal(nv,bs->nvram)) nv_ok=1;
         }
         if (!nv_ok) {
             ok=0;
@@ -158,7 +157,7 @@ int oc_targets_match_ex(int root, int data_fd, const char *snap_id, const char *
 
 int oc_targets_match(int root, int data_fd, const char *snap_id, const char *base_snap,
                      long owner, long group) {
-    return oc_targets_match_ex(root,data_fd,snap_id,base_snap,0,owner,group);
+    return oc_targets_match_ex(root,data_fd,snap_id,base_snap,OC_NVRAM_EXACT,owner,group);
 }
 
 static const char *oc_root_path_lookup(const char *leaf) {
@@ -437,7 +436,8 @@ int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const 
 
 int oc_transaction_prepare(int root, int data_fd, char *rec[13], const char *phase,
                            const char *before_id, const char *after_id, const char *base_snap,
-                           int skip_before_verify, long owner, long group, char nonce_out[33]) {
+                           int skip_before_verify, int allow_nvram_reset,
+                           long owner, long group, char nonce_out[33]) {
     if (!oc_equal(rec[1],"active") && !oc_equal(rec[1],"removed")) return 0;
     if (oc_equal(phase,"set") && !oc_deps_equal(data_fd,before_id,after_id)) return 0;
     if (skip_before_verify && oc_deps_equal(data_fd,before_id,after_id)) {
@@ -445,7 +445,8 @@ int oc_transaction_prepare(int root, int data_fd, char *rec[13], const char *pha
     } else {
         if (!oc_txn_read_snap(data_fd,before_id,&oc_snap_pool[2]) ||
             !oc_txn_read_snap(data_fd,after_id,&oc_snap_pool[3])) return 0;
-        if (!oc_targets_match(root,data_fd,before_id,base_snap,owner,group) ||
+        if (!oc_targets_match_ex(root,data_fd,before_id,base_snap,
+                                 allow_nvram_reset?OC_NVRAM_ALLOW_ABSENT:OC_NVRAM_EXACT,owner,group) ||
             !oc_dependencies_pair_match(root,data_fd,before_id,after_id)) return 0;
     }
     rec[1]=(char *)phase; rec[6]=(char *)before_id; rec[7]=(char *)after_id;
@@ -811,14 +812,16 @@ int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char 
         int nv_ok=0;
         OcTxnSnap *bs=&oc_snap_pool[2];
         int base_ok=oc_txn_read_snap(data_fd,base_id,bs);
-        int nv_is_reset=oc_equal(act_nv,"absent") || (base_ok && oc_equal(act_nv,bs->nvram));
-        if (nv_is_reset) {
+        if (is_uninstall) {
+            if (oc_equal(act_nv,"absent") || (base_ok && oc_equal(act_nv,bs->nvram))) nv_ok=1;
+        } else if (oc_equal(act_nv,"absent")) {
             int is_apply=oc_equal(phase_buf,"apply");
+            int is_install=oc_equal(phase_buf,"install");
             oc_u64 live_rc=0;
             int fr_counter=oc_factory_reset_count_at(root,&live_rc) &&
                 ((b->has_reset_count && live_rc>b->reset_count) ||
                  (a->has_reset_count && live_rc>a->reset_count));
-            if (is_uninstall || fr_counter || (is_apply && base_ok && oc_equal(a->nvram,bs->nvram)))
+            if (fr_counter || ((is_apply || is_install) && base_ok && oc_equal(a->nvram,bs->nvram)))
                 nv_ok=1;
         }
         if (!nv_ok) return txn_err(err_out,"nvram_changed");
@@ -1002,15 +1005,13 @@ done:
     return ferr ? txn_err(err_out,ferr) : 1;
 }
 
-static int oc_factory_reset_detected(int root, const OcTxnSnap *cur, const OcTxnSnap *base,
-                                     oc_u64 *new_rc_out) {
+static int oc_factory_reset_detected(int root, const OcTxnSnap *cur, oc_u64 *new_rc_out) {
     oc_u64 live_rc=0;
     int live_rc_ok=oc_factory_reset_count_at(root,&live_rc);
     char live_nv[16];
     int live_nv_ok=oc_nvram_at(root,live_nv);
     int rc_inc=live_rc_ok && cur->has_reset_count && live_rc>cur->reset_count;
-    int nv_cleared=live_nv_ok && !oc_equal(live_nv,cur->nvram) &&
-        (oc_equal(live_nv,"absent") || (!oc_equal(cur->nvram,base->nvram) && oc_equal(live_nv,base->nvram)));
+    int nv_cleared=live_nv_ok && !oc_equal(live_nv,cur->nvram) && oc_equal(live_nv,"absent");
     if (!rc_inc && !nv_cleared) return 0;
     if (new_rc_out) {
         if (live_rc_ok) *new_rc_out=live_rc;
@@ -1023,7 +1024,7 @@ static int oc_factory_reset_detected(int root, const OcTxnSnap *cur, const OcTxn
 int oc_factory_reset_pending(int root, int data_fd, const char *snap_id, const char *base_snap) {
     OcTxnSnap *cur=&oc_snap_pool[2], *base=&oc_snap_pool[3];
     if (!oc_txn_read_snap(data_fd,snap_id,cur) || !oc_txn_read_snap(data_fd,base_snap,base)) return 0;
-    return oc_factory_reset_detected(root,cur,base,0);
+    return oc_factory_reset_detected(root,cur,0);
 }
 
 static struct {
@@ -1083,7 +1084,7 @@ static int oc_key_gc_list_cb(const char *name, void *raw) {
     return 1;
 }
 
-static void oc_prune_orphan_keys(int data_fd, long owner, long group) {
+void oc_prune_orphan_keys(int data_fd, long owner, long group) {
     if (oc_absent_at(data_fd,"keys")) return;
     OcMeta dm={0}, km={0}, sm={0};
     if (oc_stat(data_fd,&dm)<0) return;
@@ -1110,17 +1111,17 @@ static void oc_prune_orphan_keys(int data_fd, long owner, long group) {
 }
 
 int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, char *rec[13],
-                               const char *session_dir, int lock_fd, long owner, long group,
-                               const char **err_out) {
+                               const char *session_dir, int lock_fd, int allow_new_rc,
+                               long owner, long group, const char **err_out) {
     if (!oc_equal(rec[1],"active")) return txn_err(err_out,"not_installed");
-    /* 1. Verify UIA manager pin, rootfs targets (allowing NVRAM reset), and dependencies. */
+    /* 1. Verify UIA manager pin, rootfs targets (allowing cleared NVRAM), and dependencies. */
     {
         char mdig[65]; OcMeta mm={0};
         long mfd=oc_beneath(root,"jci/lib/libjciuiamgr.so",OC_READ,0);
         int mok=mfd>=0 && oc_hash_copy((int)mfd,-1,33554432,mdig,&mm)==OC_COPY_OK &&
             oc_equal(mdig,oc_pin_digest("root/manager.so",oc_manager_digest));
         if (mfd>=0 && oc_close((int)mfd)<0) mok=0;
-        if (!mok || !oc_targets_match_ex(root,data_fd,rec[5],rec[4],1,owner,group) ||
+        if (!mok || !oc_targets_match_ex(root,data_fd,rec[5],rec[4],OC_NVRAM_ALLOW_ABSENT,owner,group) ||
             !oc_dependencies_match(root,data_fd,rec[5])) return txn_err(err_out,"state_changed");
     }
 
@@ -1131,10 +1132,11 @@ int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, cha
     if (cur->has_access && !base->has_access) return txn_err(err_out,"originals_changed");
 
     oc_u64 new_rc=0;
-    if (!oc_factory_reset_detected(root,cur,base,&new_rc)) return 1;
+    if (!oc_factory_reset_detected(root,cur,&new_rc)) return 1;
 
     char pkg_id[65], meta[40], base_nv[16], before_id[65], base_id[65], acc_line[320];
     int has_access=cur->has_access, has_selector=cur->has_selector;
+    int write_rc=allow_new_rc || cur->has_reset_count;
     acc_line[0]=0;
     if (!oc_join(pkg_id,sizeof pkg_id,"",cur->pkg) ||
         !oc_join(meta,sizeof meta,"",cur->meta) ||
@@ -1207,7 +1209,7 @@ int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, cha
             oc_new_text(awfd,"access",acc_line,0600);
         if (bdir>=0) (void)oc_close(bdir);
     }
-    if (sok) {
+    if (sok && write_rc) {
         char rc_s[24], rc_ln[26];
         oc_u64_dec(new_rc,rc_s);
         sok=oc_join(rc_ln,sizeof rc_ln,rc_s,"\n") && oc_new_text(awfd,"reset-count",rc_ln,0600);
@@ -1217,21 +1219,16 @@ int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, cha
     oc_rm_subdir(data_fd,wleaf);
     if (!sok) return txn_err(err_out,"plan_failed");
 
-    /* 4. Commit via transactional apply + reconcile, then replenish trial budget & clear boot/notice. */
+    /* 4. Commit via transactional apply + reconcile (replenishing budget & clearing boot/notice atomically). */
     char prep_nonce[33];
     char *tr[13];
     for (unsigned i=0; i<13; ++i) tr[i]=rec[i];
-    if (!oc_transaction_prepare(root,data_fd,tr,"apply",before_id,after_id,base_id,1,owner,group,prep_nonce))
+    tr[9]="3"; tr[10]="-"; tr[11]="-"; tr[12]="-";
+    if (!oc_transaction_prepare(root,data_fd,tr,"apply",before_id,after_id,base_id,1,0,owner,group,prep_nonce))
         return txn_err(err_out,"record_rename_failed");
     tr[2]=prep_nonce;
     if (!oc_transaction_reconcile(root,root_path,data_fd,tr,session_dir,prep_nonce,owner,group,err_out))
         return 0;
-
-    char rbuf[1024], *fin[13];
-    if (!oc_record_read_any(data_fd,owner,group,rbuf,sizeof rbuf,fin) || !oc_equal(fin[1],"active"))
-        return txn_err(err_out,"invalid_record");
-    fin[9]="3"; fin[10]="-"; fin[11]="-"; fin[12]="-";
-    if (!oc_record_write_atomic(root,data_fd,fin,0)) return txn_err(err_out,"record_rename_failed");
 
     /* 5. Best-effort snapshot GC and orphaned Developer SSH key cleanup under held lock_fd. */
     if (lock_fd>=3) {
@@ -1298,8 +1295,8 @@ int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
     char boot[37];
     if (!oc_boot_id_ensure(root,ram,rec,owner,group,boot) || oc_equal(rec[11],boot)) goto done;
 
-    if (oc_factory_reset_detected(root,cur,base,0)) {
-        if (!oc_factory_reset_reconcile(root,root_path,data,rec,ram_exec_dir,(int)lfd,owner,group,&err) ||
+    if (oc_factory_reset_detected(root,cur,0)) {
+        if (!oc_factory_reset_reconcile(root,root_path,data,rec,ram_exec_dir,(int)lfd,1,owner,group,&err) ||
             !oc_record_read_any(data,owner,group,rec_buf,sizeof rec_buf,rec) ||
             !oc_txn_read_snap(data,rec[5],cur) || !oc_txn_read_snap(data,rec[4],base)) goto done;
     } else {
@@ -1338,7 +1335,7 @@ int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
         if (cok) cok=oc_snapshot_create(root,data,rec[5],cur->pkg,want_nv,cur->meta,rec[5],
                                         cdir,new_cfg,after_id);
         if (cdir>=0) (void)oc_close(cdir);
-        if (!cok || !oc_transaction_prepare(root,data,rec,"apply",rec[5],after_id,rec[4],1,owner,group,prep_nonce))
+        if (!cok || !oc_transaction_prepare(root,data,rec,"apply",rec[5],after_id,rec[4],1,0,owner,group,prep_nonce))
             goto done;
         rec[2]=prep_nonce;
         if (!oc_transaction_reconcile(root,root_path,data,rec,ram_exec_dir,prep_nonce,owner,group,&err) ||

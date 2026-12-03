@@ -361,14 +361,16 @@ void oc_rm_subdir(int parent, const char *leaf);
 int oc_check_active_pins(int root, int data_fd, const char *pkg_id, const char *snap_id,
                          const char *base_val, const char *touch_val, const char **err_out);
 int oc_check_preset_pins(int root, int sess_fd, const OcPrefs *chk, const char **err_out);
+enum { OC_NVRAM_EXACT=0, OC_NVRAM_ALLOW_ABSENT=1, OC_NVRAM_ALLOW_UNINSTALL=2 };
 int oc_targets_match_ex(int root, int data_fd, const char *snap_id, const char *base_snap,
                         int allow_nvram_reset, long owner, long group);
 int oc_targets_match(int root, int data_fd, const char *snap_id, const char *base_snap,
                      long owner, long group);
 int oc_factory_reset_pending(int root, int data_fd, const char *snap_id, const char *base_snap);
+void oc_prune_orphan_keys(int data_fd, long owner, long group);
 int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, char *rec[13],
-                               const char *session_dir, int lock_fd, long owner, long group,
-                               const char **err_out);
+                               const char *session_dir, int lock_fd, int allow_new_rc,
+                               long owner, long group, const char **err_out);
 int oc_dependencies_match(int root, int data_fd, const char *snap_id);
 int oc_uninstall_owned(int data_fd, const char *snap_id, const char *base_snap);
 int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const char *pkg_id,
@@ -376,7 +378,8 @@ int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const 
                        int res_dir, const char *prefs_text, char out_id[65]);
 int oc_transaction_prepare(int root, int data_fd, char *rec[13], const char *phase,
                            const char *before_id, const char *after_id, const char *base_snap,
-                           int skip_before_verify, long owner, long group, char nonce_out[33]);
+                           int skip_before_verify, int allow_nvram_reset,
+                           long owner, long group, char nonce_out[33]);
 int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char *rec[13],
                              const char *session_dir, const char *prepared_rev,
                              long owner, long group, const char **err_out);

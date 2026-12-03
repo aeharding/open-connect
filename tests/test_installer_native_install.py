@@ -5080,7 +5080,17 @@ class NativeInstall(unittest.TestCase):
                 ("directory", "dir"),
                 ("non_numeric", b"abc\n"),
                 ("negative", b"-1\n"),
+                ("plus_sign", b"+1\n"),
+                ("leading_space", b" 1\n"),
+                ("trailing_space", b"1 \n"),
+                ("leading_tab", b"\t1\n"),
+                ("blank_lf", b"\n"),
+                ("blank_crlf", b"\r\n"),
+                ("double_lf", b"1\n\n"),
+                ("embedded_nul_lf", b"1\x00\n"),
+                ("embedded_nul_mid", b"1\x002\n"),
                 ("multiline", b"1\n2\n"),
+                ("uint64_max_plus_1", b"18446744073709551616\n"),
                 ("overflow", b"99999999999999999999999\n"),
                 ("oversized", b"1" + b"0" * 40 + b"\n"),
                 ("empty", b""),
@@ -5414,3 +5424,853 @@ class NativeInstall(unittest.TestCase):
                 (data / "snapshots" / r_up2["revision"] / "reset-count").read_text(), "10\n"
             )
             self.assertFalse(nv_key.exists())
+
+    def test_factory_reset_parser_symlink_parent_and_leading_zeros(self):
+        """Verify symlinked tmp/mnt/data_persist fails closed, UINT64_MAX & OEM leading zeros
+        parse cleanly, and Open Connect's own canonical reset-count rejects leading zeros."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ram, data, usb_sess, env = self._build_fixture(root)
+            api_bin = usb_sess / "api"
+            bs_bin = root / "usr/bin/open-connect-boot-select"
+            fr_file = root / "tmp/mnt/data_persist/factoryResetNum.txt"
+
+            p0, r0 = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+            self.assertEqual(p0.returncode, 0, (r0, p0.stderr))
+            rec = (data / "record").read_text().strip().split("|")
+            pkg_id, snap1 = rec[3], rec[5]
+            pkg_dir = data / "packages" / pkg_id
+            rec_exec = ram / ".recover-parse"
+            rec_exec.mkdir(mode=0o700)
+            inst_ram = rec_exec / "install"
+            shutil.copyfile(pkg_dir / "install", inst_ram)
+            inst_ram.chmod(0o700)
+
+            boot_seq = [1]
+
+            def cold_ram():
+                boot_seq[0] += 1
+                (root / "proc/sys/kernel/random/boot_id").write_text(
+                    f"{boot_seq[0]:08x}-7777-1234-1234-123456789abc\n"
+                )
+                for child in ram.iterdir():
+                    if child.name in ("lock", ".recover-parse", "sessions"):
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                (ram / "usb-runtime").symlink_to(usb_sess)
+
+            # Boot once and switch touch=0 (warning=1, nvram=absent) so counter is the sole trigger.
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+            set_sess = ram / "sessions/session-parse-s1"
+            set_sess.mkdir(parents=True, mode=0o700)
+            for nm in ("files.sha256", "api", "VERSION", "console.sh"):
+                shutil.copyfile(pkg_dir / nm, set_sess / nm)
+                (set_sess / nm).chmod(0o700 if nm == "api" else 0o600)
+            (ram / "runtime").symlink_to(set_sess)
+            p, r = self._call_api(
+                set_sess / "api", set_sess, snap1, "set", "touch", "1", "0", env=env
+            )
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            snap_t0 = r["revision"]
+            self.assertIn("warning=1\n", (data / "snapshots" / snap_t0 / "config").read_text())
+
+            # (a) Symlinked tmp/mnt/data_persist parent directory fails closed!
+            dp = root / "tmp/mnt/data_persist"
+            real_dp = root / "real_data_persist"
+            dp.rename(real_dp)
+            (real_dp / "factoryResetNum.txt").write_text("999\n")
+            dp.symlink_to(real_dp)
+            try:
+                cold_ram()
+                # Symlinked tmp/mnt/data_persist fails closed across boot-select, --boot-recover,
+                # and api (invalid_persistence_path), leaving user prefs completely untouched!
+                self.assertEqual(
+                    subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+                )
+                self.assertNotEqual(
+                    subprocess.run(
+                        [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                        env=env,
+                        capture_output=True,
+                        timeout=15,
+                    ).returncode,
+                    0,
+                )
+                p_bad, r_bad = self._call_api(api_bin, usb_sess, "-", "status", env=env)
+                self.assertNotEqual(p_bad.returncode, 0)
+                self.assertEqual(r_bad["error"], "invalid_persistence_path")
+
+                # Even with OC_HOST_DATA bypassing data dir lookup, symlinked tmp/mnt/data_persist
+                # STILL fails closed in api and --boot-recover and never wipes warning=1!
+                env_hd = {**env, "OC_HOST_DATA": str(real_dp / "open-connect")}
+                p_st, r_st = self._call_api(api_bin, usb_sess, "-", "status", env=env_hd)
+                self.assertNotEqual(p_st.returncode, 0)
+                self.assertEqual(r_st["error"], "invalid_persistence_path")
+                br_hd = subprocess.run(
+                    [
+                        str(inst_ram),
+                        "--boot-recover",
+                        str(real_dp / "open-connect/packages" / pkg_id),
+                        str(rec_exec),
+                    ],
+                    env=env_hd,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertNotEqual(br_hd.returncode, 0)
+                cur_after_sym = (real_dp / "open-connect/record").read_text().strip().split("|")[5]
+                self.assertIn(
+                    "warning=1\n",
+                    (real_dp / "open-connect/snapshots" / cur_after_sym / "config").read_text(),
+                )
+            finally:
+                dp.unlink()
+                real_dp.rename(dp)
+                if fr_file.exists():
+                    fr_file.unlink()
+
+            # (b1) Permissive OEM leading zeros in factoryResetNum.txt ("01\n") canonicalize to "1\n".
+            cold_ram()
+            fr_file.write_bytes(b"01\n")
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+            )
+            br_lz = subprocess.run(
+                [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(br_lz.returncode, 0, br_lz.stdout + br_lz.stderr)
+            rec_lz = (data / "record").read_text().strip().split("|")
+            self.assertEqual((data / "snapshots" / rec_lz[5] / "reset-count").read_text(), "1\n")
+            self.assertIn("warning=0\n", (data / "snapshots" / rec_lz[5] / "config").read_text())
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+
+            # (b2) UINT64_MAX ("18446744073709551615\n") is accepted and persists cleanly!
+            set_sess2 = ram / "sessions/session-parse-s2"
+            set_sess2.mkdir(parents=True, mode=0o700)
+            for nm in ("files.sha256", "api", "VERSION", "console.sh"):
+                shutil.copyfile(pkg_dir / nm, set_sess2 / nm)
+                (set_sess2 / nm).chmod(0o700 if nm == "api" else 0o600)
+            (ram / "runtime").symlink_to(set_sess2)
+            p_w, r_w = self._call_api(
+                set_sess2 / "api", set_sess2, rec_lz[5], "set", "warning", "0", "1", env=env
+            )
+            self.assertEqual(p_w.returncode, 0, (r_w, p_w.stderr))
+            cold_ram()
+            u64_max = "18446744073709551615"
+            fr_file.write_text(u64_max + "\n")
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+            )
+            br_max = subprocess.run(
+                [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(br_max.returncode, 0, br_max.stdout + br_max.stderr)
+            rec_max = (data / "record").read_text().strip().split("|")
+            self.assertEqual(
+                (data / "snapshots" / rec_max[5] / "reset-count").read_text(), u64_max + "\n"
+            )
+            self.assertIn("warning=0\n", (data / "snapshots" / rec_max[5] / "config").read_text())
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+            # Re-running --boot-recover at UINT64_MAX does not re-trigger reset.
+            cold_ram()
+            self.assertEqual(
+                subprocess.run(
+                    [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                    env=env,
+                    capture_output=True,
+                    timeout=15,
+                ).returncode,
+                0,
+            )
+            self.assertEqual((data / "record").read_text().strip().split("|")[5], rec_max[5])
+
+            # (b3) Leading zeros in Open Connect's own canonical reset-count snapshot member ("00\n", "01\n")
+            #      MUST fail closed in boot-select (oc-boot.c:389) and oc_txn_read_snap (oc-txn.c:93)!
+            good_rec_text = (data / "record").read_text()
+            good_snap = rec_max[5]
+            for bad_rc in ("00\n", "01\n"):
+                tamper_dir = data / "snapshots" / f".tamper-{bad_rc.strip()}"
+                shutil.copytree(data / "snapshots" / good_snap, tamper_dir)
+                tamper_dir.chmod(0o700)
+                (tamper_dir / "boot.plan").unlink()
+                (tamper_dir / "files.sha256").unlink()
+                (tamper_dir / "reset-count").write_text(bad_rc)
+                (tamper_dir / "reset-count").chmod(0o600)
+                mf = "".join(
+                    f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(tamper_dir.iterdir())
+                )
+                (tamper_dir / "files.sha256").write_text(mf)
+                (tamper_dir / "files.sha256").chmod(0o600)
+                bad_id = sha(mf.encode())
+                bad_snap_dir = data / "snapshots" / bad_id
+                tamper_dir.rename(bad_snap_dir)
+                rec_bad = good_rec_text.strip().split("|")
+                rec_bad[5] = bad_id
+                (data / "record").write_text("|".join(rec_bad) + "\n")
+                try:
+                    cold_ram()
+                    self.assertEqual(
+                        subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode,
+                        95,
+                        f"leading-zero reset-count {bad_rc!r} must fail closed in boot-select",
+                    )
+                    self.assertNotEqual(
+                        subprocess.run(
+                            [str(inst_ram), "--boot-recover", str(pkg_dir), str(rec_exec)],
+                            env=env,
+                            capture_output=True,
+                            timeout=15,
+                        ).returncode,
+                        0,
+                        f"leading-zero reset-count {bad_rc!r} must fail closed in --boot-recover",
+                    )
+                    p_st_bad, r_st_bad = self._call_api(api_bin, usb_sess, "-", "status", env=env)
+                    self.assertEqual(p_st_bad.returncode, 0, r_st_bad)
+                    self.assertTrue(
+                        r_st_bad["conflict"],
+                        f"leading-zero reset-count {bad_rc!r} must report conflict",
+                    )
+                finally:
+                    (data / "record").write_text(good_rec_text)
+                    shutil.rmtree(bad_snap_dir, ignore_errors=True)
+
+    def test_factory_reset_power_cut_atomic_budget_and_nvram_tamper_guards(self):
+        """Cover (c) OC_BOOT_CUT power-cut mid-oc_factory_reset_reconcile from rec[9]==0 &
+        rec[12]==installed proving single-step atomic commit, and (d) unauthorized foreign NVRAM
+        'enable' tamper on base->nvram==enable units (with/without counter increment) and foreign
+        'disable' tamper when cur->nvram==absent."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ram, data, usb_sess, env = self._build_fixture(root)
+            fake_kg = root / "fake-ssh-keygen"
+            fake_kg.write_text("#!/bin/sh\necho '256 11:22:33:44:55:66 test (ECDSA)'\n")
+            fake_kg.chmod(0o700)
+            env = {**env, "OC_HOST_SSH_KEYGEN": str(fake_kg)}
+            api_bin = usb_sess / "api"
+            bs_bin = root / "usr/bin/open-connect-boot-select"
+            nv_key = root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+            fr_file = root / "tmp/mnt/data_persist/factoryResetNum.txt"
+            orig_runlogin = (root / "usr/bin/runlogin").read_bytes()
+            orig_sshd = (root / "etc/ssh/sshd_config").read_bytes()
+
+            vol = root / "tmp/mnt/sda1"
+            vol.mkdir(parents=True, exist_ok=True)
+            base_mounts = (root / "proc/self/mounts").read_text()
+            (root / "proc/self/mounts").write_text(
+                base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat rw,noatime 0 0\n"
+            )
+            (vol / "open-connect.pub").write_text(
+                "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBcutkey== dev@host\n"
+            )
+
+            # Build a second USB session for upgrade tests.
+            usb2 = ram / "sessions/session-usb-cut2"
+            shutil.copytree(
+                usb_sess, usb2, symlinks=False, ignore=shutil.ignore_patterns("admitted")
+            )
+            usb2.chmod(0o700)
+            (usb2 / "VERSION").write_text("0.4.0-cut2\n")
+            (usb2 / "files.sha256").unlink()
+            (usb2 / "token").unlink()
+            mf2 = "".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(usb2.iterdir()))
+            (usb2 / "files.sha256").write_text(mf2)
+            (usb2 / "files.sha256").chmod(0o600)
+            (usb2 / "token").write_text(TOKEN + "\n")
+            (usb2 / "token").chmod(0o600)
+
+            rec_exec = ram / ".recover-cut56"
+            rec_exec.mkdir(mode=0o700)
+            inst_ram = rec_exec / "install"
+            boot_seq = [1]
+
+            def cold_ram(use_usb: Path = usb_sess):
+                boot_seq[0] += 1
+                (root / "proc/sys/kernel/random/boot_id").write_text(
+                    f"{boot_seq[0]:08x}-8888-1234-1234-123456789abc\n"
+                )
+                for child in ram.iterdir():
+                    if child.name in ("lock", ".recover-cut56", "sessions"):
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                (ram / "usb-runtime").symlink_to(use_usb)
+
+            def open_settings(tag: str, pdir: Path) -> Path:
+                sess = ram / f"sessions/session-cut-{tag}"
+                if sess.exists():
+                    shutil.rmtree(sess)
+                sess.mkdir(parents=True, mode=0o700)
+                for nm in ("files.sha256", "api", "VERSION", "console.sh"):
+                    shutil.copyfile(pdir / nm, sess / nm)
+                    (sess / nm).chmod(0o700 if nm == "api" else 0o600)
+                if (ram / "runtime").is_symlink() or (ram / "runtime").exists():
+                    (ram / "runtime").unlink()
+                (ram / "runtime").symlink_to(sess)
+                return sess
+
+            def run_boot_recover(pdir: Path, extra_env: dict | None = None):
+                shutil.copyfile(pdir / "install", inst_ram)
+                inst_ram.chmod(0o700)
+                return subprocess.run(
+                    [str(inst_ram), "--boot-recover", str(pdir), str(rec_exec)],
+                    env={**env, **(extra_env or {})},
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+
+            # (c) OC_BOOT_CUT power-cut mid-oc_factory_reset_reconcile from rec[9]=="0" & rec[12]=="installed"!
+            for cut_idx, cut_phase in enumerate(("root_publish_staged", "root_publish_renamed"), 1):
+                if cut_idx == 1:
+                    p0, r0 = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+                    self.assertEqual(p0.returncode, 0, (r0, p0.stderr))
+                cur_rec = (data / "record").read_text().strip().split("|")
+                pkg_dir = data / "packages" / cur_rec[3]
+                cold_ram()
+                self.assertEqual(
+                    subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+                )
+                s = open_settings(f"c{cut_idx}", pkg_dir)
+                cur_rev = (data / "record").read_text().strip().split("|")[5]
+                if cut_idx == 2:
+                    p, r = self._call_api(s / "api", s, cur_rev, "set", "touch", "0", "1", env=env)
+                    self.assertEqual(p.returncode, 0, (r, p.stderr))
+                    cur_rev = r["revision"]
+                p, r = self._call_api(s / "api", s, cur_rev, "import", env=env)
+                self.assertEqual(p.returncode, 0, (r, p.stderr))
+                p, r = self._call_api(s / "api", s, r["revision"], "set", "uart", "0", "1", env=env)
+                self.assertEqual(p.returncode, 0, (r, p.stderr))
+                p, r = self._call_api(s / "api", s, r["revision"], "set", "ssh", "0", "1", env=env)
+                self.assertEqual(p.returncode, 0, (r, p.stderr))
+                # Put record in 3-strike fallback (rec[9]="0") with stale notice (rec[12]="installed").
+                rec_pre = (data / "record").read_text().strip().split("|")
+                rec_pre[9] = "0"
+                rec_pre[12] = "installed"
+                (data / "record").write_text("|".join(rec_pre) + "\n")
+
+                cold_ram()
+                fr_file.write_text(f"{cut_idx}\n")
+                nv_key.unlink()
+                br_cut = run_boot_recover(pkg_dir, {"OC_BOOT_CUT": cut_phase})
+                self.assertEqual(br_cut.returncode, 97, br_cut.stdout + br_cut.stderr)
+                # Prepared atomic apply record ALREADY has rec[9]=="3" and rec[12]=="-"!
+                rec_mid = (data / "record").read_text().strip().split("|")
+                self.assertEqual(rec_mid[1], "apply", rec_mid)
+                self.assertEqual(rec_mid[9:13], ["3", "-", "-", "-"], rec_mid)
+                self.assertEqual(
+                    subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+                )
+
+                # Simulate reboot (rootfs ro,noatime, cold RAM) -> next --boot-recover settles cleanly!
+                (root / "proc/self/mounts").write_text(
+                    (root / "proc/self/mounts").read_text().replace("rw,noatime", "ro,noatime", 1)
+                )
+                cold_ram()
+                br_ok = run_boot_recover(pkg_dir)
+                self.assertEqual(br_ok.returncode, 0, br_ok.stdout + br_ok.stderr)
+                rec_post = (data / "record").read_text().strip().split("|")
+                self.assertEqual(rec_post[1], "active", rec_post)
+                self.assertEqual(rec_post[6], "-", rec_post)
+                self.assertEqual(rec_post[7], "-", rec_post)
+                self.assertEqual(rec_post[9:13], ["3", "-", "-", "-"], rec_post)
+                snap_post = data / "snapshots" / rec_post[5]
+                self.assertEqual((snap_post / "reset-count").read_text(), f"{cut_idx}\n")
+                self.assertIn("touch=0\n", (snap_post / "config").read_text())
+                self.assertIn("warning=0\n", (snap_post / "config").read_text())
+                self.assertTrue((snap_post / "access").read_text().startswith("0|0|-|"))
+                self.assertEqual((root / "usr/bin/runlogin").read_bytes(), orig_runlogin)
+                self.assertEqual((root / "etc/ssh/sshd_config").read_bytes(), orig_sshd)
+                self.assertEqual(
+                    [
+                        p
+                        for p in (root / "usr/bin").glob(".open-connect-*")
+                        if not p.name.startswith(".open-connect-runlogin-")
+                    ],
+                    [],
+                )
+                self.assertEqual(list((root / "etc/ssh").glob(".open-connect-*")), [])
+                self.assertEqual(
+                    subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+                )
+                self.assertEqual((data / "record").read_text().strip().split("|")[9], "2")
+
+            # (d1) Foreign "disable" tamper when cur->nvram == "absent" (both without and with counter increment).
+            cur_abs_rev = (data / "record").read_text().strip().split("|")[5]
+            pkg_dir = data / "packages" / (data / "record").read_text().strip().split("|")[3]
+            nv_key.write_text("disable\n")
+            for with_inc in (False, True):
+                if with_inc:
+                    fr_file.write_text("3\n")
+                cold_ram()
+                self.assertEqual(
+                    subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+                )
+                self.assertNotEqual(run_boot_recover(pkg_dir).returncode, 0)
+                p_st, r_st = self._call_api(api_bin, usb_sess, "-", "status", env=env)
+                self.assertEqual(p_st.returncode, 0, r_st)
+                self.assertTrue(r_st["conflict"])
+                p_rec, r_rec = self._call_api(api_bin, usb_sess, cur_abs_rev, "recover", env=env)
+                if with_inc:
+                    self.assertNotEqual(p_rec.returncode, 0)
+                    self.assertEqual(r_rec["error"], "state_changed")
+                else:
+                    self.assertEqual(p_rec.returncode, 0, r_rec)
+                    self.assertTrue(r_rec["conflict"])
+                cold_ram(usb2)
+                p_in, r_in = self._call_api(usb2 / "api", usb2, cur_abs_rev, "install", env=env)
+                self.assertNotEqual(p_in.returncode, 0)
+                self.assertEqual(r_in["error"], "state_changed")
+                cold_ram()
+                p_un, r_un = self._call_api(api_bin, usb_sess, cur_abs_rev, "uninstall", env=env)
+                self.assertNotEqual(p_un.returncode, 0)
+                self.assertEqual(r_un["error"], "state_changed")
+            nv_key.unlink()
+            fr_file.write_text("2\n")
+            p_un_ok, r_un_ok = self._call_api(api_bin, usb_sess, cur_abs_rev, "uninstall", env=env)
+            self.assertEqual(p_un_ok.returncode, 0, (r_un_ok, p_un_ok.stderr))
+            self.assertFalse(data.exists())
+
+            # (d2) Unauthorized foreign "enable" NVRAM tamper on a base->nvram == "enable" unit!
+            cold_ram()
+            fr_file.unlink()
+            nv_key.write_text("enable\n")
+            p_en, r_en = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+            self.assertEqual(p_en.returncode, 0, (r_en, p_en.stderr))
+            self.assertEqual(nv_key.read_text(), "disable\n")
+            en_rec = (data / "record").read_text().strip().split("|")
+            en_pkg_dir = data / "packages" / en_rec[3]
+            en_rev = en_rec[5]
+
+            # Foreign "enable" write BOTH without AND with factoryResetNum.txt increment MUST fail closed!
+            nv_key.write_text("enable\n")
+            for with_inc in (False, True):
+                if with_inc:
+                    fr_file.write_text("1\n")
+                cold_ram()
+                self.assertEqual(
+                    subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 95
+                )
+                self.assertNotEqual(
+                    run_boot_recover(en_pkg_dir).returncode,
+                    0,
+                    f"foreign enable tamper (inc={with_inc}) must fail closed in --boot-recover",
+                )
+                p_st, r_st = self._call_api(api_bin, usb_sess, "-", "status", env=env)
+                self.assertEqual(p_st.returncode, 0, r_st)
+                self.assertTrue(r_st["conflict"])
+                p_rec, r_rec = self._call_api(api_bin, usb_sess, en_rev, "recover", env=env)
+                if with_inc:
+                    self.assertNotEqual(p_rec.returncode, 0)
+                    self.assertEqual(r_rec["error"], "state_changed")
+                else:
+                    self.assertEqual(p_rec.returncode, 0, r_rec)
+                    self.assertTrue(r_rec["conflict"])
+                cold_ram(usb2)
+                p_in, r_in = self._call_api(usb2 / "api", usb2, en_rev, "install", env=env)
+                self.assertNotEqual(p_in.returncode, 0)
+                self.assertEqual(r_in["error"], "state_changed")
+                # Snapshot must remain completely untouched.
+                self.assertEqual((data / "record").read_text().strip().split("|")[5], en_rev)
+
+            # Pending OC1|set (b->nvram=disable, a->nvram=disable) + foreign "enable" + counter increment
+            # on base->nvram=="enable" unit MUST fail closed with nvram_changed!
+            nv_key.write_text("disable\n")
+            fr_file.unlink()
+            cold_ram()
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+            s_en = open_settings("en", en_pkg_dir)
+            p_set_cut = subprocess.run(
+                [str(s_en / "api"), "--handle", str(s_en), en_rev, "set", "uart", "0", "1"],
+                env={**env, "OC_BOOT_CUT": "root_publish_staged"},
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(p_set_cut.returncode, 97)
+            (root / "proc/self/mounts").write_text(
+                (root / "proc/self/mounts").read_text().replace("rw,noatime", "ro,noatime", 1)
+            )
+            rec_pset = (data / "record").read_text().strip().split("|")
+            self.assertEqual(rec_pset[1], "set")
+            fr_file.write_text("1\n")
+            nv_key.write_text("enable\n")
+            p_pbad, r_pbad = self._call_api(api_bin, usb_sess, rec_pset[2], "recover", env=env)
+            self.assertNotEqual(p_pbad.returncode, 0)
+            self.assertEqual(r_pbad["error"], "nvram_changed")
+            cold_ram()
+            self.assertNotEqual(run_boot_recover(en_pkg_dir).returncode, 0)
+
+            # Genuine Factory Reset (NVRAM absent + counter=1) settles pending set and restores "enable"!
+            nv_key.unlink()
+            cold_ram()
+            br_en = run_boot_recover(en_pkg_dir)
+            self.assertEqual(br_en.returncode, 0, br_en.stdout + br_en.stderr)
+            self.assertEqual(nv_key.read_text(), "enable\n")
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+            # Re-enable touch=1 (nvram=disable), clear NVRAM to absent (2nd reset), and verify
+            # direct USB Upgrade (OP_INSTALL) handles cleared NVRAM on base->nvram=="enable" unit!
+            s_en2 = open_settings("en2", en_pkg_dir)
+            en_rev2 = (data / "record").read_text().strip().split("|")[5]
+            p_t1, r_t1 = self._call_api(
+                s_en2 / "api", s_en2, en_rev2, "set", "touch", "0", "1", env=env
+            )
+            self.assertEqual(p_t1.returncode, 0, (r_t1, p_t1.stderr))
+            self.assertEqual(nv_key.read_text(), "disable\n")
+            cold_ram(usb2)
+            fr_file.write_text("2\n")
+            nv_key.unlink()
+            p_en_up, r_en_up = self._call_api(
+                usb2 / "api", usb2, r_t1["revision"], "install", env=env
+            )
+            self.assertEqual(p_en_up.returncode, 0, (r_en_up, p_en_up.stderr))
+            self.assertEqual(r_en_up["touch"], 0)
+            self.assertEqual(r_en_up["warning"], 0)
+            self.assertEqual(nv_key.read_text(), "enable\n")
+            self.assertEqual(
+                (data / "snapshots" / r_en_up["revision"] / "reset-count").read_text(), "2\n"
+            )
+
+    def test_factory_reset_cross_version_pre56_usb_recover_and_install(self):
+        """Cover (e) cross-version pre-#56 legacy compatibility:
+        1) USB OP_RECOVER on legacy old_pkg omits reset-count (13-member snapshot, no current/reset-count).
+        2) USB OP_INSTALL on legacy old_pkg with acc_f[5]=='-' fails developer_reinstall_required before mutating.
+        3) USB OP_INSTALL on legacy old_pkg upgrades directly to new_pkg without touching old_pkg's
+           preferences.awk or composed/<old_pkg>, resetting prefs/access/budget & pruning orphan keys."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ram, data, usb_sess, env = self._build_fixture(root)
+            fake_kg = root / "fake-ssh-keygen"
+            fake_kg.write_text("#!/bin/sh\necho '256 11:22:33:44:55:66 test (ECDSA)'\n")
+            fake_kg.chmod(0o700)
+            env = {**env, "OC_HOST_SSH_KEYGEN": str(fake_kg)}
+            api_bin = usb_sess / "api"
+            bs_bin = root / "usr/bin/open-connect-boot-select"
+            nv_key = root / "sys/class/nvram/nv-config/keys/lvds_speed_restriction"
+            fr_file = root / "tmp/mnt/data_persist/factoryResetNum.txt"
+            orig_runlogin = (root / "usr/bin/runlogin").read_bytes()
+            orig_sshd = (root / "etc/ssh/sshd_config").read_bytes()
+
+            vol = root / "tmp/mnt/sda1"
+            vol.mkdir(parents=True, exist_ok=True)
+            (root / "proc/self/mounts").write_text(
+                (root / "proc/self/mounts").read_text()
+                + "/dev/sda1 /tmp/mnt/sda1 vfat rw,noatime 0 0\n"
+            )
+            (vol / "open-connect.pub").write_text(
+                "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBlegkey== dev@host\n"
+            )
+
+            # Distinct newer USB session (different VERSION -> distinct pkg manifest SHA-256).
+            usb2 = ram / "sessions/session-usb-new56"
+            shutil.copytree(
+                usb_sess, usb2, symlinks=False, ignore=shutil.ignore_patterns("admitted")
+            )
+            usb2.chmod(0o700)
+            (usb2 / "VERSION").write_text("0.4.0-new56\n")
+            (usb2 / "files.sha256").unlink()
+            (usb2 / "token").unlink()
+            mf2 = "".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(usb2.iterdir()))
+            (usb2 / "files.sha256").write_text(mf2)
+            (usb2 / "files.sha256").chmod(0o600)
+            (usb2 / "token").write_text(TOKEN + "\n")
+            (usb2 / "token").chmod(0o600)
+
+            boot_seq = [1]
+
+            def cold_ram(use_usb: Path = usb2):
+                boot_seq[0] += 1
+                (root / "proc/sys/kernel/random/boot_id").write_text(
+                    f"{boot_seq[0]:08x}-9999-1234-1234-123456789abc\n"
+                )
+                for child in ram.iterdir():
+                    if child.name in ("lock", "sessions"):
+                        continue
+                    if child.is_dir() and not child.is_symlink():
+                        shutil.rmtree(child)
+                    else:
+                        child.unlink()
+                (ram / "usb-runtime").symlink_to(use_usb)
+
+            def open_settings(tag: str, pdir: Path) -> Path:
+                sess = ram / f"sessions/session-leg-{tag}"
+                if sess.exists():
+                    shutil.rmtree(sess)
+                sess.mkdir(parents=True, mode=0o700)
+                for nm in ("files.sha256", "api", "VERSION", "console.sh"):
+                    shutil.copyfile(pdir / nm, sess / nm)
+                    (sess / nm).chmod(0o700 if nm == "api" else 0o600)
+                if (ram / "runtime").is_symlink() or (ram / "runtime").exists():
+                    (ram / "runtime").unlink()
+                (ram / "runtime").symlink_to(sess)
+                return sess
+
+            def strip_reset_count(snap_id: str) -> str:
+                sdir = data / "snapshots" / snap_id
+                (sdir / "reset-count").unlink()
+                (sdir / "boot.plan").unlink()
+                (sdir / "files.sha256").unlink()
+                mf = "".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(sdir.iterdir()))
+                (sdir / "files.sha256").write_text(mf)
+                (sdir / "files.sha256").chmod(0o600)
+                new_id = sha(mf.encode())
+                sdir.rename(data / "snapshots" / new_id)
+                rec = (data / "record").read_text().strip().split("|")
+                rec[5] = new_id
+                (data / "record").write_text("|".join(rec) + "\n")
+                return new_id
+
+            # Install initial package, enable non-default prefs + Developer UART/SSH + imported key.
+            p0, r0 = self._call_api(api_bin, usb_sess, "-", "install", env=env)
+            self.assertEqual(p0.returncode, 0, (r0, p0.stderr))
+            rec0 = (data / "record").read_text().strip().split("|")
+            old_pkg = rec0[3]
+            old_pkg_dir = data / "packages" / old_pkg
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+            s1 = open_settings("l1", old_pkg_dir)
+            p, r = self._call_api(s1 / "api", s1, rec0[5], "import", env=env)
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            key1 = r["key"]
+            p, r = self._call_api(s1 / "api", s1, r["revision"], "set", "uart", "0", "1", env=env)
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            p, r = self._call_api(s1 / "api", s1, r["revision"], "set", "ssh", "0", "1", env=env)
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            leg_snap1 = strip_reset_count(r["revision"])
+
+            # (e1) USB OP_RECOVER from newer usb2 targeting legacy old_pkg (snapshot lacks reset-count):
+            #      MUST omit reset-count so pre-#56 boot-select oc_snapshot_coverage (13 members) & gc keep working!
+            cold_ram(usb2)
+            fr_file.write_text("1\n")
+            nv_key.unlink()
+            p_rec, r_rec = self._call_api(usb2 / "api", usb2, leg_snap1, "recover", env=env)
+            self.assertEqual(p_rec.returncode, 0, (r_rec, p_rec.stderr))
+            self.assertFalse(r_rec["conflict"])
+            self.assertEqual(r_rec["touch"], 0)
+            self.assertEqual(r_rec["warning"], 0)
+            self.assertEqual(r_rec["uart"], 0)
+            self.assertEqual(r_rec["ssh"], 0)
+            self.assertEqual(r_rec["key"], "-")
+            rec_e1 = (data / "record").read_text().strip().split("|")
+            self.assertEqual(rec_e1[3], old_pkg)
+            self.assertEqual(rec_e1[9:13], ["3", "-", "-", "-"])
+            snap_e1 = data / "snapshots" / rec_e1[5]
+            self.assertFalse(
+                (snap_e1 / "reset-count").exists(),
+                "USB OP_RECOVER on legacy pre-#56 package must omit reset-count",
+            )
+            self.assertNotIn("current/reset-count", (snap_e1 / "boot.plan").read_text())
+            self.assertEqual(len((snap_e1 / "files.sha256").read_text().splitlines()), 13)
+            self.assertEqual((root / "usr/bin/runlogin").read_bytes(), orig_runlogin)
+            self.assertEqual((root / "etc/ssh/sshd_config").read_bytes(), orig_sshd)
+            self.assertFalse((data / "keys" / f"{key1}.cmu").exists())
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )
+
+            # (e2) USB OP_INSTALL targeting a legacy pre-#56 old_pkg with:
+            #      - incompatible old_pkg/preferences.awk (`BEGIN { exit 1 }`),
+            #      - 17-file legacy composed/<old_pkg> (omitting wireless files, keeping carplayd),
+            #      - no reset-count, non-default prefs, Developer UART/SSH + imported key, budget=0!
+            s2 = open_settings("l2", old_pkg_dir)
+            cur_e1 = (data / "record").read_text().strip().split("|")[5]
+            for k, a, b in (
+                ("touch", "0", "1"),
+                ("warning", "0", "1"),
+                ("pandora", "1", "0"),
+                ("carplay-hd", "0", "1"),
+            ):
+                p, r = self._call_api(s2 / "api", s2, cur_e1, "set", k, a, b, env=env)
+                self.assertEqual(p.returncode, 0, (r, p.stderr))
+                cur_e1 = r["revision"]
+            p, r = self._call_api(s2 / "api", s2, cur_e1, "import", env=env)
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            key2 = r["key"]
+            p, r = self._call_api(s2 / "api", s2, r["revision"], "set", "uart", "0", "1", env=env)
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            p, r = self._call_api(s2 / "api", s2, r["revision"], "set", "ssh", "0", "1", env=env)
+            self.assertEqual(p.returncode, 0, (r, p.stderr))
+            cur_src_snap = r["revision"]
+
+            # Construct consistent legacy_pkg + 17-file legacy composed/<legacy_pkg> + legacy_snap.
+            tmp_pkg = data / "packages/.legacy-build"
+            shutil.copytree(old_pkg_dir, tmp_pkg)
+            tmp_pkg.chmod(0o700)
+            (tmp_pkg / "preferences.awk").write_text("BEGIN { exit 1 }\n")
+            (tmp_pkg / "preferences.awk").chmod(0o600)
+            (tmp_pkg / "files.sha256").unlink()
+            leg_pmf = "".join(
+                f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(tmp_pkg.iterdir())
+            )
+            (tmp_pkg / "files.sha256").write_text(leg_pmf)
+            (tmp_pkg / "files.sha256").chmod(0o600)
+            legacy_pkg = sha(leg_pmf.encode())
+            leg_pkg_dir = data / "packages" / legacy_pkg
+            tmp_pkg.rename(leg_pkg_dir)
+
+            leg_comp_dir = data / "composed" / legacy_pkg
+            leg_comp_dir.mkdir(mode=0o700)
+            old_comp_dir = data / "composed" / old_pkg
+            drop_new_wireless = {
+                "files.sha256",
+                "wl128x-fw-4-sr.bin",
+                "ap_profiles.xml",
+                "start_wifi.sh",
+                "BdsConfiguration.xml",
+                "jci-fw.sh",
+            }
+            for f in sorted(old_comp_dir.iterdir()):
+                if f.name in drop_new_wireless:
+                    continue
+                shutil.copyfile(f, leg_comp_dir / f.name)
+                (leg_comp_dir / f.name).chmod(0o600)
+            (leg_comp_dir / "carplayd").write_bytes(b"legacy-carplayd\n")
+            (leg_comp_dir / "carplayd").chmod(0o600)
+            leg_cmf = "".join(
+                f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(leg_comp_dir.iterdir())
+            )
+            (leg_comp_dir / "files.sha256").write_text(leg_cmf)
+            (leg_comp_dir / "files.sha256").chmod(0o600)
+            self.assertEqual(len(leg_cmf.splitlines()), 17)
+
+            def build_legacy_snap(tag: str, *, clear_hold_field: bool = False) -> str:
+                tmp_s = data / "snapshots" / f".leg-snap-{tag}"
+                shutil.copytree(data / "snapshots" / cur_src_snap, tmp_s)
+                tmp_s.chmod(0o700)
+                for fn in ("reset-count", "boot.plan", "files.sha256"):
+                    if (tmp_s / fn).exists():
+                        (tmp_s / fn).unlink()
+                (tmp_s / "config").write_text(
+                    (tmp_s / "config").read_text().replace(old_pkg, legacy_pkg)
+                )
+                (tmp_s / "selector").write_text(
+                    (tmp_s / "selector").read_text().replace(old_pkg, legacy_pkg)
+                )
+                if clear_hold_field:
+                    af = (tmp_s / "access").read_text().strip().split("|")
+                    af[5] = "-"
+                    (tmp_s / "access").write_text("|".join(af) + "\n")
+                # Rebuild dependencies: root/* from original + package-<legacy_pkg>/* + composed-<legacy_pkg>/*
+                dep_lines = [
+                    ln
+                    for ln in (tmp_s / "dependencies").read_text().splitlines()
+                    if "  root/" in ln
+                ]
+                for f in sorted(leg_pkg_dir.iterdir()):
+                    dep_lines.append(f"{sha(f.read_bytes())}  package-{legacy_pkg}/{f.name}")
+                for f in sorted(leg_comp_dir.iterdir()):
+                    dep_lines.append(f"{sha(f.read_bytes())}  composed-{legacy_pkg}/{f.name}")
+                (tmp_s / "dependencies").write_text("\n".join(dep_lines) + "\n")
+                (tmp_s / "dependencies").chmod(0o600)
+                smf = "".join(f"{sha(f.read_bytes())}  {f.name}\n" for f in sorted(tmp_s.iterdir()))
+                (tmp_s / "files.sha256").write_text(smf)
+                (tmp_s / "files.sha256").chmod(0o600)
+                sid = sha(smf.encode())
+                dst = data / "snapshots" / sid
+                if dst.exists():
+                    shutil.rmtree(tmp_s)
+                else:
+                    tmp_s.rename(dst)
+                return sid
+
+            # Sub-check: cur->acc_f[5] == "-" MUST fail developer_reinstall_required BEFORE any mutation!
+            nohold_snap = build_legacy_snap("nohold", clear_hold_field=True)
+            rec_nh = (data / "record").read_text().strip().split("|")
+            rec_nh[3] = legacy_pkg
+            rec_nh[5] = nohold_snap
+            rec_nh[9] = "0"
+            rec_nh[12] = "restart"
+            nh_rec_text = "|".join(rec_nh) + "\n"
+            (data / "record").write_text(nh_rec_text)
+
+            cold_ram(usb2)
+            fr_file.write_text("2\n")
+            nv_key.unlink()
+            pkgs_before = sorted(p.name for p in (data / "packages").iterdir())
+            comps_before = sorted(p.name for p in (data / "composed").iterdir())
+            login_before = (root / "usr/bin/runlogin").read_bytes()
+            sshd_before = (root / "etc/ssh/sshd_config").read_bytes()
+            p_nh, r_nh = self._call_api(usb2 / "api", usb2, nohold_snap, "install", env=env)
+            self.assertNotEqual(p_nh.returncode, 0)
+            self.assertEqual(r_nh["error"], "developer_reinstall_required")
+            self.assertEqual((data / "record").read_text(), nh_rec_text)
+            self.assertEqual(sorted(p.name for p in (data / "packages").iterdir()), pkgs_before)
+            self.assertEqual(sorted(p.name for p in (data / "composed").iterdir()), comps_before)
+            self.assertEqual((root / "usr/bin/runlogin").read_bytes(), login_before)
+            self.assertEqual((root / "etc/ssh/sshd_config").read_bytes(), sshd_before)
+            self.assertTrue((data / "keys" / f"{key2}.cmu").is_file())
+            shutil.rmtree(data / "snapshots" / nohold_snap)
+
+            # Now test real cross-version USB OP_INSTALL upgrade with valid hold inode!
+            leg_snap2 = build_legacy_snap("valid", clear_hold_field=False)
+            rec_l2 = (data / "record").read_text().strip().split("|")
+            rec_l2[3] = legacy_pkg
+            rec_l2[5] = leg_snap2
+            rec_l2[9] = "0"
+            rec_l2[12] = "restart"
+            (data / "record").write_text("|".join(rec_l2) + "\n")
+            # Remove unpinned old_pkg artifacts so GC stays under OC_GC_MAX=4 cleanly.
+            shutil.rmtree(data / "snapshots" / cur_src_snap, ignore_errors=True)
+            shutil.rmtree(data / "snapshots" / rec_e1[5], ignore_errors=True)
+            shutil.rmtree(old_pkg_dir, ignore_errors=True)
+            shutil.rmtree(old_comp_dir, ignore_errors=True)
+
+            cold_ram(usb2)
+            p_up, r_up = self._call_api(usb2 / "api", usb2, leg_snap2, "install", env=env)
+            self.assertEqual(p_up.returncode, 0, (r_up, p_up.stderr))
+            self.assertTrue(r_up["ok"], r_up)
+            rec_new = (data / "record").read_text().strip().split("|")
+            self.assertEqual(rec_new[1], "active")
+            self.assertNotEqual(rec_new[3], legacy_pkg)
+            self.assertEqual(rec_new[9], "3")
+            self.assertEqual(rec_new[10], "-")
+            self.assertEqual(rec_new[11], "-")
+            self.assertEqual(r_up["touch"], 0)
+            self.assertEqual(r_up["warning"], 0)
+            self.assertEqual(r_up["base"], 0)
+            self.assertEqual(r_up["carplayEnhanced"], 0)
+            self.assertEqual(r_up["carplayHd"], 0)
+            self.assertEqual(r_up["aaTouch"], 0)
+            self.assertEqual(r_up["pandora"], 1)
+            self.assertEqual(r_up["uart"], 0)
+            self.assertEqual(r_up["ssh"], 0)
+            self.assertEqual(r_up["key"], "-")
+            self.assertEqual((root / "usr/bin/runlogin").read_bytes(), orig_runlogin)
+            self.assertEqual((root / "etc/ssh/sshd_config").read_bytes(), orig_sshd)
+            self.assertFalse(nv_key.exists())
+            self.assertEqual((data / "snapshots" / rec_new[5] / "reset-count").read_text(), "2\n")
+            self.assertFalse(
+                (data / "keys" / f"{key2}.cmu").exists(),
+                "direct USB upgrade after Factory Reset must prune orphaned Developer SSH key",
+            )
+            self.assertFalse(leg_pkg_dir.exists(), "retired legacy_pkg should be pruned by GC")
+            self.assertFalse(
+                leg_comp_dir.exists(), "retired composed/<legacy_pkg> should be pruned"
+            )
+            self.assertEqual(
+                subprocess.run([str(bs_bin), "select", str(root)], env=env).returncode, 0
+            )

@@ -386,7 +386,7 @@ int oc_policy_load(OcBoot *b) {
     if (oc_digest(&b->current,"reset-count")) {
         char rc_buf[32];
         if (!oc_saved_text(b->snapshot,&b->current,"reset-count",rc_buf,sizeof rc_buf)||
-            !oc_one_line(rc_buf)||!oc_decimal(rc_buf,&b->reset_count)) return 0;
+            !oc_one_line(rc_buf)||(rc_buf[0]=='0'&&rc_buf[1])||!oc_decimal(rc_buf,&b->reset_count)) return 0;
         b->has_reset_count=1;
     }
     return 1;

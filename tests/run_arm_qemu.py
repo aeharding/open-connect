@@ -2033,12 +2033,79 @@ def part_b_full_lifecycle(
         print("  [B4] Slow-path ARMv7 install --boot-recover OK (budget=0 NVRAM revert + D/reseal)")
 
         # B4b. ARMv7 Mazda Factory Reset reconciliation (issue #56):
-        #      factoryResetNum.txt absent -> 1 + NVRAM disable -> absent -> select-gated returns 'J'/95 ->
-        #      install --boot-recover resets optional prefs + access + budget=3 + reset-count=1 ->
-        #      immediate select exits 0 (budget=2) -> B5 USB uninstall succeeds cleanly!
+        #      Enable Developer UART + SSH (imported key), then simulate factoryResetNum.txt
+        #      absent -> 1 + NVRAM disable -> absent -> select-gated returns 'J'/95 WITHOUT
+        #      debiting record[9] -> install --boot-recover resets optional prefs + access +
+        #      prunes orphan SSH key + budget=3 + reset-count=1 -> immediate select exits 0
+        #      (budget=2) -> B5 USB uninstall succeeds cleanly!
+        rec_b4b_pre = (data / "record").read_text().strip().split("|")
+        fr_rev = rec_b4b_pre[5]
+        (ram / "sessions").mkdir(mode=0o700, exist_ok=True)
+        (ram / "sessions").chmod(0o700)
+        fr_sess = ram / "sessions/session-set-fr56"
+        fr_sess.mkdir(mode=0o700)
+        for nm in ("files.sha256", "api", "VERSION", "console.sh"):
+            shutil.copyfile(data / "packages" / pkg1 / nm, fr_sess / nm)
+            (fr_sess / nm).chmod(0o700 if nm == "api" else 0o600)
+        (fr_sess / "token").write_text(TOKEN_SET + "\n")
+        (fr_sess / "token").chmod(0o600)
+        if (ram / "runtime").is_symlink() or (ram / "runtime").exists():
+            (ram / "runtime").unlink()
+        (ram / "runtime").symlink_to("/tmp/open-connect/sessions/session-set-fr56")
+
+        def fr_api_post(body: str) -> dict:
+            (chroot / "dev/urandom").write_bytes(os.urandom(8192))
+            req = (
+                f"POST /control HTTP/1.1\r\n"
+                f"Content-Type: text/plain\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                f"\r\n"
+                f"{body}"
+            )
+            r_p = chroot_run(
+                chroot,
+                [
+                    "/tmp/open-connect/sessions/session-set-fr56/api",
+                    "/tmp/open-connect/sessions/session-set-fr56/token",
+                ],
+                input_text=req,
+            )
+            assert r_p.returncode == 0 and "\r\n\r\n" in r_p.stdout, (
+                r_p.returncode,
+                r_p.stdout,
+                r_p.stderr,
+            )
+            return json.loads(r_p.stdout.split("\r\n\r\n", 1)[1])
+
+        fr_base_mounts = (chroot / "proc/self/mounts").read_text()
+        usb_vol.mkdir(parents=True, exist_ok=True)
+        (chroot / "proc/self/mounts").write_text(
+            fr_base_mounts + "/dev/sda1 /tmp/mnt/sda1 vfat ro,noatime 0 0\n"
+        )
+        (usb_vol / "open-connect.pub").write_text(
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQFactoryResetKeyForArmQemu fr@host\n"
+        )
+        try:
+            r_fr_key = fr_api_post(f"{TOKEN_SET}|{fr_rev}|import|-|-|-")
+            assert r_fr_key.get("ok") is True and len(r_fr_key.get("key", "")) == 64, r_fr_key
+            fr_key = r_fr_key["key"]
+            fr_rev = r_fr_key["revision"]
+        finally:
+            (usb_vol / "open-connect.pub").unlink(missing_ok=True)
+            (chroot / "proc/self/mounts").write_text(fr_base_mounts)
+        r_fr_u1 = fr_api_post(f"{TOKEN_SET}|{fr_rev}|set|uart|0|1")
+        assert r_fr_u1.get("ok") is True and r_fr_u1.get("uart") == 1, r_fr_u1
+        fr_rev = r_fr_u1["revision"]
+        r_fr_s1 = fr_api_post(f"{TOKEN_SET}|{fr_rev}|set|ssh|0|1")
+        assert r_fr_s1.get("ok") is True and r_fr_s1.get("ssh") == 1, r_fr_s1
+        assert (chroot / "usr/bin/runlogin").stat().st_ino != orig_runlogin_ino
+        assert "/data_persist/open-connect/keys/" in (chroot / "etc/ssh/sshd_config").read_text()
+        assert (data / "keys" / f"{fr_key}.cmu").is_file()
+
         clean_ram_for_boot("62345678-1234-1234-1234-123456789abc")
         (chroot / "tmp/mnt/data_persist/factoryResetNum.txt").write_text("1\n")
         (chroot / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").unlink()
+        pre_fr_budget = (data / "record").read_text().strip().split("|")[9]
         r_fr_slow = chroot_run(
             chroot,
             ["/bin/sh", "-c", "/usr/bin/open-connect-boot-select select-gated; rc=$?; exit $rc"],
@@ -2047,6 +2114,9 @@ def part_b_full_lifecycle(
             r_fr_slow.returncode,
             r_fr_slow.stdout,
             r_fr_slow.stderr,
+        )
+        assert (data / "record").read_text().strip().split("|")[9] == pre_fr_budget, (
+            "boot-select must not debit record[9] before --boot-recover"
         )
         rec_exec_fr = ram / ".recover-fr56"
         rec_exec_fr.mkdir(mode=0o700)
@@ -2068,6 +2138,12 @@ def part_b_full_lifecycle(
         assert rec_fr[1] == "active" and rec_fr[9:13] == ["3", "-", "-", "-"], rec_fr
         fr_snap = data / "snapshots" / rec_fr[5]
         assert (fr_snap / "reset-count").read_text() == "1\n"
+        assert (fr_snap / "access").read_text().startswith("0|0|-|")
+        assert (chroot / "usr/bin/runlogin").stat().st_ino == orig_runlogin_ino
+        assert (
+            "/data_persist/open-connect/keys/" not in (chroot / "etc/ssh/sshd_config").read_text()
+        )
+        assert not (data / "keys" / f"{fr_key}.cmu").exists()
         fr_cfg = (fr_snap / "config").read_text()
         assert "touch=0\n" in fr_cfg and "warning=0\n" in fr_cfg and "nvram=absent\n" in fr_cfg
         assert not (chroot / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").exists()
@@ -2077,7 +2153,7 @@ def part_b_full_lifecycle(
         )
         assert (data / "record").read_text().strip().split("|")[9] == "2"
         print(
-            "  [B4b] ARMv7 Mazda Factory Reset reconciliation OK (select-gated 'J'/95 -> --boot-recover -> select 0)"
+            "  [B4b] ARMv7 Mazda Factory Reset reconciliation OK (no budget debit -> --boot-recover resets prefs+uart+ssh+key -> select 0)"
         )
 
         # B5. Full USB uninstall over HTTP -> exercises real ARMv7 syscall 52 (umount2

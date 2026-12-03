@@ -184,6 +184,10 @@ int oc_nvram_at(int root, char value[16]) {
     return ok;
 }
 
+/* Read Mazda's /tmp/mnt/data_persist/factoryResetNum.txt (absent -> 0).
+ * Keeps permissive decimal parsing (optional trailing LF/CRLF, leading zeros
+ * allowed) for OEM compatibility; Open Connect's own canonical reset-count
+ * snapshot member strictly rejects leading zeros in oc-boot.c and oc-txn.c. */
 int oc_factory_reset_count_at(int root, oc_u64 *out) {
     long parent=oc_beneath(root,"tmp/mnt/data_persist",OC_DIRECTORY,0);
     if (parent<0) return 0;

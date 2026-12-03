@@ -3341,6 +3341,7 @@ class NativeBootSelection(unittest.TestCase):
                     .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
                     .replace("\nwarning=1\n", f"\nwarning={warn}\n", 1)
                     .replace("\nwarning=0\n", f"\nwarning={warn}\n", 1)
+                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
                 )
                 self.change_current("config", cfg)
                 res = self.invoke()
@@ -3385,6 +3386,7 @@ class NativeBootSelection(unittest.TestCase):
                     .replace("OC2\n", f"OC2\naa-touch={aa_touch}\naa-wireless={aa_wireless}\n", 1)
                     .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
                     .replace("\nwarning=1\n", "\nwarning=0\n", 1)
+                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
                     .replace("\nwireless=1\n", f"\nwireless={wireless}\n", 1)
                     .replace("\nwireless=0\n", f"\nwireless={wireless}\n", 1)
                 )
@@ -3439,6 +3441,13 @@ class NativeBootSelection(unittest.TestCase):
                     self.assertFalse(nms_so.exists())
                 self.assertTrue((self.ram / "feature/wireless.sh").is_file())
                 self.assertEqual((self.ram / "feature/wireless.on").is_file(), bool(wireless))
+                cp_dlg = self.ram / "feature/carplay-dialog.so"
+                self.assertEqual(cp_dlg.is_file(), bool(wireless))
+                if wireless:
+                    self.assertEqual(cp_dlg.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        cp_dlg.read_bytes(), (self.package / "carplay-dialog.so").read_bytes()
+                    )
                 self.assertTrue((self.ram / "feature/wireless-device.awk").is_file())
                 self.assertTrue((self.ram / "feature/boot-id").is_file())
                 self.assertEqual((self.ram / "feature/wireless-applied").read_text(), "0\n")
@@ -3565,6 +3574,7 @@ class NativeBootSelection(unittest.TestCase):
                     .replace("service-ids=", f"prefer-wireless={pw}\nservice-ids=", 1)
                     .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
                     .replace("\nwarning=1\n", "\nwarning=0\n", 1)
+                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
                     .replace("\nwireless=1\n", f"\nwireless={wl}\n", 1)
                     .replace("\nwireless=0\n", f"\nwireless={wl}\n", 1)
                 )
@@ -3598,6 +3608,7 @@ class NativeBootSelection(unittest.TestCase):
                     .replace("metadata=", f"hud-nav={hud}\nmetadata=", 1)
                     .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
                     .replace("\nwarning=1\n", "\nwarning=0\n", 1)
+                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
                 )
                 self.change_current("config", cfg)
                 res = self.invoke()
@@ -3618,8 +3629,12 @@ class NativeBootSelection(unittest.TestCase):
     def test_carplay_dialog_and_flag_staging_matrix_across_touch_warning_hud_enhanced(self):
         import itertools
 
-        for touch, warn, hud, ce in itertools.product(("0", "1", "2", "3"), (0, 1), (0, 1), (0, 1)):
-            with self.subTest(touch=touch, warning=warn, hud_nav=hud, carplay_enhanced=ce):
+        for touch, warn, hud, ce, wl in itertools.product(
+            ("0", "1", "2", "3"), (0, 1), (0, 1), (0, 1), (0, 1)
+        ):
+            with self.subTest(
+                touch=touch, warning=warn, hud_nav=hud, carplay_enhanced=ce, wireless=wl
+            ):
                 self.setUp()
                 if touch == "2":
                     for name, path, data, _ in self.TOUCH_INPUTS:
@@ -3636,13 +3651,13 @@ class NativeBootSelection(unittest.TestCase):
                     .replace("nvram=disable\n", f"nvram={nvram_val}\n", 1)
                     .replace("touch=1\n", f"touch={touch}\n", 1)
                     .replace("\nwarning=1\n", f"\nwarning={warn}\n", 1)
-                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
+                    .replace("\nwireless=1\n", f"\nwireless={wl}\n", 1)
                 )
                 self.change_current("config", cfg)
                 res = self.invoke()
                 self.assertEqual(res.returncode, 0, res.stderr)
                 feat = self.ram / "feature"
-                want_cp_dlg = bool(warn or hud or touch == "3")
+                want_cp_dlg = bool(warn or hud or touch == "3" or wl)
                 cp_dlg = feat / "carplay-dialog.so"
                 self.assertEqual(cp_dlg.is_file(), want_cp_dlg)
                 if want_cp_dlg:
@@ -3654,6 +3669,7 @@ class NativeBootSelection(unittest.TestCase):
                     ("warning.on", bool(warn)),
                     ("hud-nav.on", bool(hud)),
                     ("cp-unlimited-ui.on", touch == "3"),
+                    ("wireless.on", bool(wl)),
                 ):
                     flag_path = feat / flag_name
                     self.assertEqual(flag_path.is_file(), want_flag, flag_name)
@@ -3664,5 +3680,5 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertEqual((feat / "touch-disable.so").is_file(), touch == "2")
                 self.assertEqual((feat / "blmjcicarplay.so").is_symlink(), bool(ce))
                 self.assertEqual((feat / "carplay.xml").is_file(), bool(ce))
-                self.assertEqual((feat / "carplay-touch.so").is_file(), bool(ce))
-                self.assertEqual((feat / "carplayd").is_file(), bool(ce))
+                self.assertEqual((feat / "carplay-touch.so").is_file(), bool(ce or wl))
+                self.assertEqual((feat / "carplayd").is_file(), bool(ce or wl))

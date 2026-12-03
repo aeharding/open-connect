@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
-"""Run compiled ARMv7 freestanding ELFs under qemu-arm-static + BusyBox + real Linux tmpfs.
+"""Run compiled ARMv7 ELFs and .so shims under qemu-arm + BusyBox + real Linux tmpfs.
 
 Layer 1 public CI harness (zero OEM files, zero bench hardware):
   Part A: 100% unmodified `make release` ARMv7 binaries (`flush`, `api`, `install`,
-          `boot-select`, `ignition`) + exact Linux `tmpfs` 4 KiB page measurements.
+          `boot-select`, `ignition` ACC_Sense + #367 evdev mark hold) + exact Linux
+          `tmpfs` 4 KiB page measurements.
   Part B: Full end-to-end synthetic CMU lifecycle inside a chroot with real mounted
           Linux `tmpfs` at `/tmp` executing ARMv7 `-nostdlib` `svc 0` ELFs compiled
           with test-only `-DOC_TEST_PINFILE` (install -> boot-select -> live Settings
           HTTP `/control` over BusyBox `tcpsvd` -> `install --boot-recover` -> uninstall).
+  Part C: Multi-region NA/EU/ADR ARMv7 install, WL128x patch, DAB/VUI & mismatch guards.
+  Part D: Unmodified `make release` ARMv7 hard-float `.so` shim execution harness under
+          `qemu-arm -L /usr/arm-linux-gnueabihf` against synthetic armhf OEM stub DSOs.
 
-Must be run as root on Linux with clang, ld.lld, llvm-objcopy, qemu-arm-static, and
-static busybox (with tcpsvd/awk/sh) available.
+Must be run as root on Linux with clang, ld.lld, llvm-objcopy, qemu-arm(-static),
+arm-linux-gnueabihf-gcc + /usr/arm-linux-gnueabihf runtime, and static busybox available.
 """
 
 from __future__ import annotations
@@ -24,9 +28,12 @@ import os
 import shutil
 import signal
 import socket
+import stat
+import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 from pathlib import Path
 
@@ -129,6 +136,24 @@ def find_busybox() -> Path:
     if not found:
         raise RuntimeError("missing busybox")
     return Path(found).resolve()
+
+
+def find_armhf_cc() -> str:
+    override = os.environ.get("OC_ARMHF_CC")
+    if override:
+        return override
+    found = shutil.which("arm-linux-gnueabihf-gcc")
+    if not found:
+        raise RuntimeError("missing arm-linux-gnueabihf-gcc (install gcc-arm-linux-gnueabihf)")
+    return found
+
+
+def find_armhf_sysroot() -> Path:
+    sysroot = Path(os.environ.get("OC_ARMHF_SYSROOT", "/usr/arm-linux-gnueabihf"))
+    ld_so = sysroot / "lib/ld-linux-armhf.so.3"
+    if not ld_so.is_file():
+        raise RuntimeError(f"missing ARMv7 armhf glibc dynamic loader at {ld_so}")
+    return sysroot
 
 
 @contextlib.contextmanager
@@ -793,6 +818,185 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             )
         finally:
             stop_proc(ig_proc)
+
+        # 3d. Unmodified Thumb-2 `ignition` #367 passive Commander evdev 2.5s solo KEY_BACKSPACE
+        #     (code 14) hold: bind-mount a raw-mode Linux PTY slave (real S_IFCHR device) at
+        #     /dev/input/event1 with symlink /dev/input/keyboard0 -> event1, feed exact 16-byte
+        #     ARM32 struct input_event frames, and verify short-hold ignore, combo-key cancel,
+        #     2.5s solo hold -> 0600 /tmp/open-connect/diag-mark.req, and 20s cooldown debounce.
+        (chroot / "sys/class/gpio/ACC_Sense/value").write_text("1\n")
+        (ram / "boot-id").symlink_to(BOOT1)
+        dev_in = chroot / "dev/input"
+        dev_in.mkdir(parents=True, exist_ok=True)
+        event1 = dev_in / "event1"
+        kbd0 = dev_in / "keyboard0"
+        armed = ram / "diag-armed"
+        mark_req = ram / "diag-mark.req"
+
+        def arm32_ev(typ: int, code: int, value: int) -> bytes:
+            return struct.pack("<IIHHi", 0, 0, typ, code, value)
+
+        def arm32_key(code: int, value: int) -> bytes:
+            return arm32_ev(1, code, value) + arm32_ev(0, 0, 0)
+
+        key_backspace = 14
+        key_nav = 102
+        master_fd, slave_fd = os.openpty()
+        os.set_inheritable(master_fd, False)
+        os.set_inheritable(slave_fd, False)
+        event1_mounted = False
+        ig_ev: subprocess.Popen | None = None
+        try:
+            slave_path = os.ttyname(slave_fd)
+            slave_rdev = os.fstat(slave_fd).st_rdev
+            attrs = termios.tcgetattr(slave_fd)
+            attrs[0] = 0  # iflag: raw binary input (no ICRNL/IXON/ISTRIP)
+            attrs[1] = 0  # oflag: raw output
+            attrs[2] = (
+                (attrs[2] & ~(termios.CSIZE | termios.PARENB))
+                | termios.CS8
+                | termios.CLOCAL
+                | termios.CREAD
+            )
+            attrs[3] = 0  # lflag: non-canonical, no ECHO, no ISIG
+            attrs[6][termios.VMIN] = 1
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(slave_fd, termios.TCSANOW, attrs)
+
+            event1.write_bytes(b"")
+            subprocess.run(["mount", "--bind", slave_path, str(event1)], check=True)
+            event1_mounted = True
+            if kbd0.is_symlink() or kbd0.exists():
+                kbd0.unlink()
+            kbd0.symlink_to("event1")
+            armed.write_bytes(b"")
+            armed.chmod(0o600)
+            mark_req.unlink(missing_ok=True)
+
+            ig_ev = subprocess.Popen(
+                [
+                    "chroot",
+                    str(chroot),
+                    "/tmp/open-connect/sessions/session-usb1/ignition",
+                    BOOT1,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+
+            # Wait deterministically until Thumb-2 ignition opens /dev/input/keyboard0 -> event1.
+            open_deadline = time.monotonic() + 5.0
+            dev_opened = False
+            while time.monotonic() < open_deadline:
+                assert ig_ev.poll() is None, f"ignition evdev exited early ({ig_ev.returncode})"
+                fd_dir = Path(f"/proc/{ig_ev.pid}/fd")
+                if fd_dir.is_dir():
+                    for fd_entry in fd_dir.iterdir():
+                        try:
+                            st_fd = os.stat(fd_entry)
+                        except OSError:
+                            continue
+                        if stat.S_ISCHR(st_fd.st_mode) and st_fd.st_rdev == slave_rdev:
+                            dev_opened = True
+                            break
+                if dev_opened:
+                    break
+                time.sleep(0.05)
+            assert dev_opened and ig_ev.poll() is None, (
+                "unmodified Thumb-2 ignition did not open /dev/input/keyboard0 -> event1"
+            )
+
+            # 1) Short hold (< 2.5 s) must not trigger diag-mark.req.
+            os.write(master_fd, arm32_key(key_backspace, 1))
+            time.sleep(0.35)
+            os.write(master_fd, arm32_key(key_backspace, 0))
+            time.sleep(0.25)
+            assert not mark_req.exists(), "short Back hold must not write diag-mark.req"
+
+            # 2) Combo key mid-hold cancels hold; releasing combo key does not resurrect it.
+            os.write(master_fd, arm32_key(key_backspace, 1))
+            time.sleep(0.4)
+            os.write(master_fd, arm32_key(key_nav, 1))
+            time.sleep(0.2)
+            os.write(master_fd, arm32_key(key_nav, 0))
+            time.sleep(2.7)
+            assert not mark_req.exists(), "combo key press must cancel solo Back hold"
+            os.write(master_fd, arm32_key(key_backspace, 0))
+            time.sleep(0.1)
+
+            # 3) Valid solo 2.5 s KEY_BACKSPACE hold (with kernel autorepeat value=2) writes
+            #    root-owned 0600 /tmp/open-connect/diag-mark.req with monotonic-ms decimal content.
+            t_hold = time.monotonic()
+            os.write(master_fd, arm32_key(key_backspace, 1))
+            for _ in range(3):
+                time.sleep(0.4)
+                os.write(master_fd, arm32_key(key_backspace, 2))
+            if time.monotonic() - t_hold < 2.2:
+                assert not mark_req.exists(), (
+                    "diag-mark.req must not fire before 2.5 s hold completes"
+                )
+            mark_deadline = t_hold + 5.0
+            mark_text = ""
+            while time.monotonic() < mark_deadline:
+                assert ig_ev.poll() is None, (
+                    f"ignition exited during mark hold ({ig_ev.returncode})"
+                )
+                if mark_req.exists():
+                    mark_text = mark_req.read_text()
+                    if mark_text.endswith("\n"):
+                        break
+                time.sleep(0.05)
+            dt_fire = time.monotonic() - t_hold
+            assert mark_text.endswith("\n"), (
+                f"diag-mark.req was not written after 2.5 s solo Back hold (elapsed={dt_fire:.2f}s)"
+            )
+            assert dt_fire >= 2.3, f"diag-mark.req fired too early ({dt_fire:.2f}s)"
+            st_req = mark_req.lstat()
+            assert (
+                stat.S_ISREG(st_req.st_mode)
+                and (st_req.st_mode & 0o777) == 0o600
+                and st_req.st_uid == 0
+                and st_req.st_gid == 0
+            ), st_req
+            assert mark_text.strip().isdigit() and int(mark_text.strip()) > 0, repr(mark_text)
+            os.write(master_fd, arm32_key(key_backspace, 0))
+            time.sleep(0.1)
+
+            # 4) Cooldown debounce (20 s) suppresses an immediate second full 2.8 s solo hold.
+            mark_req.unlink()
+            os.write(master_fd, arm32_key(key_backspace, 1))
+            time.sleep(2.8)
+            assert not mark_req.exists(), "20 s cooldown must suppress rapid double-trigger"
+            os.write(master_fd, arm32_key(key_backspace, 0))
+
+            # Clean shutdown when boot-id is unlinked.
+            (ram / "boot-id").unlink()
+            ig_ev.wait(timeout=5)
+            assert ig_ev.returncode == 0, f"ignition evdev exited {ig_ev.returncode}"
+            print(
+                f"  [ARMv7 ignition evdev] Thumb-2 #367 solo Back hold ({dt_fire:.2f}s -> diag-mark.req), "
+                "combo cancel & 20s cooldown debounce verified"
+            )
+        finally:
+            try:
+                if ig_ev is not None:
+                    stop_proc(ig_ev)
+                if (ram / "boot-id").is_symlink() or (ram / "boot-id").exists():
+                    (ram / "boot-id").unlink()
+                armed.unlink(missing_ok=True)
+                mark_req.unlink(missing_ok=True)
+                if kbd0.is_symlink() or kbd0.exists():
+                    kbd0.unlink()
+            finally:
+                try:
+                    if event1_mounted:
+                        umount_quiet(event1)
+                    event1.unlink(missing_ok=True)
+                finally:
+                    try:
+                        os.close(master_fd)
+                    finally:
+                        os.close(slave_fd)
     finally:
         umount_quiet(chroot_tmp)
 
@@ -3004,6 +3208,1343 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
             umount_quiet(chroot_tmp)
 
 
+ARMHF_STUB_SOURCES: dict[str, str] = {
+    "blmjcicarplay.so": r"""
+#define _GNU_SOURCE
+#include <stddef.h>
+#include <stdint.h>
+#include <unistd.h>
+
+typedef struct {
+    size_t count;
+    uint32_t last_item;
+} stub_iap_queue_t;
+
+static volatile int g_stub_usleep_rc;
+
+size_t _ZNKSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4sizeEv(const void *q) {
+    const stub_iap_queue_t *mq = (const stub_iap_queue_t *)q;
+    return __atomic_load_n(&mq->count, __ATOMIC_ACQUIRE);
+}
+
+void _ZNSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4pushERKS0_(
+    void *q, const void *item) {
+    stub_iap_queue_t *mq = (stub_iap_queue_t *)q;
+    mq->last_item = *(const uint32_t *)item;
+    __atomic_add_fetch(&mq->count, 1u, __ATOMIC_RELEASE);
+}
+
+/* Real usleep@plt caller matching stock blmjcicarplay.so WifiTransportReadServer::run(). */
+int stub_blmjcicarplay_usleep(unsigned int usec) {
+    int rc = usleep(usec);
+    g_stub_usleep_rc = rc;
+    return rc;
+}
+""",
+    "libCarPlayClient.so": r"""
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+static int g_start_calls;
+static void *g_start_handle;
+static uint64_t g_start_dev_id;
+static uint32_t g_start_words[9];
+static void *g_start_cb;
+static void *g_start_ctx;
+
+static int g_limited_calls;
+static void *g_limited_handle;
+static int g_limited_val;
+
+int CarPlayStart(void *handle, uint64_t dev_id, const void *start_info,
+                 void *cb, void *ctx) {
+    ++g_start_calls;
+    g_start_handle = handle;
+    g_start_dev_id = dev_id;
+    if (start_info) {
+        memcpy(g_start_words, start_info, sizeof(g_start_words));
+    }
+    g_start_cb = cb;
+    g_start_ctx = ctx;
+    return 0x1234;
+}
+
+int CarPlayInputSetLimitedUI(void *handle, int limited_ui) {
+    ++g_limited_calls;
+    g_limited_handle = handle;
+    g_limited_val = limited_ui;
+    return 0x5678;
+}
+
+void stub_cp_client_get_start(int *calls, void **handle, uint64_t *dev_id,
+                              uint32_t out_words[9], void **cb, void **ctx) {
+    *calls = g_start_calls;
+    *handle = g_start_handle;
+    *dev_id = g_start_dev_id;
+    memcpy(out_words, g_start_words, sizeof(g_start_words));
+    *cb = g_start_cb;
+    *ctx = g_start_ctx;
+}
+
+void stub_cp_client_get_limited(int *calls, void **handle, int *limited_ui) {
+    *calls = g_limited_calls;
+    *handle = g_limited_handle;
+    *limited_ui = g_limited_val;
+}
+""",
+    "libjcidbus.so": r"""
+#include <stdint.h>
+
+static int g_sig_token;
+static int g_create_calls;
+static int g_ui32_calls;
+static int g_bool_calls;
+static int g_send_calls;
+static int g_free_calls;
+
+void *JCIDBUS_signal_create(const char *path, const char *iface, const char *name) {
+    (void)path;
+    (void)iface;
+    (void)name;
+    ++g_create_calls;
+    return &g_sig_token;
+}
+
+int JCIDBUS_add_ui32_param(void *container, uint32_t val) {
+    (void)container;
+    (void)val;
+    ++g_ui32_calls;
+    return 0;
+}
+
+int JCIDBUS_add_boolean_param(void *container, uint32_t val) {
+    (void)container;
+    (void)val;
+    ++g_bool_calls;
+    return 0;
+}
+
+int JCIDBUS_signal_send(void *conn, void *sig) {
+    (void)conn;
+    (void)sig;
+    ++g_send_calls;
+    return 0;
+}
+
+void JCIDBUS_signal_free(void *sig) {
+    (void)sig;
+    ++g_free_calls;
+}
+
+void stub_jcidbus_counts(int *creates, int *ui32s, int *sends, int *frees) {
+    *creates = g_create_calls;
+    *ui32s = g_ui32_calls;
+    *sends = g_send_calls;
+    *frees = g_free_calls;
+}
+""",
+    "libdevmgr_interface.so": r"""
+#include <stdint.h>
+
+static int g_open_calls;
+static int g_settings_calls;
+
+int eDevMgrRegisterProcess(void **proc_h_out, uint32_t svc_type,
+                           const void *svc_cbs, void *user_ctx) {
+    (void)svc_type;
+    (void)svc_cbs;
+    (void)user_ctx;
+    if (proc_h_out) *proc_h_out = (void *)0x1001;
+    return 1;
+}
+
+int eDevMgrRegisterMirroringCallback(void *proc_h, void *cbs, void *user_ctx) {
+    (void)proc_h;
+    (void)cbs;
+    (void)user_ctx;
+    return 1;
+}
+
+int eDevMgrOpenDevice(void *proc_h, void *dev_h) {
+    (void)proc_h;
+    (void)dev_h;
+    ++g_open_calls;
+    return 1;
+}
+
+int eDevMgrSessionStatusUpdate(void *proc_h, void *dev_h, const void *status) {
+    (void)proc_h;
+    (void)dev_h;
+    (void)status;
+    return 1;
+}
+
+int eDevMgrCloseDevice(void *proc_h, void *dev_h) {
+    (void)proc_h;
+    (void)dev_h;
+    return 1;
+}
+
+int eDevMgrDeRegisterProcess(void *proc_h, uint32_t type) {
+    (void)proc_h;
+    (void)type;
+    return 1;
+}
+
+int eDevMgriPodStartNaviRouteGuidenceUpdates(void *proc_h, void *dev_h, uint32_t comp_id) {
+    (void)proc_h;
+    (void)dev_h;
+    (void)comp_id;
+    return 1;
+}
+
+int eDevMgrGetDeviceSettings(void *proc_h, void *dev_h, uint32_t *settings) {
+    (void)proc_h;
+    (void)dev_h;
+    if (settings) {
+        settings[0] = 0u;
+        settings[1] = 0u;
+        settings[2] = 0u;
+    }
+    ++g_settings_calls;
+    return 1;
+}
+
+int stub_devmgr_open_calls(void) { return g_open_calls; }
+int stub_devmgr_settings_calls(void) { return g_settings_calls; }
+""",
+    "libdbus-1.so.3": r"""
+#include <stddef.h>
+#include <stdint.h>
+
+void dbus_error_init(void *err) { (void)err; }
+void dbus_error_free(void *err) { (void)err; }
+uint32_t dbus_error_is_set(const void *err) { (void)err; return 0u; }
+void *dbus_connection_open_private(const char *addr, void *err) {
+    (void)addr;
+    (void)err;
+    return NULL;
+}
+void dbus_connection_close(void *conn) { (void)conn; }
+void dbus_connection_unref(void *conn) { (void)conn; }
+uint32_t dbus_connection_get_is_connected(void *conn) { (void)conn; return 0u; }
+uint32_t dbus_connection_get_unix_fd(void *conn, int *fd) {
+    (void)conn;
+    if (fd) *fd = -1;
+    return 0u;
+}
+uint32_t dbus_connection_send(void *conn, void *msg, uint32_t *serial) {
+    (void)conn;
+    (void)msg;
+    (void)serial;
+    return 0u;
+}
+void *dbus_connection_send_with_reply_and_block(void *conn, void *msg,
+                                                int timeout_ms, void *err) {
+    (void)conn;
+    (void)msg;
+    (void)timeout_ms;
+    (void)err;
+    return NULL;
+}
+uint32_t dbus_connection_has_messages_to_send(void *conn) { (void)conn; return 0u; }
+uint32_t dbus_connection_read_write(void *conn, int timeout_ms) {
+    (void)conn;
+    (void)timeout_ms;
+    return 0u;
+}
+void *dbus_connection_pop_message(void *conn) { (void)conn; return NULL; }
+void *dbus_message_new_method_call(const char *dest, const char *path,
+                                   const char *iface, const char *method) {
+    (void)dest;
+    (void)path;
+    (void)iface;
+    (void)method;
+    return NULL;
+}
+void *dbus_message_new_signal(const char *path, const char *iface, const char *name) {
+    (void)path;
+    (void)iface;
+    (void)name;
+    return NULL;
+}
+void dbus_message_unref(void *msg) { (void)msg; }
+int dbus_message_get_type(void *msg) { (void)msg; return 0; }
+uint32_t dbus_message_is_signal(void *msg, const char *iface, const char *name) {
+    (void)msg;
+    (void)iface;
+    (void)name;
+    return 0u;
+}
+uint32_t dbus_message_is_method_call(void *msg, const char *iface, const char *method) {
+    (void)msg;
+    (void)iface;
+    (void)method;
+    return 0u;
+}
+const char *dbus_message_get_sender(void *msg) { (void)msg; return NULL; }
+uint32_t dbus_message_iter_init(void *msg, void *iter) {
+    (void)msg;
+    (void)iter;
+    return 0u;
+}
+int dbus_message_iter_get_arg_type(void *iter) { (void)iter; return 0; }
+void dbus_message_iter_get_basic(void *iter, void *val) {
+    (void)iter;
+    (void)val;
+}
+uint32_t dbus_message_iter_next(void *iter) { (void)iter; return 0u; }
+void dbus_message_iter_recurse(void *iter, void *sub) {
+    (void)iter;
+    (void)sub;
+}
+void dbus_message_iter_get_fixed_array(void *iter, void *val, int *n_elements) {
+    (void)iter;
+    (void)val;
+    if (n_elements) *n_elements = 0;
+}
+void dbus_message_iter_init_append(void *msg, void *iter) {
+    (void)msg;
+    (void)iter;
+}
+uint32_t dbus_message_iter_open_container(void *iter, int type, const char *sig, void *sub) {
+    (void)iter;
+    (void)type;
+    (void)sig;
+    (void)sub;
+    return 0u;
+}
+uint32_t dbus_message_iter_append_basic(void *iter, int type, const void *val) {
+    (void)iter;
+    (void)type;
+    (void)val;
+    return 0u;
+}
+uint32_t dbus_message_iter_append_fixed_array(void *iter, int elem_type,
+                                              const void *val, int n_elements) {
+    (void)iter;
+    (void)elem_type;
+    (void)val;
+    (void)n_elements;
+    return 0u;
+}
+uint32_t dbus_message_iter_close_container(void *iter, void *sub) {
+    (void)iter;
+    (void)sub;
+    return 0u;
+}
+void dbus_message_iter_abandon_container(void *iter, void *sub) {
+    (void)iter;
+    (void)sub;
+}
+""",
+    "svc-com-jci-cpp-devices.so": r"""
+#include <stddef.h>
+
+struct stub_udev {
+    int refs;
+    int type;
+};
+
+static struct stub_udev g_udev;
+static int g_get_calls;
+static int g_deref_calls;
+static int g_send_calls;
+
+void *_ZNK3com3jci3cpp7devices9Composite9getDeviceERKNS1_6common1OINS1_2io14FileDescriptorEEE(
+    void *out, const void *self, const void *fd) {
+    (void)self;
+    (void)fd;
+    ++g_get_calls;
+    *(void **)out = g_udev.type ? &g_udev : NULL;
+    return out;
+}
+
+void _ZN3com3jci3cpp6common6Object11dereferenceINS1_7devices9Composite7UdeviceEEEvRPT_(
+    void **ptr) {
+    ++g_deref_calls;
+    --g_udev.refs;
+    *ptr = NULL;
+}
+
+void _ZN3com3jci3cpp7devices9Composite7Udevice4sendERK11input_event(
+    void *self, const void *ev) {
+    (void)self;
+    (void)ev;
+    ++g_send_calls;
+}
+
+void *stub_devices_configure(int type, int refs) {
+    g_udev.type = type;
+    g_udev.refs = refs;
+    return &g_udev;
+}
+
+void stub_devices_stats(int *gets, int *derefs, int *sends, int *refs) {
+    *gets = g_get_calls;
+    *derefs = g_deref_calls;
+    *sends = g_send_calls;
+    *refs = g_udev.refs;
+}
+""",
+    "libCoreUtils.so": r"""
+#include <stddef.h>
+#include <stdint.h>
+
+static int g_post_calls;
+static size_t g_last_post_len;
+static int g_sock_read_calls;
+static int g_wait_calls;
+
+unsigned long CFGetTypeID(const void *cf) {
+    (void)cf;
+    return 1UL;
+}
+
+unsigned long CFDataGetTypeID(void) { return 2UL; }
+
+const uint8_t *CFDataGetBytePtr(const void *data) {
+    (void)data;
+    return NULL;
+}
+
+long CFDataGetLength(const void *data) {
+    (void)data;
+    return 0L;
+}
+
+int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
+    (void)dev;
+    (void)prop;
+    (void)qual;
+    (void)val;
+    return 0;
+}
+
+int HIDDeregisterDevice(void *dev) {
+    (void)dev;
+    return 0;
+}
+
+int HIDDevicePostReport(void *dev, const void *report, size_t len) {
+    (void)dev;
+    (void)report;
+    ++g_post_calls;
+    g_last_post_len = len;
+    return 0;
+}
+
+int SocketReadData(int fd, void *buf, size_t len, size_t *io_offset) {
+    (void)fd;
+    (void)buf;
+    (void)len;
+    ++g_sock_read_calls;
+    if (io_offset) *io_offset += 1u;
+    return 0;
+}
+
+int SocketTransportRead(void *buf, size_t max_len, size_t *out_len, void *ctx) {
+    (void)buf;
+    (void)max_len;
+    (void)ctx;
+    if (out_len) *out_len = 0u;
+    return 0;
+}
+
+int NetSocket_ReadInternal(void *sock, size_t min_len, size_t max_len, void *buf,
+                           size_t *out_len, int flags, int32_t timeout_secs) {
+    (void)sock;
+    (void)min_len;
+    (void)max_len;
+    (void)buf;
+    (void)flags;
+    (void)timeout_secs;
+    if (out_len) *out_len = 0u;
+    return 0;
+}
+
+int NetSocket_GetNative(void *sock) {
+    (void)sock;
+    return -1;
+}
+
+int NetSocket_Wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
+    (void)sock;
+    (void)fd;
+    (void)wait_type;
+    (void)timeout_secs;
+    ++g_wait_calls;
+    return 0;
+}
+
+void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *waits) {
+    *posts = g_post_calls;
+    *last_len = g_last_post_len;
+    *sock_reads = g_sock_read_calls;
+    *waits = g_wait_calls;
+}
+""",
+    "libAirPlay.so": r"""
+static int g_delegate_calls;
+static int g_cmd_calls;
+
+void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
+    (void)session;
+    (void)delegate;
+    ++g_delegate_calls;
+}
+
+int AirPlayReceiverSessionSendCommand(void *session, void *cmd, void *done, void *ctx) {
+    (void)session;
+    (void)cmd;
+    (void)done;
+    (void)ctx;
+    ++g_cmd_calls;
+    return 0;
+}
+
+void stub_airplay_stats(int *delegates, int *cmds) {
+    *delegates = g_delegate_calls;
+    *cmds = g_cmd_calls;
+}
+""",
+    "blmjciaapa.so": r"""
+int stub_blmjciaapa_marker(void) { return 1; }
+""",
+    "libaap_interface.so": r"""
+#include <stdint.h>
+
+static int g_destroy_calls;
+
+int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
+    (void)xml;
+    (void)a1;
+    (void)cbs;
+    if (handle_out) *(void **)handle_out = (void *)0x2002;
+    return 0;
+}
+
+int aap_start_session(void *handle, void *start_info) {
+    (void)handle;
+    (void)start_info;
+    return 0;
+}
+
+int aap_stop_session(void *handle) {
+    (void)handle;
+    return 0;
+}
+
+int aap_destroy_session(void *handle) {
+    (void)handle;
+    ++g_destroy_calls;
+    return 0;
+}
+
+int aap_send_stream_focus_state(void *handle, uint32_t stream_type,
+                                uint32_t stream_state, uint8_t unsolicited) {
+    (void)handle;
+    (void)stream_type;
+    (void)stream_state;
+    (void)unsolicited;
+    return 0;
+}
+
+int aap_send_touch_input(void *handle, const void *evt) {
+    (void)handle;
+    (void)evt;
+    return 0;
+}
+
+int stub_aap_destroy_calls(void) { return g_destroy_calls; }
+""",
+    "blm_nms.so": r"""
+#include <stdint.h>
+
+static int g_nms_calls;
+static int32_t g_last_mode;
+
+int BLM_NMS_InterfaceWiFiModeChanged(void *conn, const char *dest,
+                                     int32_t ifc_id, int32_t mode) {
+    (void)conn;
+    (void)dest;
+    (void)ifc_id;
+    ++g_nms_calls;
+    g_last_mode = mode;
+    return 77;
+}
+
+void stub_nms_stats(int *calls, int32_t *last_mode) {
+    *calls = g_nms_calls;
+    *last_mode = g_last_mode;
+}
+""",
+    "svcjciusbmgr.so": r"""
+int stub_svcjciusbmgr_marker(void) { return 1; }
+""",
+    "libudev.so.0": r"""
+#include <stddef.h>
+
+static int g_udev_dev_token;
+static int g_recv_calls;
+static int g_syspath_calls;
+
+void *udev_device_unref(void *dev) { return dev; }
+const char *udev_device_get_syspath(void *dev) { (void)dev; return "/sys/devices/usb1"; }
+const char *udev_device_get_action(void *dev) { (void)dev; return "add"; }
+const char *udev_device_get_subsystem(void *dev) { (void)dev; return "usb"; }
+const char *udev_device_get_devtype(void *dev) { (void)dev; return "usb_device"; }
+void *udev_device_get_parent_with_subsystem_devtype(
+    void *dev, const char *sub, const char *dt) {
+    (void)dev;
+    (void)sub;
+    (void)dt;
+    return NULL;
+}
+const char *udev_device_get_sysattr_value(void *dev, const char *attr) {
+    (void)dev;
+    (void)attr;
+    return NULL;
+}
+const char *udev_device_get_devnode(void *dev) { (void)dev; return NULL; }
+
+void *udev_monitor_receive_device(void *mon) {
+    (void)mon;
+    ++g_recv_calls;
+    return &g_udev_dev_token;
+}
+
+void *udev_device_new_from_syspath(void *udev, const char *syspath) {
+    (void)udev;
+    (void)syspath;
+    ++g_syspath_calls;
+    return &g_udev_dev_token;
+}
+
+void stub_udev_stats(int *recvs, int *syspaths) {
+    *recvs = g_recv_calls;
+    *syspaths = g_syspath_calls;
+}
+""",
+    "libjcisettings_client.so": r"""
+#include <stddef.h>
+#include <stdint.h>
+
+char *SerialID_BufGetWCP(
+    char *buf,
+    char *serial_id, uint32_t *serial_len,
+    char *bt_mac, uint32_t *bt_mac_len,
+    char *wf_mac, uint32_t *wf_mac_len,
+    char *friendly_name, uint32_t *friendly_name_len,
+    uint32_t *connect_mode, uint32_t *last_video,
+    uint32_t *last_audio, uint32_t *connected_wcp) {
+    (void)buf;
+    (void)serial_id;
+    (void)serial_len;
+    (void)bt_mac;
+    (void)bt_mac_len;
+    (void)wf_mac;
+    (void)wf_mac_len;
+    (void)friendly_name;
+    (void)friendly_name_len;
+    (void)connect_mode;
+    (void)last_video;
+    (void)last_audio;
+    (void)connected_wcp;
+    return NULL;
+}
+""",
+}
+
+ARMHF_SO_RUNNER_C = r"""
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifndef TCP_QUICKACK
+#define TCP_QUICKACK 12
+#endif
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);              \
+            exit(1);                                                                     \
+        }                                                                                \
+    } while (0)
+
+static uint64_t mono_ms(void) {
+    struct timespec ts;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void *must_dlopen(const char *dir, const char *name) {
+    char path[512];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+    CHECK(n > 0 && (size_t)n < sizeof(path));
+    void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    if (!h) {
+        fprintf(stderr, "dlopen(%s) failed: %s\n", path, dlerror());
+        exit(1);
+    }
+    return h;
+}
+
+static void *must_sym(void *h, const char *name) {
+    void *p = dlsym(h, name);
+    if (!p) {
+        fprintf(stderr, "dlsym(%s) failed: %s\n", name, dlerror());
+        exit(1);
+    }
+    return p;
+}
+
+static void *must_shim_sym(void *h, const char *shim_soname, const char *name) {
+    void *p = must_sym(h, name);
+    Dl_info dli;
+    memset(&dli, 0, sizeof(dli));
+    const char *slash = NULL;
+    if (dladdr(p, &dli) == 0 || !dli.dli_fname ||
+        (slash = strrchr(dli.dli_fname, '/')) == NULL ||
+        strcmp(slash + 1, shim_soname) != 0) {
+        fprintf(stderr, "dlsym(%s) resolved in %s, expected /%s\n",
+                name, dli.dli_fname ? dli.dli_fname : "<null>", shim_soname);
+        exit(1);
+    }
+    return p;
+}
+
+static int get_tcp_quickack(int fd) {
+    int val = -1;
+    socklen_t len = sizeof(val);
+    CHECK(getsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &val, &len) == 0);
+    CHECK(len == sizeof(val));
+    return val;
+}
+
+static void set_tcp_quickack(int fd, int val) {
+    CHECK(setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &val, sizeof(val)) == 0);
+}
+
+static void make_loopback_tcp_pair(int *client_fd, int *server_fd) {
+    int srv = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(srv >= 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    CHECK(bind(srv, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    socklen_t alen = sizeof(addr);
+    CHECK(getsockname(srv, (struct sockaddr *)&addr, &alen) == 0);
+    CHECK(listen(srv, 1) == 0);
+
+    int cli = socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(cli >= 0);
+    CHECK(connect(cli, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+    int acc = accept(srv, NULL, NULL);
+    CHECK(acc >= 0);
+    close(srv);
+    *client_fd = cli;
+    *server_fd = acc;
+}
+
+typedef struct {
+    size_t count;
+    uint32_t last_item;
+} stub_iap_queue_t;
+
+typedef size_t (*q_size_fn)(const void *);
+typedef void (*q_push_fn)(void *, const void *);
+typedef int (*stub_usleep_fn)(unsigned int);
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    int ready;
+    int go;
+    q_push_fn push_fn;
+    stub_iap_queue_t *q;
+    uint32_t item;
+    uint64_t push_ms;
+} wake_ctx_t;
+
+static void *iap_pusher_thread(void *arg) {
+    wake_ctx_t *ctx = (wake_ctx_t *)arg;
+    pthread_mutex_lock(&ctx->mu);
+    ctx->ready = 1;
+    pthread_cond_signal(&ctx->cv);
+    while (!ctx->go) {
+        pthread_cond_wait(&ctx->cv, &ctx->mu);
+    }
+    pthread_mutex_unlock(&ctx->mu);
+
+    struct timespec ts = {0, 5000000L}; /* 5 ms so waiter parks in SYS_futex(FUTEX_WAIT_PRIVATE) */
+    while (nanosleep(&ts, &ts) == -1) {
+        CHECK(errno == EINTR);
+    }
+    __atomic_store_n(&ctx->push_ms, mono_ms(), __ATOMIC_RELEASE);
+    ctx->push_fn(ctx->q, &ctx->item);
+    return NULL;
+}
+
+static void test_carplay_dialog(const char *rel_dir) {
+    void *h = must_dlopen(rel_dir, "carplay-dialog.so");
+
+    q_size_fn q_size = (q_size_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-dialog.so", "_ZNKSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4sizeEv");
+    q_push_fn q_push = (q_push_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-dialog.so", "_ZNSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4pushERKS0_");
+    stub_usleep_fn stub_usleep = (stub_usleep_fn)(uintptr_t)must_shim_sym(
+        h, "blmjcicarplay.so", "stub_blmjcicarplay_usleep");
+
+    /* 1a. Real ARMv7 dl_iterate_phdr + PT_DYNAMIC GOT patch + 50 ms SYS_futex timeout. */
+    stub_iap_queue_t q = {0u, 0u};
+    CHECK(q_size(&q) == 0u);
+    uint64_t t0 = mono_ms();
+    CHECK(stub_usleep(1000u) == 0);
+    uint64_t dt_idle = mono_ms() - t0;
+    CHECK(dt_idle >= 35ULL && dt_idle < 2000ULL);
+
+    /* Consumed slot: immediate second usleep(1000) without size()==0 forwards to libc usleep. */
+    uint64_t t_unarmed = mono_ms();
+    CHECK(stub_usleep(1000u) == 0);
+    uint64_t dt_unarmed = mono_ms() - t_unarmed;
+    CHECK(dt_unarmed < 35ULL);
+
+    /* 1b. Zero lost wakeups (also warms q_push dlsym/JIT before 1c timed cross-thread wake):
+     * push between size()==0 and usleep(1000) returns -EAGAIN immediately. */
+    q.count = 0u;
+    CHECK(q_size(&q) == 0u);
+    uint32_t item_race = 0x99999999u;
+    q_push(&q, &item_race);
+    uint64_t t2 = mono_ms();
+    CHECK(stub_usleep(1000u) == 0);
+    uint64_t dt_race = mono_ms() - t2;
+    CHECK(dt_race < 35ULL);
+    CHECK(q.count == 1u && q.last_item == 0x99999999u);
+
+    /* 1c. Cross-thread queue::push() wakes parked waiter via ARMv7 SYS_futex(FUTEX_WAKE_PRIVATE). */
+    q.count = 0u;
+    q.last_item = 0u;
+    wake_ctx_t wctx;
+    memset(&wctx, 0, sizeof(wctx));
+    CHECK(pthread_mutex_init(&wctx.mu, NULL) == 0);
+    CHECK(pthread_cond_init(&wctx.cv, NULL) == 0);
+    wctx.push_fn = q_push;
+    wctx.q = &q;
+    wctx.item = 0x42424242u;
+
+    pthread_t pusher;
+    CHECK(pthread_create(&pusher, NULL, iap_pusher_thread, &wctx) == 0);
+    pthread_mutex_lock(&wctx.mu);
+    while (!wctx.ready) {
+        pthread_cond_wait(&wctx.cv, &wctx.mu);
+    }
+    CHECK(q_size(&q) == 0u);
+    wctx.go = 1;
+    pthread_cond_signal(&wctx.cv);
+    pthread_mutex_unlock(&wctx.mu);
+
+    uint64_t t1 = mono_ms();
+    CHECK(stub_usleep(1000u) == 0);
+    uint64_t t_woke = mono_ms();
+    /* Verify q_push() actually ran before stub_usleep() returned (no early/spurious return). */
+    CHECK(__atomic_load_n(&q.count, __ATOMIC_ACQUIRE) == 1u);
+    CHECK(pthread_join(pusher, NULL) == 0);
+    pthread_cond_destroy(&wctx.cv);
+    pthread_mutex_destroy(&wctx.mu);
+
+    uint64_t push_ms = __atomic_load_n(&wctx.push_ms, __ATOMIC_ACQUIRE);
+    CHECK(t_woke >= push_ms);
+    uint64_t dt_wake_total = t_woke - t1;
+    uint64_t dt_wake_after_push = t_woke - push_ms;
+    CHECK(q.last_item == 0x42424242u);
+    CHECK(dt_wake_total < 40ULL);
+    CHECK(dt_wake_after_push < 35ULL);
+
+    /* 1d. Non-1000 usleep(500) and size() > 0 passthrough call real libc usleep. */
+    q.count = 0u;
+    CHECK(q_size(&q) == 0u);
+    uint64_t t3 = mono_ms();
+    CHECK(stub_usleep(500u) == 0);
+    uint64_t dt_500 = mono_ms() - t3;
+    CHECK(dt_500 < 35ULL);
+
+    q.count = 2u;
+    CHECK(q_size(&q) == 2u);
+    uint64_t t4 = mono_ms();
+    CHECK(stub_usleep(1000u) == 0);
+    uint64_t dt_nonempty = mono_ms() - t4;
+    CHECK(dt_nonempty < 35ULL);
+
+    /* 1e. dialog.c fail-open (warning.on absent -> forwards DisplayDialogSignal to stub). */
+    typedef void *(*sig_create_fn)(const char *, const char *, const char *);
+    typedef int (*sig_add_u32_fn)(void *, uint32_t);
+    typedef int (*sig_send_fn)(void *, void *);
+    typedef void (*sig_free_fn)(void *);
+    typedef void (*jcidbus_counts_fn)(int *, int *, int *, int *);
+
+    sig_create_fn sig_create =
+        (sig_create_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_signal_create");
+    sig_add_u32_fn sig_add_u32 =
+        (sig_add_u32_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_add_ui32_param");
+    sig_send_fn sig_send =
+        (sig_send_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_signal_send");
+    sig_free_fn sig_free =
+        (sig_free_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "JCIDBUS_signal_free");
+    jcidbus_counts_fn get_counts =
+        (jcidbus_counts_fn)(uintptr_t)must_sym(h, "stub_jcidbus_counts");
+
+    void *sig = sig_create("/com/jci/carplay", "com.jci.carplay", "DisplayDialogSignal");
+    CHECK(sig != NULL);
+    CHECK(sig_add_u32(sig, 1u) == 0);
+    CHECK(sig_send((void *)0x1, sig) == 0);
+    sig_free(sig);
+    int jc_c = 0, jc_u = 0, jc_s = 0, jc_f = 0;
+    get_counts(&jc_c, &jc_u, &jc_s, &jc_f);
+    CHECK(jc_c == 1 && jc_u == 1 && jc_s == 1 && jc_f == 1);
+
+    /* 1f. limited-ui.c fail-open (cp-unlimited-ui.on absent) + ARMv7 EABI 64-bit dev_id ABI. */
+    typedef int (*cp_start_fn)(void *, uint64_t, const void *, void *, void *);
+    typedef int (*cp_limited_fn)(void *, int);
+    typedef void (*cp_get_start_fn)(int *, void **, uint64_t *, uint32_t[9], void **, void **);
+    typedef void (*cp_get_limited_fn)(int *, void **, int *);
+
+    cp_start_fn cp_start =
+        (cp_start_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "CarPlayStart");
+    cp_limited_fn cp_limited = (cp_limited_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-dialog.so", "CarPlayInputSetLimitedUI");
+    cp_get_start_fn cp_get_start =
+        (cp_get_start_fn)(uintptr_t)must_sym(h, "stub_cp_client_get_start");
+    cp_get_limited_fn cp_get_limited =
+        (cp_get_limited_fn)(uintptr_t)must_sym(h, "stub_cp_client_get_limited");
+
+    uint32_t sinfo[9] = {1u, 1u, 2u, 3u, 4u, 5u, 6u, 7u, 0xdeadbeefu};
+    uint64_t want_dev = 0x1122334455667788ULL;
+    void *want_h = (void *)0x1010;
+    void *want_cb = (void *)0x2020;
+    void *want_ctx = (void *)0x3030;
+    CHECK(cp_start(want_h, want_dev, sinfo, want_cb, want_ctx) == 0x1234);
+
+    int st_calls = 0;
+    void *got_h = NULL, *got_cb = NULL, *got_ctx = NULL;
+    uint64_t got_dev = 0ULL;
+    uint32_t got_words[9] = {0};
+    cp_get_start(&st_calls, &got_h, &got_dev, got_words, &got_cb, &got_ctx);
+    CHECK(st_calls == 1 && got_h == want_h && got_dev == want_dev);
+    CHECK(got_cb == want_cb && got_ctx == want_ctx);
+    CHECK(got_words[0] == 1u && got_words[1] == 1u && got_words[8] == 0xdeadbeefu);
+
+    CHECK(cp_limited(want_h, 1) == 0x5678);
+    int lim_calls = 0, lim_val = -1;
+    void *lim_h = NULL;
+    cp_get_limited(&lim_calls, &lim_h, &lim_val);
+    CHECK(lim_calls == 1 && lim_h == want_h && lim_val == 1);
+
+    /* 1g. hud.c exports (all 6) & fail-open (hud-nav.on absent -> forwards cleanly). */
+    static const char *const cp_hud_syms[] = {
+        "eDevMgrRegisterProcess",
+        "eDevMgrRegisterMirroringCallback",
+        "eDevMgrOpenDevice",
+        "eDevMgrSessionStatusUpdate",
+        "eDevMgrCloseDevice",
+        "eDevMgrDeRegisterProcess",
+    };
+    for (size_t i = 0u; i < sizeof(cp_hud_syms) / sizeof(cp_hud_syms[0]); ++i) {
+        CHECK(must_shim_sym(h, "carplay-dialog.so", cp_hud_syms[i]) != NULL);
+    }
+    typedef int (*devmgr_open_fn)(void *, void *);
+    typedef int (*devmgr_open_calls_fn)(void);
+    devmgr_open_fn devmgr_open =
+        (devmgr_open_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "eDevMgrOpenDevice");
+    devmgr_open_calls_fn devmgr_open_calls =
+        (devmgr_open_calls_fn)(uintptr_t)must_sym(h, "stub_devmgr_open_calls");
+    CHECK(devmgr_open((void *)0x1001, (void *)0x2002) == 1);
+    CHECK(devmgr_open_calls() == 1);
+
+    printf("  [ARMv7 carplay-dialog.so] iap-idle GOT patch + futex wait=%llums wake=%llums "
+           "(post-push=%llums) + dialog/limited-ui/hud fail-open OK\n",
+           (unsigned long long)dt_idle,
+           (unsigned long long)dt_wake_total,
+           (unsigned long long)dt_wake_after_push);
+}
+
+static void test_touch_disable(const char *rel_dir) {
+    void *h = must_dlopen(rel_dir, "touch-disable.so");
+    typedef void *(*get_dev_fn)(void *, const void *, const void *);
+    typedef void (*udev_send_fn)(void *, const void *);
+    typedef void *(*cfg_fn)(int, int);
+    typedef void (*stats_fn)(int *, int *, int *, int *);
+
+    get_dev_fn get_dev = (get_dev_fn)(uintptr_t)must_shim_sym(
+        h,
+        "touch-disable.so",
+        "_ZNK3com3jci3cpp7devices9Composite9getDeviceERKNS1_6common1OINS1_2io14FileDescriptorEEE");
+    udev_send_fn udev_send = (udev_send_fn)(uintptr_t)must_shim_sym(
+        h, "touch-disable.so", "_ZN3com3jci3cpp7devices9Composite7Udevice4sendERK11input_event");
+    cfg_fn cfg = (cfg_fn)(uintptr_t)must_sym(h, "stub_devices_configure");
+    stats_fn stats = (stats_fn)(uintptr_t)must_sym(h, "stub_devices_stats");
+
+    /* Non-ABS input device (type=1): forwarded and retained. */
+    void *dev = cfg(1, 1);
+    void *out = NULL;
+    CHECK(get_dev(&out, (void *)0x11, (void *)0x22) == &out);
+    CHECK(out == dev);
+    udev_send(dev, (void *)0x33);
+    int gets = 0, derefs = 0, sends = 0, refs = -1;
+    stats(&gets, &derefs, &sends, &refs);
+    CHECK(gets == 1 && derefs == 0 && sends == 1 && refs == 1);
+
+    /* EV_ABS touchscreen device (type=3): dereferenced and send suppressed. */
+    dev = cfg(3, 1);
+    out = (void *)0x1;
+    CHECK(get_dev(&out, (void *)0x11, (void *)0x22) == &out);
+    CHECK(out == NULL);
+    udev_send(dev, (void *)0x33);
+    stats(&gets, &derefs, &sends, &refs);
+    CHECK(gets == 2 && derefs == 1 && sends == 1 && refs == 0);
+    printf("  [ARMv7 touch-disable.so] RTLD_NOW + non-ABS forward + EV_ABS deref/suppress OK\n");
+}
+
+static void test_carplay_touch(const char *rel_dir) {
+    void *h = must_dlopen(rel_dir, "carplay-touch.so");
+    static const char *const cp_touch_syms[] = {
+        "HIDDeviceSetProperty",
+        "HIDDeregisterDevice",
+        "HIDDevicePostReport",
+        "AirPlayReceiverSessionSetDelegate",
+        "AirPlayReceiverSessionSendCommand",
+        "SocketReadData",
+        "SocketTransportRead",
+        "NetSocket_ReadInternal",
+        "NetSocket_Wait",
+    };
+    for (size_t i = 0u; i < sizeof(cp_touch_syms) / sizeof(cp_touch_syms[0]); ++i) {
+        CHECK(must_shim_sym(h, "carplay-touch.so", cp_touch_syms[i]) != NULL);
+    }
+
+    typedef int (*post_fn)(void *, const void *, size_t);
+    typedef int (*sock_read_fn)(int, void *, size_t, size_t *);
+    typedef int (*ns_wait_fn)(void *, int, int, int32_t);
+    typedef int (*ap_cmd_fn)(void *, void *, void *, void *);
+    typedef void (*cu_stats_fn)(int *, size_t *, int *, int *);
+    typedef void (*ap_stats_fn)(int *, int *);
+
+    post_fn post = (post_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDevicePostReport");
+    sock_read_fn sock_read =
+        (sock_read_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "SocketReadData");
+    ns_wait_fn ns_wait =
+        (ns_wait_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "NetSocket_Wait");
+    ap_cmd_fn ap_cmd = (ap_cmd_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-touch.so", "AirPlayReceiverSessionSendCommand");
+    cu_stats_fn cu_stats = (cu_stats_fn)(uintptr_t)must_sym(h, "stub_coreutils_stats");
+    ap_stats_fn ap_stats = (ap_stats_fn)(uintptr_t)must_sym(h, "stub_airplay_stats");
+
+    /* Fail-open HIDDevicePostReport for unregistered device. */
+    uint8_t rep[5] = {1u, 2u, 3u, 4u, 5u};
+    CHECK(post((void *)0x9999, rep, sizeof(rep)) == 0);
+
+    /* Real loopback TCP socket proves ARMv7 svc #0 setsockopt(294, TCP_QUICKACK) flipped 0 -> 1. */
+    int cli = -1, srv = -1;
+    make_loopback_tcp_pair(&cli, &srv);
+    uint8_t buf[16] = {0};
+    size_t io_off = 0u;
+    set_tcp_quickack(cli, 0);
+    CHECK(get_tcp_quickack(cli) == 0);
+    CHECK(sock_read(cli, buf, sizeof(buf), &io_off) == 0 && io_off == 1u);
+    CHECK(get_tcp_quickack(cli) == 1);
+
+    set_tcp_quickack(cli, 0);
+    CHECK(get_tcp_quickack(cli) == 0);
+    CHECK(ns_wait((void *)0x1, cli, 0, 1) == 0);
+    CHECK(get_tcp_quickack(cli) == 1);
+    close(cli);
+    close(srv);
+
+    CHECK(ap_cmd((void *)0x1, (void *)0x2, NULL, NULL) == 0);
+    int posts = 0, sreads = 0, waits = 0, dels = 0, cmds = 0;
+    size_t last_len = 0u;
+    cu_stats(&posts, &last_len, &sreads, &waits);
+    ap_stats(&dels, &cmds);
+    CHECK(posts == 1 && last_len == sizeof(rep) && sreads == 1 && waits == 1);
+    CHECK(dels == 0 && cmds == 1);
+    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK (0->1) OK\n");
+}
+
+static void test_aa_nms_and_tcp(const char *rel_dir) {
+    void *h_nms = must_dlopen(rel_dir, "aa-nms.so");
+    typedef int (*nms_fn)(void *, const char *, int32_t, int32_t);
+    typedef void (*nms_stats_fn)(int *, int32_t *);
+    nms_fn nms_mode = (nms_fn)(uintptr_t)must_shim_sym(
+        h_nms, "aa-nms.so", "BLM_NMS_InterfaceWiFiModeChanged");
+    nms_stats_fn nms_stats = (nms_stats_fn)(uintptr_t)must_sym(h_nms, "stub_nms_stats");
+
+    /* mode == 2 (wlan0 AP) is suppressed; mode == 1 forwards cleanly to blm_nms.so. */
+    CHECK(nms_mode((void *)0x1, "dest", 100, 2) == 0);
+    int calls = -1;
+    int32_t last_mode = -1;
+    nms_stats(&calls, &last_mode);
+    CHECK(calls == 0);
+
+    CHECK(nms_mode((void *)0x1, "dest", 100, 1) == 77);
+    nms_stats(&calls, &last_mode);
+    CHECK(calls == 1 && last_mode == 1);
+
+    /* Verify aa-tcp.so loads cleanly under RTLD_NOW and exports recv itself. */
+    void *h_tcp = must_dlopen(rel_dir, "aa-tcp.so");
+    CHECK(must_shim_sym(h_tcp, "aa-tcp.so", "recv") != NULL);
+    printf("  [ARMv7 aa-nms.so + aa-tcp.so] RTLD_NOW + AP-mode suppress + client forward OK\n");
+}
+
+static void test_aa_and_usbmgr(const char *rel_dir) {
+    void *h_aa = must_dlopen(rel_dir, "aa.so");
+    static const char *const aa_syms[] = {
+        "aap_create_session",
+        "aap_start_session",
+        "aap_stop_session",
+        "aap_destroy_session",
+        "aap_send_stream_focus_state",
+        "aap_send_touch_input",
+        "eDevMgrRegisterProcess",
+        "eDevMgrGetDeviceSettings",
+        "JCIDBUS_signal_create",
+        "JCIDBUS_add_boolean_param",
+        "JCIDBUS_signal_send",
+        "JCIDBUS_signal_free",
+    };
+    for (size_t i = 0u; i < sizeof(aa_syms) / sizeof(aa_syms[0]); ++i) {
+        CHECK(must_shim_sym(h_aa, "aa.so", aa_syms[i]) != NULL);
+    }
+
+    typedef int (*aap_destroy_fn)(void *);
+    typedef int (*aap_destroy_calls_fn)(void);
+    typedef int (*dm_settings_fn)(void *, void *, uint32_t *);
+    typedef int (*dm_settings_calls_fn)(void);
+    aap_destroy_fn aap_destroy =
+        (aap_destroy_fn)(uintptr_t)must_shim_sym(h_aa, "aa.so", "aap_destroy_session");
+    aap_destroy_calls_fn aap_destroy_calls =
+        (aap_destroy_calls_fn)(uintptr_t)must_sym(h_aa, "stub_aap_destroy_calls");
+    dm_settings_fn dm_settings =
+        (dm_settings_fn)(uintptr_t)must_shim_sym(h_aa, "aa.so", "eDevMgrGetDeviceSettings");
+    dm_settings_calls_fn dm_settings_calls =
+        (dm_settings_calls_fn)(uintptr_t)must_sym(h_aa, "stub_devmgr_settings_calls");
+
+    void *fake_handle = (void *)0x2002;
+    CHECK(aap_destroy(&fake_handle) == 0);
+    CHECK(aap_destroy_calls() == 1);
+    uint32_t settings[3] = {9u, 9u, 9u};
+    CHECK(dm_settings((void *)0x1, (void *)0x2, settings) == 1);
+    CHECK(dm_settings_calls() == 1 && settings[0] == 0u);
+
+    void *h_usb = must_dlopen(rel_dir, "usbmgr.so");
+    CHECK(must_shim_sym(h_usb, "usbmgr.so", "SerialID_BufGetWCP") != NULL);
+    typedef void *(*udev_recv_fn)(void *);
+    typedef void *(*udev_sys_fn)(void *, const char *);
+    typedef void (*udev_stats_fn)(int *, int *);
+    udev_recv_fn udev_recv =
+        (udev_recv_fn)(uintptr_t)must_shim_sym(h_usb, "usbmgr.so", "udev_monitor_receive_device");
+    udev_sys_fn udev_sys =
+        (udev_sys_fn)(uintptr_t)must_shim_sym(h_usb, "usbmgr.so", "udev_device_new_from_syspath");
+    udev_stats_fn udev_stats = (udev_stats_fn)(uintptr_t)must_sym(h_usb, "stub_udev_stats");
+
+    CHECK(udev_recv((void *)0x1) != NULL);
+    CHECK(udev_sys((void *)0x1, "/sys/devices/usb1") != NULL);
+    int recvs = 0, syspaths = 0;
+    udev_stats(&recvs, &syspaths);
+    CHECK(recvs == 1 && syspaths == 1);
+    printf("  [ARMv7 aa.so + usbmgr.so] RTLD_NOW (all 57+23 symbols) + fail-open forward OK\n");
+}
+
+static void test_aa_tcp_preload(void) {
+    /* Verify LD_PRELOAD=aa-tcp.so interposes recv() and flips TCP_QUICKACK 0 -> 1 via svc #0. */
+    CHECK(must_shim_sym(RTLD_DEFAULT, "aa-tcp.so", "recv") != NULL);
+
+    int cli = -1, srv = -1;
+    make_loopback_tcp_pair(&cli, &srv);
+    const char msg[] = "quickack";
+    CHECK(send(srv, msg, sizeof(msg) - 1u, 0) == (ssize_t)(sizeof(msg) - 1u));
+    struct pollfd pfd;
+    pfd.fd = cli;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN) != 0);
+
+    set_tcp_quickack(cli, 0);
+    CHECK(get_tcp_quickack(cli) == 0);
+    char buf[16] = {0};
+    ssize_t n = recv(cli, buf, sizeof(msg) - 1u, 0);
+    CHECK(n == (ssize_t)(sizeof(msg) - 1u));
+    CHECK(memcmp(buf, msg, sizeof(msg) - 1u) == 0);
+    CHECK(get_tcp_quickack(cli) == 1);
+    close(cli);
+    close(srv);
+    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 TCP_QUICKACK (0->1) OK\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--aa-tcp-preload") == 0) {
+        test_aa_tcp_preload();
+        return 0;
+    }
+    CHECK(argc == 2);
+    const char *rel_dir = argv[1];
+    test_carplay_dialog(rel_dir);
+    test_touch_disable(rel_dir);
+    test_carplay_touch(rel_dir);
+    test_aa_nms_and_tcp(rel_dir);
+    test_aa_and_usbmgr(rel_dir);
+    return 0;
+}
+"""
+
+
+def part_d_armv7_so_shims(work: Path, release_dir: Path, qemu: Path) -> None:
+    """Part D: Execute unmodified `make release` ARMv7 hard-float `.so` shims under qemu-arm."""
+    print("=== Part D: Unmodified ARMv7 .so Shim Execution Harness under qemu-arm ===")
+    cc = find_armhf_cc()
+    sysroot = find_armhf_sysroot()
+
+    # Fail-open checks expect no stale Open Connect feature flag files on the host rootfs.
+    for flag in (
+        "warning.on",
+        "cp-unlimited-ui.on",
+        "hud-nav.on",
+        "aa-touch.on",
+        "aa-wireless.on",
+        "prefer-wireless-cp.on",
+        "prefer-wireless-aa.on",
+    ):
+        flag_path = Path("/tmp/open-connect/feature") / flag
+        assert not flag_path.exists(), f"unexpected host feature flag present: {flag_path}"
+
+    so_work = work / "part-d-so"
+    src_dir = so_work / "src"
+    stubs_dir = so_work / "stubs"
+    src_dir.mkdir(parents=True, mode=0o755)
+    stubs_dir.mkdir(parents=True, mode=0o755)
+
+    armhf_cflags = [
+        "-march=armv7-a",
+        "-marm",
+        "-mfloat-abi=hard",
+        "-mfpu=vfpv3",
+        "-O2",
+        "-U_FORTIFY_SOURCE",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ]
+
+    for soname, c_src in ARMHF_STUB_SOURCES.items():
+        stem = soname.replace(".", "_").replace("-", "_")
+        c_file = src_dir / f"stub_{stem}.c"
+        c_file.write_text(c_src.lstrip("\n"))
+        so_out = stubs_dir / soname
+        cmd = [
+            cc,
+            *armhf_cflags,
+            "-fPIC",
+            "-shared",
+            "-Wl,-z,norelro",
+            "-Wl,-z,lazy",
+            f"-Wl,-soname,{soname}",
+            str(c_file),
+            "-o",
+            str(so_out),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if res.returncode != 0:
+            raise RuntimeError(f"failed compiling ARMv7 stub {soname}:\n{res.stdout}{res.stderr}")
+        so_out.chmod(0o755)
+
+    # Confirm stub blmjcicarplay.so matches Mazda v74 writable non-RELRO usleep@plt layout.
+    readelf = shutil.which("llvm-readelf") or shutil.which("readelf")
+    assert readelf is not None, "missing llvm-readelf / readelf to verify blmjcicarplay.so layout"
+    report = subprocess.check_output(
+        [readelf, "-l", "-r", str(stubs_dir / "blmjcicarplay.so")],
+        text=True,
+    )
+    assert "GNU_RELRO" not in report, f"stub blmjcicarplay.so must not have PT_GNU_RELRO:\n{report}"
+    assert any("R_ARM_JUMP_SLOT" in ln and "usleep" in ln for ln in report.splitlines()), (
+        f"stub blmjcicarplay.so missing R_ARM_JUMP_SLOT for usleep:\n{report}"
+    )
+
+    runner_c = src_dir / "so_runner.c"
+    runner_c.write_text(ARMHF_SO_RUNNER_C.lstrip("\n"))
+    runner_bin = so_work / "so-runner"
+    r_cc = subprocess.run(
+        [cc, *armhf_cflags, str(runner_c), "-pthread", "-ldl", "-o", str(runner_bin)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if r_cc.returncode != 0:
+        raise RuntimeError(f"failed compiling ARMv7 .so runner:\n{r_cc.stdout}{r_cc.stderr}")
+    runner_bin.chmod(0o755)
+
+    ld_path = f"{stubs_dir}:{release_dir}"
+    r_run = subprocess.run(
+        [
+            str(qemu),
+            "-L",
+            str(sysroot),
+            "-E",
+            f"LD_LIBRARY_PATH={ld_path}",
+            str(runner_bin),
+            str(release_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if r_run.stdout:
+        print(r_run.stdout, end="")
+    if r_run.returncode != 0:
+        raise RuntimeError(
+            f"ARMv7 .so shim runner failed (rc={r_run.returncode}):\n{r_run.stdout}{r_run.stderr}"
+        )
+
+    r_preload = subprocess.run(
+        [
+            str(qemu),
+            "-L",
+            str(sysroot),
+            "-E",
+            f"LD_LIBRARY_PATH={ld_path}",
+            "-E",
+            f"LD_PRELOAD={release_dir / 'aa-tcp.so'}",
+            str(runner_bin),
+            "--aa-tcp-preload",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if r_preload.stdout:
+        print(r_preload.stdout, end="")
+    if r_preload.returncode != 0:
+        raise RuntimeError(
+            f"ARMv7 aa-tcp.so LD_PRELOAD check failed (rc={r_preload.returncode}):\n"
+            f"{r_preload.stdout}{r_preload.stderr}"
+        )
+
+
 def main() -> int:
     if sys.platform != "linux":
         print("run_arm_qemu.py requires Linux", file=sys.stderr)
@@ -3038,8 +4579,9 @@ def main() -> int:
         test_bins = build_arm_test_bins(work / "arm-test-bins")
         part_b_full_lifecycle(work, release_dir, test_bins, busybox)
         part_c_region_matrix(work, release_dir, test_bins, busybox)
+        part_d_armv7_so_shims(work, release_dir, qemu)
 
-    print("ALL ARMv7 qemu-arm + BusyBox + tmpfs checks PASSED!")
+    print("ALL ARMv7 qemu-arm + .so shims + BusyBox + tmpfs checks PASSED!")
     return 0
 
 

@@ -174,7 +174,8 @@ jobs:
             qemu_pkg=qemu-user-binfmt
           fi
           sudo apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=20 -y --no-install-recommends \
-            install clang lld llvm "$qemu_pkg"
+            install clang lld llvm "$qemu_pkg" \
+            gcc-arm-linux-gnueabihf libc6-armhf-cross libc6-dev-armhf-cross
           image=busybox@sha256:3c6ae8008e2c2eedd141725c30b20d9c36b026eb796688f88205845ef17aa213
           container=$(docker create "$image")
           trap 'docker rm "$container" >/dev/null' EXIT

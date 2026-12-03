@@ -29,6 +29,7 @@ Remove Open Connect directly from Mazda Settings and restore your pre-install se
 ## Notes
 
 - **What it removes:** Restores your pre-install setup, removes Open Connect and its backups, and restarts Mazda Connect automatically. Radio presets, phone pairings, and normal Mazda settings stay intact.
+- **Mazda Factory Reset:** Running Mazda's **Restore All Factory Settings** clears Mazda user data and resets all Open Connect preferences (optional features and Developer options off) while keeping Open Connect installed so **Settings → Open Connect** and **Uninstall** continue to work on the next boot. Use **Uninstall** here to remove Open Connect completely.
 - **Safety:** **Keep the car on** until the restart finishes. If another modification altered files Open Connect must restore, removal stops safely — save the on-screen message for an [issue report](https://github.com/aeharding/open-connect/issues).
 - **Status:** Development prerelease for **74.00.324A NA**, **74.00.324A EU**, and **74.00.333A ADR** (bench-tested on NA; offline and emulator-verified on EU and ADR; real-car testing pending).
 

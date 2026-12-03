@@ -60,15 +60,16 @@ typedef struct {
     unsigned time_count;
     long owner, group, parent;
     int selected, access_present, base_access_present, input_failure;
-    int gated, gate_sent, released, metadata_drift, touch_drift;
+    int gated, gate_sent, released, metadata_drift, touch_drift, has_reset_count;
+    oc_u64 reset_count;
     OcRegion region;
     unsigned ui_aliases; /* Low three bits: attempted; next three: linked. */
     OcMeta ui_identity[3];
 } OcBoot;
 
 typedef struct {
-    char m_digest[12][65];
-    OcMeta m_meta[12];
+    char m_digest[13][65];
+    OcMeta m_meta[13];
     char new_cfg[1024];
     char vui_list[4096];
     char seen_v[48][64];
@@ -244,6 +245,7 @@ int oc_config(char *text, char **f, int active, char svc_digest[65]);
 int oc_access(char *text, char **fields);
 int oc_nvram_at(int root, char value[16]);
 static inline int oc_nvram(OcBoot *b, char value[16]) { return oc_nvram_at(b->root,value); }
+int oc_factory_reset_count_at(int root, oc_u64 *out);
 int oc_lookup_vui_pin(const char *modules, const char *plugin, char out[65]);
 
 /* oc-guard.c */
@@ -342,7 +344,8 @@ typedef struct {
     char auto_dig[65], login_dig[65], ssh_dig[65];
     char *acc_f[6];
     char sel_hash[65], sel_meta[40], sel_pkg[65];
-    int is_oc2, has_access, has_selector;
+    oc_u64 reset_count;
+    int is_oc2, has_access, has_selector, has_reset_count;
 } OcTxnSnap;
 extern OcTxnSnap oc_snap_pool[7];
 extern char oc_mscratch[8192];
@@ -358,8 +361,16 @@ void oc_rm_subdir(int parent, const char *leaf);
 int oc_check_active_pins(int root, int data_fd, const char *pkg_id, const char *snap_id,
                          const char *base_val, const char *touch_val, const char **err_out);
 int oc_check_preset_pins(int root, int sess_fd, const OcPrefs *chk, const char **err_out);
+enum { OC_NVRAM_EXACT=0, OC_NVRAM_ALLOW_ABSENT=1, OC_NVRAM_ALLOW_UNINSTALL=2 };
+int oc_targets_match_ex(int root, int data_fd, const char *snap_id, const char *base_snap,
+                        int allow_nvram_reset, long owner, long group);
 int oc_targets_match(int root, int data_fd, const char *snap_id, const char *base_snap,
                      long owner, long group);
+int oc_factory_reset_pending(int root, int data_fd, const char *snap_id, const char *base_snap);
+void oc_prune_orphan_keys(int data_fd, long owner, long group);
+int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, char *rec[13],
+                               const char *session_dir, int lock_fd, int allow_new_rc,
+                               long owner, long group, const char **err_out);
 int oc_dependencies_match(int root, int data_fd, const char *snap_id);
 int oc_uninstall_owned(int data_fd, const char *snap_id, const char *base_snap);
 int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const char *pkg_id,
@@ -367,7 +378,8 @@ int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const 
                        int res_dir, const char *prefs_text, char out_id[65]);
 int oc_transaction_prepare(int root, int data_fd, char *rec[13], const char *phase,
                            const char *before_id, const char *after_id, const char *base_snap,
-                           int skip_before_verify, long owner, long group, char nonce_out[33]);
+                           int skip_before_verify, int allow_nvram_reset,
+                           long owner, long group, char nonce_out[33]);
 int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char *rec[13],
                              const char *session_dir, const char *prepared_rev,
                              long owner, long group, const char **err_out);
@@ -425,7 +437,7 @@ static inline int oc_data_base(const char *root_path, char *out, unsigned cap) {
 #endif
 
 /* oc-plan.c */
-extern const char *const oc_snap_names[13];
+extern const char *const oc_snap_names[14];
 int oc_write_plan_hdr(int fd, const char *base_id, const char *pkg_id);
 unsigned oc_meta_text(char *p, const OcMeta *m);
 int oc_plan_rows(int root, int snapshot, int input, int output, int mode);

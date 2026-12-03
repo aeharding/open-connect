@@ -18,6 +18,10 @@ static int oc_audit_load(OcBoot *b, const char *root_path, const char *expected_
     if (!oc_record_file(b,expected_current,candidate)) return 0;
     if (candidate) b->record_fields[5]=(char *)candidate;
     if (!oc_mounts(b)||!oc_policy_load(b)) return 0;
+    if (b->has_reset_count) {
+        oc_u64 live_rc=0;
+        if (oc_factory_reset_count_at(b->root,&live_rc) && live_rc>b->reset_count) return 0;
+    }
     char nvram[16];
     if (!oc_nvram(b,nvram)||!oc_equal(nvram,b->flags[3])) return 0;
     if (candidate) {
@@ -114,9 +118,10 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
         work=oc_open_private(b->root,work_rel);
         ok=work>=0 && oc_absent_at((int)work,"files.sha256") && oc_absent_at((int)work,"boot.plan");
     }
-    const char *members[12]; unsigned mcount=0;
+    const char *members[13]; unsigned mcount=0;
     for (unsigned i=0; i<3; ++i) members[mcount++]=oc_snap_names[i];
     if (b->access_present) for (unsigned i=10; i<13; ++i) members[mcount++]=oc_snap_names[i];
+    if (b->has_reset_count) members[mcount++]=oc_snap_names[13];
     unsigned sel_idx=mcount; members[mcount++]=oc_snap_names[3];
     unsigned prof_idx=mcount;
     for (unsigned i=4; i<9; ++i) members[mcount++]=oc_snap_names[i];
@@ -302,7 +307,7 @@ enum { OC_GC_SNAP=0, OC_GC_PKG=1, OC_GC_COMP=2, OC_GC_PINS_MAX=32 };
 
 static int oc_gc_leaf_allowed(int kind, const char *name) {
     if (kind==OC_GC_SNAP) {
-        for (unsigned i=0; i<13; ++i) if (oc_equal(name,oc_snap_names[i])) return 1;
+        for (unsigned i=0; i<14; ++i) if (oc_equal(name,oc_snap_names[i])) return 1;
         return 0;
     }
     if (kind==OC_GC_COMP) {

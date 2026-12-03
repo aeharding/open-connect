@@ -605,7 +605,8 @@ static int oc_api_emit_ctx(OcApiCtx *c, int conflict, int removed_now) {
 
 static int oc_api_match_cur(OcApiCtx *c) {
     return oc_targets_match(c->root,c->data,c->rec[5],c->rec[4],c->owner,c->group) &&
-        oc_dependencies_match(c->root,c->data,c->rec[5]);
+        oc_dependencies_match(c->root,c->data,c->rec[5]) &&
+        !(oc_equal(c->rec[1],"active") && oc_factory_reset_pending(c->root,c->data,c->rec[5],c->rec[4]));
 }
 
 static void oc_api_run_gc(OcApiCtx *c) {
@@ -698,7 +699,9 @@ static __attribute__((noinline)) int oc_handle_uninstall(OcApiCtx *c) {
         return oc_api_emit_ctx(c,0,1);
     }
     if (!oc_equal(c->rec[1],"active")) return api_err(c,"not_installed");
-    if (!oc_api_match_cur(c) || !oc_uninstall_owned(c->data,c->rec[5],c->rec[4])) return api_err(c,"state_changed");
+    if (!oc_targets_match_ex(c->root,c->data,c->rec[5],c->rec[4],OC_NVRAM_ALLOW_UNINSTALL,c->owner,c->group) ||
+        !oc_dependencies_match(c->root,c->data,c->rec[5]) ||
+        !oc_uninstall_owned(c->data,c->rec[5],c->rec[4])) return api_err(c,"state_changed");
     if (!oc_snap_read(c->data,c->rec[5],&api_snap_a,0,0,0,0,0)) return api_err(c,"invalid_snapshot");
     if (!oc_snap_read(c->data,c->rec[4],&api_snap_b,0,0,0,0,0)) return api_err(c,"originals_changed");
     int bdir=-1, rtmp_fd=-1; char rtmp_leaf[48]; rtmp_leaf[0]=0;
@@ -730,7 +733,7 @@ static __attribute__((noinline)) int oc_handle_uninstall(OcApiCtx *c) {
     if (rtmp_fd>=0) { (void)oc_close(rtmp_fd); oc_rm_subdir(c->data,rtmp_leaf); }
     (void)oc_close(bdir);
     if (!sok) return api_err(c,"plan_failed");
-    if (!oc_transaction_prepare(c->root,c->data,c->rec,"uninstall",before_id,after_id,c->rec[4],1,c->owner,c->group,prep_nonce))
+    if (!oc_transaction_prepare(c->root,c->data,c->rec,"uninstall",before_id,after_id,c->rec[4],1,0,c->owner,c->group,prep_nonce))
         return api_err(c,"record_rename_failed");
     c->rec[2]=prep_nonce;
     if (!oc_transaction_reconcile(c->root,c->root_path,c->data,c->rec,c->session_dir,prep_nonce,c->owner,c->group,&c->err)) return OC_API_ERR;
@@ -742,7 +745,7 @@ static __attribute__((noinline)) int oc_handle_uninstall(OcApiCtx *c) {
 
 static int oc_commit_set_txn(OcApiCtx *c, const char *before_id, const char *after_id) {
     char prep_nonce[33];
-    if (!oc_transaction_prepare(c->root,c->data,c->rec,"set",before_id,after_id,c->rec[4],1,c->owner,c->group,prep_nonce))
+    if (!oc_transaction_prepare(c->root,c->data,c->rec,"set",before_id,after_id,c->rec[4],1,0,c->owner,c->group,prep_nonce))
         return api_err(c,"record_rename_failed");
     c->rec[2]=prep_nonce;
     if (!oc_transaction_reconcile(c->root,c->root_path,c->data,c->rec,c->session_dir,prep_nonce,c->owner,c->group,&c->err)) return OC_API_ERR;
@@ -798,7 +801,7 @@ static __attribute__((noinline)) int oc_handle_access(OcApiCtx *c, int is_import
     int cfg_ok=0;
     if (aok) {
         int cdir=oc_open_sub(c->data,"snapshots",c->rec[5]);
-        aok=cdir>=0 && oc_copy_opt(cdir,awfd,0x1f8,0);
+        aok=cdir>=0 && oc_copy_opt(cdir,awfd,0x3f8,0);
         cfg_ok=aok && oc_text(cdir,"config",orig_cfg,sizeof orig_cfg,0)>0;
         if (cdir>=0) (void)oc_close(cdir);
     }
@@ -920,7 +923,7 @@ static __attribute__((noinline)) int oc_apply_prefs_change(
         int ok=oc_join(sp_leaf,sizeof sp_leaf,".sp-",wnonce) && oc_rename(c->snaps_fd,work_leaf,sp_leaf)>=0;
         int wfd=ok?oc_open_private(c->snaps_fd,sp_leaf):-1;
         int cdir=ok?oc_open_private(c->snaps_fd,c->rec[5]):-1;
-        if (ok) ok=wfd>=0 && cdir>=0 && oc_api_match_cur(c) && oc_copy_opt(cdir,wfd,0x1ff,1);
+        if (ok) ok=wfd>=0 && cdir>=0 && oc_api_match_cur(c) && oc_copy_opt(cdir,wfd,0x3ff,1);
         if (cdir>=0) (void)oc_close(cdir);
         char after_id[65], before_id[65];
         if (ok) ok=oc_join(before_id,sizeof before_id,"",c->rec[5]) &&
@@ -1289,7 +1292,10 @@ static __attribute__((noinline)) int oc_handle_install(OcApiCtx *c) {
     if (c->data>=0) { (void)oc_close(c->data); c->data=-1; }
     if (!oc_load_state(c->root,c->owner,c->group,&c->data,&c->exists,&c->empty_state,c->rec_buf,c->rec,&c->err))
         return OC_API_ERR;
-    if (c->exists) oc_api_run_gc(c);
+    if (c->exists) {
+        oc_api_run_gc(c);
+        oc_prune_orphan_keys(c->data,c->owner,c->group);
+    }
     oc_usb_retain_set(c->root,c->session_dir,c->exists,c->exists?c->rec[5]:"-");
     return oc_api_emit_ctx(c,0,0);
 }
@@ -1405,6 +1411,14 @@ static int oc_api_dispatch(OcApiCtx *c, int kind) {
                 if (!oc_uninstall_cleanup(c->root,c->root_path,c->data,session_dir,c->owner,c->group,&c->err))
                     return OC_API_ERR;
                 (void)oc_close(c->data); c->data=-1; c->exists=0; c->empty_state=0; removed_now=1;
+            } else if (oc_equal(c->rec[1],"active") &&
+                       oc_factory_reset_pending(c->root,c->data,c->rec[5],c->rec[4])) {
+                if (!oc_mounts_mode(c->root,oc_mscratch,sizeof oc_mscratch,0)) return api_err(c,"root_mount_changed");
+                int allow_new_rc=!c->is_usb || oc_session_mf_matches(session_dir,c->rec[3]);
+                if (!oc_factory_reset_reconcile(c->root,c->root_path,c->data,c->rec,session_dir,
+                                                c->lock_fd,allow_new_rc,c->owner,c->group,&c->err)) return OC_API_ERR;
+                if (!oc_record_read_any(c->data,c->owner,c->group,c->rec_buf,sizeof c->rec_buf,c->rec))
+                    return api_err(c,"invalid_record");
             }
             int conflict=c->exists && !oc_equal(c->rec[1],"purge") && !oc_api_match_cur(c);
             if (c->is_usb) oc_usb_retain_set(c->root,session_dir,c->exists,c->exists?c->rec[5]:"-");
@@ -1427,6 +1441,14 @@ static int oc_api_dispatch(OcApiCtx *c, int kind) {
             if (!oc_uninstall_cleanup(c->root,c->root_path,c->data,session_dir,c->owner,c->group,&c->err))
                 return OC_API_ERR;
             (void)oc_close(c->data); c->data=-1; c->empty_state=0; removed_now=1;
+        } else if (c->exists && oc_equal(c->rec[1],"active") &&
+                   oc_factory_reset_pending(c->root,c->data,c->rec[5],c->rec[4])) {
+            if (!oc_mounts_mode(c->root,oc_mscratch,sizeof oc_mscratch,0)) return api_err(c,"root_mount_changed");
+            int allow_new_rc=!c->is_usb || oc_session_mf_matches(session_dir,c->rec[3]);
+            if (!oc_factory_reset_reconcile(c->root,c->root_path,c->data,c->rec,session_dir,
+                                            c->lock_fd,allow_new_rc,c->owner,c->group,&c->err)) return OC_API_ERR;
+            if (!oc_record_read_any(c->data,c->owner,c->group,c->rec_buf,sizeof c->rec_buf,c->rec))
+                return api_err(c,"invalid_record");
         }
         int conflict=c->exists && !oc_equal(c->rec[1],"purge") && !oc_api_match_cur(c);
         if (c->is_usb) oc_usb_retain_set(c->root,session_dir,c->exists,c->exists?c->rec[5]:"-");

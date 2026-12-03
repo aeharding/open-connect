@@ -1205,7 +1205,7 @@ static int oc_open_verified_usb_vol(int root, const char *sess_mf_sha,
                                     char mnt_out[32], int *was_ro, int *any_prefs);
 
 static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *base_nvram,
-                                  const char *meta, const char *old_cfg_text,
+                                  const char *meta, const char *old_cfg_text, int factory_reset,
                                   char *preset_text, unsigned preset_len,
                                   char out_cfg[1024], OcPrefs *out_prefs, const char **err_out) {
     OcManifest pmf; OcCatalog cat; cat.count=0;
@@ -1218,7 +1218,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
     if (!ok) return cerr(err_out,"plan_failed");
 
     static char parse_buf[1024];
-    if (old_cfg_text && *old_cfg_text) {
+    if (!factory_reset && old_cfg_text && *old_cfg_text) {
         OcPrefs old_p;
         if (!oc_join(parse_buf,sizeof parse_buf,"",old_cfg_text) ||
             !oc_prefs_parse(parse_buf,0,1,&old_p)) return cerr(err_out,"plan_failed");
@@ -1257,11 +1257,14 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
         out_prefs->is_oc2=1;
         out_prefs->package=(char *)pkg_id;
         out_prefs->metadata=(char *)meta;
-        out_prefs->touch="1"; out_prefs->warning="1"; out_prefs->base="0";
-        out_prefs->wireless="0"; out_prefs->aa_touch="1"; out_prefs->has_aa_touch=1;
+        out_prefs->touch=factory_reset?"0":"1";
+        out_prefs->warning=factory_reset?"0":"1";
+        out_prefs->base="0";
+        out_prefs->wireless="0";
+        out_prefs->aa_touch=factory_reset?"0":"1"; out_prefs->has_aa_touch=1;
         out_prefs->aa_wireless="0"; out_prefs->has_aa_wireless=1;
         out_prefs->autoshow="0"; out_prefs->has_autoshow=1;
-        out_prefs->carplay_enhanced="1"; out_prefs->has_carplay_enhanced=1;
+        out_prefs->carplay_enhanced=factory_reset?"0":"1"; out_prefs->has_carplay_enhanced=1;
         out_prefs->carplay_hd="0"; out_prefs->has_carplay_hd=1;
         out_prefs->source_order="0"; out_prefs->has_source_order=1;
         out_prefs->menu_loop="0"; out_prefs->has_menu_loop=1;
@@ -1275,7 +1278,7 @@ static int oc_build_install_prefs(int data_fd, const char *pkg_id, const char *b
             if (oc_equal(cat.rows[i].id,"pandora")) out_prefs->pandora=cat.rows[i].def;
             if (oc_equal(cat.rows[i].id,"android-auto")) out_prefs->aa_svc=cat.rows[i].def;
         }
-        if (preset_text && preset_len) {
+        if (!factory_reset && preset_text && preset_len) {
             if (!oc_prefs_preset_apply(preset_text,preset_len,&cat,out_prefs,0))
                 return cerr(err_out,"invalid_preferences_preset");
         }
@@ -1317,8 +1320,11 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         }
     }
 
+    int fr_pending=0;
     if (exists) {
-        if (!oc_targets_match(root,data_fd,rec[5],rec[4],owner,group) ||
+        fr_pending=oc_equal(rec[1],"active") && oc_factory_reset_pending(root,data_fd,rec[5],rec[4]);
+        if (!oc_targets_match_ex(root,data_fd,rec[5],rec[4],
+                                 fr_pending?OC_NVRAM_ALLOW_ABSENT:OC_NVRAM_EXACT,owner,group) ||
             !oc_dependencies_match(root,data_fd,rec[5])) {
             (void)oc_close(data_fd); return cerr(err_out,"state_changed");
         }
@@ -1474,6 +1480,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
 
     /* 4. Capture current access, selector, before snapshot, and base snapshot. */
     char old_pkg[65], old_cfg[1024], uart[4], ssh[4], key[65], before_id[65], base_id[65];
+    int cur_has_rc=0; oc_u64 cur_rc=0;
     (void)oc_join(old_pkg,sizeof old_pkg,"","-");
     old_cfg[0]=0; (void)oc_join(uart,4,"","0"); (void)oc_join(ssh,4,"","0"); (void)oc_join(key,65,"","-");
     before_id[0]=0; base_id[0]=0;
@@ -1496,6 +1503,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (cdir>=0) (void)oc_close(cdir);
         if (!cok) { ferr="invalid_snapshot"; goto fail; }
         (void)oc_join(old_pkg,sizeof old_pkg,"",cur->pkg);
+        cur_has_rc=cur->has_reset_count; cur_rc=cur->reset_count;
         if (cur->has_access) {
             if (oc_equal(cur->acc_f[5],"-")) { ferr="developer_reinstall_required"; goto fail; }
             (void)oc_join(uart,4,"",cur->acc_f[0]);
@@ -1508,15 +1516,15 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (!oc_selector_capture(root,cur->sel_hash,cur->sel_meta,cur->sel_pkg,awfd)) {
             ferr="selector_backup_failed"; goto fail;
         }
-        /* Also carry forward current rendered profiles so before snapshot is self-contained. */
+        /* Also carry forward current rendered profiles & reset-count so before snapshot is self-contained. */
         int cdir2=oc_open_sub(data_fd,"snapshots",rec[5]);
-        int pcok=cdir2>=0 && oc_copy_opt(cdir2,awfd,0x1f0,0);
+        int pcok=cdir2>=0 && oc_copy_opt(cdir2,awfd,0x3f0,0);
         if (cdir2>=0) (void)oc_close(cdir2);
         if (!pcok || !oc_state_capture(root,data_fd,old_pkg,awfd,old_cfg,before_id)) {
             ferr="checkpoint_failed"; goto fail;
         }
-        /* Check active base=1 / touch=2 pins before mutating packages. */
-        if (oc_equal(cur->base,"1") || oc_equal(cur->touch,"2")) {
+        /* Check active base=1 / touch=2 pins before mutating packages (skipped when Factory Reset resets all optional flags to 0). */
+        if (!fr_pending && (oc_equal(cur->base,"1") || oc_equal(cur->touch,"2"))) {
             if (!oc_check_active_pins(root,data_fd,old_pkg,rec[5],cur->base,cur->touch,&ferr)) goto fail;
         }
     } else {
@@ -1621,7 +1629,8 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (!cok) { ferr="access_plan_failed"; goto fail; }
     }
     if (!oc_access_compose(root,root_path,data_fd,session_dir,base_id,console_dig,
-                           awfd,aw_leaf,uart,ssh,key,owner,group)) {
+                           awfd,aw_leaf,fr_pending?"0":uart,fr_pending?"0":ssh,
+                           fr_pending?"-":key,owner,group)) {
         ferr="access_plan_failed"; goto fail;
     }
     if (!oc_selector_compose(data_fd,pkg_id,owner,group,awfd)) { ferr="selector_plan_failed"; goto fail; }
@@ -1629,7 +1638,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
     OcTxnSnap *bs=&oc_snap_pool[0];
     if (!oc_txn_read_snap(data_fd,base_id,bs)) { ferr="originals_changed"; goto fail; }
     char new_cfg[1024]; OcPrefs new_prefs;
-    if (!oc_build_install_prefs(data_fd,pkg_id,bs->nvram,bs->meta,old_cfg,
+    if (!oc_build_install_prefs(data_fd,pkg_id,bs->nvram,bs->meta,old_cfg,fr_pending,
                                 preset_raw,preset_len,new_cfg,&new_prefs,&ferr)) goto fail;
     const char *want_nvram=new_prefs.nvram;
 
@@ -1648,6 +1657,15 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (cdir>=0) (void)oc_close(cdir);
         if (!aok) { ferr="plan_failed"; goto fail; }
     }
+    {
+        oc_u64 rc=0;
+        if (!oc_factory_reset_count_at(root,&rc)) rc=cur_has_rc?cur_rc:0;
+        char rc_s[24], rc_ln[26];
+        oc_u64_dec(rc,rc_s);
+        if (!oc_join(rc_ln,sizeof rc_ln,rc_s,"\n") || !oc_new_text(awfd,"reset-count",rc_ln,0600)) {
+            ferr="plan_failed"; goto fail;
+        }
+    }
 
     char after_id[65];
     if (!oc_snapshot_create(root,data_fd,0,pkg_id,want_nvram,bs->meta,0,awfd,new_cfg,after_id)) {
@@ -1659,9 +1677,12 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         !oc_check_active_pins(root,data_fd,pkg_id,after_id,new_prefs.base,new_prefs.touch,&ferr)) goto fail;
 
     /* 9. Transactional prepare + reconcile (caller api runs GC under lock_fd). */
+    if (fr_pending) {
+        work_rec[9]="3"; work_rec[10]="-"; work_rec[11]="-"; work_rec[12]="-";
+    }
     char prep_nonce[33];
     if (!oc_transaction_prepare(root,data_fd,work_rec,"install",before_id,after_id,base_id,
-                                0,owner,group,prep_nonce)) {
+                                0,fr_pending,owner,group,prep_nonce)) {
         ferr="record_rename_failed"; goto fail;
     }
     work_rec[2]=prep_nonce;

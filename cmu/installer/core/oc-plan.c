@@ -3,10 +3,10 @@
  */
 #include "oc-core.h"
 
-const char *const oc_snap_names[13]={
+const char *const oc_snap_names[14]={
     "autostart","config","dependencies","selector",
     "sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list",
-    "boot.plan","access","runlogin","sshd.conf"
+    "boot.plan","access","runlogin","sshd.conf","reset-count"
 };
 
 int oc_write_plan_hdr(int fd, const char *base_id, const char *pkg_id) {
@@ -233,7 +233,8 @@ int oc_dependency_coverage(OcBoot *b) {
 
 int oc_snapshot_coverage(OcBoot *b) {
     char key[192], path[192];
-    if (b->current.count!=(b->access_present?13u:10u)) return 0;
+    unsigned cur_count=10u+(b->access_present?3u:0u)+(b->has_reset_count?1u:0u);
+    if (b->current.count!=cur_count) return 0;
     for (unsigned i=0; i<10; ++i) if (!oc_digest(&b->current,oc_snap_names[i])) return 0;
     for (unsigned i=0; i<b->current.count; ++i) {
         OcMember *m=&b->current.rows[i];

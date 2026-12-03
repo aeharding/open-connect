@@ -1780,3 +1780,151 @@ class InstallerWireless(unittest.TestCase):
             self.assertEqual(st_part["bind_fail"], "start_wifi.sh:src_mode")
         finally:
             comp_sw.chmod(0o700)
+
+    def test_devmgr_status_early_preflight_failures_and_guards(self):
+        status_path = self.root / "devmgr-status"
+        status_tmp = self.root / "devmgr-status.tmp"
+        saved_script = self.script.read_text()
+        valid_boot = self.boot.readlink().as_posix()
+
+        def reset_preflight() -> None:
+            self.root.chmod(0o700)
+            self.script.write_text(saved_script)
+            if self.feature.is_symlink():
+                self.feature.unlink()
+            if not self.feature.exists():
+                self.feature.mkdir(mode=0o700)
+            self.feature.chmod(0o700)
+            if self.boot.exists() or self.boot.is_symlink():
+                self.boot.unlink()
+            self.boot.symlink_to(valid_boot)
+            bfile = self.feature / "boot-id"
+            if bfile.is_dir() and not bfile.is_symlink():
+                shutil.rmtree(bfile)
+            elif bfile.exists() or bfile.is_symlink():
+                bfile.unlink()
+            bfile.write_text(valid_boot + "\n")
+            (self.feature / "wireless-ready").unlink(missing_ok=True)
+            for p in (status_path, status_tmp):
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p)
+                elif p.exists() or p.is_symlink():
+                    p.unlink()
+
+        def assert_preflight_status(expected_reason: str) -> None:
+            st = self.read_devmgr_status()
+            self.assertEqual(st["status"], "fail_open")
+            self.assertEqual(st["reason"], expected_reason)
+            self.assertEqual(st["applied"], "0")
+            self.assertEqual(st["step"], "preflight")
+            self.assertEqual(st["devmgr"], "skipped")
+            self.assertEqual(st["aa_prep"], "0")
+            self.assertEqual(st["tune"], "0")
+            self.assertEqual(st["bind_ok"], "none")
+            self.assertEqual(st["bind_fail"], "none")
+
+        try:
+            # 1) Valid root dir: each preflight step emits structured fail_open status and exits non-zero.
+            reset_preflight()
+            self.feature.chmod(0o755)
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            self.assertFalse((self.feature / "wireless-ready").exists())
+            assert_preflight_status("preflight_feature_dir")
+
+            reset_preflight()
+            self.boot.unlink()
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            assert_preflight_status("preflight_boot_id_link")
+
+            reset_preflight()
+            self.script.write_text(
+                saved_script.replace("live_boot=", "readlink() { return 1; }\nlive_boot=", 1)
+            )
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            assert_preflight_status("preflight_boot_id_read")
+
+            reset_preflight()
+            (self.feature / "boot-id").write_text("short\n")
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            assert_preflight_status("preflight_saved_boot_file")
+
+            reset_preflight()
+            self.script.write_text(
+                saved_script.replace("live_boot=", "cat() { return 1; }\nlive_boot=", 1)
+            )
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            assert_preflight_status("preflight_saved_boot_read")
+
+            reset_preflight()
+            (self.feature / "boot-id").write_text("00000000-0000-0000-0000-000000000099\n")
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            assert_preflight_status("preflight_boot_id_match")
+
+            reset_preflight()
+            (self.feature / "wireless-ready").write_text("")
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            assert_preflight_status("preflight_wireless_ready")
+
+            # 2) Symlinked devmgr-status is never followed during preflight failure.
+            reset_preflight()
+            canary = self.root / "preflight-canary"
+            canary.write_text("KEEP\n")
+            status_path.symlink_to(canary)
+            self.boot.unlink()
+            r = self.run_helper()
+            self.assertNotEqual(r.returncode, 0)
+            self.assertTrue(status_path.is_symlink())
+            self.assertEqual(canary.read_text(), "KEEP\n")
+            self.assertFalse(status_tmp.exists() or status_tmp.is_symlink())
+
+            # 3) --prepare sub-invocation failing preflight must NOT clobber devmgr-status.
+            reset_preflight()
+            status_path.write_text("status=ok reason=prior\n")
+            status_path.chmod(0o600)
+            self.boot.unlink()
+            ack = self.root / "prep-ack"
+            go = self.root / "prep-go"
+            go.write_text("go\n")
+            prep_cmd = (
+                f'exec {shlex.join([*self.shell, str(self.script)])} --prepare "$$" '
+                f"3>{shlex.quote(str(ack))} 4<{shlex.quote(str(go))}"
+            )
+            r_prep = subprocess.run(
+                [*self.shell, "-c", prep_cmd], capture_output=True, text=True, timeout=5
+            )
+            self.assertNotEqual(r_prep.returncode, 0)
+            self.assertEqual(status_path.read_text(), "status=ok reason=prior\n")
+
+            # 4) Invalid root dir mode / symlink / non-root must NOT write devmgr-status.
+            reset_preflight()
+            self.root.chmod(0o755)
+            r_mode = self.run_helper()
+            self.assertNotEqual(r_mode.returncode, 0)
+            self.assertFalse(status_path.exists() or status_path.is_symlink())
+
+            reset_preflight()
+            self.script.write_text(
+                saved_script.replace(f'test "$(id -u)" = {os.getuid()}', 'test "$(id -u)" = 999999')
+            )
+            r_uid = self.run_helper()
+            self.assertNotEqual(r_uid.returncode, 0)
+            self.assertFalse(status_path.exists() or status_path.is_symlink())
+
+            reset_preflight()
+            sym_parent = tempfile.TemporaryDirectory()
+            self.addCleanup(sym_parent.cleanup)
+            sym_root = Path(sym_parent.name).resolve() / "sym-ram"
+            sym_root.symlink_to(self.root)
+            self.script.write_text(saved_script.replace(str(self.root), str(sym_root)))
+            r_sym = self.run_helper()
+            self.assertNotEqual(r_sym.returncode, 0)
+            self.assertFalse(status_path.exists() or status_path.is_symlink())
+        finally:
+            reset_preflight()

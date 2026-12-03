@@ -20,14 +20,22 @@ write_status() {
         rm -f "$S.tmp" 2>/dev/null || :
     fi
 }
+preflight_fail() {
+    if test -n "${1:-}" && test "${prepare_mode:-0}" = 0; then
+        write_status "status=fail_open reason=preflight_$1 wireless=0 aa_wireless=0 hud_nav=0 applied=0 step=preflight devmgr=skipped aa_prep=0 tune=0 bind_ok=none bind_fail=none"
+    fi
+    exit 1
+}
 uuid() {
     local v=$1 d
     case "$v" in ????????-????-????-????-????????????) ;; *) return 1;; esac
     for d in 1 2 3 4; do v=${v%%-*}${v#*-}; done
     test "${#v}" = 32 && case "$v" in *[!a-f0-9]*) false;; *) true;; esac
 }
+prepare_mode=0
 case "${1:-}" in
     --prepare)
+        prepare_mode=1
         test "$#" = 2
         test "$2" = "$$"
         printf '%s\n' "$$" >&3
@@ -38,18 +46,20 @@ case "${1:-}" in
     *) exit 64;;
 esac
 test "$(id -u)" = 0
-test "$(readlink -f "$R")" = "$R"
-test "$(stat -c '%a:%u:%g' "$R")" = 700:0:0
+test -d /tmp/open-connect && test ! -L /tmp/open-connect
 test "$(readlink -f /tmp/open-connect)" = /tmp/open-connect
 test "$(stat -c '%a:%u:%g' /tmp/open-connect)" = 700:0:0
-test -L /tmp/open-connect/boot-id
-test "$(stat -c '%s:%u:%g' /tmp/open-connect/boot-id)" = 36:0:0
-live_boot=$(readlink /tmp/open-connect/boot-id) || exit 1
+test -d "$R" && test ! -L "$R" &&
+    test "$(readlink -f "$R")" = "$R" &&
+    test "$(stat -c '%a:%u:%g' "$R")" = 700:0:0 || preflight_fail feature_dir
+test -L /tmp/open-connect/boot-id &&
+    test "$(stat -c '%s:%u:%g' /tmp/open-connect/boot-id)" = 36:0:0 || preflight_fail boot_id_link
+live_boot=$(readlink /tmp/open-connect/boot-id) || preflight_fail boot_id_read
 test -f "$R/boot-id" && test ! -L "$R/boot-id" &&
-    test "$(wc -c < "$R/boot-id")" -eq 37 && test "$(wc -l < "$R/boot-id")" -eq 1 || exit 1
-saved_boot=$(cat "$R/boot-id") || exit 1
-uuid "$live_boot" && uuid "$saved_boot" && test -n "$live_boot" && test "$live_boot" = "$saved_boot" || exit 1
-absent "$R/wireless-ready"
+    test "$(wc -c < "$R/boot-id")" -eq 37 && test "$(wc -l < "$R/boot-id")" -eq 1 || preflight_fail saved_boot_file
+saved_boot=$(cat "$R/boot-id") || preflight_fail saved_boot_read
+uuid "$live_boot" && uuid "$saved_boot" && test -n "$live_boot" && test "$live_boot" = "$saved_boot" || preflight_fail boot_id_match
+absent "$R/wireless-ready" || preflight_fail wireless_ready
 record_bind_ok() {
     if test "$bind_ok" = none; then bind_ok=$1; else bind_ok=$bind_ok,$1; fi
 }

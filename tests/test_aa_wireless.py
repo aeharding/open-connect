@@ -3682,7 +3682,7 @@ typedef struct {
     uint32_t a2dp_blk, prewarm;
     uint32_t lock_add, unlock_add;
     uint32_t wdev_1, wdev_2, wdev_3, wdev_4;
-    uint32_t cdrp_1, cdrp_0, ctl_conn, ctl_disc, add_match_fail;
+    uint32_t cdrp_1, cdrp_0, ctl_conn, ctl_disc, add_match_fail, ts_ms;
 } diag_vals_t;
 
 static int parse_diag_str(const char *s, size_t len, diag_vals_t *v) {
@@ -3693,14 +3693,14 @@ static int parse_diag_str(const char *s, size_t len, diag_vals_t *v) {
         "wifi=%u wired=%u bt_ready=%u add_held=%u cp_add_lock=%u cp_yield=%u "
         "cp_usb_yield=%u man_disc=%u a2dp_blk=%u prewarm=%u lock_add=%u unlock_add=%u "
         "wdev_1=%u wdev_2=%u wdev_3=%u wdev_4=%u cdrp_1=%u cdrp_0=%u ctl_conn=%u "
-        "ctl_disc=%u add_match_fail=%u\n",
+        "ctl_disc=%u add_match_fail=%u ts_ms=%u\n",
         &v->wifi, &v->wired, &v->bt_ready, &v->add_held,
         &v->cp_add_lock, &v->cp_yield, &v->cp_usb_yield, &v->man_disc,
         &v->a2dp_blk, &v->prewarm,
         &v->lock_add, &v->unlock_add,
         &v->wdev_1, &v->wdev_2, &v->wdev_3, &v->wdev_4,
-        &v->cdrp_1, &v->cdrp_0, &v->ctl_conn, &v->ctl_disc, &v->add_match_fail);
-    return n == 21;
+        &v->cdrp_1, &v->cdrp_0, &v->ctl_conn, &v->ctl_disc, &v->add_match_fail, &v->ts_ms);
+    return n == 22;
 }
 
 static int read_diag_file(const char *path, diag_vals_t *v, char raw[512]) {
@@ -3785,7 +3785,7 @@ int main(int argc, char **argv) {
     assert(fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK) == 0);
     assert(fcntl(g_dbus_pipe[1], F_SETFL, O_NONBLOCK) == 0);
 
-    /* 1. Worst-case formatted string strictly <= 511 B and parses all 21 fields. */
+    /* 1. Worst-case formatted string strictly <= 511 B and parses all 22 fields. */
     char maxbuf[512];
     size_t maxn = oc_test_wireless_format_max(maxbuf);
     assert(maxn > 0 && maxn <= 511);
@@ -3799,7 +3799,7 @@ int main(int argc, char **argv) {
     assert(mv.wdev_1 == 0xffffffffu && mv.wdev_4 == 0xffffffffu);
     assert(mv.cdrp_1 == 0xffffffffu && mv.cdrp_0 == 0xffffffffu);
     assert(mv.ctl_conn == 0xffffffffu && mv.ctl_disc == 0xffffffffu);
-    assert(mv.add_match_fail == 0xffffffffu);
+    assert(mv.add_match_fail == 0xffffffffu && mv.ts_ms == 0xffffffffu);
 
     void *dm_tbl[3] = {(void *)orig_dm_en, (void *)orig_dm_dis, NULL};
     void *dm_cb[5] = {NULL, NULL, NULL, dm_tbl, NULL};
@@ -3865,6 +3865,8 @@ int main(int argc, char **argv) {
     assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
     diag_vals_t dv;
     wait_diag(dpath, dtmp, pred_amf_ge1, &dv, __LINE__);
+    uint32_t ts_first = dv.ts_ms;
+    assert(ts_first > 0u);
     uint32_t amf_before_recover = dv.add_match_fail;
     assert(amf_before_recover >= 1u);
 
@@ -4033,6 +4035,8 @@ int main(int argc, char **argv) {
     assert(dv.cdrp_1 == 1u && dv.cdrp_0 == 1u);
     assert(dv.ctl_conn == 1u && dv.ctl_disc == 1u);
     assert(dv.add_match_fail == amf_total);
+    assert(dv.ts_ms > 0u);
+    assert((int32_t)(dv.ts_ms - ts_first) >= 0);
 
     close(g_dbus_pipe[0]);
     close(g_dbus_pipe[1]);

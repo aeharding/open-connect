@@ -2036,6 +2036,21 @@ DIAG_HARNESS = textwrap.dedent(
         return v;
     }
 
+    static uint32_t parse_u32_field(const char *text, const char *key) {
+        char pat[32];
+        snprintf(pat, sizeof(pat), "%s=", key);
+        const char *p = strstr(text, pat);
+        if (!p) {
+            fprintf(stderr, "missing field '%s' in: %s\n", key, text);
+            assert(0);
+        }
+        p += strlen(pat);
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        assert(end != p && (*end == ' ' || *end == '\n' || *end == '\0'));
+        return (uint32_t)v;
+    }
+
     typedef struct {
         int tid;
         struct udev *u;
@@ -2126,6 +2141,7 @@ DIAG_HARNESS = textwrap.dedent(
             assert(parse_i32_field(buf, "aoa_ok") >= 20);
             assert(parse_i32_field(buf, "alw") >= 20);
             assert(parse_i32_field(buf, "exp_cnt") == 1);
+            assert(parse_u32_field(buf, "ts_ms") > 0u);
             puts("USBMGR_DIAG_TSAN_OK");
             return 0;
         }
@@ -2135,7 +2151,7 @@ DIAG_HARNESS = textwrap.dedent(
         size_t max_len = oc_usbmgr_test_format_max(max_buf);
         assert(max_len > 0u && max_len <= 511u);
         assert(max_buf[max_len - 1u] == '\n');
-        assert(strstr(max_buf, "aoa_errno=-2147483648 exp_cnt=8\n") != NULL);
+        assert(strstr(max_buf, "aoa_errno=-2147483648 exp_cnt=8 ts_ms=4294967295\n") != NULL);
 
         /* 2. O_NOFOLLOW symlink rejection on .tmp must never overwrite target canary. */
         oc_usbmgr_test_reset();
@@ -2188,6 +2204,8 @@ DIAG_HARNESS = textwrap.dedent(
         assert(parse_i32_field(buf, "wait_iters") == 3);
         assert(parse_i32_field(buf, "sup_cp") == 1);
         assert(parse_i32_field(buf, "exp_cnt") == 0);
+        uint32_t ts_first = parse_u32_field(buf, "ts_ms");
+        assert(ts_first > 0u);
 
         /* Guest iPhone allowed -> alw=1, exp_cnt=1; remove -> exp_cnt=0. */
         struct udev_device iphone_guest = iphone_paired;
@@ -2298,6 +2316,9 @@ DIAG_HARNESS = textwrap.dedent(
         assert(parse_i32_field(buf, "aoa_errno") == ETIMEDOUT);
         assert(parse_i32_field(buf, "alw") == 6);
         assert(parse_i32_field(buf, "exp_cnt") == 4);
+        uint32_t ts_mid = parse_u32_field(buf, "ts_ms");
+        assert(ts_mid > 0u);
+        assert((int32_t)(ts_mid - ts_first) >= 0);
 
         /* 4. Hotplug burst throttling: 20 back-to-back attaches must cap diag writes <= BURST,
          *    then after refill window expires the next attach flushes the updated count. */
@@ -2331,6 +2352,9 @@ DIAG_HARNESS = textwrap.dedent(
         assert(oc_usbmgr_test_diag_writes() == burst_writes + 1u);
         read_file_str(diag_path, buf, sizeof(buf));
         assert(parse_i32_field(buf, "sup_aa") == 21);
+        uint32_t ts_last = parse_u32_field(buf, "ts_ms");
+        assert(ts_last > 0u);
+        assert((int32_t)(ts_last - ts_mid) >= 0);
 
         /* 5. Unwritable diag path fails silently without affecting suppression. */
         oc_usbmgr_test_set_diag_paths("/nonexistent_oc_usb_dir/usbmgr.diag",

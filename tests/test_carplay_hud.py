@@ -120,6 +120,7 @@ extern uint32_t oc_test_cp_hud_worker_iters(void);
 extern void oc_test_cp_hud_set_diag_paths(const char *path, const char *tmp_path);
 extern uint32_t oc_test_cp_hud_diag_writes(void);
 extern void oc_test_cp_hud_diag_write(void);
+extern size_t oc_test_cp_hud_format_max(char buf[768]);
 
 typedef struct DBusConnection {
     int connected;
@@ -1461,6 +1462,12 @@ static int wait_diag_contains(const char *path, uint32_t min_writes, const char 
 }
 
 static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
+    char max_buf[768];
+    size_t max_len = oc_test_cp_hud_format_max(max_buf);
+    assert(max_len > 512u && max_len <= 767u);
+    assert(max_buf[max_len - 1u] == '\n');
+    assert(strstr(max_buf, "sync=4294967295 ts_ms=4294967295\n") != NULL);
+
     char diag_path[256];
     char diag_tmp[256];
     char diag_buf[1024];
@@ -1488,6 +1495,8 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     assert(access(diag_tmp, F_OK) != 0);
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "open_miss=1") != NULL);
+    uint32_t ts_first = parse_diag_u32(diag_buf, "ts_ms=");
+    assert(ts_first > 0u);
     uint32_t cache_miss_before = parse_diag_u32(diag_buf, "cache_miss=");
     uint32_t detach_before = parse_diag_u32(diag_buf, "detach=");
     uint32_t parse_fail_before = parse_diag_u32(diag_buf, "parse_fail=");
@@ -1694,6 +1703,9 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "active_idx=-1 mlcnt=0") != NULL);
     assert(strstr(diag_buf, "icon=0 dist=0 unit=0 sync=0") != NULL);
+    uint32_t ts_last = parse_diag_u32(diag_buf, "ts_ms=");
+    assert(ts_last > 0u);
+    assert((int32_t)(ts_last - ts_first) >= 0);
 
     oc_test_cp_hud_set_diag_paths(NULL, NULL);
 }

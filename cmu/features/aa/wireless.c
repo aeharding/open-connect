@@ -536,7 +536,7 @@ static uint32_t wdiag_now_ms(void) {
 #endif
 }
 
-static size_t format_wireless_diag(char buf[512], const oc_wdiag_snap_t *s) {
+static size_t format_wireless_diag(char buf[512], const oc_wdiag_snap_t *s, uint32_t ts_ms) {
     size_t pos = 0u;
     pos = oc_aa_diag_kv(buf, 512u, pos, "wifi", s->wifi);
     pos = oc_aa_diag_kv(buf, 512u, pos, "wired", s->wired);
@@ -559,16 +559,17 @@ static size_t format_wireless_diag(char buf[512], const oc_wdiag_snap_t *s) {
     pos = oc_aa_diag_kv(buf, 512u, pos, "ctl_conn", s->ctl_conn);
     pos = oc_aa_diag_kv(buf, 512u, pos, "ctl_disc", s->ctl_disc);
     pos = oc_aa_diag_kv(buf, 512u, pos, "add_match_fail", s->add_match_fail);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "ts_ms", ts_ms);
     pos = oc_aa_diag_str(buf, 512u, pos, "\n");
     return pos;
 }
 
 __attribute__((noinline))
-static void wireless_diag_write_snap(const oc_wdiag_snap_t *s) {
+static void wireless_diag_write_snap(const oc_wdiag_snap_t *s, uint32_t ts_ms) {
     ensure_wsync();
     pthread_mutex_lock(&g_wdiag_lock);
     char buf[512];
-    size_t pos = format_wireless_diag(buf, s);
+    size_t pos = format_wireless_diag(buf, s, ts_ms);
 #ifdef OC_AA_WIRELESS_HOST_TEST
     if (g_test_wdiag_path[0] && g_test_wdiag_tmp[0]) {
         if (oc_aa_write_atomic_file(g_test_wdiag_tmp, g_test_wdiag_path, buf, pos)) {
@@ -642,7 +643,7 @@ size_t oc_test_wireless_format_max(char buf[512]) {
     s.ctl_conn = 0xffffffffu;
     s.ctl_disc = 0xffffffffu;
     s.add_match_fail = 0xffffffffu;
-    return format_wireless_diag(buf, &s);
+    return format_wireless_diag(buf, &s, 0xffffffffu);
 }
 #endif
 
@@ -3094,7 +3095,7 @@ static void *wireless_supervisor_main(void *arg) {
                 uint32_t dnow = wdiag_now_ms();
                 if (st_chg ||
                     (int32_t)(dnow - diag_last_ms) >= (int32_t)OC_AA_WIRELESS_DIAG_THROTTLE_MS) {
-                    wireless_diag_write_snap(&diag_cur);
+                    wireless_diag_write_snap(&diag_cur, dnow);
                     oc_aa_copy(&diag_prev, &diag_cur, sizeof(diag_prev));
                     diag_written = 1;
                     diag_dirty = 0;
@@ -3288,7 +3289,7 @@ static void *wireless_supervisor_main(void *arg) {
     {
         oc_wdiag_snap_t diag_final;
         wdiag_snapshot(&st, &diag_final);
-        wireless_diag_write_snap(&diag_final);
+        wireless_diag_write_snap(&diag_final, wdiag_now_ms());
     }
     return NULL;
 }

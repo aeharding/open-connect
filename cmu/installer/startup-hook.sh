@@ -62,30 +62,85 @@
                 umask 077
                 D=/tmp/mnt/data_persist/open-connect
                 R=/tmp/open-connect
+                B=$R/diag-bin
                 F=$R/ignition/flush
                 [ "$(readlink -f "$D")" = "$D" ]
                 [ "$(stat -c %a:%u:%g "$D")" = 700:0:0 ]
+                [ -d "$R" ] && [ ! -L "$R" ]
+                [ "$(readlink -f "$R")" = "$R" ]
+                [ "$(stat -c %a:%u:%g "$R")" = 700:0:0 ]
                 [ -f "$D/record" ] && [ ! -L "$D/record" ]
                 IFS="|" read -r _ _ _ pkg _ < "$D/record"
                 [ "${#pkg}" -eq 64 ]
                 case "$pkg" in *[!a-f0-9]*) exit 1 ;; esac
-                P=$D/packages/$pkg
-                [ "$(readlink -f "$P")" = "$P" ]
-                [ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
-                [ -f "$P/files.sha256" ] && [ ! -L "$P/files.sha256" ]
-                [ -x "$F" ] && [ ! -L "$F" ]
-                [ "$("$F" h "$P/files.sha256")" = "$pkg" ]
-                tmp=$(mktemp -d "$R/.diag-XXXXXX")
-                trap '\''rm -rf "$tmp"'\'' EXIT
-                trap '\''exit 1'\'' HUP INT TERM
-                for f in install session.sh; do
-                    [ -f "$P/$f" ] && [ ! -L "$P/$f" ]
-                    exp=$(awk -v k="$f" '\''$2 == k { n++; print $1 } END { exit n != 1 }'\'' "$P/files.sha256")
-                    cp "$P/$f" "$tmp/$f"
-                    chmod 700 "$tmp/$f"
-                    [ "$("$F" h "$tmp/$f")" = "$exp" ]
-                done
-                (timeout -t 15 sh "$tmp/session.sh" --diag-body "$1" || :) | timeout -t 30 "$tmp/install" --write-diag "$1"
+                need_stage=1
+                if [ -e "$B" ] || [ -L "$B" ]; then
+                    [ -d "$B" ] && [ ! -L "$B" ]
+                    [ "$(readlink -f "$B")" = "$B" ]
+                    [ "$(stat -c %a:%u:%g "$B")" = 700:0:0 ]
+                    [ -f "$B/pkg" ] && [ ! -L "$B/pkg" ]
+                    [ "$(stat -c %a:%u:%g "$B/pkg")" = 600:0:0 ]
+                    [ -f "$B/install" ] && [ ! -L "$B/install" ]
+                    [ "$(stat -c %a:%u:%g "$B/install")" = 700:0:0 ]
+                    [ -f "$B/session.sh" ] && [ ! -L "$B/session.sh" ]
+                    [ "$(stat -c %a:%u:%g "$B/session.sh")" = 700:0:0 ]
+                    staged_pkg=
+                    staged_extra=
+                    stamp_ok=0
+                    if {
+                        if IFS= read -r staged_pkg; then
+                            if IFS= read -r staged_extra; then false; else [ -z "$staged_extra" ]; fi
+                        else
+                            false
+                        fi
+                    } < "$B/pkg" && [ "${#staged_pkg}" -eq 64 ]; then
+                        case "$staged_pkg" in *[!a-f0-9]*) ;; *) stamp_ok=1 ;; esac
+                    fi
+                    [ "$stamp_ok" = 1 ]
+                    if [ "$staged_pkg" = "$pkg" ]; then
+                        need_stage=0
+                    fi
+                fi
+                if [ "$need_stage" = 1 ]; then
+                    P=$D/packages/$pkg
+                    [ "$(readlink -f "$P")" = "$P" ]
+                    [ "$(stat -c %a:%u:%g "$P")" = 700:0:0 ]
+                    [ -f "$P/files.sha256" ] && [ ! -L "$P/files.sha256" ]
+                    [ -f "$F" ] && [ -x "$F" ] && [ ! -L "$F" ]
+                    [ "$("$F" h "$P/files.sha256")" = "$pkg" ]
+                    tmp=
+                    old=
+                    trap '\''if [ -n "$tmp" ]; then rm -rf "$tmp"; fi; if [ -n "$old" ]; then rm -rf "$old"; fi'\'' EXIT
+                    trap '\''exit 1'\'' HUP INT TERM
+                    tmp=$(mktemp -d "$R/.diag-XXXXXX")
+                    chmod 700 "$tmp"
+                    for f in install session.sh; do
+                        [ -f "$P/$f" ] && [ ! -L "$P/$f" ]
+                        exp=$(awk -v k="$f" '\''$2 == k { n++; print $1 } END { exit n != 1 }'\'' "$P/files.sha256")
+                        cp "$P/$f" "$tmp/$f"
+                        chmod 700 "$tmp/$f"
+                        [ "$("$F" h "$tmp/$f")" = "$exp" ]
+                    done
+                    printf '\''%s\n'\'' "$pkg" > "$tmp/pkg"
+                    chmod 600 "$tmp/pkg"
+                    if [ -d "$B" ]; then
+                        old=$(mktemp -d "$R/.diag-XXXXXX")
+                        chmod 700 "$old"
+                        mv "$B" "$old/prev"
+                        if mv "$tmp" "$B"; then
+                            tmp=
+                            rm -rf "$old"
+                            old=
+                        else
+                            mv "$old/prev" "$B" 2>/dev/null || :
+                            exit 1
+                        fi
+                    else
+                        mv "$tmp" "$B"
+                        tmp=
+                    fi
+                fi
+                (timeout -t 15 sh "$B/session.sh" --diag-body "$1" || :) | timeout -t 30 "$B/install" --write-diag "$1"
             ' _ "$1" </dev/null >/dev/null 2>&1
         }
 

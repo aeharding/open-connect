@@ -3505,7 +3505,10 @@ class NativeInstall(unittest.TestCase):
             #     without open-connect-log sentinel, refuses 0 or >1 drives with clear codes,
             #     and includes all .diag telemetry files and devmgr-status when present.
             (vol / "open-connect-log").unlink()
-            (ram / "hud-cp.diag").write_text("en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n")
+            hud_cp_line = (
+                "en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1 pad=" + ("H" * 540) + " ts_ms=123456\n"
+            )
+            (ram / "hud-cp.diag").write_text(hud_cp_line)
             (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
             (ram / "touch-cp.diag").write_text("mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n")
             (ram / "touch-aa.diag").write_text("en=1 down=5 up=5 move=40 cap=" + ("Z" * 600) + "\n")
@@ -3530,9 +3533,7 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("reason=manual\n", man_text)
             self.assertIn("ring_slot=1\n", man_text)
             self.assertIn("ring_seq=1\n", man_text)
-            self.assertIn(
-                "--- hud_cp_diag ---\nen=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n", man_text
-            )
+            self.assertIn(f"--- hud_cp_diag ---\n{hud_cp_line}", man_text)
             self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
             self.assertIn(
                 "--- touch_cp_diag ---\nmt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n", man_text
@@ -3627,6 +3628,7 @@ class NativeInstall(unittest.TestCase):
             (ram / "touch-aa.diag").unlink()
             (ram / "devmgr-status").symlink_to(outside_dm)
             (ram / "touch-aa.diag").symlink_to(outside_taa)
+            (ram / "hud-cp.diag").write_text("en=1 cap=" + ("C" * 900) + "\n")
             r_man_sym = run_diag("manual", "symlink-omit-body\n")
             self.assertEqual(r_man_sym.returncode, 0, r_man_sym.stderr)
             man_sym_text = diag_p.read_text()
@@ -3634,11 +3636,14 @@ class NativeInstall(unittest.TestCase):
             self.assertNotIn("SYMLINK_DEVMGR_SECRET", man_sym_text)
             self.assertNotIn("--- touch_aa_diag ---", man_sym_text)
             self.assertNotIn("SYMLINK_TOUCH_AA_SECRET", man_sym_text)
+            hcap_val = man_sym_text.split("--- hud_cp_diag ---\n", 1)[1].split("\n--- ", 1)[0]
+            self.assertEqual(len(hcap_val), 768)
             self.assertIn("--- usbmgr_diag ---", man_sym_text)
             self.assertIn("symlink-omit-body\n", man_sym_text)
             self.assertEqual((log_dir / "manual-003.txt").read_text(), man_sym_text)
             (ram / "devmgr-status").unlink()
             (ram / "touch-aa.diag").unlink()
+            (ram / "hud-cp.diag").write_text("en=1 reg_p=1 reg_m=1 open_ok=1 start_rc=1\n")
 
             # Dual-USB manual export tie-breaker in oc-compose.c:
             # With sda1 + sdb1 mounted, unique open-connect-log on sdb1 selects sdb1 (and leaves sda1 alone);

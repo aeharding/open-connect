@@ -375,6 +375,91 @@ static uint32_t g_diag_last_unit;
 static uint32_t g_diag_last_sync;
 int oc_aa_hud_enabled(void);
 static void hud_ensure_sync(void);
+static uint32_t hud_now_ms(void);
+
+typedef struct {
+    uint32_t en;
+    uint32_t wrap;
+    uint32_t sess;
+    uint32_t ev_st;
+    uint32_t last_st;
+    uint32_t ev_tn;
+    uint32_t ev_ds;
+    uint32_t turn_ev;
+    uint32_t side;
+    int32_t angle;
+    int32_t num;
+    uint32_t road_len;
+    int32_t dist_m;
+    int32_t dist_e3;
+    uint32_t aa_unit;
+    uint32_t vbs_ok;
+    uint32_t vbs_err;
+    uint32_t vbs_derr;
+    int32_t vbs_rc;
+    uint32_t vbs_rc_err;
+    uint32_t icon;
+    uint32_t dist;
+    uint32_t unit;
+    uint32_t sync;
+    uint32_t ts_ms;
+} oc_aa_hud_diag_snap_t;
+
+static size_t format_hud_diag(char buf[512], const oc_aa_hud_diag_snap_t *s) {
+    size_t pos = 0u;
+    oc_hud_buf_str(buf, 512u, &pos, "en=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->en);
+    oc_hud_buf_str(buf, 512u, &pos, " wrap=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->wrap);
+    oc_hud_buf_str(buf, 512u, &pos, " sess=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->sess);
+    oc_hud_buf_str(buf, 512u, &pos, "\nev_st=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->ev_st);
+    oc_hud_buf_str(buf, 512u, &pos, " last_st=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->last_st);
+    oc_hud_buf_str(buf, 512u, &pos, " ev_tn=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->ev_tn);
+    oc_hud_buf_str(buf, 512u, &pos, " ev_ds=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->ev_ds);
+    oc_hud_buf_str(buf, 512u, &pos, "\nturn_ev=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->turn_ev);
+    oc_hud_buf_str(buf, 512u, &pos, " side=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->side);
+    oc_hud_buf_str(buf, 512u, &pos, " angle=");
+    oc_hud_buf_i32(buf, 512u, &pos, s->angle);
+    oc_hud_buf_str(buf, 512u, &pos, " num=");
+    oc_hud_buf_i32(buf, 512u, &pos, s->num);
+    oc_hud_buf_str(buf, 512u, &pos, " road_len=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->road_len);
+    oc_hud_buf_str(buf, 512u, &pos, " dist_m=");
+    oc_hud_buf_i32(buf, 512u, &pos, s->dist_m);
+    oc_hud_buf_str(buf, 512u, &pos, " dist_e3=");
+    oc_hud_buf_i32(buf, 512u, &pos, s->dist_e3);
+    oc_hud_buf_str(buf, 512u, &pos, " aa_unit=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->aa_unit);
+    oc_hud_buf_str(buf, 512u, &pos, "\nvbs_ok=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->vbs_ok);
+    oc_hud_buf_str(buf, 512u, &pos, " vbs_err=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->vbs_err);
+    oc_hud_buf_str(buf, 512u, &pos, " vbs_derr=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->vbs_derr);
+    oc_hud_buf_str(buf, 512u, &pos, " vbs_rc=");
+    oc_hud_buf_i32(buf, 512u, &pos, s->vbs_rc);
+    oc_hud_buf_str(buf, 512u, &pos, " vbs_rc_err=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->vbs_rc_err);
+    oc_hud_buf_str(buf, 512u, &pos, " icon=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->icon);
+    oc_hud_buf_str(buf, 512u, &pos, " dist=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->dist);
+    oc_hud_buf_str(buf, 512u, &pos, " unit=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->unit);
+    oc_hud_buf_str(buf, 512u, &pos, " sync=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->sync);
+    oc_hud_buf_str(buf, 512u, &pos, " ts_ms=");
+    oc_hud_buf_u32(buf, 512u, &pos, s->ts_ms);
+    oc_hud_buf_str(buf, 512u, &pos, "\n");
+    return pos;
+}
 
 #ifdef OC_AA_HUD_HOST_TEST
 static char g_test_hud_diag_path[256];
@@ -392,6 +477,36 @@ void oc_test_hud_set_diag_paths(const char *path, const char *tmp_path) {
 
 uint32_t oc_test_hud_diag_writes(void) {
     return __atomic_load_n(&g_test_hud_diag_writes, __ATOMIC_ACQUIRE);
+}
+
+size_t oc_test_hud_format_max(char buf[512]) {
+    oc_aa_hud_diag_snap_t s;
+    s.en = 1u;
+    s.wrap = 0xffffffffu;
+    s.sess = 0xffffffffu;
+    s.ev_st = 0xffffffffu;
+    s.last_st = 0xffffffffu;
+    s.ev_tn = 0xffffffffu;
+    s.ev_ds = 0xffffffffu;
+    s.turn_ev = 0xffffffffu;
+    s.side = 0xffffffffu;
+    s.angle = -2147483647 - 1;
+    s.num = -2147483647 - 1;
+    s.road_len = 0xffffffffu;
+    s.dist_m = -2147483647 - 1;
+    s.dist_e3 = -2147483647 - 1;
+    s.aa_unit = 0xffffffffu;
+    s.vbs_ok = 0xffffffffu;
+    s.vbs_err = 0xffffffffu;
+    s.vbs_derr = 0xffffffffu;
+    s.vbs_rc = -2147483647 - 1;
+    s.vbs_rc_err = 0xffffffffu;
+    s.icon = 0xffffffffu;
+    s.dist = 0xffffffffu;
+    s.unit = 0xffffffffu;
+    s.sync = 0xffffffffu;
+    s.ts_ms = 0xffffffffu;
+    return format_hud_diag(buf, &s);
 }
 #endif
 
@@ -424,57 +539,34 @@ static int hud_write_atomic_file(const char *tmp_path, const char *dst_path,
 static void hud_diag_write(void) {
     hud_ensure_sync();
     pthread_mutex_lock(&g_hud_diag_lock);
+    oc_aa_hud_diag_snap_t s;
+    s.en = oc_aa_hud_enabled() ? 1u : 0u;
+    s.wrap = __atomic_load_n(&g_diag_wrap_cnt, __ATOMIC_RELAXED);
+    s.sess = __atomic_load_n(&g_diag_sess_cnt, __ATOMIC_RELAXED);
+    s.ev_st = __atomic_load_n(&g_diag_ev_status, __ATOMIC_RELAXED);
+    s.last_st = __atomic_load_n(&g_diag_last_status, __ATOMIC_RELAXED);
+    s.ev_tn = __atomic_load_n(&g_diag_ev_turn, __ATOMIC_RELAXED);
+    s.ev_ds = __atomic_load_n(&g_diag_ev_dist, __ATOMIC_RELAXED);
+    s.turn_ev = __atomic_load_n(&g_diag_turn_ev, __ATOMIC_RELAXED);
+    s.side = __atomic_load_n(&g_diag_side, __ATOMIC_RELAXED);
+    s.angle = __atomic_load_n(&g_diag_angle, __ATOMIC_RELAXED);
+    s.num = __atomic_load_n(&g_diag_num, __ATOMIC_RELAXED);
+    s.road_len = __atomic_load_n(&g_diag_road_len, __ATOMIC_RELAXED);
+    s.dist_m = __atomic_load_n(&g_diag_dist_m, __ATOMIC_RELAXED);
+    s.dist_e3 = __atomic_load_n(&g_diag_dist_e3, __ATOMIC_RELAXED);
+    s.aa_unit = __atomic_load_n(&g_diag_aa_unit, __ATOMIC_RELAXED);
+    s.vbs_ok = __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED);
+    s.vbs_err = __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED);
+    s.vbs_derr = __atomic_load_n(&g_diag_vbs_derr, __ATOMIC_RELAXED);
+    s.vbs_rc = __atomic_load_n(&g_diag_vbs_rc, __ATOMIC_RELAXED);
+    s.vbs_rc_err = __atomic_load_n(&g_diag_vbs_rc_err, __ATOMIC_RELAXED);
+    s.icon = __atomic_load_n(&g_diag_last_icon, __ATOMIC_RELAXED);
+    s.dist = __atomic_load_n(&g_diag_last_dist, __ATOMIC_RELAXED);
+    s.unit = __atomic_load_n(&g_diag_last_unit, __ATOMIC_RELAXED);
+    s.sync = __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED);
+    s.ts_ms = hud_now_ms();
     char buf[512];
-    size_t pos = 0u;
-    oc_hud_buf_str(buf, sizeof(buf), &pos, "en=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, oc_aa_hud_enabled() ? 1u : 0u);
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " wrap=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_wrap_cnt, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " sess=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_sess_cnt, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nev_st=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_ev_status, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " last_st=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_status, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " ev_tn=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_ev_turn, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " ev_ds=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_ev_dist, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nturn_ev=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_turn_ev, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " side=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_side, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " angle=");
-    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_angle, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " num=");
-    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_num, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " road_len=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_road_len, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " dist_m=");
-    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_dist_m, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " dist_e3=");
-    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_dist_e3, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " aa_unit=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_aa_unit, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, "\nvbs_ok=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_ok, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_err=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_err, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_derr=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_derr, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_rc=");
-    oc_hud_buf_i32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_rc, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " vbs_rc_err=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_vbs_rc_err, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " icon=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_icon, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " dist=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_dist, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " unit=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_unit, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, " sync=");
-    oc_hud_buf_u32(buf, sizeof(buf), &pos, __atomic_load_n(&g_diag_last_sync, __ATOMIC_RELAXED));
-    oc_hud_buf_str(buf, sizeof(buf), &pos, "\n");
+    size_t pos = format_hud_diag(buf, &s);
 
 #ifdef OC_AA_HUD_HOST_TEST
     if (g_test_hud_diag_path[0] && g_test_hud_diag_tmp[0]) {
@@ -507,7 +599,7 @@ static void hud_ensure_sync(void) {
 static uint32_t hud_now_ms(void) {
     oc_htimespec_t ts;
     if (clock_gettime(OC_HCLOCK_MONOTONIC, &ts) != 0) return 0u;
-    uint32_t ns = (uint32_t)ts.tv_nsec;
+    uint32_t ns = (ts.tv_nsec >= 0 && ts.tv_nsec < 1000000000L) ? (uint32_t)ts.tv_nsec : 0u;
     uint32_t ms = (uint32_t)(((uint64_t)ns * 1125899907ULL) >> 50);
     return (uint32_t)ts.tv_sec * 1000u + ms;
 }

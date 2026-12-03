@@ -264,6 +264,7 @@ typedef struct {
     uint32_t aoa_err;
     int32_t aoa_errno;
     uint32_t exp_cnt;
+    uint32_t ts_ms;
 } oc_usbmgr_diag_snap_t;
 
 static oc_usbmgr_diag_t g_diag;
@@ -553,6 +554,7 @@ static size_t format_usbmgr_diag(char buf[512], const oc_usbmgr_diag_snap_t *s) 
     pos = udiag_kv_u32(buf, 512u, pos, "aoa_err", s->aoa_err);
     pos = udiag_kv_i32(buf, 512u, pos, "aoa_errno", s->aoa_errno);
     pos = udiag_kv_u32(buf, 512u, pos, "exp_cnt", s->exp_cnt);
+    pos = udiag_kv_u32(buf, 512u, pos, "ts_ms", s->ts_ms);
     pos = udiag_str(buf, 512u, pos, "\n");
     return pos;
 }
@@ -630,6 +632,7 @@ static void usbmgr_diag_flush(int force) {
     snap.aoa_err = g_diag.aoa_err;
     snap.aoa_errno = g_diag.aoa_errno;
     snap.exp_cnt = count_exposed_locked();
+    snap.ts_ms = now;
     pthread_mutex_unlock(&g_lock);
 
     char buf[512];
@@ -1645,6 +1648,7 @@ size_t oc_usbmgr_test_format_max(char buf[512]) {
     s.aoa_err = 0xffffffffu;
     s.aoa_errno = -2147483647 - 1;
     s.exp_cnt = 8u;
+    s.ts_ms = 0xffffffffu;
     return format_usbmgr_diag(buf, &s);
 }
 

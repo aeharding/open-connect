@@ -315,6 +315,8 @@ class InstallerPreferences(unittest.TestCase):
                     attributes["args"] = "wcp"
             elif name == "carplayd":
                 attributes["path"] = "/usr/bin/carplayd"
+            elif name == "aap_service":
+                attributes["path"] = "/usr/bin/aap_service"
             elif name == "jciAAPA":
                 attributes["path"] = "/jci/aapa/blmjciaapa.so"
             elif name == "blm_nms_svc":
@@ -906,6 +908,7 @@ class InstallerPreferences(unittest.TestCase):
                     else "/jci/aapa/blmjciaapa.so",
                 )
                 self.assertIsNone(jobs["jciAAPA"].get("sched_priority"))
+                self.assertEqual(jobs["aap_service"].get("path"), "/usr/bin/aap_service")
                 self.assertIsNone(jobs["aap_service"].get("sched_priority"))
         # Wrong stock jciAAPA path must fail closed when aa-touch or warning (aa_dialog) is active.
         for cfg_aa_bad in (
@@ -927,6 +930,7 @@ class InstallerPreferences(unittest.TestCase):
         jobs = {n.get("name"): n for n in ET.fromstring(res_indep.stdout)}
         self.assertEqual(jobs["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
         self.assertEqual(jobs["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service")
         self.assertEqual(jobs["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs["blm_nms_svc"].get("path"), "/tmp/open-connect/feature/aa-nms.so")
         self.assertEqual(jobs["blm_nms_svc"].get("args"), "wcp")
@@ -948,6 +952,7 @@ class InstallerPreferences(unittest.TestCase):
         jobs_c = {n.get("name"): n for n in ET.fromstring(res_coex.stdout)}
         self.assertEqual(jobs_c["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
         self.assertEqual(jobs_c["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_c["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service")
         self.assertEqual(jobs_c["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_c["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_c["blm_nms_svc"].get("args"), "wcp")
@@ -965,6 +970,9 @@ class InstallerPreferences(unittest.TestCase):
         jobs_fw = {n.get("name"): n for n in ET.fromstring(res_fwcp.stdout)}
         self.assertEqual(jobs_fw["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
         self.assertEqual(jobs_fw["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(
+            jobs_fw["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service"
+        )
         self.assertEqual(jobs_fw["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("args"), "wcp")
@@ -983,6 +991,7 @@ class InstallerPreferences(unittest.TestCase):
         jobs_e = {n.get("name"): n for n in ET.fromstring(res_early.stdout)}
         self.assertEqual(jobs_e["jciAAPA"].get("path"), "/tmp/open-connect/feature/aa.so")
         self.assertEqual(jobs_e["jciAAPA"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_e["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service")
         self.assertEqual(jobs_e["aap_service"].get("sched_priority"), "-15")
         self.assertEqual(jobs_e["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_e["bds"]])
@@ -999,6 +1008,7 @@ class InstallerPreferences(unittest.TestCase):
         jobs_o = {n.get("name"): n for n in ET.fromstring(res_off.stdout)}
         self.assertEqual(jobs_o["jciAAPA"].get("path"), "/jci/aapa/blmjciaapa.so")
         self.assertIsNone(jobs_o["jciAAPA"].get("sched_priority"))
+        self.assertEqual(jobs_o["aap_service"].get("path"), "/usr/bin/aap_service")
         self.assertIsNone(jobs_o["aap_service"].get("sched_priority"))
         self.assertEqual(jobs_o["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", jobs_o)
@@ -1007,10 +1017,17 @@ class InstallerPreferences(unittest.TestCase):
         self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs_o["start_network"]])
         self.assertNotIn("open_connect_wireless", [d.get("value") for d in jobs_o["start_wifi"]])
 
-        # Fail closed when blm_nms_svc path is unexpected or sched_priority is already claimed.
+        # Fail closed when blm_nms_svc or aap_service path is unexpected or sched_priority is already claimed.
         self.assertNotEqual(
             self.compose(
                 self.profile(False).replace("/jci/nms/blm_nms.so", "/wrong/nms.so"), cfg_indep
+            ).returncode,
+            0,
+        )
+        self.assertNotEqual(
+            self.compose(
+                self.profile(False).replace("/usr/bin/aap_service", "/wrong/aap_service"),
+                cfg_indep,
             ).returncode,
             0,
         )

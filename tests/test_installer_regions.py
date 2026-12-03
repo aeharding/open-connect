@@ -374,6 +374,7 @@ def _build_region_env(td: Path, reg: dict, *, include_preset: str | None = None)
         "startup-hook.sh",
         "startup-join.sh",
         "carplayd-wrap.sh",
+        "aap-service-wrap.sh",
         "nng-speed.sh",
         "system-hook.js",
         "base-logging.js",
@@ -410,6 +411,7 @@ def _build_region_env(td: Path, reg: dict, *, include_preset: str | None = None)
         "touch-disable.so",
         "aa.so",
         "aa-nms.so",
+        "aa-tcp.so",
         "carplay-touch.so",
         "carplay-dialog.so",
         "usbmgr.so",
@@ -586,6 +588,15 @@ class RegionalEndToEndMatrixTest(unittest.TestCase):
                 self.assertEqual(
                     sorted(p.name for p in staged_vui.iterdir()),
                     sorted(vui_list),
+                )
+                self.assertIn('path="/tmp/open-connect/feature/aap_service"', sm_norm)
+                self.assertTrue((root / "tmp/open-connect/feature/aa-tcp.so").is_file())
+                self.assertEqual(
+                    (root / "tmp/open-connect/feature/aa-tcp.so").stat().st_mode & 0o777, 0o755
+                )
+                self.assertTrue((root / "tmp/open-connect/feature/aap_service").is_file())
+                self.assertEqual(
+                    (root / "tmp/open-connect/feature/aap_service").stat().st_mode & 0o777, 0o700
                 )
 
                 # 3. Settings API toggle (`siriusxm=0`) re-renders cleanly per region

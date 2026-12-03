@@ -28,13 +28,13 @@ cp "$1" cmu/installer/usb-root/jci-autoupdate "$out/usb/$root_dir/"
 package=$out/usb/$root_dir/open-connect
 mkdir "$package"
 for file in run.sh session.sh service.sh usb-service.sh loader.js runtime.js maintenance.js dialog.js settings.js carplay.js \
-    console.sh startup-hook.sh startup-join.sh carplayd-wrap.sh nng-speed.sh \
+    console.sh startup-hook.sh startup-join.sh carplayd-wrap.sh aap-service-wrap.sh nng-speed.sh \
     system-hook.js base-logging.js defer-gap2.sh defer-nav.sh ui-profile.awk ui-modules.tsv wireless.sh wireless-device.awk preferences.awk services.tsv sm-profile.awk KENATIA-LICENSE; do
     cp "cmu/installer/$file" "$package/$file"
 done
 printf '%s\n' "$version" > "$package/VERSION"
 cp cmu/features/disclaimer/layout.txt "$package/layout.txt"
-for file in api install flush boot-select ignition touch-disable.so carplay-touch.so carplay-dialog.so aa.so aa-nms.so usbmgr.so native.bin branch.bin sizes.bin layout.bin vui-path.bin mmui-path.bin mmui-sizes.bin mmui-length.bin mmui-pointer.bin mmui-count-pointer.bin; do
+for file in api install flush boot-select ignition touch-disable.so carplay-touch.so carplay-dialog.so aa.so aa-nms.so aa-tcp.so usbmgr.so native.bin branch.bin sizes.bin layout.bin vui-path.bin mmui-path.bin mmui-sizes.bin mmui-length.bin mmui-pointer.bin mmui-count-pointer.bin; do
     cp "$out/$file" "$package/$file"
 done
 cp LICENSE "$package/LICENSE"

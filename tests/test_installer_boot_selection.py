@@ -210,8 +210,10 @@ class NativeBootSelection(unittest.TestCase):
             "carplay-dialog.so",
             "aa.so",
             "aa-nms.so",
+            "aa-tcp.so",
             "usbmgr.so",
             "carplayd-wrap.sh",
+            "aap-service-wrap.sh",
             "nng-speed.sh",
             "api",
             "install",
@@ -3353,6 +3355,8 @@ class NativeBootSelection(unittest.TestCase):
                     )
                 self.assertFalse((self.ram / "feature/aa-wireless.on").exists())
                 self.assertFalse((self.ram / "feature/aa-nms.so").exists())
+                self.assertFalse((self.ram / "feature/aa-tcp.so").exists())
+                self.assertFalse((self.ram / "feature/aap_service").exists())
 
     def test_aa_wireless_stages_aa_nms_and_wireless_helper_by_mode(self):
         for wireless, aa_wireless, aa_touch, aa_svc in (
@@ -3384,6 +3388,20 @@ class NativeBootSelection(unittest.TestCase):
                 self.assertEqual((self.ram / "feature/aa.so").is_file(), aa_t or aa_w)
                 self.assertEqual((self.ram / "feature/aa-touch.on").is_file(), aa_t)
                 self.assertEqual((self.ram / "feature/aa-wireless.on").is_file(), aa_w)
+                aa_tcp = self.ram / "feature/aa-tcp.so"
+                aap_wrap = self.ram / "feature/aap_service"
+                if aa_w:
+                    self.assertTrue(aa_tcp.is_file() and not aa_tcp.is_symlink())
+                    self.assertEqual(aa_tcp.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(aa_tcp.read_bytes(), (self.package / "aa-tcp.so").read_bytes())
+                    self.assertTrue(aap_wrap.is_file() and not aap_wrap.is_symlink())
+                    self.assertEqual(aap_wrap.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(
+                        aap_wrap.read_bytes(), (self.package / "aap-service-wrap.sh").read_bytes()
+                    )
+                else:
+                    self.assertFalse(aa_tcp.exists())
+                    self.assertFalse(aap_wrap.exists())
                 for aa_comp in ("wl128x-fw-4-sr.bin", "BdsConfiguration.xml", "jci-fw.sh"):
                     lnk = self.ram / "feature" / aa_comp
                     if aa_w:

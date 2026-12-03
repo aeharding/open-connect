@@ -95,6 +95,8 @@ omit_service {
     }
     if(sm_name=="aap_service" && aa_wireless) {
         aap_svc_prio++
+        if(attribute("path")!="/usr/bin/aap_service") refuse()
+        put_attribute("path","/tmp/open-connect/feature/aap_service")
         append_attribute("sched_priority","-15")
     }
     if(sm_name=="stage_1") stage++

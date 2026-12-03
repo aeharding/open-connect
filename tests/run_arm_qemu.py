@@ -461,6 +461,7 @@ def part_a_unmodified_release(work: Path, release_dir: Path, busybox: Path) -> N
             "carplay-dialog.so",
             "aa.so",
             "aa-nms.so",
+            "aa-tcp.so",
             "usbmgr.so",
         )
         for name in bins:
@@ -1197,6 +1198,8 @@ def part_b_full_lifecycle(
         assert not (ram / "feature/aa-wireless.on").exists()
         assert not (ram / "feature/hud-nav.on").exists()
         assert not (ram / "feature/aa-nms.so").exists()
+        assert not (ram / "feature/aa-tcp.so").exists()
+        assert not (ram / "feature/aap_service").exists()
         assert not (ram / "feature/usbmgr.so").exists()
         assert not (ram / "feature/prefer-wireless-cp.on").exists()
         assert not (ram / "feature/prefer-wireless-aa.on").exists()

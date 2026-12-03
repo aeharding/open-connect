@@ -741,6 +741,7 @@ static uint8_t g_last_en_info[2184];
 /* Synchronization hooks for deterministic concurrency tests (R2 Findings #1 & #2). */
 static int g_en_pause = 0;
 static int g_en_in_flight = 0;
+static int g_dis_pause = 0;
 static int g_dis_hook_mode = 0; /* 1 = inject 0x0300, 2 = signal & wait for destroy */
 static int g_dis_in_flight = 0;
 
@@ -779,6 +780,14 @@ static void blm_disabled_cb(void *dm_h, const void *dev_info, const void *cause,
     if (hook == 2) {
         g_dis_in_flight = 1;
         pthread_cond_broadcast(&g_cb_cv);
+    }
+    if (g_dis_pause) {
+        g_dis_in_flight = 1;
+        pthread_cond_broadcast(&g_cb_cv);
+        while (g_dis_pause) {
+            pthread_cond_wait(&g_cb_cv, &g_mu);
+        }
+        g_dis_in_flight = 0;
     }
     pthread_mutex_unlock(&g_mu);
     if (hook == 1) {
@@ -1446,14 +1455,26 @@ int main(int argc, char **argv) {
     wait_cond(&g_en_calls, 7, __LINE__);
     assert(g_en_bca_locked[6] == 0); /* receiver was ALREADY unlocked when replacement en_cb ran! */
     assert(g_bca_unlock_calls >= unlk_reconn + 1 && g_bca_lock_state == 0);
+    /* 4b. Rapid 0x0303 -> 0x0300 before wakeup must NOT emit a zombie en_cb (Blocker #3).
+     *     Pause inside blm_disabled_cb (holding g_dm_cb_lock) so both callbacks are
+     *     guaranteed to coalesce before the supervisor loops back to read g_pending_ev. */
+    pthread_mutex_lock(&g_mu);
+    g_dis_pause = 1;
+    g_dis_in_flight = 0;
+    pthread_mutex_unlock(&g_mu);
     g_captured_status_cb(NULL, tcp_disc);
+    pthread_mutex_lock(&g_mu);
+    while (!g_dis_in_flight) pthread_cond_wait(&g_cb_cv, &g_mu);
+    pthread_mutex_unlock(&g_mu);
     wait_cond(&g_dis_calls, 7, __LINE__);
-
-    /* 4b. Rapid 0x0303 -> 0x0300 before wakeup must NOT emit a zombie en_cb (Blocker #3). */
     int en_4b = g_en_calls;
     int dis_4b = g_dis_calls;
     g_captured_status_cb(NULL, tcp_conn);
     g_captured_status_cb(NULL, tcp_disc);
+    pthread_mutex_lock(&g_mu);
+    g_dis_pause = 0;
+    pthread_cond_broadcast(&g_cb_cv);
+    pthread_mutex_unlock(&g_mu);
     usleep(80000);
     assert(g_en_calls == en_4b && g_dis_calls == dis_4b);
 

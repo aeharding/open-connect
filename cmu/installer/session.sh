@@ -20,6 +20,7 @@ if test "${1:-}" = --diag-body; then
         tcp_slow_start_after_idle:/proc/sys/net/ipv4/tcp_slow_start_after_idle \
         tcp_thin_dupack:/proc/sys/net/ipv4/tcp_thin_dupack \
         tcp_thin_linear_timeouts:/proc/sys/net/ipv4/tcp_thin_linear_timeouts \
+        tcp_no_metrics_save:/proc/sys/net/ipv4/tcp_no_metrics_save \
         wlan0_txqlen:/sys/class/net/wlan0/tx_queue_len \
         usb_role_mode:/proc/driver/usbroleswitch/0/mode; do
         p=${kv#*:}
@@ -265,7 +266,7 @@ if test "${1:-}" = --diag-body; then
                 (/CMU_NATIVE_BYPASS|QuickStart|Disclaimer|IntroAnimation|CarPlay|carplayd|AirPlay|AAPA|aap_service|VBS|HUD|NAVI|Navi|jcinavi|NNG|Route|devmgr|ipod|wl12|wlcore|hostapd|open-connect|TouchScreen|HIDReport|BLUEGO|BDS|TUI|tuireader|evdev|InputKnob|InputTouch|PressKey|SelectDevice|ScreenResource|USBMGR|usbmgr|AOA|BCA|CDRP|NMS|PowerSource|ChargingThreshold|usbroleswitch/ ||
                  /BTHF|BTAUDIO|A2DP|AVRCP|(^|[^A-Z])SCO([^A-Z]|$)|AudioManagement|audio_manager|audioMgr|AudioFocus|xse>AM>|xse>AP>|SourceSelect|VolumeStatus|MuteStatus|LastModeStatus|DipoCheckResult|AudioResource|HoldingAudio|MainHighAudio|PlatformAudio|ALSA|xrun|underrun|PowerMgr|Shutdown|Watchdog|OOM|Out of memory|SIGSEGV|segfault|sm_svclauncher/) &&
                 !/UnderSpeed|ExceedSpeed|Unknown context CarPlayUI|LimitedUI not change|AudioFocusChangeNotify.*not support|Ignore this event\. because the same entityType\.|ScreenResourceState\.cpp:432 SelectDevice.*not support|Received TAU status:0([^0-9xX]|$)/ &&
-                (!/Info .*\[PlatformAudio\] ### CarPlayAudio(Prepare|Start|Stop|ConnectionStatus Notify Success)/ || /TUI|tuireader|errno|Error/) &&
+                (!/Info .*\[PlatformAudio\] ### CarPlayAudioConnectionStatus Notify Success/ || /TUI|tuireader|errno|Error/) &&
                 tolower($0) !~ d
             ' | tail -n "$log_cap" || :
     fi

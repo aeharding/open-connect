@@ -2,6 +2,7 @@
 
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,7 @@ class CarPlayHudNavigation(unittest.TestCase):
         harness.write_text(
             r"""
 #include <assert.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -117,6 +119,11 @@ extern void oc_test_cp_hud_map_distance(int has_meters, uint32_t dist_meters, in
                                         uint32_t iap2_unit, uint16_t *tenths_out,
                                         uint8_t *unit_out);
 extern uint32_t oc_test_cp_hud_worker_iters(void);
+extern uint32_t oc_test_cp_hud_worker_done(void);
+extern uint32_t oc_test_cp_hud_worker_seq(void);
+extern uint32_t oc_test_cp_hud_desired_seq(void);
+extern void oc_test_cp_hud_advance_mono_ms(uint32_t delta_ms);
+extern void oc_test_cp_hud_freeze_mono(int freeze);
 extern void oc_test_cp_hud_set_diag_paths(const char *path, const char *tmp_path);
 extern uint32_t oc_test_cp_hud_diag_writes(void);
 extern void oc_test_cp_hud_diag_write(void);
@@ -245,6 +252,7 @@ static int g_start_called_before_open;
 static int g_fail_msg1;
 static int g_fail_msg2;
 static int g_msg1_failures_seen;
+static int g_msg2_failures_seen;
 static rec_t g_recs[128];
 static int g_rec_count;
 
@@ -338,6 +346,8 @@ int mock_cp_hud_send_msg2(const char *street, uint8_t sync_bit) {
     pthread_mutex_lock(&g_mu);
     if (g_fail_msg2) {
         g_fail_msg2 = 0;
+        ++g_msg2_failures_seen;
+        pthread_cond_broadcast(&g_cv);
         pthread_mutex_unlock(&g_mu);
         return 0;
     }
@@ -362,6 +372,7 @@ static void reset_mocks(void) {
     g_fail_msg1 = 0;
     g_fail_msg2 = 0;
     g_msg1_failures_seen = 0;
+    g_msg2_failures_seen = 0;
     g_start_calls = 0;
     g_start_rc = 1;
     g_last_comp_id = 0u;
@@ -369,9 +380,15 @@ static void reset_mocks(void) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static uint64_t host_mono_ms(void) {
+    struct timespec ts;
+    assert(clock_gettime(CLOCK_MONOTONIC, &ts) == 0);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
 static struct timespec make_deadline(int timeout_ms) {
     struct timespec dl;
-    clock_gettime(CLOCK_REALTIME, &dl);
+    assert(clock_gettime(CLOCK_REALTIME, &dl) == 0);
     dl.tv_sec += timeout_ms / 1000;
     dl.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
     if (dl.tv_nsec >= 1000000000L) {
@@ -381,31 +398,102 @@ static struct timespec make_deadline(int timeout_ms) {
     return dl;
 }
 
+static int get_rec_count(void) {
+    pthread_mutex_lock(&g_mu);
+    int n = g_rec_count;
+    pthread_mutex_unlock(&g_mu);
+    return n;
+}
+
 static int wait_recs(int target, int timeout_ms) {
     struct timespec dl = make_deadline(timeout_ms);
     pthread_mutex_lock(&g_mu);
     while (g_rec_count < target) {
-        if (pthread_cond_timedwait(&g_cv, &g_mu, &dl) != 0) break;
+        int rc = pthread_cond_timedwait(&g_cv, &g_mu, &dl);
+        if (rc == ETIMEDOUT) break;
+        assert(rc == 0 || rc == EINTR);
     }
     int n = g_rec_count;
     pthread_mutex_unlock(&g_mu);
     return n;
 }
 
-static int wait_msg1_failures(int target, int timeout_ms) {
-    struct timespec dl = make_deadline(timeout_ms);
+static void wait_recs_eq(int target, int line) {
+    int n = wait_recs(target, 4000);
+    if (n != target) {
+        fprintf(stderr, "line %d: expected rec_count == %d, got %d\n", line, target, n);
+        assert(n == target);
+    }
+}
+
+static void wait_msg1_failures_ge(int target, int line) {
+    struct timespec dl = make_deadline(4000);
     pthread_mutex_lock(&g_mu);
     while (g_msg1_failures_seen < target) {
-        if (pthread_cond_timedwait(&g_cv, &g_mu, &dl) != 0) break;
+        int rc = pthread_cond_timedwait(&g_cv, &g_mu, &dl);
+        if (rc == ETIMEDOUT) break;
+        assert(rc == 0 || rc == EINTR);
     }
     int n = g_msg1_failures_seen;
     pthread_mutex_unlock(&g_mu);
-    return n;
+    if (n < target) {
+        fprintf(stderr, "line %d: expected msg1_failures >= %d, got %d\n", line, target, n);
+        assert(n >= target);
+    }
 }
 
-static void sleep_ms(int ms) {
-    struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
-    nanosleep(&ts, NULL);
+static void wait_msg2_failures_ge(int target, int line) {
+    struct timespec dl = make_deadline(4000);
+    pthread_mutex_lock(&g_mu);
+    while (g_msg2_failures_seen < target) {
+        int rc = pthread_cond_timedwait(&g_cv, &g_mu, &dl);
+        if (rc == ETIMEDOUT) break;
+        assert(rc == 0 || rc == EINTR);
+    }
+    int n = g_msg2_failures_seen;
+    pthread_mutex_unlock(&g_mu);
+    if (n < target) {
+        fprintf(stderr, "line %d: expected msg2_failures >= %d, got %d\n", line, target, n);
+        assert(n >= target);
+    }
+}
+
+static void sleep_ms(uint32_t ms) {
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(ms / 1000u);
+    req.tv_nsec = (long)(ms % 1000u) * 1000000L;
+    while (nanosleep(&req, &rem) != 0 && errno == EINTR) {
+        req = rem;
+    }
+}
+
+static void wait_worker_settled(int line) {
+    uint32_t target = oc_test_cp_hud_desired_seq();
+    uint64_t start = host_mono_ms();
+    for (;;) {
+        uint32_t cur = oc_test_cp_hud_worker_seq();
+        if ((int32_t)(cur - target) >= 0) return;
+        if (host_mono_ms() - start >= 4000ULL) {
+            fprintf(stderr, "line %d: worker did not settle to seq %u (cur=%u)\n",
+                    line, target, cur);
+            assert(0);
+        }
+        sleep_ms(1u);
+    }
+}
+
+static void wait_worker_done(uint32_t target, int line) {
+    uint64_t start = host_mono_ms();
+    for (;;) {
+        uint32_t cur = oc_test_cp_hud_worker_done();
+        if ((int32_t)(cur - target) >= 0) return;
+        if (host_mono_ms() - start >= 4000ULL) {
+            fprintf(stderr, "line %d: worker done did not reach %u (cur=%u)\n",
+                    line, target, cur);
+            assert(0);
+        }
+        sleep_ms(1u);
+    }
 }
 
 static void make_dev_info(uint8_t buf[0x84c], void *dev_h, uint32_t notify_state) {
@@ -738,13 +826,13 @@ static void test_lifecycle_cache_and_recovery(void) {
     rg1.maneuver_list_count = 1u;
     g_cb(proc, other_dev, ctx, &rg1);
     assert(g_orig_g_calls == 1);
-    sleep_ms(20);
+    sleep_ms(20u);
     assert(wait_recs(1, 10) == 0);
 
     /* 5. Real active session: Maneuver 1 arrives before Guidance 1 -> emits Turn Left 0.4 mi "Main St" */
     m_cb(proc, dev, ctx, &mn1);
     g_cb(proc, dev, ctx, &rg1);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(g_recs[0].kind == 1 && g_recs[0].maneuver == OC_HUD_ICON_TURN_LEFT &&
            g_recs[0].dist_tenths == 4u && g_recs[0].dist_unit == OC_HUD_UNIT_MI &&
            g_recs[0].sync_bit == 1u);
@@ -756,12 +844,13 @@ static void test_lifecycle_cache_and_recovery(void) {
     rg1.dist_to_next_str_len = 3u;
     rg1.dist_to_next_units = 4u; /* ft */
     g_cb(proc, dev, ctx, &rg1);
-    assert(wait_recs(3, 1000) == 3);
+    wait_recs_eq(3, __LINE__);
     assert(g_recs[2].kind == 1 && g_recs[2].dist_tenths == 5000u &&
            g_recs[2].dist_unit == OC_HUD_UNIT_FT && g_recs[2].sync_bit == 1u);
 
     /* 7. Uncached maneuver transition coalescing (NO blanking zero-clear flash when Maneuver 2
-     *    arrives within the 50 ms coalesce window after Guidance 2!) */
+     *    arrives within the coalesce window after Guidance 2!) */
+    oc_test_cp_hud_freeze_mono(1);
     t_guidance_t rg2;
     memset(&rg2, 0, sizeof(rg2));
     rg2.valid_info = (1u << 1) | (1u << 4) | (1u << 11) | (1u << 12) | (1u << 13);
@@ -774,7 +863,12 @@ static void test_lifecycle_cache_and_recovery(void) {
     rg2.maneuver_list[0] = 2u;
     rg2.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg2);
-    sleep_ms(10); /* well inside 60 ms test coalesce window */
+    wait_worker_settled(__LINE__);
+    /* Advance halfway into the 60 ms coalesce window; worker must keep holding without clearing. */
+    uint32_t d_hold = oc_test_cp_hud_worker_done();
+    oc_test_cp_hud_advance_mono_ms(30u);
+    wait_worker_done(d_hold + 1u, __LINE__);
+    assert(get_rec_count() == 3);
 
     t_maneuver_t mn2;
     memset(&mn2, 0, sizeof(mn2));
@@ -782,7 +876,8 @@ static void test_lifecycle_cache_and_recovery(void) {
     mn2.index = 2u;
     mn2.maneuver_type = 25u; /* ARRIVE_AT_DESTINATION_RIGHT -> dest_name fallback */
     m_cb(proc, dev, ctx, &mn2);
-    assert(wait_recs(5, 1000) == 5);
+    oc_test_cp_hud_freeze_mono(0);
+    wait_recs_eq(5, __LINE__);
     /* Directly transitioned to Destination Right with SyncBit=2, ZERO intermediate clear! */
     assert(g_recs[3].kind == 1 && g_recs[3].maneuver == OC_HUD_ICON_DEST_RIGHT &&
            g_recs[3].dist_tenths == 1000u && g_recs[3].dist_unit == OC_HUD_UNIT_FT &&
@@ -794,34 +889,45 @@ static void test_lifecycle_cache_and_recovery(void) {
     t_guidance_t rg_miss = rg2;
     rg_miss.maneuver_list[0] = 99u; /* uncached, never delivered */
     g_cb(proc, dev, ctx, &rg_miss);
-    assert(wait_recs(7, 1000) == 7);
+    wait_recs_eq(7, __LINE__);
     assert(g_recs[5].kind == 1 && g_recs[5].maneuver == 0u && g_recs[5].sync_bit == 0u);
     assert(g_recs[6].kind == 2 && g_recs[6].street[0] == '\0');
 
     /* Restore maneuver 2 for dedup-revert idle test */
     g_cb(proc, dev, ctx, &rg2);
-    assert(wait_recs(9, 1000) == 9);
+    wait_recs_eq(9, __LINE__);
     assert(g_recs[7].kind == 1 && g_recs[7].maneuver == OC_HUD_ICON_DEST_RIGHT);
 
     /* 9. Dedup-revert idle regression: emit(A) ok -> emit(B) fail_msg1 -> revert to A -> idle */
+    oc_test_cp_hud_freeze_mono(1);
     pthread_mutex_lock(&g_mu);
     g_fail_msg1 = 1;
     pthread_mutex_unlock(&g_mu);
     memcpy(rg2.dist_to_next_str, "200", 3);
     g_cb(proc, dev, ctx, &rg2);
-    assert(wait_msg1_failures(1, 1000) == 1);
+    wait_msg1_failures_ge(1, __LINE__);
+    wait_worker_settled(__LINE__);
     memcpy(rg2.dist_to_next_str, "100", 3);
     g_cb(proc, dev, ctx, &rg2);
-    sleep_ms(120);
+    wait_worker_settled(__LINE__);
+    uint32_t d_unfreeze = oc_test_cp_hud_worker_done();
+    oc_test_cp_hud_freeze_mono(0);
+    wait_worker_done(d_unfreeze + 1u, __LINE__);
     uint32_t it_before = oc_test_cp_hud_worker_iters();
-    sleep_ms(120);
+    sleep_ms(180u); /* > 2x RECONNECT_MS (80 ms): leaked retry_pending would busy-spin */
     uint32_t it_after = oc_test_cp_hud_worker_iters();
-    assert(it_after - it_before <= 2u);
+    if (it_after - it_before > 3u) {
+        fprintf(stderr, "line %d: worker not idle after dedup-revert (iters delta=%u)\n",
+                __LINE__, it_after - it_before);
+        assert(it_after - it_before <= 3u);
+    }
     pthread_mutex_lock(&g_mu);
     int cur_recs = g_rec_count;
+    int fails_seen = g_msg1_failures_seen;
     g_fail_msg1 = 0;
     pthread_mutex_unlock(&g_mu);
     assert(cur_recs == 9);
+    assert(fails_seen == 1);
 
     /* 10. Wired USB disconnect via DisabledCap_Callback (NO SessionStopped, NO CloseDevice):
      *     Unrelated other_dev does NOT clear; active dev clears immediately AND late queued
@@ -832,19 +938,19 @@ static void test_lifecycle_cache_and_recovery(void) {
     make_dev_info(di_active, dev, 9u);
     dis_cb(proc, di_other, NULL, ctx);
     assert(g_orig_dis_calls == 1);
-    sleep_ms(20);
+    sleep_ms(20u);
     assert(wait_recs(10, 10) == 9); /* still active */
 
     dis_cb(proc, di_active, NULL, ctx);
     assert(g_orig_dis_calls == 2);
-    assert(wait_recs(11, 1000) == 11);
+    wait_recs_eq(11, __LINE__);
     assert(g_recs[9].kind == 1 && g_recs[9].maneuver == 0u && g_recs[9].sync_bit == 0u);
     assert(g_recs[10].kind == 2 && g_recs[10].street[0] == '\0');
 
     /* Late queued callbacks after DisabledCap must NOT resurrect HUD */
     m_cb(proc, dev, ctx, &mn1);
     g_cb(proc, dev, ctx, &rg1);
-    sleep_ms(30);
+    sleep_ms(30u);
     assert(wait_recs(12, 10) == 11);
 
     /* 11. Handle reuse across sessions: reopening the SAME dev pointer clears prior session's
@@ -854,11 +960,12 @@ static void test_lifecycle_cache_and_recovery(void) {
     assert(g_start_calls == 1);
     /* Guidance referencing old index=1 without new Maneuver 1 must NOT paint stale Main St! */
     g_cb(proc, dev, ctx, &rg1);
-    sleep_ms(80);
+    wait_worker_settled(__LINE__);
+    sleep_ms(80u);
     assert(wait_recs(1, 10) == 0);
     /* New Maneuver 1 + Guidance 1 works fresh */
     m_cb(proc, dev, ctx, &mn1);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(g_recs[0].kind == 1 && g_recs[0].maneuver == OC_HUD_ICON_TURN_LEFT);
     assert(g_recs[1].kind == 2 && strcmp(g_recs[1].street, "Main St") == 0);
 
@@ -867,12 +974,12 @@ static void test_lifecycle_cache_and_recovery(void) {
     make_dev_info(di_act, dev, 8u);
     ntf_cb(proc, di_act, 0u, ctx);
     assert(g_orig_ntf_calls == 1);
-    sleep_ms(20);
+    sleep_ms(20u);
     assert(wait_recs(3, 10) == 2);
 
     ntf_cb(proc, di_active, 0u, ctx);
     assert(g_orig_ntf_calls == 2);
-    assert(wait_recs(4, 1000) == 4);
+    wait_recs_eq(4, __LINE__);
     assert(g_recs[2].kind == 1 && g_recs[2].maneuver == 0u);
     assert(g_recs[3].kind == 2 && g_recs[3].street[0] == '\0');
 
@@ -880,20 +987,24 @@ static void test_lifecycle_cache_and_recovery(void) {
      *     even after partial emit failure (msg1 ok, msg2 fail), and never calls StopNavi. */
     reset_mocks();
     assert(eDevMgrOpenDevice(proc, dev) == 1);
+    oc_test_cp_hud_freeze_mono(1);
     pthread_mutex_lock(&g_mu);
     g_fail_msg2 = 1;
     pthread_mutex_unlock(&g_mu);
     m_cb(proc, dev, ctx, &mn1);
     g_cb(proc, dev, ctx, &rg1);
-    assert(wait_recs(1, 1000) == 1);
+    wait_msg2_failures_ge(1, __LINE__);
+    wait_worker_settled(__LINE__);
+    assert(get_rec_count() == 1);
     t_session_status_t st_stop = { 0u, 3u, 1u, 0u };
     assert(eDevMgrSessionStatusUpdate(proc, NULL, &st_stop) == 1);
-    assert(wait_recs(3, 1000) == 3);
+    oc_test_cp_hud_freeze_mono(0);
+    wait_recs_eq(3, __LINE__);
     assert(g_recs[1].kind == 1 && g_recs[1].maneuver == 0u && g_recs[1].sync_bit == 0u);
     assert(g_recs[2].kind == 2 && g_recs[2].street[0] == '\0');
     /* Late callbacks after SessionStopped ignored */
     g_cb(proc, dev, ctx, &rg1);
-    sleep_ms(30);
+    sleep_ms(30u);
     assert(wait_recs(4, 10) == 3);
 
     /* 14. CloseDevice clears active HUD and blocks late callbacks */
@@ -901,12 +1012,12 @@ static void test_lifecycle_cache_and_recovery(void) {
     assert(eDevMgrOpenDevice(proc, dev) == 1);
     m_cb(proc, dev, ctx, &mn1);
     g_cb(proc, dev, ctx, &rg1);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(eDevMgrCloseDevice(proc, dev) == 1);
-    assert(wait_recs(4, 1000) == 4);
+    wait_recs_eq(4, __LINE__);
     assert(g_recs[2].kind == 1 && g_recs[2].maneuver == 0u);
     g_cb(proc, dev, ctx, &rg1);
-    sleep_ms(30);
+    sleep_ms(30u);
     assert(wait_recs(5, 10) == 4);
 
     /* 15. DeRegisterProcess synchronously clears active HUD and joins worker */
@@ -914,9 +1025,9 @@ static void test_lifecycle_cache_and_recovery(void) {
     assert(eDevMgrOpenDevice(proc, dev) == 1);
     m_cb(proc, dev, ctx, &mn1);
     g_cb(proc, dev, ctx, &rg1);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(eDevMgrDeRegisterProcess(proc, 8u) == 1);
-    assert(g_rec_count == 4);
+    assert(get_rec_count() == 4);
     assert(g_recs[2].kind == 1 && g_recs[2].maneuver == 0u);
     assert(g_recs[3].kind == 2 && g_recs[3].street[0] == '\0');
 }
@@ -983,7 +1094,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
         rg.maneuver_list[0] = check_idxs[k];
         rg.maneuver_list_count = 1u;
         g_cb(proc, dev, ctx, &rg);
-        assert(wait_recs((k + 1) * 2, 1000) == (k + 1) * 2);
+        wait_recs_eq((k + 1) * 2, __LINE__);
         char expect_road[32];
         snprintf(expect_road, sizeof(expect_road), "Turn %u", (unsigned)check_idxs[k]);
         assert(g_recs[k * 2].kind == 1 &&
@@ -994,7 +1105,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
 
     /* B. >256 maneuvers (270 turns) pre-sent before Guidance: earliest turns 0, 1, 200 survive */
     assert(eDevMgrCloseDevice(proc, dev) == 1);
-    assert(wait_recs(10, 1000) == 10);
+    wait_recs_eq(10, __LINE__);
     reset_mocks();
     assert(eDevMgrOpenDevice(proc, dev) == 1);
     for (uint16_t i = 0u; i < 270u; ++i) {
@@ -1013,7 +1124,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
         rg.maneuver_list[0] = early_idxs[k];
         rg.maneuver_list_count = 1u;
         g_cb(proc, dev, ctx, &rg);
-        assert(wait_recs((k + 1) * 2, 1000) == (k + 1) * 2);
+        wait_recs_eq((k + 1) * 2, __LINE__);
         char expect_road[32];
         snprintf(expect_road, sizeof(expect_road), "Long %u", (unsigned)early_idxs[k]);
         assert(g_recs[k * 2 + 1].kind == 2 && strcmp(g_recs[k * 2 + 1].street, expect_road) == 0);
@@ -1021,7 +1132,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
 
     /* C. True LRU on hit + evicting already-passed (< g_active_idx) before upcoming turns */
     assert(eDevMgrCloseDevice(proc, dev) == 1);
-    assert(wait_recs(8, 1000) == 8);
+    wait_recs_eq(8, __LINE__);
     reset_mocks();
     assert(eDevMgrOpenDevice(proc, dev) == 1);
     for (uint16_t i = 0u; i < 256u; ++i) {
@@ -1041,7 +1152,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
         rg.maneuver_list[0] = hits[k];
         rg.maneuver_list_count = 1u;
         g_cb(proc, dev, ctx, &rg);
-        assert(wait_recs((k + 1) * 2, 1000) == (k + 1) * 2);
+        wait_recs_eq((k + 1) * 2, __LINE__);
     }
     /* Advance active turn to 10 with maneuver_list = [10, 11, 12] */
     t_guidance_t rg10;
@@ -1053,7 +1164,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
     rg10.maneuver_list[2] = 12u;
     rg10.maneuver_list_count = 3u;
     g_cb(proc, dev, ctx, &rg10);
-    assert(wait_recs(10, 1000) == 10);
+    wait_recs_eq(10, __LINE__);
     assert(strcmp(g_recs[9].street, "Step 10") == 0);
 
     /* Insert 9 new maneuvers (256..264): must evict 3..9 (7) then 2 (1) then 1 (1), leaving 0! */
@@ -1073,20 +1184,20 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
     rg0.maneuver_list[0] = 0u;
     rg0.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg0);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(g_recs[0].maneuver == OC_HUD_ICON_TURN_LEFT && strcmp(g_recs[1].street, "Step 0") == 0);
 
     /* Verify 2 (older passed turn) WAS evicted (coalesce expires -> zero clear) */
     t_guidance_t rg2 = rg0;
     rg2.maneuver_list[0] = 2u;
     g_cb(proc, dev, ctx, &rg2);
-    assert(wait_recs(4, 1000) == 4);
+    wait_recs_eq(4, __LINE__);
     assert(g_recs[2].kind == 1 && g_recs[2].maneuver == 0u);
 
     /* Restore active 10 [10, 11, 12], push 10 more turns 265..274 -> 10, 11, 12, 13 all survive! */
     reset_mocks();
     g_cb(proc, dev, ctx, &rg10);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(strcmp(g_recs[1].street, "Step 10") == 0);
     for (uint16_t i = 265u; i < 275u; ++i) {
         t_maneuver_t mn;
@@ -1100,7 +1211,7 @@ static void test_h1_maneuver_cache_capacity_lru_and_eviction(void) {
         t_guidance_t rg = rg0;
         rg.maneuver_list[0] = keep_idxs[k];
         g_cb(proc, dev, ctx, &rg);
-        assert(wait_recs(2 + (k + 1) * 2, 1000) == 2 + (k + 1) * 2);
+        wait_recs_eq(2 + (k + 1) * 2, __LINE__);
         char expect_road[32];
         snprintf(expect_road, sizeof(expect_road), "Step %u", (unsigned)keep_idxs[k]);
         assert(strcmp(g_recs[2 + k * 2 + 1].street, expect_road) == 0);
@@ -1148,7 +1259,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.maneuver_list[0] = 1u;
     rg.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(g_recs[0].dist_tenths == 5000u && g_recs[0].dist_unit == OC_HUD_UNIT_FT);
 
     /* 2. Delta omitting unchanged DIST_UNITS (only DIST_NEXT + DIST_STR): stays FT, NOT 122 m! */
@@ -1158,7 +1269,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     memcpy(rg.dist_to_next_str, "400", 3);
     rg.dist_to_next_str_len = 3u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(3, 1000) == 3);
+    wait_recs_eq(3, __LINE__);
     assert(g_recs[2].kind == 1 && g_recs[2].dist_tenths == 4000u &&
            g_recs[2].dist_unit == OC_HUD_UNIT_FT);
 
@@ -1168,7 +1279,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     memcpy(rg.dist_to_next_str, "300", 3);
     rg.dist_to_next_str_len = 3u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(4, 1000) == 4);
+    wait_recs_eq(4, __LINE__);
     assert(g_recs[3].kind == 1 && g_recs[3].dist_tenths == 3000u &&
            g_recs[3].dist_unit == OC_HUD_UNIT_FT);
 
@@ -1177,7 +1288,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.valid_info = (1u << 12);
     rg.dist_to_next_units = 3u; /* YD */
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(5, 1000) == 5);
+    wait_recs_eq(5, __LINE__);
     assert(g_recs[4].kind == 1 && g_recs[4].dist_tenths == 3000u &&
            g_recs[4].dist_unit == OC_HUD_UNIT_YD);
 
@@ -1189,7 +1300,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.dist_to_next_str_len = 3u;
     rg.dist_to_next_units = 1u; /* MI */
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(6, 1000) == 6);
+    wait_recs_eq(6, __LINE__);
     assert(g_recs[5].kind == 1 && g_recs[5].dist_tenths == 5u &&
            g_recs[5].dist_unit == OC_HUD_UNIT_MI);
 
@@ -1197,7 +1308,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.valid_info = (1u << 10);
     rg.dist_to_next = 780u;
     g_cb(proc, dev, ctx, &rg);
-    sleep_ms(30);
+    sleep_ms(30u);
     assert(wait_recs(7, 10) == 6); /* no metric flip, no extra send! */
 
     /* 6. Cross-turn idx_changed keeps cached MI unit while clearing prior turn's dist_str */
@@ -1208,7 +1319,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.maneuver_list[0] = 2u;
     rg.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(8, 1000) == 8);
+    wait_recs_eq(8, __LINE__);
     assert(g_recs[6].kind == 1 && g_recs[6].maneuver == OC_HUD_ICON_TURN_RIGHT &&
            g_recs[6].dist_tenths == 3u && g_recs[6].dist_unit == OC_HUD_UNIT_MI);
     assert(g_recs[7].kind == 2 && strcmp(g_recs[7].street, "Pine St") == 0);
@@ -1219,7 +1330,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.maneuver_list[0] = 3u;
     rg.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(10, 1000) == 10);
+    wait_recs_eq(10, __LINE__);
     assert(g_recs[8].kind == 1 && g_recs[8].dist_tenths == 0u &&
            g_recs[8].dist_unit == OC_HUD_UNIT_NONE);
     memset(&rg, 0, sizeof(rg));
@@ -1227,7 +1338,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     memcpy(rg.dist_to_next_str, "0.2", 3);
     rg.dist_to_next_str_len = 3u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(11, 1000) == 11);
+    wait_recs_eq(11, __LINE__);
     assert(g_recs[10].kind == 1 && g_recs[10].dist_tenths == 2u &&
            g_recs[10].dist_unit == OC_HUD_UNIT_MI);
 
@@ -1236,7 +1347,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.valid_info = (1u << 1);
     rg.route_state = 0u; /* NO_ROUTE */
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(13, 1000) == 13);
+    wait_recs_eq(13, __LINE__);
     assert(g_recs[11].maneuver == 0u);
 
     m_cb(proc, dev, ctx, &mn1);
@@ -1249,7 +1360,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.maneuver_list[0] = 1u;
     rg.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(15, 1000) == 15);
+    wait_recs_eq(15, __LINE__);
     assert(g_recs[13].dist_tenths == 1520u && g_recs[13].dist_unit == OC_HUD_UNIT_M);
 
     /* 9. 256-byte non-NUL dist_to_next_str parsed cleanly & preserved across DIST_UNITS delta */
@@ -1260,7 +1371,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.dist_to_next_str_len = 256u;
     rg.dist_to_next_units = 1u; /* MI */
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(16, 1000) == 16);
+    wait_recs_eq(16, __LINE__);
     assert(g_recs[15].kind == 1 && g_recs[15].dist_tenths == 6u &&
            g_recs[15].dist_unit == OC_HUD_UNIT_MI);
 
@@ -1268,7 +1379,7 @@ static void test_h2_delta_distance_and_unit_semantics(void) {
     rg.valid_info = (1u << 12);
     rg.dist_to_next_units = 0u; /* KM */
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(17, 1000) == 17);
+    wait_recs_eq(17, __LINE__);
     assert(g_recs[16].kind == 1 && g_recs[16].dist_tenths == 6u &&
            g_recs[16].dist_unit == OC_HUD_UNIT_KM);
 
@@ -1306,7 +1417,7 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     rg.maneuver_list[0] = 0u;
     rg.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(2, 1000) == 2);
+    wait_recs_eq(2, __LINE__);
     assert(strcmp(g_recs[1].street, "Old St") == 0);
 
     /* Transition SET -> REROUTING clears HUD AND clears stale g_mn_cache! */
@@ -1315,16 +1426,21 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     rg_rr.valid_info = (1u << 1);
     rg_rr.route_state = 5u; /* REROUTING */
     g_cb(proc, dev, ctx, &rg_rr);
-    assert(wait_recs(4, 1000) == 4);
+    wait_recs_eq(4, __LINE__);
     assert(g_recs[2].maneuver == 0u);
 
     /* New route Guidance(SET, maneuver_list=[0]) arrives ahead of Maneuver(0):
      * must NOT flash stale "Old St"! Waits in coalesce until "New Ave" arrives. */
+    oc_test_cp_hud_freeze_mono(1);
     g_cb(proc, dev, ctx, &rg);
-    sleep_ms(15);
-    assert(wait_recs(5, 10) == 4); /* still holding, did NOT flash Old St! */
+    wait_worker_settled(__LINE__);
+    uint32_t d_rr = oc_test_cp_hud_worker_done();
+    oc_test_cp_hud_advance_mono_ms(15u);
+    wait_worker_done(d_rr + 1u, __LINE__);
+    assert(get_rec_count() == 4); /* still holding, did NOT flash Old St! */
     m_cb(proc, dev, ctx, &mn_new);
-    assert(wait_recs(6, 1000) == 6);
+    oc_test_cp_hud_freeze_mono(0);
+    wait_recs_eq(6, __LINE__);
     assert(g_recs[4].maneuver == OC_HUD_ICON_TURN_RIGHT);
     assert(strcmp(g_recs[5].street, "New Ave") == 0);
 
@@ -1335,7 +1451,7 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     rg_ld.valid_info = (1u << 1);
     rg_ld.route_state = 3u; /* LOADING */
     g_cb(proc, dev, ctx, &rg_ld);
-    assert(wait_recs(8, 1000) == 8);
+    wait_recs_eq(8, __LINE__);
     assert(g_recs[6].maneuver == 0u);
 
     t_maneuver_t mn_fresh;
@@ -1344,7 +1460,7 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     /* Repeated LOADING packet must NOT wipe mn_fresh */
     g_cb(proc, dev, ctx, &rg_ld);
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(10, 1000) == 10);
+    wait_recs_eq(10, __LINE__);
     assert(g_recs[8].maneuver == OC_HUD_ICON_SHARP_RIGHT);
     assert(strcmp(g_recs[9].street, "Fresh Blvd") == 0);
 
@@ -1361,7 +1477,7 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     rg_dist.maneuver_list[0] = 0u;
     rg_dist.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg_dist);
-    assert(wait_recs(11, 1000) == 11);
+    wait_recs_eq(11, __LINE__);
     assert(g_recs[10].kind == 1 && g_recs[10].dist_tenths == 5000u &&
            g_recs[10].dist_unit == OC_HUD_UNIT_FT);
 
@@ -1372,14 +1488,16 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     rg_rr_m0.maneuver_list[0] = 0u;
     rg_rr_m0.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg_rr_m0);
-    assert(wait_recs(13, 1000) == 13);
+    wait_recs_eq(13, __LINE__);
     assert(g_recs[11].kind == 1 && g_recs[11].maneuver == 0u &&
            g_recs[11].dist_tenths == 0u && g_recs[11].dist_unit == OC_HUD_UNIT_NONE &&
            g_recs[11].sync_bit == 0u);
     assert(g_recs[12].kind == 2 && g_recs[12].street[0] == '\0');
     /* Subsequent SET with MANEUVER_LST=[0] and no fresh Maneuver 0 stays cleared */
+    uint32_t d_stay = oc_test_cp_hud_worker_done();
     g_cb(proc, dev, ctx, &rg);
-    sleep_ms(80);
+    wait_worker_done(d_stay + 1u, __LINE__);
+    sleep_ms(80u);
     assert(wait_recs(14, 10) == 13);
 
     /* Fourth transition: SET (active idx=0 with distance 400 ft) -> REROUTING carrying
@@ -1392,14 +1510,18 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     t_guidance_t rg_pre = rg_dist;
     memcpy(rg_pre.dist_to_next_str, "400", 3u);
     g_cb(proc, dev, ctx, &rg_pre);
-    assert(wait_recs(15, 1000) == 15);
+    wait_recs_eq(15, __LINE__);
     assert(g_recs[13].kind == 1 && g_recs[13].maneuver == OC_HUD_ICON_TURN_LEFT &&
            g_recs[13].dist_tenths == 4000u && g_recs[13].dist_unit == OC_HUD_UNIT_FT);
     assert(g_recs[14].kind == 2 && strcmp(g_recs[14].street, "Pre Reroute") == 0);
 
+    oc_test_cp_hud_freeze_mono(1);
     g_cb(proc, dev, ctx, &rg_rr_m0);
+    wait_worker_settled(__LINE__);
+    assert(get_rec_count() == 15); /* holding in coalesce, no premature zero-clear */
     m_cb(proc, dev, ctx, &mn_post);
-    assert(wait_recs(17, 1000) == 17);
+    oc_test_cp_hud_freeze_mono(0);
+    wait_recs_eq(17, __LINE__);
     assert(g_recs[15].kind == 1 && g_recs[15].maneuver == OC_HUD_ICON_TURN_RIGHT &&
            g_recs[15].dist_tenths == 0u && g_recs[15].dist_unit == OC_HUD_UNIT_NONE);
     assert(g_recs[16].kind == 2 && strcmp(g_recs[16].street, "Post Reroute") == 0);
@@ -1410,7 +1532,7 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     rg_rr_m255.maneuver_list[0] = 255u;
     g_cb(proc, dev, ctx, &rg_rr_m255);
     g_cb(proc, dev, ctx, &rg_rr);
-    assert(wait_recs(19, 1000) == 19);
+    wait_recs_eq(19, __LINE__);
     assert(g_recs[17].kind == 1 && g_recs[17].maneuver == 0u);
     for (uint16_t i = 0u; i < 257u; ++i) {
         t_maneuver_t mn;
@@ -1422,12 +1544,12 @@ static void test_m2_reroute_clears_stale_maneuver_cache(void) {
     t_guidance_t rg_254 = rg;
     rg_254.maneuver_list[0] = 254u;
     g_cb(proc, dev, ctx, &rg_254);
-    assert(wait_recs(21, 1000) == 21);
+    wait_recs_eq(21, __LINE__);
     assert(strcmp(g_recs[20].street, "RR 254") == 0);
     t_guidance_t rg_255 = rg;
     rg_255.maneuver_list[0] = 255u;
     g_cb(proc, dev, ctx, &rg_255);
-    assert(wait_recs(23, 1000) == 23);
+    wait_recs_eq(23, __LINE__);
     assert(g_recs[21].kind == 1 && g_recs[21].maneuver == 0u);
 
     assert(eDevMgrDeRegisterProcess(proc, 8u) == 1);
@@ -1446,20 +1568,28 @@ static uint32_t parse_diag_u32(const char *buf, const char *key) {
     return val;
 }
 
-static int wait_diag_contains(const char *path, uint32_t min_writes, const char *needle,
-                              char *buf, size_t cap, int timeout_ms) {
-    uint32_t waited = 0u;
+static void wait_diag_contains_at(const char *path, uint32_t min_writes, const char *needle,
+                                  char *buf, size_t cap, int timeout_ms, int line) {
+    uint64_t start = host_mono_ms();
+    buf[0] = '\0';
+    uint32_t last_w = 0u;
     for (;;) {
-        uint32_t w = oc_test_cp_hud_diag_writes();
-        if (w >= min_writes && access(path, F_OK) == 0) {
+        last_w = oc_test_cp_hud_diag_writes();
+        if (last_w >= min_writes && access(path, F_OK) == 0) {
             read_file_str(path, buf, cap);
-            if (!needle || strstr(buf, needle) != NULL) return 1;
+            if (!needle || strstr(buf, needle) != NULL) return;
         }
-        if (waited >= (uint32_t)timeout_ms) return 0;
-        sleep_ms(2);
-        waited += 2u;
+        if (host_mono_ms() - start >= (uint64_t)timeout_ms) break;
+        sleep_ms(2u);
     }
+    fprintf(stderr,
+            "line %d: wait_diag_contains timed out after %d ms "
+            "(writes=%u want>=%u needle=%s)\ndiag_buf:\n%s\n",
+            line, timeout_ms, last_w, min_writes, needle ? needle : "(null)", buf);
+    assert(0);
 }
+#define wait_diag_contains(p, mw, nd, b, c, t) \
+    wait_diag_contains_at((p), (mw), (nd), (b), (c), (t), __LINE__)
 
 static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     char max_buf[768];
@@ -1565,7 +1695,11 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     nav_cb_fn m_cb = (nav_cb_fn)g_captured_cbs[9];
     assert(eDevMgrOpenDevice(proc, dev) == 1);
 
-    /* Uncached maneuver 7 -> increments cache_miss, then maneuver 7 arrives */
+    /* Uncached maneuver 7 -> increments cache_miss, then maneuver 7 arrives.
+     * Freeze the test monotonic clock across the turn flush and 5-tick burst so OS preemption
+     * cannot span the 250 ms throttle window mid-burst, then unfreeze to verify the real
+     * live-clock delayed throttle flush. */
+    oc_test_cp_hud_freeze_mono(1);
     uint32_t w_turn = oc_test_cp_hud_diag_writes();
     t_guidance_t rg;
     memset(&rg, 0, sizeof(rg));
@@ -1583,8 +1717,9 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     t_maneuver_t mn7;
     make_mn(&mn7, 7u, 1u, "Diag Rd");
     m_cb(proc, dev, ctx, &mn7);
-    assert(wait_recs(2, 1000) == 2);
-    assert(wait_diag_contains(diag_path, w_turn + 1u, "icon=2 ", diag_buf, sizeof(diag_buf), 1000));
+    wait_recs_eq(2, __LINE__);
+    wait_diag_contains(diag_path, w_turn + 1u, "icon=2 ", diag_buf, sizeof(diag_buf), 4000);
+    wait_worker_settled(__LINE__);
     assert(access(diag_tmp, F_OK) != 0);
     assert(strstr(diag_buf, "comp_id=21845") != NULL);
     assert(strstr(diag_buf, "active_idx=7") != NULL);
@@ -1603,12 +1738,18 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
         memcpy(tick.dist_to_next_str, ticks[i], 3);
         tick.dist_to_next_str_len = 3u;
         g_cb(proc, dev, ctx, &tick);
-        assert(wait_recs(2 + i + 1, 1000) == 2 + i + 1);
+        wait_recs_eq(2 + i + 1, __LINE__);
     }
+    wait_worker_settled(__LINE__);
     uint32_t writes_after_burst = oc_test_cp_hud_diag_writes();
-    assert(writes_after_burst - writes_before <= 1u); /* throttled! */
-    assert(wait_diag_contains(diag_path, writes_before + 1u, "dist=2000 unit=5 ", diag_buf,
-                              sizeof(diag_buf), 1000));
+    if (writes_after_burst != writes_before) {
+        fprintf(stderr, "line %d: rapid burst was not throttled (before=%u after=%u)\n",
+                __LINE__, writes_before, writes_after_burst);
+        assert(writes_after_burst == writes_before);
+    }
+    oc_test_cp_hud_freeze_mono(0);
+    wait_diag_contains(diag_path, writes_before + 1u, "dist=2000 unit=5 ", diag_buf,
+                       sizeof(diag_buf), 4000);
 
     /* Regression: 1.2 mi -> 1.0 mi (-2 dist_tenths drop alongside +1 guid_cnt +1 vbs_ok)
      * must NOT cancel out in tick change detection; delayed .diag flush must land! */
@@ -1620,9 +1761,8 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     rg_mi.dist_to_next_str_len = 3u;
     rg_mi.dist_to_next_units = 1u; /* MI */
     g_cb(proc, dev, ctx, &rg_mi);
-    assert(wait_recs(8, 1000) == 8);
-    assert(wait_diag_contains(diag_path, w_mi + 1u, "dist=12 unit=2 ", diag_buf,
-                              sizeof(diag_buf), 1000));
+    wait_recs_eq(8, __LINE__);
+    wait_diag_contains(diag_path, w_mi + 1u, "dist=12 unit=2 ", diag_buf, sizeof(diag_buf), 4000);
 
     uint32_t w_drop = oc_test_cp_hud_diag_writes();
     memset(&rg_mi, 0, sizeof(rg_mi));
@@ -1630,9 +1770,8 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     memcpy(rg_mi.dist_to_next_str, "1.0", 3u);
     rg_mi.dist_to_next_str_len = 3u;
     g_cb(proc, dev, ctx, &rg_mi);
-    assert(wait_recs(9, 1000) == 9);
-    assert(wait_diag_contains(diag_path, w_drop + 1u, "dist=10 unit=2 ", diag_buf,
-                              sizeof(diag_buf), 1000));
+    wait_recs_eq(9, __LINE__);
+    wait_diag_contains(diag_path, w_drop + 1u, "dist=10 unit=2 ", diag_buf, sizeof(diag_buf), 4000);
 
     /* Error-counter increments (parse_fail with unchanged fallback, man_drop, guid_drop)
      * must wake an idle worker immediately regardless of callback count modulo 16. */
@@ -1645,9 +1784,8 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     rg_m.dist_to_next_str_len = 3u;
     rg_m.dist_to_next_units = 2u; /* M */
     g_cb(proc, dev, ctx, &rg_m);
-    assert(wait_recs(10, 1000) == 10);
-    assert(wait_diag_contains(diag_path, w_m + 1u, "dist=4500 unit=1 ", diag_buf,
-                              sizeof(diag_buf), 1000));
+    wait_recs_eq(10, __LINE__);
+    wait_diag_contains(diag_path, w_m + 1u, "dist=4500 unit=1 ", diag_buf, sizeof(diag_buf), 4000);
 
     uint32_t pf0 = parse_diag_u32(diag_buf, "parse_fail=");
     uint32_t md0 = parse_diag_u32(diag_buf, "man_drop=");
@@ -1659,29 +1797,29 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
         g_cb(proc, dev, ctx, &rg_bad);
         char expect[32];
         snprintf(expect, sizeof(expect), "parse_fail=%u\n", pf0 + k);
-        assert(wait_diag_contains(diag_path, w_err + 1u, expect, diag_buf, sizeof(diag_buf), 500));
+        wait_diag_contains(diag_path, w_err + 1u, expect, diag_buf, sizeof(diag_buf), 4000);
     }
     for (uint32_t k = 1u; k <= 2u; ++k) {
         uint32_t w_err = oc_test_cp_hud_diag_writes();
         m_cb(other_proc, dev, ctx, &mn7);
         char expect[32];
         snprintf(expect, sizeof(expect), "man_drop=%u ", md0 + k);
-        assert(wait_diag_contains(diag_path, w_err + 1u, expect, diag_buf, sizeof(diag_buf), 500));
+        wait_diag_contains(diag_path, w_err + 1u, expect, diag_buf, sizeof(diag_buf), 4000);
     }
     for (uint32_t k = 1u; k <= 2u; ++k) {
         uint32_t w_err = oc_test_cp_hud_diag_writes();
         g_cb(other_proc, dev, ctx, &rg_m);
         char expect[32];
         snprintf(expect, sizeof(expect), "guid_drop=%u ", gd0 + k);
-        assert(wait_diag_contains(diag_path, w_err + 1u, expect, diag_buf, sizeof(diag_buf), 500));
+        wait_diag_contains(diag_path, w_err + 1u, expect, diag_buf, sizeof(diag_buf), 4000);
     }
 
     /* 4. Detach increments detach and flushes immediately; post-loop teardown flushes zero-clear */
     uint32_t w_close = oc_test_cp_hud_diag_writes();
     assert(eDevMgrCloseDevice(proc, dev) == 1);
-    assert(wait_recs(12, 1000) == 12);
-    assert(wait_diag_contains(diag_path, w_close + 1u, "icon=0 dist=0 unit=0 sync=0", diag_buf,
-                              sizeof(diag_buf), 1000));
+    wait_recs_eq(12, __LINE__);
+    wait_diag_contains(diag_path, w_close + 1u, "icon=0 dist=0 unit=0 sync=0", diag_buf,
+                       sizeof(diag_buf), 4000);
     assert(parse_diag_u32(diag_buf, "detach=") == detach_before + 1u);
 
     /* Active frame torn down directly by DeRegisterProcess flushes post-loop teardown zero-clear
@@ -1697,7 +1835,7 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     rg.maneuver_list[0] = 7u;
     rg.maneuver_list_count = 1u;
     g_cb(proc, dev, ctx, &rg);
-    assert(wait_recs(14, 1000) == 14);
+    wait_recs_eq(14, __LINE__);
     assert(eDevMgrDeRegisterProcess(proc, 8u) == 1);
     assert(access(diag_tmp, F_OK) != 0);
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
@@ -1725,37 +1863,51 @@ int main(int argc, char **argv) {
             encoding="utf-8",
         )
         exe = self.folder / "test_carplay_hud"
-        subprocess.run(
-            [
-                "clang",
-                "-O1",
-                "-g",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fsanitize=address,undefined",
-                "-DOC_CARPLAY_HUD_HOST_TEST",
-                "-DOC_CP_HUD_RECONNECT_MS=80u",
-                "-DOC_CP_HUD_COALESCE_MS=60u",
-                "-DOC_CP_HUD_DIAG_THROTTLE_MS=250u",
-                f"-I{ROOT / 'cmu/features/carplay'}",
-                str(harness),
-                str(ROOT / "cmu/features/carplay/hud.c"),
-                "-pthread",
-                "-o",
-                str(exe),
-            ],
-            check=True,
+        cmd = [
+            "clang",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            "-DOC_CARPLAY_HUD_HOST_TEST",
+            "-DOC_CP_HUD_RECONNECT_MS=80u",
+            "-DOC_CP_HUD_COALESCE_MS=60u",
+            "-DOC_CP_HUD_DIAG_THROTTLE_MS=250u",
+            f"-I{ROOT / 'cmu/features/carplay'}",
+            str(harness),
+            str(ROOT / "cmu/features/carplay/hud.c"),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        build = subprocess.run(
+            cmd,
             capture_output=True,
             text=True,
             timeout=30,
         )
+        self.assertEqual(
+            build.returncode,
+            0,
+            f"clang failed (exit={build.returncode}):\n"
+            f"stdout:\n{build.stdout}\nstderr:\n{build.stderr}",
+        )
         res = subprocess.run(
             [str(exe), str(self.folder)],
-            check=True,
             capture_output=True,
             text=True,
-            timeout=20,
+            timeout=30,
+        )
+        self.assertEqual(
+            res.returncode,
+            0,
+            f"test_carplay_hud failed (exit={res.returncode}):\n"
+            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}",
         )
         self.assertIn("CarPlay HUD host tests PASSED", res.stdout)
 

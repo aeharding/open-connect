@@ -41,15 +41,14 @@ NATIVE_FLAGS = --target=armv7-none-eabi -march=armv7-a -marm -mfloat-abi=hard \
     -mfpu=vfpv3 -Oz -ffreestanding -fPIC -fvisibility=hidden \
     -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector \
     -ftrivial-auto-var-init=zero $(WARN_FLAGS)
-ANALYZE_BASE = --analyze --analyzer-output text -Xanalyzer -analyzer-output=text \
-    -Xanalyzer -analyzer-werror $(WARN_FLAGS)
+ANALYZE_BASE = --analyze --analyzer-output text -Xanalyzer -analyzer-werror $(WARN_FLAGS)
 ANALYZE_ARM_FLAGS = --target=armv7-linux-gnueabi -marm -mfloat-abi=soft -Os \
     -ffreestanding -fno-builtin $(ANALYZE_BASE)
 ANALYZE_THUMB_FLAGS = --target=armv7-linux-gnueabi -march=armv7-a -mthumb -mfloat-abi=soft -Oz \
     -ffreestanding -fno-builtin $(ANALYZE_BASE)
 ANALYZE_NATIVE_FLAGS = --target=armv7-none-eabi -march=armv7-a -marm -mfloat-abi=hard \
     -mfpu=vfpv3 -Oz -ffreestanding -fno-builtin $(ANALYZE_BASE)
-ANALYZE_ARM_SRCS := cmu/startup/flush.c
+ANALYZE_ARM_SRCS := $(sort $(wildcard cmu/startup/*.c))
 ANALYZE_INSTALLER_SRCS := $(sort $(wildcard cmu/installer/*.c cmu/installer/*/*.c cmu/installer/*/*/*.c))
 ANALYZE_FEATURE_SRCS := $(sort $(wildcard cmu/features/*.c cmu/features/*/*.c cmu/features/*/*/*.c))
 ANALYZE_ARM_TARGETS := $(addprefix analyze-arm/,$(ANALYZE_ARM_SRCS))

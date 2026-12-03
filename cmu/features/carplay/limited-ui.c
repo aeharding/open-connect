@@ -134,6 +134,8 @@ int CarPlayStart(void *handle, uint64_t dev_id, const void *start_info, void *cb
     oc_cp_start_fn real_fn = resolve_carplay_start();
     if (!real_fn) return OC_CP_ERR_UNKNOWN;
     if (cp_unlimited_ui_enabled() && start_info != NULL) {
+        _Static_assert(OC_CP_START_INFO_WORDS == 9u && OC_CP_START_INFO_LIMITED_UI_WORD == 1u,
+                       "CarPlayStart copy initializer assumes 9 words with limitedUI at word 1");
         const uint8_t *s = (const uint8_t *)start_info;
         uint32_t copy[OC_CP_START_INFO_WORDS] = {
             [0] = cp_lu_load_u32(s, 0u),

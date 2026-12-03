@@ -1547,8 +1547,48 @@ def part_b_full_lifecycle(
             assert (
                 "/dev/ffx01p1 / relfs ro,noatime 0 0" in (chroot / "proc/self/mounts").read_text()
             )
+
+            # #392 ARMv7 lock-free aa|transport endpoint (gating + atomic state-file parsing).
+            st, _, raw = http_control(set_port, TOKEN_SET, "-|aa|transport|-|-")
+            assert st == 200 and json.loads(raw) == {"ok": False, "error": "invalid_request"}, raw
+            feat_dir = ram / "feature"
+            feat_created = not feat_dir.exists()
+            feat_dir.mkdir(exist_ok=True)
+            waa_flag = feat_dir / "aa-wireless.on"
+            tr_file = ram / "aa-transport"
+            waa_flag.write_text("")
+            try:
+                st, _, raw = http_control(set_port, TOKEN_SET, "-|aa|transport|-|-")
+                assert st == 200 and json.loads(raw) == {
+                    "ok": True,
+                    "transport": "unknown",
+                    "active": False,
+                    "gen": 0,
+                }, raw
+                tr_file.write_text("active=1 transport=wireless gen=4\n")
+                st, _, raw = http_control(set_port, TOKEN_SET, "-|aa|transport|-|-")
+                assert st == 200 and json.loads(raw) == {
+                    "ok": True,
+                    "transport": "wireless",
+                    "active": True,
+                    "gen": 4,
+                }, raw
+                tr_file.write_text("active=0 transport=wired gen=5\n")
+                st, _, raw = http_control(set_port, TOKEN_SET, "-|aa|transport|-|-")
+                assert st == 200 and json.loads(raw) == {
+                    "ok": True,
+                    "transport": "wired",
+                    "active": False,
+                    "gen": 5,
+                }, raw
+            finally:
+                tr_file.unlink(missing_ok=True)
+                waa_flag.unlink(missing_ok=True)
+                if feat_created:
+                    feat_dir.rmdir()
+
             print(
-                "  [B3] Live Settings HTTP /control OK (completion+dismiss, full status, media, touch=2, base=1, autoshow, source-order, menu-loop, hold-scroll, #130 export/import, #214 multi-USB, #185 flock busy, ssh+wireless, uart, HTTP recover)"
+                "  [B3] Live Settings HTTP /control OK (completion+dismiss, full status, media, touch=2, base=1, autoshow, source-order, menu-loop, hold-scroll, #130 export/import, #214 multi-USB, #185 flock busy, ssh+wireless, uart, HTTP recover, #392 aa|transport)"
             )
         finally:
             stop_proc(set_srv)

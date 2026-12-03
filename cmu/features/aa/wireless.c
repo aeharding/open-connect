@@ -233,6 +233,12 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #ifndef OC_AA_WIRELESS_DIAG_TMP_PATH
 #define OC_AA_WIRELESS_DIAG_TMP_PATH "/tmp/open-connect/aa-wireless.diag.tmp"
 #endif
+#ifndef OC_AA_TRANSPORT_PATH
+#define OC_AA_TRANSPORT_PATH "/tmp/open-connect/aa-transport"
+#endif
+#ifndef OC_AA_TRANSPORT_TMP_PATH
+#define OC_AA_TRANSPORT_TMP_PATH "/tmp/open-connect/aa-transport.tmp"
+#endif
 #ifndef OC_AA_WIRELESS_DIAG_THROTTLE_MS
 #define OC_AA_WIRELESS_DIAG_THROTTLE_MS 1000u
 #endif
@@ -388,17 +394,26 @@ static void *real_dm_register;
 static void *real_dm_get_settings;
 static void *real_jcidbus_sig_create;
 
+enum {
+    OC_AA_TR_UNKNOWN  = 0u,
+    OC_AA_TR_WIRED    = 1u,
+    OC_AA_TR_WIRELESS = 2u
+};
+
 /*
  * Lock order (strictly acyclic):
  *   g_sup_life_lock -> g_dm_cb_lock -> g_wlock
  *   g_sup_life_lock -> (join) -> g_wdiag_lock
- * g_wdiag_lock is a leaf mutex serializing aa-wireless.diag atomic writes;
- * NEVER acquired while holding g_dm_cb_lock or g_wlock. g_wlock is NEVER
+ *   g_sup_life_lock -> g_tr_lock
+ * g_wdiag_lock and g_tr_lock are leaf mutexes serializing atomic state-file
+ * writes (aa-wireless.diag and aa-transport); NEVER acquired while holding
+ * g_dm_cb_lock or g_wlock, and never nested with each other. g_wlock is NEVER
  * held across I/O.
  */
 static oc_wmutex_t g_sup_life_lock;
 static oc_wmutex_t g_dm_cb_lock;
 static oc_wmutex_t g_wdiag_lock;
+static oc_wmutex_t g_tr_lock;
 static oc_wmutex_t g_wlock;
 static int g_wsync_state; /* 0 = uninit, 1 = initing, 2 = ready */
 #ifndef OC_AA_WIRELESS_HOST_TEST
@@ -441,10 +456,16 @@ static uint32_t g_wdiag_ctl_conn;
 static uint32_t g_wdiag_ctl_disc;
 static uint32_t g_wdiag_add_match_fail;
 
+static uint32_t g_tr_kind;
+static uint32_t g_tr_gen;
+
 #ifdef OC_AA_WIRELESS_HOST_TEST
 static char g_test_wdiag_path[256];
 static char g_test_wdiag_tmp[256];
 static uint32_t g_test_wdiag_writes;
+static char g_test_tr_path[256];
+static char g_test_tr_tmp[256];
+static uint32_t g_test_tr_writes;
 #endif
 
 static void *g_aap_handle;
@@ -513,6 +534,7 @@ static void ensure_wsync(void) {
         pthread_mutex_init(&g_sup_life_lock, NULL);
         pthread_mutex_init(&g_dm_cb_lock, NULL);
         pthread_mutex_init(&g_wdiag_lock, NULL);
+        pthread_mutex_init(&g_tr_lock, NULL);
         pthread_mutex_init(&g_wlock, NULL);
         __atomic_store_n(&g_wsync_state, 2, __ATOMIC_RELEASE);
         return;
@@ -584,7 +606,84 @@ static void wireless_diag_write_snap(const oc_wdiag_snap_t *s, uint32_t ts_ms) {
     pthread_mutex_unlock(&g_wdiag_lock);
 }
 
+static const char *aa_transport_name(uint32_t kind) {
+    if (kind == OC_AA_TR_WIRED) return "wired";
+    if (kind == OC_AA_TR_WIRELESS) return "wireless";
+    return "unknown";
+}
+
+static size_t format_aa_transport(char buf[96], uint32_t active, uint32_t kind, uint32_t gen) {
+    size_t pos = 0u;
+    pos = oc_aa_diag_kv(buf, 96u, pos, "active", active ? 1u : 0u);
+    pos = oc_aa_diag_str(buf, 96u, pos, " transport=");
+    pos = oc_aa_diag_str(buf, 96u, pos, aa_transport_name(kind));
+    pos = oc_aa_diag_kv(buf, 96u, pos, "gen", gen);
+    pos = oc_aa_diag_str(buf, 96u, pos, "\n");
+    return pos;
+}
+
+__attribute__((noinline))
+static void aa_transport_write_locked(uint32_t active) {
+    char buf[96];
+    size_t pos = format_aa_transport(buf, active, g_tr_kind, g_tr_gen);
 #ifdef OC_AA_WIRELESS_HOST_TEST
+    if (g_test_tr_path[0] && g_test_tr_tmp[0]) {
+        if (oc_aa_write_atomic_file(g_test_tr_tmp, g_test_tr_path, buf, pos)) {
+            __atomic_add_fetch(&g_test_tr_writes, 1u, __ATOMIC_RELEASE);
+        }
+    }
+#else
+    static const char kTrPath[] = OC_AA_TRANSPORT_PATH;
+    static const char kTrTmp[] = OC_AA_TRANSPORT_TMP_PATH;
+    (void)oc_aa_write_atomic_file(kTrTmp, kTrPath, buf, pos);
+#endif
+}
+
+static void aa_transport_set_active(uint32_t kind) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_tr_lock);
+    g_tr_kind = kind;
+    if (++g_tr_gen == 0u) g_tr_gen = 1u;
+    aa_transport_write_locked(1u);
+    pthread_mutex_unlock(&g_tr_lock);
+}
+
+static void aa_transport_mark_inactive(void) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_tr_lock);
+    aa_transport_write_locked(0u);
+    pthread_mutex_unlock(&g_tr_lock);
+}
+
+static void aa_transport_reset(void) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_tr_lock);
+    g_tr_kind = OC_AA_TR_UNKNOWN;
+    g_tr_gen = 0u;
+    aa_transport_write_locked(0u);
+    pthread_mutex_unlock(&g_tr_lock);
+}
+
+#ifdef OC_AA_WIRELESS_HOST_TEST
+void oc_test_wireless_set_transport_paths(const char *path, const char *tmp_path) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_tr_lock);
+    oc_aa_strlcpy(g_test_tr_path, path ? path : "", sizeof(g_test_tr_path));
+    oc_aa_strlcpy(g_test_tr_tmp, tmp_path ? tmp_path : "", sizeof(g_test_tr_tmp));
+    g_tr_kind = OC_AA_TR_UNKNOWN;
+    g_tr_gen = 0u;
+    __atomic_store_n(&g_test_tr_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_tr_lock);
+}
+
+uint32_t oc_test_wireless_transport_writes(void) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_tr_lock);
+    uint32_t n = __atomic_load_n(&g_test_tr_writes, __ATOMIC_ACQUIRE);
+    pthread_mutex_unlock(&g_tr_lock);
+    return n;
+}
+
 void oc_test_wireless_set_diag_paths(const char *path, const char *tmp_path) {
     ensure_wsync();
     pthread_mutex_lock(&g_wdiag_lock);
@@ -3617,6 +3716,7 @@ void oc_aa_wireless_after_create(void *handle) {
     pthread_mutex_lock(&g_wlock);
     g_aap_handle = handle;
     pthread_mutex_unlock(&g_wlock);
+    aa_transport_reset();
     start_supervisor_life_locked();
     pthread_mutex_unlock(&g_sup_life_lock);
 }
@@ -3624,8 +3724,10 @@ void oc_aa_wireless_after_create(void *handle) {
 void oc_aa_wireless_on_stop(void *handle) {
     ensure_wsync();
     if (!handle || !wireless_enabled()) return;
+    int match = 0;
     pthread_mutex_lock(&g_wlock);
     if (g_aap_handle == handle) {
+        match = 1;
         int was_locked = g_wifi_bt_ready || g_bt_add_held;
         g_wifi_pending_start = 0;
         g_wifi_eligible = 0;
@@ -3636,6 +3738,9 @@ void oc_aa_wireless_on_stop(void *handle) {
         }
     }
     pthread_mutex_unlock(&g_wlock);
+    if (match) {
+        aa_transport_mark_inactive();
+    }
 }
 
 void oc_aa_wireless_before_destroy(void *handle) {
@@ -3645,7 +3750,10 @@ void oc_aa_wireless_before_destroy(void *handle) {
     pthread_mutex_lock(&g_wlock);
     int match = (g_aap_handle == handle);
     pthread_mutex_unlock(&g_wlock);
-    if (match) stop_supervisor_life_locked();
+    if (match) {
+        stop_supervisor_life_locked();
+        aa_transport_mark_inactive();
+    }
     pthread_mutex_unlock(&g_sup_life_lock);
 }
 
@@ -3656,18 +3764,21 @@ int aap_start_session(void *handle, void *start_info) {
     oc_aap_start_fn fn = get_aap_start();
     if (!fn) return 0x103;
     int patched = 0;
+    int track_transport = 0;
     uint32_t saved_transport = 0;
     uint32_t start_gen = 0;
     if (wireless_enabled() && handle && start_info) {
         int use_wifi = 0;
         pthread_mutex_lock(&g_wlock);
-        if (handle == g_aap_handle &&
-            (g_wifi_active || g_wifi_pending_start) && !g_wired_active) {
-            use_wifi = 1;
-            g_wifi_pending_start = 0;
-            g_wifi_eligible = 1;
-            g_wifi_bt_ready = 0;
-            start_gen = ++g_wifi_gen;
+        if (handle == g_aap_handle) {
+            track_transport = 1;
+            if ((g_wifi_active || g_wifi_pending_start) && !g_wired_active) {
+                use_wifi = 1;
+                g_wifi_pending_start = 0;
+                g_wifi_eligible = 1;
+                g_wifi_bt_ready = 0;
+                start_gen = ++g_wifi_gen;
+            }
         }
         pthread_mutex_unlock(&g_wlock);
         if (use_wifi) {
@@ -3689,6 +3800,9 @@ int aap_start_session(void *handle, void *start_info) {
             }
             pthread_mutex_unlock(&g_wlock);
         }
+    }
+    if (rc == 0 && track_transport) {
+        aa_transport_set_active(patched ? OC_AA_TR_WIRELESS : OC_AA_TR_WIRED);
     }
     return rc;
 }

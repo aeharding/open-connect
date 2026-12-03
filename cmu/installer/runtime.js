@@ -888,6 +888,368 @@ var OpenConnect = (function () {
     }
   }());
 
+  /* Native CarPlay / Android Auto SBN transport differentiation (#392). */
+  (function () {
+    var fw = typeof framework !== "undefined" && framework;
+    if (!fw || window.__ocToastTransport) {
+      return;
+    }
+    window.__ocToastTransport = true;
+
+    var ICON_USB = "apps/carplay/images/IcnSbnUSB.png";
+    var ICON_WIFI = "common/images/icons/IcnListWifi_04.png";
+    var token = attr("token");
+    var hasToken = TOK.test(token);
+
+    var cpTransport = null;
+    var lastCpTransport = null;
+    var lastCpDisconnectedAt = 0;
+    var pendingCpType = null;
+    var liveCpSbn = null;
+    var lastAaTransport = null;
+    var aaPending = null;
+    var rawStartSbn = null;
+
+    function cloneProps(props) {
+      var out = {};
+      var key;
+      for (key in props) {
+        if (Object.prototype.hasOwnProperty.call(props, key)) {
+          out[key] = props[key];
+        }
+      }
+      return out;
+    }
+
+    function isEnglishLocale() {
+      var loc = fw.localize;
+      var lang = "";
+      if (!loc) {
+        return true;
+      }
+      try {
+        lang = typeof loc.getCurrentLanguage === "function" ? loc.getCurrentLanguage() : loc._currentLang;
+      } catch (ignore) {
+        return true;
+      }
+      return !lang || /^en(?:[_-]|$)/i.test(lang);
+    }
+
+    function transportSuffix(transport) {
+      if (isEnglishLocale()) {
+        return transport === "wireless" ? " (Wireless)" : " (Wired)";
+      }
+      return transport === "wireless" ? " (Wi-Fi)" : " (USB)";
+    }
+
+    function formatProps(uiaId, props, transport, withIcon) {
+      if (!props || (transport !== "wired" && transport !== "wireless")) {
+        return props;
+      }
+      var out = cloneProps(props);
+      var base = "";
+      if (props.text1Id && fw.localize && typeof fw.localize.getLocStr === "function") {
+        try {
+          base = fw.localize.getLocStr(uiaId, props.text1Id, props.text1SubMap);
+        } catch (ignore) {
+          base = "";
+        }
+        if (typeof base === "string" && base.length > 0 && base !== props.text1Id) {
+          /* Empty string (not delete) overwrites cached text1Id during live setSbnConfig updates. */
+          out.text1Id = "";
+          out.text1 = base + transportSuffix(transport);
+        }
+      } else if (!props.text1Id && typeof props.text1 === "string" && props.text1.length > 0) {
+        out.text1 = props.text1 + transportSuffix(transport);
+      }
+      if (withIcon) {
+        out.imagePath1 = transport === "wireless" ? ICON_WIFI : ICON_USB;
+      }
+      return out;
+    }
+
+    function parseCpType(msg) {
+      var payload = msg && msg.params && msg.params.payload;
+      if (!payload) {
+        return null;
+      }
+      if (payload.type === 0 || payload.type === "0") {
+        return "wired";
+      }
+      if (payload.type === 1 || payload.type === "1") {
+        return "wireless";
+      }
+      return null;
+    }
+
+    function cpSbnStillLive(common) {
+      if (!liveCpSbn || Date.now() - liveCpSbn.at > 5000) {
+        return false;
+      }
+      var uniqueId = "carplayCarPlay_ConnectionStatus_Sbn";
+      var hasQueue = !!(common && common._sbnQueue && typeof common._sbnQueue.indexOf === "function");
+      if (common && (typeof common._displayedSbnId !== "undefined" || hasQueue)) {
+        return (
+          common._displayedSbnId === uniqueId ||
+          (hasQueue && common._sbnQueue.indexOf(uniqueId) !== -1)
+        );
+      }
+      return true;
+    }
+
+    function setCpTransport(tr) {
+      cpTransport = tr;
+      lastCpTransport = tr;
+      lastCpDisconnectedAt = 0;
+      if (liveCpSbn && rawStartSbn && fw.common) {
+        var saved = liveCpSbn;
+        var stillLive = cpSbnStillLive(fw.common);
+        liveCpSbn = null;
+        if (stillLive) {
+          rawStartSbn.call(
+            fw.common,
+            "carplay",
+            "CarPlay_ConnectionStatus_Sbn",
+            saved.type,
+            formatProps("carplay", saved.props, tr, true)
+          );
+        }
+      }
+    }
+
+    function cancelAaQuery(sbnId) {
+      if (!aaPending || (sbnId && aaPending.sbnId !== sbnId)) {
+        return;
+      }
+      var prev = aaPending;
+      aaPending = null;
+      if (typeof prev.abort === "function") {
+        prev.abort();
+      }
+    }
+
+    function wrapAfter(obj, key, after) {
+      var orig = obj && obj[key];
+      if (typeof orig !== "function") {
+        return;
+      }
+      obj[key] = function () {
+        var result = orig.apply(this, arguments);
+        try {
+          after.apply(this, arguments);
+        } catch (ignore) {}
+        return result;
+      };
+    }
+
+    function wrapCpConnected(obj, key) {
+      var orig = obj && obj[key];
+      if (typeof orig !== "function") {
+        return;
+      }
+      obj[key] = function (msg) {
+        var parsed = parseCpType(msg);
+        var prev = pendingCpType;
+        if (parsed) {
+          cpTransport = parsed;
+          lastCpTransport = parsed;
+          lastCpDisconnectedAt = 0;
+          pendingCpType = parsed;
+        }
+        try {
+          return orig.apply(this, arguments);
+        } finally {
+          pendingCpType = prev;
+        }
+      };
+    }
+
+    function observeApp(id, app) {
+      if (!app || app._ocToastObserved) {
+        return;
+      }
+      var table = app._messageTable;
+      if (id === "system" && table) {
+        app._ocToastObserved = true;
+        wrapAfter(table, "StatusMenuCarPlayWifi", function (msg) {
+          var payload = msg && msg.params && msg.params.payload;
+          if (!payload || payload.appName !== "carplay") {
+            return;
+          }
+          if (payload.appStatus === "Available") {
+            setCpTransport("wireless");
+          } else if (cpTransport === "wireless") {
+            cpTransport = null;
+          }
+        });
+        wrapAfter(table, "StatusMenuVisibleCarPlay", function (msg) {
+          var payload = msg && msg.params && msg.params.payload;
+          if (!payload || payload.appName !== "carplay") {
+            return;
+          }
+          if (payload.state === "Visible") {
+            setCpTransport("wired");
+          } else if (cpTransport === "wired") {
+            cpTransport = null;
+          }
+        });
+        wrapAfter(table, "StatusUpdateAudioSource", function (msg) {
+          var audio = msg && msg.params && msg.params.payload && msg.params.payload.statusAudio;
+          if (!audio || audio.audioActive !== "Play") {
+            return;
+          }
+          if (audio.audioSource === "CarPlayWifi") {
+            setCpTransport("wireless");
+          }
+        });
+      } else if (id === "carplay") {
+        app._ocToastObserved = true;
+        if (table) {
+          wrapAfter(table, "SendCPSessionState", function (msg) {
+            var payload = msg && msg.params && msg.params.payload;
+            if (payload && payload.state === false) {
+              cpTransport = null;
+              lastCpDisconnectedAt = Date.now();
+              liveCpSbn = null;
+            }
+          });
+          wrapCpConnected(table, "TimedSbn_CarplayConnected");
+        }
+        wrapCpConnected(app, "_TimedSbn_CarplayConnectedMsgHandler");
+      }
+    }
+
+    function patchCommon(common) {
+      if (!common || common._ocToastPatched || typeof common.startTimedSbn !== "function") {
+        return;
+      }
+      common._ocToastPatched = true;
+      var origStart = common.startTimedSbn;
+      var origCancel = common.cancelTimedSbn;
+      rawStartSbn = origStart;
+
+      common.startTimedSbn = function (uiaId, sbnId, sbnType, props) {
+        if (uiaId === "carplay" && sbnId === "CarPlay_ConnectionStatus_Sbn") {
+          var cpTr = pendingCpType || cpTransport;
+          if (cpTr) {
+            liveCpSbn = null;
+            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, cpTr, true));
+          }
+          liveCpSbn = props ? {type: sbnType, props: cloneProps(props), at: Date.now()} : null;
+          return origStart.apply(this, arguments);
+        }
+
+        if (uiaId === "carplay" && sbnId === "Carplay_NotResponding_Sbn") {
+          var recentLost =
+            lastCpTransport &&
+            (!lastCpDisconnectedAt || Date.now() - lastCpDisconnectedAt <= 10000)
+              ? lastCpTransport
+              : null;
+          var lostTr = cpTransport || recentLost;
+          if (lostTr) {
+            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, lostTr, false));
+          }
+          return origStart.apply(this, arguments);
+        }
+
+        if (uiaId === "androidauto" && (sbnId === "AndroidAutoConnected" || sbnId === "NotResponding")) {
+          var withIcon = sbnId === "AndroidAutoConnected";
+          cancelAaQuery(null);
+          if (fw._ocAaWireless !== 1) {
+            lastAaTransport = "wired";
+            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, "wired", withIcon));
+          }
+          if (!hasToken) {
+            return origStart.apply(this, arguments);
+          }
+          var self = this;
+          var savedProps = props ? cloneProps(props) : props;
+          var entry = {sbnId: sbnId, abort: null};
+          aaPending = entry;
+          var abortFn = ctrl(
+            token + "|-|aa|transport|-|-",
+            function (answer) {
+              if (aaPending !== entry) {
+                return;
+              }
+              aaPending = null;
+              var tr = null;
+              if (answer && answer.ok === true) {
+                if (answer.transport === "wired" || answer.transport === "wireless") {
+                  tr = answer.transport;
+                  lastAaTransport = tr;
+                } else {
+                  lastAaTransport = null;
+                }
+              } else if (!withIcon && lastAaTransport) {
+                tr = lastAaTransport;
+              }
+              origStart.call(
+                self,
+                uiaId,
+                sbnId,
+                sbnType,
+                tr ? formatProps(uiaId, savedProps, tr, withIcon) : savedProps
+              );
+            },
+            250
+          );
+          if (aaPending === entry) {
+            entry.abort = abortFn;
+          }
+          return;
+        }
+
+        return origStart.apply(this, arguments);
+      };
+
+      if (typeof origCancel === "function") {
+        common.cancelTimedSbn = function (uiaId, sbnId) {
+          if (uiaId === "carplay" && sbnId === "CarPlay_ConnectionStatus_Sbn") {
+            liveCpSbn = null;
+          } else if (
+            uiaId === "androidauto" &&
+            (sbnId === "AndroidAutoConnected" || sbnId === "NotResponding")
+          ) {
+            cancelAaQuery(sbnId);
+          }
+          return origCancel.apply(this, arguments);
+        };
+      }
+    }
+
+    if (fw.common) {
+      patchCommon(fw.common);
+    }
+    if (typeof fw._commonFinishedLoading === "function") {
+      var origCommonLoaded = fw._commonFinishedLoading;
+      fw._commonFinishedLoading = function () {
+        var result = origCommonLoaded.apply(this, arguments);
+        patchCommon(this.common);
+        return result;
+      };
+    }
+
+    if (fw._appInstances) {
+      if (fw._appInstances.system) {
+        observeApp("system", fw._appInstances.system);
+      }
+      if (fw._appInstances.carplay) {
+        observeApp("carplay", fw._appInstances.carplay);
+      }
+    }
+    if (typeof fw._initApp === "function") {
+      var origInitApp = fw._initApp;
+      fw._initApp = function (id) {
+        var result = origInitApp.apply(this, arguments);
+        if (id === "system" || id === "carplay") {
+          observeApp(id, (this._appInstances && this._appInstances[id]) || result);
+        }
+        return result;
+      };
+    }
+  }());
+
   (function (autoshow) {
     if (!autoshow || (autoshow.loaded & 1)) {
       return;

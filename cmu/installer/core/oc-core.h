@@ -113,6 +113,7 @@ static inline const char *oc_root_path(void) { return "/"; }
 static inline int oc_nonroot_allowed(void) { return 0; }
 #endif
 void oc_sleep_ms(unsigned ms);
+int oc_mono_ms(oc_u64 *out);
 long oc_fork(void);
 long oc_pipe_cloexec(int fds[2]);
 long oc_waitpid_sync(int pid, int *status);

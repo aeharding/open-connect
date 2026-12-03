@@ -2011,6 +2011,8 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     if (err_out) *err_out="export_failed";
     if (root<0 || !reason || !*reason) return 0;
     int manual=oc_equal(reason,"manual");
+    int is_mark=oc_equal(reason,"mark");
+    int is_pinned=manual || is_mark;
     int is_boot=oc_equal(reason,"boot");
 
     /* Fail fast if no qualifying FAT32 USB target is mounted before draining stdin. */
@@ -2117,7 +2119,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
     }
 
     /* Validate target paths and resolve ring slot/seq under diag.lock BEFORE remounting RW. */
-    int write_root=manual || (is_boot && oc_absent_at(vfd,"open-connect-diagnostics.txt"));
+    int write_root=is_pinned || (is_boot && oc_absent_at(vfd,"open-connect-diagnostics.txt"));
     if (write_root &&
         (!dg_reg_or_absent(vfd,"open-connect-diagnostics.txt") ||
          !dg_reg_or_absent(vfd,"open-connect-diagnostics.txt.tmp"))) {
@@ -2147,7 +2149,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             !dg_reg_or_absent(lfd,"diag.tmp") ||
             (is_boot && (!dg_reg_or_absent(lfd,"boot.txt") || !dg_reg_or_absent(lfd,"boot.tmp"))) ||
             (is_fallback_boot && (!dg_reg_or_absent(lfd,"fallback-boot.txt") || !dg_reg_or_absent(lfd,"fallback-boot.tmp"))) ||
-            (manual && !dg_reg_or_absent(lfd,"manual.tmp"))) {
+            (is_pinned && !dg_reg_or_absent(lfd,"manual.tmp"))) {
             (void)oc_close(lfd);
             if (dlfd>=0) (void)oc_close(dlfd);
             if (ram>=0) (void)oc_close(ram);
@@ -2184,7 +2186,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
         char rname[24], mname[24];
         dg_slot_name("diag-",slot,rname);
         dg_slot_name("manual-",slot,mname);
-        if (!dg_reg_or_absent(lfd,rname) || (manual && !dg_reg_or_absent(lfd,mname))) {
+        if (!dg_reg_or_absent(lfd,rname) || (is_pinned && !dg_reg_or_absent(lfd,mname))) {
             (void)oc_close(lfd);
             if (dlfd>=0) (void)oc_close(dlfd);
             if (ram>=0) (void)oc_close(ram);
@@ -2264,7 +2266,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
                 if (rok && is_fallback_boot) {
                     (void)dg_write_atomic(lfd,"fallback-boot.tmp","fallback-boot.txt",out.buf,out.used);
                 }
-                if (rok && manual) {
+                if (rok && is_pinned) {
                     char mname[24];
                     dg_slot_name("manual-",slot,mname);
                     (void)dg_write_atomic(lfd,"manual.tmp",mname,out.buf,out.used);

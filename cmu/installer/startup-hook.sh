@@ -167,12 +167,19 @@
                             PATH=/usr/bin:/bin:/usr/sbin:/sbin
                             export PATH
                             exec 7>&- 8>&- 9>&-
+                            umask 077
                             usb_seen=0
                             boot_tries=0
                             acc_on=0
                             acc_off_sent=0
                             ticks=0
+                            armed=0
+                            mark_last=-1
+                            mark_cd=0
                             while [ -L /tmp/open-connect/boot-id ]; do
+                                if [ "$mark_cd" -gt 0 ]; then
+                                    mark_cd=$((mark_cd - 1))
+                                fi
                                 has_usb=0
                                 for v in sda1 sdb1 sdc1 sdd1; do
                                     if [ -f "/tmp/mnt/$v/open-connect-log" ] && [ ! -L "/tmp/mnt/$v/open-connect-log" ]; then
@@ -183,6 +190,21 @@
                                 acc=
                                 read -r acc < /sys/class/gpio/ACC_Sense/value 2>/dev/null || :
                                 if [ "$has_usb" = 1 ]; then
+                                    if [ "$armed" = 0 ] || [ ! -f /tmp/open-connect/diag-armed ] || [ -L /tmp/open-connect/diag-armed ]; then
+                                        armed=0
+                                        if [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ] &&
+                                            [ "$(stat -c %a:%u:%g /tmp/open-connect 2>/dev/null)" = 700:0:0 ]; then
+                                            if [ ! -f /tmp/open-connect/diag-armed ] || [ -L /tmp/open-connect/diag-armed ] ||
+                                                [ "$(stat -c %a:%u:%g /tmp/open-connect/diag-armed 2>/dev/null)" != 600:0:0 ]; then
+                                                rm -f /tmp/open-connect/diag-armed 2>/dev/null || :
+                                                (set -C; : > /tmp/open-connect/diag-armed) 2>/dev/null || :
+                                            fi
+                                            if [ -f /tmp/open-connect/diag-armed ] && [ ! -L /tmp/open-connect/diag-armed ] &&
+                                                [ "$(stat -c %a:%u:%g /tmp/open-connect/diag-armed 2>/dev/null)" = 600:0:0 ]; then
+                                                armed=1
+                                            fi
+                                        fi
+                                    fi
                                     if [ "$acc" = 0 ] && [ "$acc_on" = 1 ] && [ "$acc_off_sent" = 0 ]; then
                                         sleep 1
                                         acc=
@@ -200,17 +222,73 @@
                                                 usb_seen=1
                                             fi
                                         fi
+                                        mark_ran=0
+                                        if [ "$acc" != 0 ] && [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ] &&
+                                            { [ -e /tmp/open-connect/diag-mark.req ] || [ -L /tmp/open-connect/diag-mark.req ]; }; then
+                                            if [ "$(stat -c %a:%u:%g /tmp/open-connect 2>/dev/null)" = 700:0:0 ]; then
+                                                mark_ok=0
+                                                if [ -f /tmp/open-connect/diag-mark.req ] && [ ! -L /tmp/open-connect/diag-mark.req ] &&
+                                                    [ "$(stat -c %a:%u:%g /tmp/open-connect/diag-mark.req 2>/dev/null)" = 600:0:0 ]; then
+                                                    mark_ok=1
+                                                fi
+                                                rm -f /tmp/open-connect/diag-mark.req 2>/dev/null || :
+                                                if [ "$mark_ok" = 1 ]; then
+                                                    mark_due=0
+                                                    mark_now=-1
+                                                    if read -r mark_up _ < /proc/uptime 2>/dev/null; then
+                                                        case "$mark_up" in
+                                                            *[!0-9.]*|*.*.*|""|.*|0[0-9]*) ;;
+                                                            *.*)
+                                                                mark_s=${mark_up%.*}
+                                                                mark_f=${mark_up#*.}
+                                                                case "$mark_f" in
+                                                                    [0-9][0-9]) mark_now=$((mark_s * 100 + 1$mark_f - 100)) ;;
+                                                                    [0-9]) mark_now=$((mark_s * 100 + mark_f * 10)) ;;
+                                                                    *) mark_now=$((mark_s * 100)) ;;
+                                                                esac
+                                                                ;;
+                                                            *) mark_now=$((mark_up * 100)) ;;
+                                                        esac
+                                                    fi
+                                                    if [ "$mark_now" -ge 0 ]; then
+                                                        if [ "$mark_last" -lt 0 ] || [ $((mark_now - mark_last)) -ge 2000 ]; then
+                                                            mark_last=$mark_now
+                                                            mark_due=1
+                                                        fi
+                                                    elif [ "$mark_cd" -eq 0 ]; then
+                                                        mark_cd=10
+                                                        mark_due=1
+                                                    fi
+                                                    if [ "$mark_due" = 1 ]; then
+                                                        logger -t open-connect "diag_mark reason=mark" 2>/dev/null || :
+                                                        ticks=0
+                                                        mark_ran=1
+                                                        oc_diag_run mark || :
+                                                    fi
+                                                fi
+                                            fi
+                                        fi
                                         if [ "$acc" = 1 ]; then
                                             acc_on=1
                                             acc_off_sent=0
-                                            ticks=$((ticks + 1))
-                                            if [ "$ticks" -ge 30 ]; then
-                                                ticks=0
-                                                oc_diag_run periodic || :
+                                            if [ "$mark_ran" = 0 ]; then
+                                                ticks=$((ticks + 1))
+                                                if [ "$ticks" -ge 30 ]; then
+                                                    ticks=0
+                                                    oc_diag_run periodic || :
+                                                fi
                                             fi
                                         fi
                                     fi
                                 else
+                                    if [ "$armed" = 1 ] || [ -e /tmp/open-connect/diag-armed ] || [ -L /tmp/open-connect/diag-armed ] ||
+                                        [ -e /tmp/open-connect/diag-mark.req ] || [ -L /tmp/open-connect/diag-mark.req ]; then
+                                        if [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ] &&
+                                            [ "$(stat -c %a:%u:%g /tmp/open-connect 2>/dev/null)" = 700:0:0 ]; then
+                                            rm -f /tmp/open-connect/diag-armed /tmp/open-connect/diag-mark.req 2>/dev/null || :
+                                        fi
+                                        armed=0
+                                    fi
                                     usb_seen=0
                                     boot_tries=0
                                     ticks=0

@@ -2032,6 +2032,54 @@ def part_b_full_lifecycle(
         assert r_bs3.returncode == 0, f"boot-select after reseal failed: {r_bs3.returncode}"
         print("  [B4] Slow-path ARMv7 install --boot-recover OK (budget=0 NVRAM revert + D/reseal)")
 
+        # B4b. ARMv7 Mazda Factory Reset reconciliation (issue #56):
+        #      factoryResetNum.txt absent -> 1 + NVRAM disable -> absent -> select-gated returns 'J'/95 ->
+        #      install --boot-recover resets optional prefs + access + budget=3 + reset-count=1 ->
+        #      immediate select exits 0 (budget=2) -> B5 USB uninstall succeeds cleanly!
+        clean_ram_for_boot("62345678-1234-1234-1234-123456789abc")
+        (chroot / "tmp/mnt/data_persist/factoryResetNum.txt").write_text("1\n")
+        (chroot / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").unlink()
+        r_fr_slow = chroot_run(
+            chroot,
+            ["/bin/sh", "-c", "/usr/bin/open-connect-boot-select select-gated; rc=$?; exit $rc"],
+        )
+        assert r_fr_slow.returncode == 95 and r_fr_slow.stdout.strip() == "J", (
+            r_fr_slow.returncode,
+            r_fr_slow.stdout,
+            r_fr_slow.stderr,
+        )
+        rec_exec_fr = ram / ".recover-fr56"
+        rec_exec_fr.mkdir(mode=0o700)
+        shutil.copyfile(data / "packages" / pkg1 / "install", rec_exec_fr / "install")
+        (rec_exec_fr / "install").chmod(0o700)
+        r_fr_rec = chroot_run(
+            chroot,
+            [
+                "/tmp/open-connect/.recover-fr56/install",
+                "--boot-recover",
+                f"/tmp/mnt/data_persist/open-connect/packages/{pkg1}",
+                "/tmp/open-connect/.recover-fr56",
+            ],
+        )
+        assert r_fr_rec.returncode == 0, (
+            f"boot-recover factory-reset failed: {r_fr_rec.stdout}{r_fr_rec.stderr}"
+        )
+        rec_fr = (data / "record").read_text().strip().split("|")
+        assert rec_fr[1] == "active" and rec_fr[9:13] == ["3", "-", "-", "-"], rec_fr
+        fr_snap = data / "snapshots" / rec_fr[5]
+        assert (fr_snap / "reset-count").read_text() == "1\n"
+        fr_cfg = (fr_snap / "config").read_text()
+        assert "touch=0\n" in fr_cfg and "warning=0\n" in fr_cfg and "nvram=absent\n" in fr_cfg
+        assert not (chroot / "sys/class/nvram/nv-config/keys/lvds_speed_restriction").exists()
+        r_bs_fr = chroot_run(chroot, ["/usr/bin/open-connect-boot-select", "select"])
+        assert r_bs_fr.returncode == 0, (
+            f"boot-select after factory-reset failed: {r_bs_fr.returncode}"
+        )
+        assert (data / "record").read_text().strip().split("|")[9] == "2"
+        print(
+            "  [B4b] ARMv7 Mazda Factory Reset reconciliation OK (select-gated 'J'/95 -> --boot-recover -> select 0)"
+        )
+
         # B5. Full USB uninstall over HTTP -> exercises real ARMv7 syscall 52 (umount2
         #     MNT_DETACH|UMOUNT_NOFOLLOW) on an active composed wireless bind-mount while
         #     preserving /tmp/open-connect-orig, restores stock autostart, removes boot-select & data!

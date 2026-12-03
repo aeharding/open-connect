@@ -16,13 +16,14 @@ int oc_open_sub(int parent, const char *dir, const char *id) {
     return oc_hex(id,64) && oc_join4(rel,sizeof rel,dir,"/",id,0) ? oc_open_private(parent,rel) : -1;
 }
 
-static const char *const oc_opt_mems[9]={
+static const char *const oc_opt_mems[10]={
     "access","runlogin","sshd.conf","selector",
-    "sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list"
+    "sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list",
+    "reset-count"
 };
 
 int oc_copy_opt(int src, int dst, unsigned mask, int flags) {
-    for (unsigned i=0; i<9; ++i) {
+    for (unsigned i=0; i<10; ++i) {
         if (!(mask&(1u<<i))) continue;
         const char *n=oc_opt_mems[i];
         if ((!(flags&2) && oc_absent_at(src,n)) || ((flags&1) && !oc_absent_at(dst,n))) continue;
@@ -85,11 +86,22 @@ int oc_txn_read_snap(int data_fd, const char *snap_id, OcTxnSnap *s) {
             ok=0;
         }
     }
+    if (ok) {
+        if (oc_digest(&s->mf,"reset-count")) {
+            char rbuf[32];
+            ok=oc_saved_text(sdir,&s->mf,"reset-count",rbuf,sizeof rbuf) &&
+                oc_one_line(rbuf) && oc_decimal(rbuf,&s->reset_count);
+            if (ok) s->has_reset_count=1;
+        } else if (!oc_absent_at(sdir,"reset-count")) {
+            ok=0;
+        }
+    }
     for (unsigned i=0; ok && i<s->mf.count; ++i) {
         const char *nm=s->mf.rows[i].name;
         if (oc_equal(nm,"config") || oc_equal(nm,"autostart") ||
             (s->has_access && (oc_equal(nm,"access") || oc_equal(nm,"runlogin") || oc_equal(nm,"sshd.conf"))) ||
-            (s->has_selector && oc_equal(nm,"selector"))) continue;
+            (s->has_selector && oc_equal(nm,"selector")) ||
+            (s->has_reset_count && oc_equal(nm,"reset-count"))) continue;
         char dig[65];
         ok=oc_hash_file_at(sdir,nm,dig,&m) && oc_equal(dig,s->mf.rows[i].digest);
     }
@@ -97,8 +109,8 @@ int oc_txn_read_snap(int data_fd, const char *snap_id, OcTxnSnap *s) {
     return ok;
 }
 
-int oc_targets_match(int root, int data_fd, const char *snap_id, const char *base_snap,
-                     long owner, long group) {
+int oc_targets_match_ex(int root, int data_fd, const char *snap_id, const char *base_snap,
+                        int allow_nvram_reset, long owner, long group) {
     OcTxnSnap *s=&oc_snap_pool[2];
     if (!oc_txn_read_snap(data_fd,snap_id,s)) return 0;
     long ubin=oc_beneath(root,"usr/bin",OC_DIRECTORY,0);
@@ -113,10 +125,24 @@ int oc_targets_match(int root, int data_fd, const char *snap_id, const char *bas
                     !ahash?"unreadable":(bad_hash?"sha256_mismatch":"mode_mismatch"),
                     bad_hash?s->auto_dig:s->meta,
                     !ahash?0:(bad_hash?adig:ams));
-    } else if (!oc_nvram_at(root,nv) || !oc_equal(nv,s->nvram)) {
+    } else if (!oc_nvram_at(root,nv)) {
         ok=0;
         oc_diag_set("targets_match","/sys/class/nvram/nv-config/keys/lvds_speed_restriction",
-                    "nvram_mismatch",s->nvram,nv[0]?nv:0);
+                    "nvram_mismatch",s->nvram,0);
+    } else if (!oc_equal(nv,s->nvram)) {
+        int nv_ok=0;
+        if (allow_nvram_reset) {
+            if (oc_equal(nv,"absent")) nv_ok=1;
+            else if (base_snap && oc_hex(base_snap,64)) {
+                OcTxnSnap *bs=&oc_snap_pool[3];
+                if (oc_txn_read_snap(data_fd,base_snap,bs) && oc_equal(nv,bs->nvram)) nv_ok=1;
+            }
+        }
+        if (!nv_ok) {
+            ok=0;
+            oc_diag_set("targets_match","/sys/class/nvram/nv-config/keys/lvds_speed_restriction",
+                        "nvram_mismatch",s->nvram,nv[0]?nv:0);
+        }
     }
     if (ubin>=0 && oc_close((int)ubin)<0) ok=0;
     if (ok && s->has_access) {
@@ -128,6 +154,11 @@ int oc_targets_match(int root, int data_fd, const char *snap_id, const char *bas
         if (!ok) oc_diag_set("targets_match","/usr/bin/open-connect-boot-select","selector_mismatch",s->sel_hash,0);
     }
     return ok;
+}
+
+int oc_targets_match(int root, int data_fd, const char *snap_id, const char *base_snap,
+                     long owner, long group) {
+    return oc_targets_match_ex(root,data_fd,snap_id,base_snap,0,owner,group);
 }
 
 static const char *oc_root_path_lookup(const char *leaf) {
@@ -358,7 +389,7 @@ int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const 
     int wfd=oc_open_private(snaps,wleaf);
     if (wfd<0) { oc_rm_subdir(snaps,wleaf); (void)oc_close(snaps); return 0; }
 
-    const char *mnames[13]; char mdigs[13][65]; unsigned mc=0;
+    const char *mnames[14]; char mdigs[14][65]; unsigned mc=0;
     int ok=1;
     {
         int adir=autostart_snap ? oc_open_private(snaps,autostart_snap) : res_dir;
@@ -388,12 +419,12 @@ int oc_snapshot_create(int root, int data_fd, const char *autostart_snap, const 
         if (ok) mnames[mc++]="dependencies";
     }
     if (ok && res_dir>=0) {
-        const char *opt[9]={"access","runlogin","sshd.conf","selector",
-            "sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list"};
-        unsigned lim=(!oc_equal(pkg_id,"-") && prefs_text && *prefs_text)?9:4;
+        const char *opt[10]={"access","runlogin","sshd.conf","selector",
+            "sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list","reset-count"};
+        unsigned lim=(!oc_equal(pkg_id,"-") && prefs_text && *prefs_text)?10:4;
         for (unsigned i=0; ok && i<lim; ++i) {
             if (oc_absent_at(res_dir,opt[i])) continue;
-            if (mc>=12) { ok=0; break; }
+            if (mc>=13) { ok=0; break; }
             ok=oc_txn_copy_sync(res_dir,opt[i],wfd,opt[i],mdigs[mc]);
             if (ok) mnames[mc++]=opt[i];
         }
@@ -626,11 +657,12 @@ static int oc_seal_after_snap(int root, const char *root_path, int data_fd,
     int sdir=oc_open_private(snaps,snap_id);
     int ok=wfd>=0 && sdir>=0;
 
-    const char *mnames[13]; char mdigs[13][65]; unsigned mc=0;
-    const char *all[12]={"autostart","config","dependencies","access","runlogin","sshd.conf",
-        "selector","sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list"};
-    for (unsigned i=0; ok && i<12; ++i) {
-        if ((i>=3 && i<=5 && !a->has_access) || (i==6 && !a->has_selector)) continue;
+    const char *mnames[14]; char mdigs[14][65]; unsigned mc=0;
+    const char *all[13]={"autostart","config","dependencies","access","runlogin","sshd.conf",
+        "selector","sm-normal.conf","sm-wcp.conf","index.html","mmui.xml","vui-plugins.list","reset-count"};
+    for (unsigned i=0; ok && i<13; ++i) {
+        if ((i>=3 && i<=5 && !a->has_access) || (i==6 && !a->has_selector) ||
+            (i==12 && !a->has_reset_count)) continue;
         const char *exp=oc_digest(&a->mf,all[i]);
         ok=exp && oc_txn_copy_sync(sdir,all[i],wfd,all[i],mdigs[mc]) && oc_equal(mdigs[mc],exp);
         if (ok) mnames[mc++]=all[i];
@@ -775,7 +807,22 @@ int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char 
     if (!oc_nvram_at(root,act_nv)) return txn_err(err_out,"nvram_unreadable");
     if (!((oc_equal(act_h,b->auto_dig)&&oc_equal(act_m,b->meta)) ||
           (oc_equal(act_h,a->auto_dig)&&oc_equal(act_m,a->meta)))) return txn_err(err_out,"startup_changed");
-    if (!oc_equal(act_nv,b->nvram) && !oc_equal(act_nv,a->nvram)) return txn_err(err_out,"nvram_changed");
+    if (!oc_equal(act_nv,b->nvram) && !oc_equal(act_nv,a->nvram)) {
+        int nv_ok=0;
+        OcTxnSnap *bs=&oc_snap_pool[2];
+        int base_ok=oc_txn_read_snap(data_fd,base_id,bs);
+        int nv_is_reset=oc_equal(act_nv,"absent") || (base_ok && oc_equal(act_nv,bs->nvram));
+        if (nv_is_reset) {
+            int is_apply=oc_equal(phase_buf,"apply");
+            oc_u64 live_rc=0;
+            int fr_counter=oc_factory_reset_count_at(root,&live_rc) &&
+                ((b->has_reset_count && live_rc>b->reset_count) ||
+                 (a->has_reset_count && live_rc>a->reset_count));
+            if (is_uninstall || fr_counter || (is_apply && base_ok && oc_equal(a->nvram,bs->nvram)))
+                nv_ok=1;
+        }
+        if (!nv_ok) return txn_err(err_out,"nvram_changed");
+    }
     if ((b->has_access || a->has_access) && !oc_access_pair_check(root,data_fd,before_id,after_id,base_id,owner,group))
         return txn_err(err_out,"access_changed");
     int sel_pair=b->has_selector || a->has_selector;
@@ -806,7 +853,7 @@ int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char 
             cok=dwfd>=0 && oc_new_text(dwfd,"config",cfg,0600) &&
                 oc_data_base(root_path,dbase,sizeof dbase) &&
                 oc_join4(cfg_abs,sizeof cfg_abs,dbase,"/",dleaf,"/config") &&
-                oc_copy_opt(adir,dwfd,0x1cf,0);
+                oc_copy_opt(adir,dwfd,0x3cf,0);
             (void)oc_close(adir);
             OcRegion region=oc_version_region_or_host_default(root,oc_big_buf,sizeof oc_big_buf);
             if (cok) cok=region!=OC_REGION_UNKNOWN &&
@@ -846,7 +893,7 @@ int oc_transaction_reconcile(int root, const char *root_path, int data_fd, char 
     if (a->has_access &&
         !oc_access_pair_apply(root,root_path,data_fd,rev_buf,before_id,after_id,base_id,same_prep,owner,group))
         return txn_err(err_out,"access_apply_failed");
-    if (!oc_equal(b->nvram,a->nvram) && !oc_nvram_change(root,act_nv,a->nvram))
+    if ((!oc_equal(b->nvram,a->nvram) || !oc_equal(act_nv,a->nvram)) && !oc_nvram_change(root,act_nv,a->nvram))
         return txn_err(err_out,"nvram_commit_failed");
     if (is_uninstall) {
         if (!oc_root_publish(root,root_path,data_fd,rev_buf,"usr/bin/autostart",auto_src,a->meta,
@@ -955,6 +1002,250 @@ done:
     return ferr ? txn_err(err_out,ferr) : 1;
 }
 
+static int oc_factory_reset_detected(int root, const OcTxnSnap *cur, const OcTxnSnap *base,
+                                     oc_u64 *new_rc_out) {
+    oc_u64 live_rc=0;
+    int live_rc_ok=oc_factory_reset_count_at(root,&live_rc);
+    char live_nv[16];
+    int live_nv_ok=oc_nvram_at(root,live_nv);
+    int rc_inc=live_rc_ok && cur->has_reset_count && live_rc>cur->reset_count;
+    int nv_cleared=live_nv_ok && !oc_equal(live_nv,cur->nvram) &&
+        (oc_equal(live_nv,"absent") || (!oc_equal(cur->nvram,base->nvram) && oc_equal(live_nv,base->nvram)));
+    if (!rc_inc && !nv_cleared) return 0;
+    if (new_rc_out) {
+        if (live_rc_ok) *new_rc_out=live_rc;
+        else if (cur->has_reset_count) *new_rc_out=cur->reset_count;
+        else *new_rc_out=0;
+    }
+    return 1;
+}
+
+int oc_factory_reset_pending(int root, int data_fd, const char *snap_id, const char *base_snap) {
+    OcTxnSnap *cur=&oc_snap_pool[2], *base=&oc_snap_pool[3];
+    if (!oc_txn_read_snap(data_fd,snap_id,cur) || !oc_txn_read_snap(data_fd,base_snap,base)) return 0;
+    return oc_factory_reset_detected(root,cur,base,0);
+}
+
+static struct {
+    char pinned[32][65];
+    unsigned npinned;
+    char drop[32][72];
+    unsigned ndrop;
+    int sdir, kdir;
+    oc_u64 dev;
+    long owner, group;
+    int unsafe;
+} oc_key_gc;
+
+static int oc_key_gc_snap_cb(const char *name, void *raw) {
+    (void)raw;
+    int is_snap=oc_hex(name,64) || (oc_prefix(name,".prune-") && oc_hex(name+7,64));
+    if (!is_snap) {
+        if (name[0]=='.') { oc_key_gc.unsafe=1; return 0; }
+        return 1;
+    }
+    int sub=oc_open_private(oc_key_gc.sdir,name);
+    if (sub<0) { oc_key_gc.unsafe=1; return 0; }
+    OcMeta sm={0};
+    int ok=oc_stat(sub,&sm)>=0 && sm.device==oc_key_gc.dev;
+    if (ok && !oc_absent_at(sub,"access")) {
+        char acc[320], *af[6];
+        ok=oc_text(sub,"access",acc,sizeof acc,0)>0 && oc_access(acc,af);
+        if (ok && !oc_equal(af[2],"-")) {
+            int seen=0;
+            for (unsigned i=0; i<oc_key_gc.npinned; ++i)
+                if (oc_equal(oc_key_gc.pinned[i],af[2])) { seen=1; break; }
+            if (!seen) {
+                if (oc_key_gc.npinned>=32 || !oc_join(oc_key_gc.pinned[oc_key_gc.npinned],65,"",af[2])) ok=0;
+                else ++oc_key_gc.npinned;
+            }
+        }
+    }
+    if (oc_close(sub)<0) ok=0;
+    if (!ok) { oc_key_gc.unsafe=1; return 0; }
+    return 1;
+}
+
+static int oc_key_gc_list_cb(const char *name, void *raw) {
+    (void)raw;
+    if (oc_length(name)!=68 || !oc_equal(name+64,".cmu")) return 1;
+    char id[65];
+    for (unsigned i=0; i<64; ++i) id[i]=name[i];
+    id[64]=0;
+    if (!oc_hex(id,64)) return 1;
+    for (unsigned i=0; i<oc_key_gc.npinned; ++i) if (oc_equal(oc_key_gc.pinned[i],id)) return 1;
+    OcMeta km={0};
+    if (oc_metadata(oc_key_gc.kdir,name,&km)<0 || km.mode!=(OC_REGULAR|0600) ||
+        km.uid!=(unsigned)oc_key_gc.owner || km.gid!=(unsigned)oc_key_gc.group ||
+        km.device!=oc_key_gc.dev) return 1;
+    if (oc_key_gc.ndrop<32 && oc_join(oc_key_gc.drop[oc_key_gc.ndrop],72,"",name))
+        ++oc_key_gc.ndrop;
+    return 1;
+}
+
+static void oc_prune_orphan_keys(int data_fd, long owner, long group) {
+    if (oc_absent_at(data_fd,"keys")) return;
+    OcMeta dm={0}, km={0}, sm={0};
+    if (oc_stat(data_fd,&dm)<0) return;
+    int kdir=oc_open_private(data_fd,"keys");
+    if (kdir<0) return;
+    int sdir=oc_open_private(data_fd,"snapshots");
+    if (sdir<0 || oc_stat(kdir,&km)<0 || oc_stat(sdir,&sm)<0 ||
+        km.device!=dm.device || sm.device!=dm.device) {
+        if (sdir>=0) (void)oc_close(sdir);
+        (void)oc_close(kdir);
+        return;
+    }
+    oc_key_gc.npinned=0; oc_key_gc.ndrop=0; oc_key_gc.unsafe=0;
+    oc_key_gc.sdir=sdir; oc_key_gc.kdir=kdir; oc_key_gc.dev=dm.device;
+    oc_key_gc.owner=owner; oc_key_gc.group=group;
+    if (oc_dir_iter(sdir,oc_key_gc_snap_cb,0) && !oc_key_gc.unsafe) {
+        if (oc_dir_iter(kdir,oc_key_gc_list_cb,0) && oc_key_gc.ndrop) {
+            for (unsigned i=0; i<oc_key_gc.ndrop; ++i) (void)oc_unlink(kdir,oc_key_gc.drop[i]);
+            (void)oc_sync(kdir);
+        }
+    }
+    (void)oc_close(sdir);
+    (void)oc_close(kdir);
+}
+
+int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, char *rec[13],
+                               const char *session_dir, int lock_fd, long owner, long group,
+                               const char **err_out) {
+    if (!oc_equal(rec[1],"active")) return txn_err(err_out,"not_installed");
+    /* 1. Verify UIA manager pin, rootfs targets (allowing NVRAM reset), and dependencies. */
+    {
+        char mdig[65]; OcMeta mm={0};
+        long mfd=oc_beneath(root,"jci/lib/libjciuiamgr.so",OC_READ,0);
+        int mok=mfd>=0 && oc_hash_copy((int)mfd,-1,33554432,mdig,&mm)==OC_COPY_OK &&
+            oc_equal(mdig,oc_pin_digest("root/manager.so",oc_manager_digest));
+        if (mfd>=0 && oc_close((int)mfd)<0) mok=0;
+        if (!mok || !oc_targets_match_ex(root,data_fd,rec[5],rec[4],1,owner,group) ||
+            !oc_dependencies_match(root,data_fd,rec[5])) return txn_err(err_out,"state_changed");
+    }
+
+    OcTxnSnap *cur=&oc_snap_pool[0], *base=&oc_snap_pool[1];
+    if (!oc_txn_read_snap(data_fd,rec[5],cur) || !cur->is_oc2 || !oc_equal(cur->pkg,rec[3]))
+        return txn_err(err_out,"invalid_snapshot");
+    if (!oc_txn_read_snap(data_fd,rec[4],base)) return txn_err(err_out,"originals_changed");
+    if (cur->has_access && !base->has_access) return txn_err(err_out,"originals_changed");
+
+    oc_u64 new_rc=0;
+    if (!oc_factory_reset_detected(root,cur,base,&new_rc)) return 1;
+
+    char pkg_id[65], meta[40], base_nv[16], before_id[65], base_id[65], acc_line[320];
+    int has_access=cur->has_access, has_selector=cur->has_selector;
+    acc_line[0]=0;
+    if (!oc_join(pkg_id,sizeof pkg_id,"",cur->pkg) ||
+        !oc_join(meta,sizeof meta,"",cur->meta) ||
+        !oc_join(base_nv,sizeof base_nv,"",base->nvram) ||
+        !oc_join(before_id,sizeof before_id,"",rec[5]) ||
+        !oc_join(base_id,sizeof base_id,"",rec[4])) return txn_err(err_out,"plan_failed");
+    if (has_access) {
+        if (!oc_join4(acc_line,sizeof acc_line,"0|0|-|",base->acc_f[3],"|",base->acc_f[4]) ||
+            !oc_join4(acc_line,sizeof acc_line,acc_line,"|",base->acc_f[5],"\n"))
+            return txn_err(err_out,"access_plan_failed");
+    }
+
+    OcRegion region=oc_version_region_or_host_default(root,oc_big_buf,sizeof oc_big_buf);
+    if (region==OC_REGION_UNKNOWN) return txn_err(err_out,"unsupported_firmware");
+
+    /* 2. Build clean factory-aligned OC2 config: all optional flags "0", stock service defaults. */
+    OcCatalog cat; cat.count=0;
+    {
+        OcManifest pmf;
+        int pdir=oc_open_pkg_verified(data_fd,pkg_id,oc_mscratch,sizeof oc_mscratch,&pmf);
+        const char *sd=pdir>=0 ? oc_digest(&pmf,"services.tsv") : 0;
+        int cok=pdir>=0 && sd && oc_verified_text(pdir,"services.tsv",sd,oc_big_buf,16384) &&
+            oc_catalog_load(oc_big_buf,oc_length(oc_big_buf),&cat);
+        if (pdir>=0) (void)oc_close(pdir);
+        if (!cok) return txn_err(err_out,"plan_failed");
+    }
+    OcPrefs p;
+    p.is_oc2=1;
+    p.package=pkg_id; p.metadata=meta; p.nvram=base_nv;
+    p.touch="0"; p.warning="0"; p.base="0"; p.wireless="0";
+    p.aa_touch="0"; p.has_aa_touch=1;
+    p.aa_wireless="0"; p.has_aa_wireless=1;
+    p.autoshow="0"; p.has_autoshow=1;
+    p.carplay_enhanced="0"; p.has_carplay_enhanced=1;
+    p.carplay_hd="0"; p.has_carplay_hd=1;
+    p.source_order="0"; p.has_source_order=1;
+    p.menu_loop="0"; p.has_menu_loop=1;
+    p.hold_scroll="0"; p.has_hold_scroll=1;
+    p.hud_nav="0"; p.has_hud_nav=1;
+    p.prefer_wireless="0"; p.has_prefer_wireless=1;
+    p.pandora="1"; p.aa_svc="1"; p.svc_count=cat.count;
+    for (unsigned i=0; i<cat.count; ++i) {
+        p.svc_ids[i]=cat.rows[i].id;
+        p.svc_vals[i]=cat.rows[i].def;
+        if (oc_equal(cat.rows[i].id,"pandora")) p.pandora=cat.rows[i].def;
+        if (oc_equal(cat.rows[i].id,"android-auto")) p.aa_svc=cat.rows[i].def;
+    }
+    char new_cfg[1024];
+    if (!oc_prefs_write(&cat,&p,new_cfg,sizeof new_cfg)) return txn_err(err_out,"plan_failed");
+
+    /* 3. Stage rendered profiles, base access (uart=0, ssh=0, key=-), selector, and reset-count. */
+    char wnonce[33], wleaf[48], dbase[320], cfg_abs[400], after_id[65];
+    if (!oc_random(root,wnonce) || !oc_join(wleaf,sizeof wleaf,".freset-",wnonce) ||
+        oc_mkdir(data_fd,wleaf,0700)<0) return txn_err(err_out,"plan_failed");
+    int awfd=oc_open_private(data_fd,wleaf);
+    int sok=awfd>=0 && oc_new_text(awfd,"config",new_cfg,0600) &&
+        oc_data_base(root_path,dbase,sizeof dbase) &&
+        oc_join4(cfg_abs,sizeof cfg_abs,dbase,"/",wleaf,"/config") &&
+        oc_render_all_profiles(data_fd,root_path,pkg_id,cfg_abs,oc_length(new_cfg),&p,region,awfd);
+    if (sok && has_selector) {
+        int cdir=oc_open_sub(data_fd,"snapshots",before_id);
+        sok=cdir>=0 && oc_copy_opt(cdir,awfd,0x008,2);
+        if (cdir>=0) (void)oc_close(cdir);
+    }
+    if (sok && has_access) {
+        int bdir=oc_open_sub(data_fd,"snapshots",base_id);
+        sok=bdir>=0 &&
+            oc_copy_file_at(bdir,"runlogin",awfd,"runlogin",0600,1,1,0) &&
+            oc_copy_file_at(bdir,"sshd.conf",awfd,"sshd.conf",0600,1,1,0) &&
+            oc_new_text(awfd,"access",acc_line,0600);
+        if (bdir>=0) (void)oc_close(bdir);
+    }
+    if (sok) {
+        char rc_s[24], rc_ln[26];
+        oc_u64_dec(new_rc,rc_s);
+        sok=oc_join(rc_ln,sizeof rc_ln,rc_s,"\n") && oc_new_text(awfd,"reset-count",rc_ln,0600);
+    }
+    if (sok) sok=oc_snapshot_create(root,data_fd,before_id,pkg_id,base_nv,meta,before_id,awfd,new_cfg,after_id);
+    if (awfd>=0) (void)oc_close(awfd);
+    oc_rm_subdir(data_fd,wleaf);
+    if (!sok) return txn_err(err_out,"plan_failed");
+
+    /* 4. Commit via transactional apply + reconcile, then replenish trial budget & clear boot/notice. */
+    char prep_nonce[33];
+    char *tr[13];
+    for (unsigned i=0; i<13; ++i) tr[i]=rec[i];
+    if (!oc_transaction_prepare(root,data_fd,tr,"apply",before_id,after_id,base_id,1,owner,group,prep_nonce))
+        return txn_err(err_out,"record_rename_failed");
+    tr[2]=prep_nonce;
+    if (!oc_transaction_reconcile(root,root_path,data_fd,tr,session_dir,prep_nonce,owner,group,err_out))
+        return 0;
+
+    char rbuf[1024], *fin[13];
+    if (!oc_record_read_any(data_fd,owner,group,rbuf,sizeof rbuf,fin) || !oc_equal(fin[1],"active"))
+        return txn_err(err_out,"invalid_record");
+    fin[9]="3"; fin[10]="-"; fin[11]="-"; fin[12]="-";
+    if (!oc_record_write_atomic(root,data_fd,fin,0)) return txn_err(err_out,"record_rename_failed");
+
+    /* 5. Best-effort snapshot GC and orphaned Developer SSH key cleanup under held lock_fd. */
+    if (lock_fd>=3) {
+        char bs_p[512], fd_s[24];
+        oc_u64_dec((oc_u64)(unsigned)lock_fd,fd_s);
+        if (oc_pkg_boot_select(data_fd,root_path,pkg_id,owner,group,bs_p)==1) {
+            char *gc_argv[]={bs_p,"gc",(char *)root_path,fd_s,0};
+            (void)oc_run_cmd(bs_p,gc_argv,-1,0,0,lock_fd);
+        }
+        oc_prune_orphan_keys(data_fd,owner,group);
+    }
+    return 1;
+}
+
 int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
                     const char *ram_exec_dir, long owner, long group) {
     const char *err=0;
@@ -999,8 +1290,19 @@ int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
     }
     if (!oc_equal(rec[1],"active")) goto done;
 
-    /* 2. Verify active targets, dependencies, and native UIA manager pin. */
-    {
+    /* 2. Load snapshots & boot identity, then handle Mazda Factory Reset or verify targets. */
+    OcTxnSnap *cur=&oc_snap_pool[0], *base=&oc_snap_pool[1];
+    if (!oc_txn_read_snap(data,rec[5],cur) || !oc_txn_read_snap(data,rec[4],base) ||
+        !oc_equal(cur->pkg,rec[3])) goto done;
+
+    char boot[37];
+    if (!oc_boot_id_ensure(root,ram,rec,owner,group,boot) || oc_equal(rec[11],boot)) goto done;
+
+    if (oc_factory_reset_detected(root,cur,base,0)) {
+        if (!oc_factory_reset_reconcile(root,root_path,data,rec,ram_exec_dir,(int)lfd,owner,group,&err) ||
+            !oc_record_read_any(data,owner,group,rec_buf,sizeof rec_buf,rec) ||
+            !oc_txn_read_snap(data,rec[5],cur) || !oc_txn_read_snap(data,rec[4],base)) goto done;
+    } else {
         char mdig[65]; OcMeta mm={0};
         long mfd=oc_beneath(root,"jci/lib/libjciuiamgr.so",OC_READ,0);
         int mok=mfd>=0 && oc_hash_copy((int)mfd,-1,33554432,mdig,&mm)==OC_COPY_OK &&
@@ -1009,13 +1311,6 @@ int oc_boot_recover(int root, const char *root_path, const char *pkg_dir,
         if (!mok || !oc_targets_match(root,data,rec[5],rec[4],owner,group) ||
             !oc_dependencies_match(root,data,rec[5])) goto done;
     }
-
-    OcTxnSnap *cur=&oc_snap_pool[0], *base=&oc_snap_pool[1];
-    if (!oc_txn_read_snap(data,rec[5],cur) || !oc_txn_read_snap(data,rec[4],base) ||
-        !oc_equal(cur->pkg,rec[3])) goto done;
-
-    char boot[37];
-    if (!oc_boot_id_ensure(root,ram,rec,owner,group,boot) || oc_equal(rec[11],boot)) goto done;
 
     /* 3. Reconcile touch=1/3 NVRAM policy against current boot budget (revert on 0, re-apply on >0). */
     int bud=rec[9][0]-'0';

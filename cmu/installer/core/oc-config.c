@@ -184,6 +184,36 @@ int oc_nvram_at(int root, char value[16]) {
     return ok;
 }
 
+int oc_factory_reset_count_at(int root, oc_u64 *out) {
+    long parent=oc_beneath(root,"tmp/mnt/data_persist",OC_DIRECTORY,0);
+    if (parent<0) return 0;
+    long fd=oc_openat((int)parent,"factoryResetNum.txt",OC_READ,0);
+    int ok=0;
+    if (fd==-2) {
+        *out=0;
+        ok=1;
+    } else if (fd>=0) {
+        OcMeta m={0};
+        char buf[34];
+        int n=-1;
+        if (oc_stat((int)fd,&m)>=0 && (m.mode&OC_TYPE)==OC_REGULAR && m.size>0 && m.size<=32)
+            n=oc_text_fd((int)fd,buf,sizeof buf);
+        if (n>0 && (oc_u64)n==m.size) {
+            unsigned len=(unsigned)n;
+            if (len && buf[len-1]=='\n') {
+                --len;
+                if (len && buf[len-1]=='\r') --len;
+            }
+            buf[len]=0;
+            oc_u64 v=0;
+            if (oc_decimal(buf,&v)) { *out=v; ok=1; }
+        }
+        if (oc_close((int)fd)<0) ok=0;
+    }
+    if (oc_close((int)parent)<0) ok=0;
+    return ok;
+}
+
 int oc_lookup_vui_pin(const char *modules, const char *plugin, char out[65]) {
     unsigned hits=0;
     const char *p=modules;

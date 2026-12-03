@@ -154,6 +154,10 @@ static int oc_ui_alias(OcBoot *b) {
 }
 
 static int oc_budget_policy(OcBoot *b) {
+    if (b->has_reset_count) {
+        oc_u64 live_rc=0;
+        if (oc_factory_reset_count_at(b->root,&live_rc) && live_rc>b->reset_count) return 0;
+    }
     char nvram[16];
     if (!oc_nvram(b,nvram)||!oc_equal(nvram,b->flags[3])) return 0;
     unsigned budget=(unsigned)(b->record_fields[9][0]-'0');
@@ -367,6 +371,7 @@ static int oc_base_read_ahead(OcBoot *b) {
 
 int oc_policy_load(OcBoot *b) {
     char path[192];
+    b->has_reset_count=0; b->reset_count=0;
     if (!oc_join(path,sizeof path,"snapshots/",b->record_fields[5])) return 0;
     b->snapshot=oc_open_private(b->data,path);
     if (!oc_join(path,sizeof path,"snapshots/",b->record_fields[4])) return 0;
@@ -378,6 +383,12 @@ int oc_policy_load(OcBoot *b) {
         !oc_config(b->config,b->flags,1,b->svc_digest)||!oc_equal(b->flags[0],b->record_fields[3])||
         !oc_saved_text(b->baseline,&b->base,"config",b->base_config,sizeof b->base_config)||
         !oc_config(b->base_config,b->base_flags,0,0)) return 0;
+    if (oc_digest(&b->current,"reset-count")) {
+        char rc_buf[32];
+        if (!oc_saved_text(b->snapshot,&b->current,"reset-count",rc_buf,sizeof rc_buf)||
+            !oc_one_line(rc_buf)||!oc_decimal(rc_buf,&b->reset_count)) return 0;
+        b->has_reset_count=1;
+    }
     return 1;
 }
 

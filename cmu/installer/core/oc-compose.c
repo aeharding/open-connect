@@ -1317,8 +1317,10 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         }
     }
 
+    int fr_pending=0;
     if (exists) {
-        if (!oc_targets_match(root,data_fd,rec[5],rec[4],owner,group) ||
+        fr_pending=oc_equal(rec[1],"active") && oc_factory_reset_pending(root,data_fd,rec[5],rec[4]);
+        if (!oc_targets_match_ex(root,data_fd,rec[5],rec[4],fr_pending,owner,group) ||
             !oc_dependencies_match(root,data_fd,rec[5])) {
             (void)oc_close(data_fd); return cerr(err_out,"state_changed");
         }
@@ -1472,8 +1474,18 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
     /* 3. originals_save */
     if (!oc_originals_save(root,data_fd,&ferr)) goto fail;
 
+    /* 3b. Reconcile any pending Mazda Factory Reset before capturing upgrade state. */
+    if (fr_pending) {
+        if (!oc_factory_reset_reconcile(root,root_path,data_fd,rec,session_dir,-1,owner,group,&ferr) ||
+            !oc_record_read_any(data_fd,owner,group,rec_buf,sizeof rec_buf,rec)) {
+            if (!ferr) ferr="invalid_record";
+            goto fail;
+        }
+    }
+
     /* 4. Capture current access, selector, before snapshot, and base snapshot. */
     char old_pkg[65], old_cfg[1024], uart[4], ssh[4], key[65], before_id[65], base_id[65];
+    int cur_has_rc=0; oc_u64 cur_rc=0;
     (void)oc_join(old_pkg,sizeof old_pkg,"","-");
     old_cfg[0]=0; (void)oc_join(uart,4,"","0"); (void)oc_join(ssh,4,"","0"); (void)oc_join(key,65,"","-");
     before_id[0]=0; base_id[0]=0;
@@ -1496,6 +1508,7 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (cdir>=0) (void)oc_close(cdir);
         if (!cok) { ferr="invalid_snapshot"; goto fail; }
         (void)oc_join(old_pkg,sizeof old_pkg,"",cur->pkg);
+        cur_has_rc=cur->has_reset_count; cur_rc=cur->reset_count;
         if (cur->has_access) {
             if (oc_equal(cur->acc_f[5],"-")) { ferr="developer_reinstall_required"; goto fail; }
             (void)oc_join(uart,4,"",cur->acc_f[0]);
@@ -1508,9 +1521,9 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         if (!oc_selector_capture(root,cur->sel_hash,cur->sel_meta,cur->sel_pkg,awfd)) {
             ferr="selector_backup_failed"; goto fail;
         }
-        /* Also carry forward current rendered profiles so before snapshot is self-contained. */
+        /* Also carry forward current rendered profiles & reset-count so before snapshot is self-contained. */
         int cdir2=oc_open_sub(data_fd,"snapshots",rec[5]);
-        int pcok=cdir2>=0 && oc_copy_opt(cdir2,awfd,0x1f0,0);
+        int pcok=cdir2>=0 && oc_copy_opt(cdir2,awfd,0x3f0,0);
         if (cdir2>=0) (void)oc_close(cdir2);
         if (!pcok || !oc_state_capture(root,data_fd,old_pkg,awfd,old_cfg,before_id)) {
             ferr="checkpoint_failed"; goto fail;
@@ -1647,6 +1660,15 @@ int oc_install_run(int root, const char *root_path, const char *session_dir,
         int aok=cdir>=0 && oc_copy_file_at(cdir,"autostart",awfd,"autostart",0600,1,1,0);
         if (cdir>=0) (void)oc_close(cdir);
         if (!aok) { ferr="plan_failed"; goto fail; }
+    }
+    {
+        oc_u64 rc=0;
+        if (!oc_factory_reset_count_at(root,&rc)) rc=cur_has_rc?cur_rc:0;
+        char rc_s[24], rc_ln[26];
+        oc_u64_dec(rc,rc_s);
+        if (!oc_join(rc_ln,sizeof rc_ln,rc_s,"\n") || !oc_new_text(awfd,"reset-count",rc_ln,0600)) {
+            ferr="plan_failed"; goto fail;
+        }
     }
 
     char after_id[65];

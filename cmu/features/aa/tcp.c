@@ -13,7 +13,10 @@
  * real glibc/libpthread recv() via dlsym(RTLD_NEXT, "recv") (preserving
  * pthread cancellation points and errno), then re-arms TCP_QUICKACK via a
  * direct ARM EABI svc #0 setsockopt(294) syscall on positive reads without
- * clobbering errno or importing libc setsockopt().
+ * clobbering errno or importing libc setsockopt(). Compiling with
+ * -fno-unwind-tables (EXIDX_CANTUNWIND) matches stock
+ * ales_osal_socket_recieve_without_retry's unwind behavior while keeping
+ * .dynsym free of __aeabi_unwind_cpp_pr0 for system() children.
  *
  * ELF constraint for Mazda v74 glibc 2.13:
  *   Do NOT use __attribute__((constructor)) / .init_array or initialized

@@ -6,7 +6,7 @@ For the owner-facing overview see [Android Auto](../android-auto.md); for raw di
 
 ## End-to-end architecture and cold-start timing
 
-Wireless Android Auto on v74 chains Mazda's Bluetooth stack (`bds` / BlueGo), our native `L_jciAAPA` interposer (`aa.so`, containing both `wireless.c` and `touch.c`), `aa-nms.so` (loaded only in independent mode when `aa-wireless=1 && wireless=0`), stock `aap_service`, the TI WiLink 7 (`wl12xx` / WL1285Q) 2.4 GHz SoftAP (`hostapd` on `wlan0`), and TCP port `5277` to Google's Gearhead app on the phone:
+Wireless Android Auto on v74 chains Mazda's Bluetooth stack (`bds` / BlueGo), our native `L_jciAAPA` interposer (`aa.so`, containing both `wireless.c` and `touch.c`), `aa-nms.so` (loaded only in independent mode when `aa-wireless=1 && wireless=0`), stock `aap_service` wrapped with `aa-tcp.so` (`aap-service-wrap.sh`, re-arming `TCP_QUICKACK` after positive `recv()` reads on the multiplexed TCP `:5277` stream alongside `wireless.sh`'s thin-stream TCP sysctl tuning), the TI WiLink 7 (`wl12xx` / WL1285Q) 2.4 GHz SoftAP (`hostapd` on `wlan0`), and TCP port `5277` to Google's Gearhead app on the phone:
 
 ```mermaid
 flowchart LR

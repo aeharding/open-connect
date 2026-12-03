@@ -539,6 +539,10 @@ class SessionDiagBodyTests(unittest.TestCase):
             f_lin.write_text("1")
             f_nms = td / "tcp_no_metrics_save"
             f_nms.write_text("1\n")
+            f_irq38 = td / "irq38_smp_affinity"
+            f_irq38.write_text("2\n")
+            f_irq44 = td / "irq44_smp_affinity"
+            f_irq44.write_text("2\n")
             f_irq55 = td / "irq55_smp_affinity"
             f_irq55.write_text("2\n")
             f_txqlen = td / "wlan0_txqlen"
@@ -565,6 +569,8 @@ class SessionDiagBodyTests(unittest.TestCase):
                     "/proc/sys/net/ipv4/tcp_thin_dupack": str(f_dupack),
                     "/proc/sys/net/ipv4/tcp_thin_linear_timeouts": str(f_lin),
                     "/proc/sys/net/ipv4/tcp_no_metrics_save": str(f_nms),
+                    "/proc/irq/38/smp_affinity": str(f_irq38),
+                    "/proc/irq/44/smp_affinity": str(f_irq44),
                     "/proc/irq/55/smp_affinity": str(f_irq55),
                     "/sys/class/net/wlan0/tx_queue_len": str(f_txqlen),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq": str(f_khz),
@@ -589,6 +595,8 @@ class SessionDiagBodyTests(unittest.TestCase):
             self.assertIn("tcp_thin_dupack=1\n", out)
             self.assertIn("tcp_thin_linear_timeouts=1\n", out)
             self.assertIn("tcp_no_metrics_save=1\n", out)
+            self.assertIn("irq38_affinity=2\n", out)
+            self.assertIn("irq44_affinity=2\n", out)
             self.assertIn("irq55_affinity=2\n", out)
             self.assertIn("wlan0_txqlen=1000\n", out)
             self.assertIn("cpu0_khz=792000\n", out)
@@ -603,6 +611,8 @@ class SessionDiagBodyTests(unittest.TestCase):
                 f_dupack,
                 f_lin,
                 f_nms,
+                f_irq38,
+                f_irq44,
                 f_irq55,
                 f_txqlen,
                 f_ll,

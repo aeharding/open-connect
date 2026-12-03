@@ -3697,8 +3697,19 @@ void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *wa
 }
 """,
     "libAirPlay.so": r"""
+#include <stddef.h>
+#include <stdint.h>
+
 static int g_delegate_calls;
 static int g_cmd_calls;
+static int g_screen_calls;
+static void *g_screen_me;
+static const void *g_screen_data;
+static size_t g_screen_len;
+static uint64_t g_screen_ticks;
+static void *g_screen_opts;
+static void *g_screen_comp;
+static void *g_screen_ctx;
 
 void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
     (void)session;
@@ -3715,9 +3726,35 @@ int AirPlayReceiverSessionSendCommand(void *session, void *cmd, void *done, void
     return 0;
 }
 
+int ScreenStreamProcessData(void *me, const void *data, size_t len,
+                            uint64_t display_ticks, void *options,
+                            void *completion, void *ctx) {
+    ++g_screen_calls;
+    g_screen_me = me;
+    g_screen_data = data;
+    g_screen_len = len;
+    g_screen_ticks = display_ticks;
+    g_screen_opts = options;
+    g_screen_comp = completion;
+    g_screen_ctx = ctx;
+    return 77;
+}
+
 void stub_airplay_stats(int *delegates, int *cmds) {
     *delegates = g_delegate_calls;
     *cmds = g_cmd_calls;
+}
+
+void stub_airplay_screen_stats(int *calls, void **me, const void **data, size_t *len,
+                               uint64_t *ticks, void **opts, void **comp, void **ctx) {
+    *calls = g_screen_calls;
+    *me = g_screen_me;
+    *data = g_screen_data;
+    *len = g_screen_len;
+    *ticks = g_screen_ticks;
+    *opts = g_screen_opts;
+    *comp = g_screen_comp;
+    *ctx = g_screen_ctx;
 }
 """,
     "blmjciaapa.so": r"""
@@ -4245,6 +4282,7 @@ static void test_carplay_touch(const char *rel_dir) {
         "SocketTransportRead",
         "NetSocket_ReadInternal",
         "NetSocket_Wait",
+        "ScreenStreamProcessData",
     };
     for (size_t i = 0u; i < sizeof(cp_touch_syms) / sizeof(cp_touch_syms[0]); ++i) {
         CHECK(must_shim_sym(h, "carplay-touch.so", cp_touch_syms[i]) != NULL);
@@ -4254,8 +4292,11 @@ static void test_carplay_touch(const char *rel_dir) {
     typedef int (*sock_read_fn)(int, void *, size_t, size_t *);
     typedef int (*ns_wait_fn)(void *, int, int, int32_t);
     typedef int (*ap_cmd_fn)(void *, void *, void *, void *);
+    typedef int (*screen_data_fn)(void *, const void *, size_t, uint64_t, void *, void *, void *);
     typedef void (*cu_stats_fn)(int *, size_t *, int *, int *);
     typedef void (*ap_stats_fn)(int *, int *);
+    typedef void (*ap_screen_stats_fn)(int *, void **, const void **, size_t *,
+                                       uint64_t *, void **, void **, void **);
 
     post_fn post = (post_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDevicePostReport");
     sock_read_fn sock_read =
@@ -4264,8 +4305,12 @@ static void test_carplay_touch(const char *rel_dir) {
         (ns_wait_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "NetSocket_Wait");
     ap_cmd_fn ap_cmd = (ap_cmd_fn)(uintptr_t)must_shim_sym(
         h, "carplay-touch.so", "AirPlayReceiverSessionSendCommand");
+    screen_data_fn screen_data = (screen_data_fn)(uintptr_t)must_shim_sym(
+        h, "carplay-touch.so", "ScreenStreamProcessData");
     cu_stats_fn cu_stats = (cu_stats_fn)(uintptr_t)must_sym(h, "stub_coreutils_stats");
     ap_stats_fn ap_stats = (ap_stats_fn)(uintptr_t)must_sym(h, "stub_airplay_stats");
+    ap_screen_stats_fn ap_screen_stats =
+        (ap_screen_stats_fn)(uintptr_t)must_sym(h, "stub_airplay_screen_stats");
 
     /* Fail-open HIDDevicePostReport for unregistered device. */
     uint8_t rep[5] = {1u, 2u, 3u, 4u, 5u};
@@ -4289,13 +4334,26 @@ static void test_carplay_touch(const char *rel_dir) {
     close(srv);
 
     CHECK(ap_cmd((void *)0x1, (void *)0x2, NULL, NULL) == 0);
+    /* Verify ARMv7 AAPCS 7-arg forwarding (64-bit aligned display_ticks + 3 stack args). */
+    static const uint8_t fake_frame[8] = {0u, 0u, 0u, 1u, 0x65u, 0x88u, 0x84u, 0x21u};
+    CHECK(screen_data((void *)0x1111, fake_frame, sizeof(fake_frame),
+                      0x1122334455667788ULL, (void *)0x2222, (void *)0x3333, (void *)0x4444) == 77);
+    int sc_calls = 0;
+    void *sc_me = NULL, *sc_opts = NULL, *sc_comp = NULL, *sc_ctx = NULL;
+    const void *sc_data = NULL;
+    size_t sc_len = 0u;
+    uint64_t sc_ticks = 0u;
+    ap_screen_stats(&sc_calls, &sc_me, &sc_data, &sc_len, &sc_ticks, &sc_opts, &sc_comp, &sc_ctx);
+    CHECK(sc_calls == 1 && sc_me == (void *)0x1111 && sc_data == fake_frame &&
+          sc_len == sizeof(fake_frame) && sc_ticks == 0x1122334455667788ULL &&
+          sc_opts == (void *)0x2222 && sc_comp == (void *)0x3333 && sc_ctx == (void *)0x4444);
     int posts = 0, sreads = 0, waits = 0, dels = 0, cmds = 0;
     size_t last_len = 0u;
     cu_stats(&posts, &last_len, &sreads, &waits);
     ap_stats(&dels, &cmds);
     CHECK(posts == 1 && last_len == sizeof(rep) && sreads == 1 && waits == 1);
     CHECK(dels == 0 && cmds == 1);
-    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK (0->1) OK\n");
+    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK (0->1) + ScreenStreamProcessData 7-arg EABI OK\n");
 }
 
 static void test_aa_nms_and_tcp(const char *rel_dir) {

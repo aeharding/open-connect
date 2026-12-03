@@ -21,6 +21,8 @@ if test "${1:-}" = --diag-body; then
         tcp_thin_dupack:/proc/sys/net/ipv4/tcp_thin_dupack \
         tcp_thin_linear_timeouts:/proc/sys/net/ipv4/tcp_thin_linear_timeouts \
         tcp_no_metrics_save:/proc/sys/net/ipv4/tcp_no_metrics_save \
+        irq38_affinity:/proc/irq/38/smp_affinity \
+        irq44_affinity:/proc/irq/44/smp_affinity \
         irq55_affinity:/proc/irq/55/smp_affinity \
         wlan0_txqlen:/sys/class/net/wlan0/tx_queue_len \
         usb_role_mode:/proc/driver/usbroleswitch/0/mode; do

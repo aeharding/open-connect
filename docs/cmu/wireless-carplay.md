@@ -199,13 +199,20 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    enabling thin-stream recovery (`tcp_slow_start_after_idle=0`,
    `tcp_thin_dupack=1`, `tcp_thin_linear_timeouts=1`), disabling TCP
    route-metrics caching (`tcp_no_metrics_save=1`), routing `wl12xx` SDIO
-   `IRQ 55` (`mmc0`) to `CPU1` (`/proc/irq/55/smp_affinity=2`, co-locating
-   Wi-Fi SDIO interrupts on the same core as `carplayd`/`aap_service` and
-   cutting cross-CPU rescheduling IPIs by ~70%), re-arming `TCP_QUICKACK`
-   on `carplayd`'s CoreUtils reads and read-side `NetSocket_Wait` calls inside
+   `IRQ 55` (`mmc0`), `IRQ 38` (`imx-ipuv3`), and `IRQ 44` (`VPU_CODEC_IRQ`) to
+   `CPU1` (`/proc/irq/{55,38,44}/smp_affinity=2`, co-locating Wi-Fi SDIO and
+   hardware video decode/display interrupts on the same core as
+   `carplayd`/`aap_service` and cutting cross-CPU rescheduling IPIs), evicting
+   `Opera` from `CPU1` (`affinity_mask="0x02"`) to `CPU0` (`"0x01"`) whenever
+   wireless projection is enabled so its 154 Hz timer loop no longer preempts
+   CarPlay/AA video or Wi-Fi threads, re-arming `TCP_QUICKACK` on `carplayd`'s
+   CoreUtils reads and read-side `NetSocket_Wait` calls inside
    `carplay-touch.so` (avoiding Linux 3.0.35's 40 ms delayed ACK vs iOS's
-   ~15–25 ms Tail Loss Probe), and setting `sched_priority="-15"` on `carplayd`
-   and `jciCARPLAY` reduce queuing jitter and spurious retransmissions.
+   ~15–25 ms Tail Loss Probe), tracking lock-free video frame-pacing counters
+   (`vf`, `vf25`, `vf40`, `vf70`, `vf150`, `vfgap`, `vpmax` via
+   `ScreenStreamProcessData`), and setting `sched_priority="-15"` on `carplayd`
+   and `jciCARPLAY` reduce queuing jitter, micro-stutters, and spurious
+   retransmissions.
 
 **Observed hardware limit:** TI `wl1285q` firmware supports only 3 simultaneous
 RX Block-Ack (`BA_RX`) sessions across all associated stations. Keeping a
@@ -214,10 +221,13 @@ the active phone's video `TID 04` session.
 
 Scope and delivery split by feature:
 
-- **Shared AP and TCP sysctl tuning** (`ap_profiles.xml`, `start_wifi.sh`, and
+- **Shared AP, CPU/IRQ, and TCP sysctl tuning** (`ap_profiles.xml`,
+  `start_wifi.sh`, `Opera` `affinity_mask="0x01"` in `sm-profile.awk`, and
   `wireless.sh`'s `tune_wireless()` helper) runs whenever Wireless CarPlay
   (`wireless=1`) is enabled, or when Wireless Android Auto is enabled with the
   Android Auto service active (`aa-wireless=1` and `service.android-auto != 0`).
+  Factory-WCP units with both toggles off (`wireless=0`, `aa-wireless=0`) keep
+  stock `Opera` affinity and skip `tune_wireless()`.
   When `wireless=1`, a `prepare_devmgr` failure exits before `tune_wireless()`
   runs (`status=fail_open reason=devmgr_fail`); when `wireless=0` and
   `aa-wireless=1`, `prepare_devmgr` fails open and still runs `tune_wireless()`.

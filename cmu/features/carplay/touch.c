@@ -36,6 +36,11 @@
  *      positive CoreUtils reads and before read-side NetSocket_Wait sleeps,
  *      eliminating Linux 3.0.35's 40 ms delayed ACK vs iOS's ~15-25 ms TLP.
  *
+ * 5. ScreenStreamProcessData:
+ *    - Lock-free video frame-pacing telemetry (inter-frame gaps in [25,40),
+ *      [40,70), [70,150), [150,250) ms during active motion plus max decode
+ *      call duration) published into touch-cp.diag without altering playback.
+ *
  * ELF constraint for Mazda v74 glibc 2.13:
  *    Do NOT use __attribute__((constructor)) / .init_array here. Combined with
  *    -z now (BIND_NOW), glibc 2.13's ELF_DYNAMIC_DO_REL misapplies DT_RELCOUNT
@@ -49,7 +54,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -68,6 +72,7 @@
 #ifndef OC_TOUCH_DIAG_UP_DEBOUNCE_MS
 #define OC_TOUCH_DIAG_UP_DEBOUNCE_MS 250
 #endif
+#define OC_TOUCH_DIAG_BUF_CAP 768u
 
 #define RTLD_NEXT ((void *)-1)
 
@@ -112,6 +117,9 @@ typedef int (*netsocket_read_internal_fn)(void *sock, size_t min_len, size_t max
                                           size_t *out_len, int flags, int32_t timeout_secs);
 typedef int (*netsocket_wait_fn)(void *sock, int fd, int wait_type, int32_t timeout_secs);
 typedef int (*netsocket_get_native_fn)(void *sock);
+typedef int (*screen_stream_process_data_fn)(void *me, const void *data, size_t len,
+                                             uint64_t display_ticks, void *options,
+                                             void *completion, void *ctx);
 
 static hid_set_prop_fn real_hid_set_prop;
 static hid_deregister_fn real_hid_deregister;
@@ -123,6 +131,7 @@ static socket_transport_read_fn real_socket_transport_read;
 static netsocket_read_internal_fn real_netsocket_read_internal;
 static netsocket_wait_fn real_netsocket_wait;
 static netsocket_get_native_fn real_netsocket_get_native;
+static screen_stream_process_data_fn real_screen_stream_process_data;
 
 /*
  * Strict lock hierarchy (acyclic):
@@ -187,6 +196,13 @@ typedef struct {
     uint32_t in_gap_max_ms;
     uint32_t in_gap_gt50;
     uint32_t quickack_ok;
+    uint32_t vf_count;
+    uint32_t vf_25;
+    uint32_t vf_40;
+    uint32_t vf_70;
+    uint32_t vf_150;
+    uint32_t vf_gap_max;
+    uint32_t vf_proc_max;
     uint32_t ts_ms;
 } oc_touch_diag_t;
 
@@ -195,6 +211,14 @@ typedef struct {
 
 static oc_touch_diag_t g_diag;
 static uint32_t g_quickack_ok;
+static uint32_t g_vf_count;
+static uint32_t g_vf_25;
+static uint32_t g_vf_40;
+static uint32_t g_vf_70;
+static uint32_t g_vf_150;
+static uint32_t g_vf_gap_max;
+static uint32_t g_vf_proc_max;
+static uint32_t g_vf_last_state; /* 0u = unset, (enter_ms << 1) | 1u = valid */
 static uint32_t g_send_ts[OC_SEND_TS_CAP];
 static uint8_t g_send_unqueued[OC_SEND_TS_CAP];
 static uint32_t g_ts_head;
@@ -307,9 +331,8 @@ static int touch_set_quickack(int fd) {
 
 static uint32_t touch_now_ms(void) {
 #ifdef OC_CARPLAY_TOUCH_HOST_TEST
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+    extern uint32_t oc_test_now_ms(void);
+    return oc_test_now_ms();
 #else
     return 0u;
 #endif
@@ -406,6 +429,13 @@ static size_t format_touch_diag(char *buf, size_t cap, const oc_touch_diag_t *d)
     pos = diag_append_kv(buf, cap, pos, "gap_max", d->in_gap_max_ms);
     pos = diag_append_kv(buf, cap, pos, "gap50", d->in_gap_gt50);
     pos = diag_append_kv(buf, cap, pos, "qa", d->quickack_ok);
+    pos = diag_append_kv(buf, cap, pos, "vf", d->vf_count);
+    pos = diag_append_kv(buf, cap, pos, "vf25", d->vf_25);
+    pos = diag_append_kv(buf, cap, pos, "vf40", d->vf_40);
+    pos = diag_append_kv(buf, cap, pos, "vf70", d->vf_70);
+    pos = diag_append_kv(buf, cap, pos, "vf150", d->vf_150);
+    pos = diag_append_kv(buf, cap, pos, "vfgap", d->vf_gap_max);
+    pos = diag_append_kv(buf, cap, pos, "vpmax", d->vf_proc_max);
     pos = diag_append_kv(buf, cap, pos, "ts_ms", d->ts_ms);
     if (pos + 1u < cap) buf[pos++] = '\n';
     if (cap > 0u) buf[pos] = '\0';
@@ -413,14 +443,14 @@ static size_t format_touch_diag(char *buf, size_t cap, const oc_touch_diag_t *d)
 }
 
 static void write_touch_diag_snapshot(const oc_touch_diag_t *d) {
-    char buf[512];
+    char buf[OC_TOUCH_DIAG_BUF_CAP];
     size_t pos = format_touch_diag(buf, sizeof(buf), d);
     touch_write_file(buf, pos);
 }
 
 #ifdef OC_CARPLAY_TOUCH_HOST_TEST
 __attribute__((visibility("default")))
-size_t oc_test_carplay_touch_format_max(char buf[512]) {
+size_t oc_test_carplay_touch_format_max(char buf[OC_TOUCH_DIAG_BUF_CAP]) {
     oc_touch_diag_t d;
     d.is_mt = 1;
     d.gen = 0xffffffffu;
@@ -452,8 +482,15 @@ size_t oc_test_carplay_touch_format_max(char buf[512]) {
     d.in_gap_max_ms = 0xffffffffu;
     d.in_gap_gt50 = 0xffffffffu;
     d.quickack_ok = 0xffffffffu;
+    d.vf_count = 0xffffffffu;
+    d.vf_25 = 0xffffffffu;
+    d.vf_40 = 0xffffffffu;
+    d.vf_70 = 0xffffffffu;
+    d.vf_150 = 0xffffffffu;
+    d.vf_gap_max = 0xffffffffu;
+    d.vf_proc_max = 0xffffffffu;
     d.ts_ms = 0xffffffffu;
-    return format_touch_diag(buf, 512u, &d);
+    return format_touch_diag(buf, OC_TOUCH_DIAG_BUF_CAP, &d);
 }
 #endif
 
@@ -586,6 +623,13 @@ static void *flusher_main(void *arg) {
             snap.gen = g_generation;
             snap.inflight = g_inflight;
             snap.quickack_ok = __atomic_load_n(&g_quickack_ok, __ATOMIC_RELAXED);
+            snap.vf_count = __atomic_load_n(&g_vf_count, __ATOMIC_RELAXED);
+            snap.vf_25 = __atomic_load_n(&g_vf_25, __ATOMIC_RELAXED);
+            snap.vf_40 = __atomic_load_n(&g_vf_40, __ATOMIC_RELAXED);
+            snap.vf_70 = __atomic_load_n(&g_vf_70, __ATOMIC_RELAXED);
+            snap.vf_150 = __atomic_load_n(&g_vf_150, __ATOMIC_RELAXED);
+            snap.vf_gap_max = __atomic_load_n(&g_vf_gap_max, __ATOMIC_RELAXED);
+            snap.vf_proc_max = __atomic_load_n(&g_vf_proc_max, __ATOMIC_RELAXED);
             snap.ts_ms = now;
             g_diag_dirty = 0u;
             g_diag_last_ms = now;
@@ -634,6 +678,18 @@ static void ensure_flusher_under_post_lock(void) {
     }
 }
 
+static void maybe_signal_diag_locked_check(void) {
+    if (__atomic_load_n(&g_sync_state, __ATOMIC_ACQUIRE) == 2 &&
+        __atomic_load_n(&g_flusher_started, __ATOMIC_ACQUIRE)) {
+        (void)pthread_mutex_lock(&g_lock);
+        if (!g_diag_dirty) {
+            g_diag_dirty = 1u;
+            (void)pthread_cond_signal(&g_cond);
+        }
+        (void)pthread_mutex_unlock(&g_lock);
+    }
+}
+
 /*
  * Re-arm Linux TCP_QUICKACK after TCP reads in libCoreUtils.so / libAirPlay.so.
  * Linux 3.0.35 otherwise leaves incoming CarPlay video/control streams in 40 ms
@@ -644,15 +700,8 @@ static void arm_tcp_quickack(int fd) {
     if (fd < 0) return;
     if (touch_set_quickack(fd) == 0) {
         uint32_t n = __atomic_add_fetch(&g_quickack_ok, 1u, __ATOMIC_RELAXED);
-        if ((n == 1u || (n & 1023u) == 0u) &&
-            __atomic_load_n(&g_sync_state, __ATOMIC_ACQUIRE) == 2 &&
-            __atomic_load_n(&g_flusher_started, __ATOMIC_ACQUIRE)) {
-            (void)pthread_mutex_lock(&g_lock);
-            if (!g_diag_dirty) {
-                g_diag_dirty = 1u;
-                (void)pthread_cond_signal(&g_cond);
-            }
-            (void)pthread_mutex_unlock(&g_lock);
+        if (n == 1u || (n & 1023u) == 0u) {
+            maybe_signal_diag_locked_check();
         }
     }
 }
@@ -691,6 +740,49 @@ int NetSocket_ReadInternal(void *sock, size_t min_len, size_t max_len, void *buf
     if (sock != NULL &&
         ((out_len != NULL && *out_len > 0u) || (out_len == NULL && rc == 0 && min_len > 0u))) {
         arm_tcp_quickack(get_fd(sock));
+    }
+    return rc;
+}
+
+static void atomic_max_u32(uint32_t *slot, uint32_t val) {
+    uint32_t cur = __atomic_load_n(slot, __ATOMIC_RELAXED);
+    while (val > cur &&
+           !__atomic_compare_exchange_n(slot, &cur, val, 1,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+    }
+}
+
+__attribute__((visibility("default")))
+int ScreenStreamProcessData(void *me, const void *data, size_t len,
+                            uint64_t display_ticks, void *options,
+                            void *completion, void *ctx) {
+    screen_stream_process_data_fn fn = (screen_stream_process_data_fn)resolve_next(
+        (void **)&real_screen_stream_process_data, "ScreenStreamProcessData");
+    if (data == NULL || len == 0u) {
+        return fn(me, data, len, display_ticks, options, completion, ctx);
+    }
+    uint32_t enter_ms = touch_now_ms();
+    uint32_t cur_state = (enter_ms << 1) | 1u;
+    uint32_t prev_state = __atomic_exchange_n(&g_vf_last_state, cur_state, __ATOMIC_RELAXED);
+    if ((prev_state & 1u) != 0u) {
+        uint32_t gap = (cur_state - prev_state) >> 1;
+        if (gap > 0u && gap < 250u) {
+            atomic_max_u32(&g_vf_gap_max, gap);
+            if (gap >= 150u) __atomic_add_fetch(&g_vf_150, 1u, __ATOMIC_RELAXED);
+            else if (gap >= 70u) __atomic_add_fetch(&g_vf_70, 1u, __ATOMIC_RELAXED);
+            else if (gap >= 40u) __atomic_add_fetch(&g_vf_40, 1u, __ATOMIC_RELAXED);
+            else if (gap >= 25u) __atomic_add_fetch(&g_vf_25, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    int rc = fn(me, data, len, display_ticks, options, completion, ctx);
+    uint32_t exit_ms = touch_now_ms();
+    int32_t proc_diff = (int32_t)(exit_ms - enter_ms);
+    if (proc_diff > 0) {
+        atomic_max_u32(&g_vf_proc_max, (uint32_t)proc_diff);
+    }
+    uint32_t n = __atomic_add_fetch(&g_vf_count, 1u, __ATOMIC_RELAXED);
+    if (n == 1u || (n & 255u) == 0u) {
+        maybe_signal_diag_locked_check();
     }
     return rc;
 }
@@ -794,6 +886,7 @@ int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
             g_has_last_sent = 0u;
             g_last_sent_len = 0u;
             g_in_move = 0u;
+            __atomic_store_n(&g_vf_last_state, 0u, __ATOMIC_RELAXED);
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
             (void)pthread_mutex_unlock(&g_lock);
@@ -823,6 +916,7 @@ int HIDDeregisterDevice(void *dev) {
             g_ts_head = 0u;
             g_ts_tail = 0u;
             g_in_move = 0u;
+            __atomic_store_n(&g_vf_last_state, 0u, __ATOMIC_RELAXED);
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
         }
@@ -847,6 +941,7 @@ void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
     g_ts_head = 0u;
     g_ts_tail = 0u;
     g_in_move = 0u;
+    __atomic_store_n(&g_vf_last_state, 0u, __ATOMIC_RELAXED);
     g_diag_dirty = 1u;
     (void)pthread_cond_signal(&g_cond);
     (void)pthread_mutex_unlock(&g_lock);

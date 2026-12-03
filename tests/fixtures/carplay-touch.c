@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef int (*hid_set_prop_fn)(void *, void *, void *, void *);
@@ -20,7 +21,8 @@ typedef int (*socket_read_data_fn)(int, void *, size_t, size_t *);
 typedef int (*socket_transport_read_fn)(void *, size_t, size_t *, void *);
 typedef int (*netsocket_read_internal_fn)(void *, size_t, size_t, void *, size_t *, int, int32_t);
 typedef int (*netsocket_wait_fn)(void *, int, int, int32_t);
-typedef size_t (*format_max_fn)(char buf[512]);
+typedef int (*screen_stream_process_data_fn)(void *, const void *, size_t, uint64_t, void *, void *, void *);
+typedef size_t (*format_max_fn)(char buf[768]);
 
 /* Exported mock CoreFoundation Data helpers resolved by carplay-touch.so */
 struct MockCFData {
@@ -56,6 +58,7 @@ static socket_read_data_fn g_sym_socket_read_data;
 static socket_transport_read_fn g_sym_socket_transport_read;
 static netsocket_read_internal_fn g_sym_netsocket_read_internal;
 static netsocket_wait_fn g_sym_netsocket_wait;
+static screen_stream_process_data_fn g_sym_screen_process;
 static format_max_fn g_sym_format_max;
 
 static int g_quickack_rc;
@@ -69,6 +72,27 @@ static int g_nsr_rc;
 static size_t g_nsr_out;
 static int g_nsw_rc;
 static int g_ns_native_fd = -1;
+static int g_fake_clock_enabled;
+static uint32_t g_fake_clock_ms;
+static int g_screen_rc;
+static uint32_t g_screen_advance_ms;
+static int g_screen_calls;
+static void *g_screen_last_me;
+static const void *g_screen_last_data;
+static size_t g_screen_last_len;
+static uint64_t g_screen_last_ticks;
+static void *g_screen_last_opts;
+static void *g_screen_last_comp;
+static void *g_screen_last_ctx;
+
+uint32_t oc_test_now_ms(void) {
+    if (__atomic_load_n(&g_fake_clock_enabled, __ATOMIC_ACQUIRE) != 0) {
+        return __atomic_load_n(&g_fake_clock_ms, __ATOMIC_ACQUIRE);
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
 
 int oc_test_set_quickack(int fd) {
     pthread_mutex_lock(&g_m);
@@ -123,6 +147,28 @@ static int mock_netsocket_wait(void *sock, int fd, int wait_type, int32_t timeou
     pthread_mutex_lock(&g_m);
     int rc = g_nsw_rc;
     pthread_mutex_unlock(&g_m);
+    return rc;
+}
+
+static int mock_screen_stream_process_data(void *me, const void *data, size_t len,
+                                           uint64_t display_ticks, void *options,
+                                           void *completion, void *ctx) {
+    pthread_mutex_lock(&g_m);
+    int rc = g_screen_rc;
+    uint32_t adv_ms = g_screen_advance_ms;
+    g_screen_advance_ms = 0u;
+    g_screen_calls++;
+    g_screen_last_me = me;
+    g_screen_last_data = data;
+    g_screen_last_len = len;
+    g_screen_last_ticks = display_ticks;
+    g_screen_last_opts = options;
+    g_screen_last_comp = completion;
+    g_screen_last_ctx = ctx;
+    pthread_mutex_unlock(&g_m);
+    if (adv_ms > 0u) {
+        (void)__atomic_add_fetch(&g_fake_clock_ms, adv_ms, __ATOMIC_ACQ_REL);
+    }
     return rc;
 }
 
@@ -272,6 +318,7 @@ void *cp_lookup(void *handle, const char *name) {
     if (strcmp(name, "NetSocket_ReadInternal") == 0) return (void *)mock_netsocket_read_internal;
     if (strcmp(name, "NetSocket_Wait") == 0) return (void *)mock_netsocket_wait;
     if (strcmp(name, "NetSocket_GetNative") == 0) return (void *)mock_netsocket_get_native;
+    if (strcmp(name, "ScreenStreamProcessData") == 0) return (void *)mock_screen_stream_process_data;
     return NULL;
 }
 
@@ -391,17 +438,20 @@ static void register_mt_device(void *dev) {
 }
 
 static void assert_diag_max_len_fits(void) {
-    char max_buf[512];
+    char max_buf[768];
     memset(max_buf, 0x5A, sizeof(max_buf));
     size_t max_len = g_sym_format_max(max_buf);
-    assert(max_len > 0u && max_len <= 511u);
+    assert(max_len > 0u && max_len <= 767u);
     assert(max_buf[max_len - 1u] == '\n');
     assert(max_buf[max_len] == '\0');
     assert(strlen(max_buf) == max_len);
     assert(strstr(max_buf, "mt=1 ") != NULL);
     assert(strstr(max_buf, " dedup=4294967295 ") != NULL);
     assert(strstr(max_buf, " rtt1_cnt=4294967295 rtt1_sum=4294967295 rtt1_max=4294967295 ") != NULL);
-    assert(strstr(max_buf, " qa=4294967295 ts_ms=4294967295\n") != NULL);
+    assert(strstr(max_buf,
+                  " qa=4294967295 vf=4294967295 vf25=4294967295 vf40=4294967295 "
+                  "vf70=4294967295 vf150=4294967295 vfgap=4294967295 vpmax=4294967295 "
+                  "ts_ms=4294967295\n") != NULL);
 }
 
 static void run_rtt1_separation(const char *diag_path, const char *diag_tmp) {
@@ -409,7 +459,7 @@ static void run_rtt1_separation(const char *diag_path, const char *diag_tmp) {
     uint8_t down[5] = { 1, 10, 0, 20, 0 };
     uint8_t m1[5] = { 1, 20, 0, 20, 0 };
     uint8_t up[5] = { 0, 30, 0, 20, 0 };
-    char buf[512];
+    char buf[768];
 
     assert_diag_max_len_fits();
     set_send_mode(0, 0);
@@ -510,7 +560,7 @@ static void run_idle_dedup(const char *diag_path, const char *diag_tmp) {
     uint8_t m3[5] = { 1, 25, 0, 20, 0 };
     uint8_t up_m2[5] = { 0, 30, 0, 20, 0 };
     uint8_t up_down[5] = { 0, 10, 0, 20, 0 };
-    char buf[512];
+    char buf[768];
 
     assert_diag_max_len_fits();
     set_send_mode(0, 0);
@@ -693,7 +743,7 @@ static void run_move_gap(const char *diag_path, const char *diag_tmp) {
     uint8_t m2[5] = { 1, 30, 0, 20, 0 };
     uint8_t m3[5] = { 1, 40, 0, 20, 0 };
     uint8_t up[5] = { 0, 40, 0, 20, 0 };
-    char buf[512];
+    char buf[768];
 
     set_send_mode(0, 0);
     register_st_device(st_dev);
@@ -792,7 +842,7 @@ static void run_overflow_done(const char *diag_path, const char *diag_tmp) {
     void *st_dev = (void *)0xA102;
     uint8_t down[5] = { 1, 10, 0, 20, 0 };
     uint8_t up[5] = { 0, 10, 0, 20, 0 };
-    char buf[512];
+    char buf[768];
 
     set_send_mode(0, 0);
     register_st_device(st_dev);
@@ -861,7 +911,7 @@ static void run_live_stall(const char *diag_path, const char *diag_tmp) {
     uint8_t m1[5] = { 1, 20, 0, 20, 0 };
     uint8_t m2[5] = { 1, 30, 0, 20, 0 };
     uint8_t up[5] = { 0, 30, 0, 20, 0 };
-    char buf[512];
+    char buf[768];
 
     set_send_mode(0, 0);
     register_st_device(st_dev);
@@ -954,7 +1004,7 @@ static void run_sustained_drag(const char *diag_path, const char *diag_tmp) {
     uint8_t m1[5] = { 1, 20, 0, 20, 0 };
     uint8_t m2[5] = { 1, 30, 0, 20, 0 };
     uint8_t up[5] = { 0, 30, 0, 20, 0 };
-    char buf[512];
+    char buf[768];
 
     set_send_mode(0, 0);
     register_st_device(st_dev);
@@ -1031,7 +1081,7 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     void *st_dev = (void *)0xA108;
     void *fake_sock = (void *)0x50C0;
     uint8_t io_buf[64];
-    char buf[512];
+    char buf[768];
     size_t off = 0;
     size_t out_len = 0;
 
@@ -1249,6 +1299,195 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     printf("tcp_quickack passed\n");
 }
 
+struct VideoBurstArg {
+    const uint8_t *frame;
+    size_t len;
+    int count;
+};
+
+static void *video_burst_thread(void *arg) {
+    struct VideoBurstArg *a = (struct VideoBurstArg *)arg;
+    for (int i = 0; i < a->count; ++i) {
+        assert(g_sym_screen_process((void *)0x5001, a->frame, a->len,
+                                    (uint64_t)(i + 1), NULL, NULL, NULL) == 0);
+    }
+    return NULL;
+}
+
+static void run_video_preinit(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA108;
+    static const uint8_t frame[16] = { 0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    char buf[768];
+
+    /* Pre-init call before HIDDeviceSetProperty / flusher_main must forward cleanly
+     * with exact 7-arg preservation (including 64-bit display_ticks) and no crash. */
+    __atomic_store_n(&g_fake_clock_ms, 0u, __ATOMIC_RELEASE); /* also exercises enter_ms == 0 */
+    __atomic_store_n(&g_fake_clock_enabled, 1, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_m);
+    g_screen_rc = 42;
+    g_screen_advance_ms = 0u;
+    g_screen_calls = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
+                                0x1122334455667788ULL, (void *)0x2222,
+                                (void *)0x3333, (void *)0x4444) == 42);
+    pthread_mutex_lock(&g_m);
+    assert(g_screen_calls == 1);
+    assert(g_screen_last_me == (void *)0x1111);
+    assert(g_screen_last_data == frame);
+    assert(g_screen_last_len == sizeof(frame));
+    assert(g_screen_last_ticks == 0x1122334455667788ULL);
+    assert(g_screen_last_opts == (void *)0x2222);
+    assert(g_screen_last_comp == (void *)0x3333);
+    assert(g_screen_last_ctx == (void *)0x4444);
+    g_screen_rc = 0;
+    pthread_mutex_unlock(&g_m);
+
+    /* Second pre-init frame at +30ms tests enter_ms==0 -> 30ms gap (0 does not collide with unset). */
+    __atomic_store_n(&g_fake_clock_ms, 30u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
+                                1ULL, NULL, NULL, NULL) == 0);
+
+    set_send_mode(0, 1);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "vf", 2u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf25") == 1u);
+    assert(must_diag_u32(buf, "vfgap") == 30u);
+    __atomic_store_n(&g_fake_clock_enabled, 0, __ATOMIC_RELEASE);
+
+    printf("video_preinit passed\n");
+}
+
+static void run_video_pacing(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA109;
+    static const uint8_t frame[16] = { 0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    char buf[768];
+
+    assert_diag_max_len_fits();
+
+    /* Phase 1: Start flusher_main first, then verify n == 1 wakes live flusher_main directly
+     * (no HIDDeviceSetProperty / SetDelegate call after frame 1) while preserving 7 args. */
+    __atomic_store_n(&g_fake_clock_ms, 1000u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fake_clock_enabled, 1, __ATOMIC_RELEASE);
+    set_send_mode(0, 1);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf") == 0u);
+
+    /* NULL data or len==0 must forward untouched without incrementing vf. */
+    pthread_mutex_lock(&g_m);
+    g_screen_rc = 0;
+    g_screen_advance_ms = 0u;
+    g_screen_calls = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_screen_process((void *)0x1111, NULL, 16u, 1ULL, NULL, NULL, NULL) == 0);
+    assert(g_sym_screen_process((void *)0x1111, frame, 0u, 2ULL, NULL, NULL, NULL) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_screen_calls == 2);
+    g_screen_rc = 42;
+    pthread_mutex_unlock(&g_m);
+
+    /* Frame 1 (n == 1) establishes baseline and wakes flusher_main -> touch-cp.diag updates to vf=1. */
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
+                                0x1122334455667788ULL, (void *)0x2222,
+                                (void *)0x3333, (void *)0x4444) == 42);
+    pthread_mutex_lock(&g_m);
+    assert(g_screen_calls == 3);
+    assert(g_screen_last_me == (void *)0x1111);
+    assert(g_screen_last_data == frame);
+    assert(g_screen_last_len == sizeof(frame));
+    assert(g_screen_last_ticks == 0x1122334455667788ULL);
+    assert(g_screen_last_opts == (void *)0x2222);
+    assert(g_screen_last_comp == (void *)0x3333);
+    assert(g_screen_last_ctx == (void *)0x4444);
+    g_screen_rc = 0;
+    pthread_mutex_unlock(&g_m);
+    wait_diag_kv(diag_path, diag_tmp, "vf", 1u, 1000, buf, sizeof(buf));
+
+    /* Phase 2: Exact boundary tests via deterministic monotonic clock (baseline already set at vf=1):
+     *   +0ms (diff==0 ignored) -> +24ms (smooth) -> +25ms & +39ms (vf25=2)
+     *   -> +40ms & +69ms (vf40=2) -> +70ms & +149ms (vf70=2)
+     *   -> +150ms & +249ms (vf150=2, vfgap=249) -> +250ms (idle pause ignored). */
+    static const uint32_t deltas[] = { 0u, 24u, 25u, 39u, 40u, 69u, 70u, 149u, 150u, 249u, 250u };
+    for (size_t i = 0; i < sizeof(deltas) / sizeof(deltas[0]); ++i) {
+        (void)__atomic_add_fetch(&g_fake_clock_ms, deltas[i], __ATOMIC_ACQ_REL);
+        assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
+                                    (uint64_t)(10u + i), NULL, NULL, NULL) == 0);
+    }
+    /* vf is now 12. Test negative diff (backward clock step -5ms -> ignored). */
+    (void)__atomic_sub_fetch(&g_fake_clock_ms, 5u, __ATOMIC_ACQ_REL);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 21ULL, NULL, NULL, NULL) == 0); /* vf=13 */
+
+    /* Phase 3: 31-bit wraparound (0x7ffffff0 -> 0x80000010, +32ms -> vf25=3) and
+     * 32-bit wraparound (0xffffffe0 -> 0x00000010, +48ms -> vf40=3) + slow decode across 32-bit wrap
+     * (0xfffffff0 -> 0x0000001e, +46ms -> vpmax=46). */
+    g_sym_set_del(g_session_ptr, (const void *)0xD054);
+    __atomic_store_n(&g_fake_clock_ms, 0x7ffffff0u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 22ULL, NULL, NULL, NULL) == 0); /* vf=14, baseline */
+    __atomic_store_n(&g_fake_clock_ms, 0x80000010u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 23ULL, NULL, NULL, NULL) == 0); /* vf=15, +32ms -> vf25=3 */
+
+    g_sym_set_del(g_session_ptr, (const void *)0xD055);
+    __atomic_store_n(&g_fake_clock_ms, 0xffffffe0u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 24ULL, NULL, NULL, NULL) == 0); /* vf=16, baseline */
+    __atomic_store_n(&g_fake_clock_ms, 0x00000010u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 25ULL, NULL, NULL, NULL) == 0); /* vf=17, +48ms -> vf40=3 */
+
+    /* Slow decode across 32-bit wrap (0xfffffff0 -> 0x0000001e = 46ms -> vpmax=46). */
+    g_sym_set_del(g_session_ptr, (const void *)0xD056);
+    __atomic_store_n(&g_fake_clock_ms, 0xfffffff0u, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_m);
+    g_screen_advance_ms = 46u;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 26ULL, NULL, NULL, NULL) == 0); /* vf=18 */
+
+    /* Phase 4: Reconnect resets (AirPlayReceiverSessionSetDelegate & HIDDeregisterDevice)
+     * prevent measuring +60ms gaps across teardown/reconnect. */
+    g_sym_set_del(g_session_ptr, (const void *)0xD057);
+    wait_diag_kv(diag_path, diag_tmp, "gen", 4u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf") == 18u);
+    assert(must_diag_u32(buf, "vf25") == 3u);
+    assert(must_diag_u32(buf, "vf40") == 3u);
+    assert(must_diag_u32(buf, "vf70") == 2u);
+    assert(must_diag_u32(buf, "vf150") == 2u);
+    assert(must_diag_u32(buf, "vfgap") == 249u);
+    assert(must_diag_u32(buf, "vpmax") == 46u);
+
+    (void)__atomic_add_fetch(&g_fake_clock_ms, 60u, __ATOMIC_ACQ_REL);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 27ULL, NULL, NULL, NULL) == 0); /* vf=19, post-SetDelegate baseline */
+
+    /* HIDDeregisterDevice resets g_vf_last_state so +60ms gap after deregister is NOT counted. */
+    assert(g_sym_dereg(st_dev) == 0);
+    (void)__atomic_add_fetch(&g_fake_clock_ms, 60u, __ATOMIC_ACQ_REL);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 28ULL, NULL, NULL, NULL) == 0); /* vf=20, post-dereg baseline */
+    register_st_device(st_dev);
+
+    /* Phase 5: Concurrent burst up to vf=256 (triggers (n & 255) == 0 periodic diag publish)
+     * interleaved with touch events under TSan. */
+    pthread_t vt;
+    struct VideoBurstArg vba = { frame, sizeof(frame), 235 };
+    assert(pthread_create(&vt, NULL, video_burst_thread, &vba) == 0);
+    uint8_t down[5] = { 1, 10, 0, 20, 0 };
+    uint8_t up[5] = { 0, 10, 0, 20, 0 };
+    assert(g_sym_post(st_dev, down, 5) == 0);
+    assert(g_sym_post(st_dev, up, 5) == 0);
+    assert(pthread_join(vt, NULL) == 0);
+    /* 20 + 235 + 1 = 256 -> hits (n & 255u) == 0u deterministically after join. */
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 29ULL, NULL, NULL, NULL) == 0);
+    wait_diag_kv(diag_path, diag_tmp, "vf", 256u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf25") == 3u);
+    assert(must_diag_u32(buf, "vf40") == 3u);
+    assert(must_diag_u32(buf, "vf70") == 2u);
+    assert(must_diag_u32(buf, "vf150") == 2u);
+    assert(must_diag_u32(buf, "vfgap") == 249u);
+    assert(must_diag_u32(buf, "vpmax") == 46u);
+    assert(must_diag_u32(buf, "calls") == 2u);
+    assert(must_diag_u32(buf, "in") == 0u);
+    __atomic_store_n(&g_fake_clock_enabled, 0, __ATOMIC_RELEASE);
+
+    printf("video_pacing passed\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 4 || argc == 5);
     void *so = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -1263,10 +1502,12 @@ int main(int argc, char **argv) {
     g_sym_socket_transport_read = (socket_transport_read_fn)dlsym(so, "SocketTransportRead");
     g_sym_netsocket_read_internal = (netsocket_read_internal_fn)dlsym(so, "NetSocket_ReadInternal");
     g_sym_netsocket_wait = (netsocket_wait_fn)dlsym(so, "NetSocket_Wait");
+    g_sym_screen_process = (screen_stream_process_data_fn)dlsym(so, "ScreenStreamProcessData");
     g_sym_format_max = (format_max_fn)dlsym(so, "oc_test_carplay_touch_format_max");
     assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del &&
            g_sym_socket_read_data && g_sym_socket_transport_read &&
-           g_sym_netsocket_read_internal && g_sym_netsocket_wait && g_sym_format_max);
+           g_sym_netsocket_read_internal && g_sym_netsocket_wait &&
+           g_sym_screen_process && g_sym_format_max);
 
     if (argc == 5 && strcmp(argv[4], "all") != 0) {
         if (strcmp(argv[4], "move_gap") == 0) {
@@ -1295,6 +1536,14 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[4], "tcp_quickack") == 0) {
             run_tcp_quickack(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "video_preinit") == 0) {
+            run_video_preinit(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "video_pacing") == 0) {
+            run_video_pacing(argv[2], argv[3]);
             return 0;
         }
         assert(0 && "unknown scenario mode");
@@ -1474,7 +1723,7 @@ int main(int argc, char **argv) {
     complete_one(18, -6722);
     complete_one(19, 0);
     if (argc >= 4) {
-        char pre_buf[512];
+        char pre_buf[768];
         wait_diag_kv(argv[2], argv[3], "done", 29u, 1000, pre_buf, sizeof(pre_buf));
     }
     /* Final fresh tap after full drain (past 250ms UP debounce) to verify settled diag write. */
@@ -1500,7 +1749,7 @@ int main(int argc, char **argv) {
             if (access(diag_tmp, F_OK) != 0) {
                 FILE *fp = fopen(diag_path, "r");
                 if (fp) {
-                    char buf[512];
+                    char buf[768];
                     size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
                     buf[n] = '\0';
                     fclose(fp);

@@ -3510,7 +3510,12 @@ class NativeInstall(unittest.TestCase):
             )
             (ram / "hud-cp.diag").write_text(hud_cp_line)
             (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
-            (ram / "touch-cp.diag").write_text("mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n")
+            touch_cp_line = (
+                "mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18 pad="
+                + ("T" * 540)
+                + " vf=100 vpmax=12 ts_ms=123456\n"
+            )
+            (ram / "touch-cp.diag").write_text(touch_cp_line)
             (ram / "touch-aa.diag").write_text("en=1 down=5 up=5 move=40 cap=" + ("Z" * 600) + "\n")
             (ram / "usbmgr.diag").write_text("en=1 sup_cp=2 sup_aa=1 aoa_skip=1\n")
             (ram / "aa-wireless.diag").write_text(
@@ -3535,9 +3540,7 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("ring_seq=1\n", man_text)
             self.assertIn(f"--- hud_cp_diag ---\n{hud_cp_line}", man_text)
             self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
-            self.assertIn(
-                "--- touch_cp_diag ---\nmt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n", man_text
-            )
+            self.assertIn(f"--- touch_cp_diag ---\n{touch_cp_line}", man_text)
             self.assertIn("--- touch_aa_diag ---\nen=1 down=5 up=5 move=40 cap=", man_text)
             touch_aa_val = man_text.split("--- touch_aa_diag ---\n", 1)[1].split("\n--- ", 1)[0]
             self.assertEqual(len(touch_aa_val), 512)
@@ -3962,6 +3965,10 @@ class NativeInstall(unittest.TestCase):
             fake_lin.write_text("1\n")
             fake_nms = fake_proc / "tcp_no_metrics_save"
             fake_nms.write_text("1\n")
+            fake_irq38 = fake_proc / "irq38_smp_affinity"
+            fake_irq38.write_text("2\n")
+            fake_irq44 = fake_proc / "irq44_smp_affinity"
+            fake_irq44.write_text("2\n")
             fake_irq55 = fake_proc / "irq55_smp_affinity"
             fake_irq55.write_text("2\n")
             fake_txqlen = fake_proc / "wlan0_txqlen"
@@ -4009,6 +4016,8 @@ class NativeInstall(unittest.TestCase):
                 .replace("/proc/sys/net/ipv4/tcp_thin_dupack", str(fake_dupack))
                 .replace("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", str(fake_lin))
                 .replace("/proc/sys/net/ipv4/tcp_no_metrics_save", str(fake_nms))
+                .replace("/proc/irq/38/smp_affinity", str(fake_irq38))
+                .replace("/proc/irq/44/smp_affinity", str(fake_irq44))
                 .replace("/proc/irq/55/smp_affinity", str(fake_irq55))
                 .replace("/sys/class/net/wlan0/tx_queue_len", str(fake_txqlen))
                 .replace("/proc/driver/usbroleswitch/0/mode", str(fake_usb_role))
@@ -4035,6 +4044,8 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("tcp_thin_dupack=1\n", flt.stdout)
             self.assertIn("tcp_thin_linear_timeouts=1\n", flt.stdout)
             self.assertIn("tcp_no_metrics_save=1\n", flt.stdout)
+            self.assertIn("irq38_affinity=2\n", flt.stdout)
+            self.assertIn("irq44_affinity=2\n", flt.stdout)
             self.assertIn("irq55_affinity=2\n", flt.stdout)
             self.assertIn("wlan0_txqlen=1000\n", flt.stdout)
             self.assertIn("usb_role_mode=0\n", flt.stdout)

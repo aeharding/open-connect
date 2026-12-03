@@ -164,6 +164,18 @@ class InstallerWireless(unittest.TestCase):
         self.irq55_mmc0.mkdir(mode=0o700)
         self.irq55_aff = self.irq55_dir / "smp_affinity"
         self.irq55_aff.write_text("1\n")
+        self.irq38_dir = self.root / "irq38"
+        self.irq38_dir.mkdir(mode=0o700)
+        self.irq38_ipu = self.irq38_dir / "imx-ipuv3"
+        self.irq38_ipu.mkdir(mode=0o700)
+        self.irq38_aff = self.irq38_dir / "smp_affinity"
+        self.irq38_aff.write_text("1\n")
+        self.irq44_dir = self.root / "irq44"
+        self.irq44_dir.mkdir(mode=0o700)
+        self.irq44_vpu = self.irq44_dir / "VPU_CODEC_IRQ"
+        self.irq44_vpu.mkdir(mode=0o700)
+        self.irq44_aff = self.irq44_dir / "smp_affinity"
+        self.irq44_aff.write_text("1\n")
         self.tcp_sysctls = (
             self.tcp_ll,
             self.tcp_rm,
@@ -193,6 +205,10 @@ class InstallerWireless(unittest.TestCase):
         source = source.replace("/proc/sys/net/ipv4/tcp_no_metrics_save", str(self.tcp_nms))
         source = source.replace("/proc/irq/55/mmc0", str(self.irq55_mmc0))
         source = source.replace("/proc/irq/55/smp_affinity", str(self.irq55_aff))
+        source = source.replace("/proc/irq/38/imx-ipuv3", str(self.irq38_ipu))
+        source = source.replace("/proc/irq/38/smp_affinity", str(self.irq38_aff))
+        source = source.replace("/proc/irq/44/VPU_CODEC_IRQ", str(self.irq44_vpu))
+        source = source.replace("/proc/irq/44/smp_affinity", str(self.irq44_aff))
         source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
         source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
         self.composed_root = self.root / "data_persist/open-connect/composed"
@@ -649,6 +665,8 @@ class InstallerWireless(unittest.TestCase):
             for p in (self.mount_log, self.umount_log, *self.tcp_sysctls):
                 p.unlink(missing_ok=True)
             self.irq55_aff.write_text("1\n")
+            self.irq38_aff.write_text("1\n")
+            self.irq44_aff.write_text("1\n")
             if link:
                 staged_ap.symlink_to(comp_ap)
                 staged_sw.symlink_to(comp_sw)
@@ -666,6 +684,8 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.tcp_tlin.read_text(), "1\n")
         self.assertEqual(self.tcp_nms.read_text(), "1\n")
         self.assertEqual(self.irq55_aff.read_text(), "2\n")
+        self.assertEqual(self.irq38_aff.read_text(), "2\n")
+        self.assertEqual(self.irq44_aff.read_text(), "2\n")
         self.assertTrue(staged_ap.is_symlink())
         self.assertTrue(staged_sw.is_symlink())
         self.assertTrue(orig_ap.is_file() and orig_ap.stat().st_size == 0)
@@ -740,6 +760,8 @@ class InstallerWireless(unittest.TestCase):
         for p in self.tcp_sysctls:
             self.assertFalse(p.exists())
         self.assertEqual(self.irq55_aff.read_text(), "1\n")
+        self.assertEqual(self.irq38_aff.read_text(), "1\n")
+        self.assertEqual(self.irq44_aff.read_text(), "1\n")
         self.assertFalse(self.mount_log.exists())
 
     def test_prepare_aa_wireless_independent_and_coexisting_modes(self):
@@ -1134,6 +1156,8 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.tcp_tlin.read_text(), "1\n")
         self.assertEqual(self.tcp_nms.read_text(), "1\n")
         self.assertEqual(self.irq55_aff.read_text(), "2\n")
+        self.assertEqual(self.irq38_aff.read_text(), "2\n")
+        self.assertEqual(self.irq44_aff.read_text(), "2\n")
         staged_bds.unlink()
 
         # 2) wireless=1: applied_policy() must reject unrewritten/missing/duplicate threshold
@@ -1941,52 +1965,68 @@ class InstallerWireless(unittest.TestCase):
         finally:
             reset_preflight()
 
-    def test_tune_wireless_irq55_affinity_guards(self):
-        def reset_irq_run():
-            self._reset_wireless_run()
-            (self.feature / "wireless.on").write_text("1\n")
-            if self.irq55_mmc0.is_symlink():
-                self.irq55_mmc0.unlink()
-            elif self.irq55_mmc0.exists():
-                shutil.rmtree(self.irq55_mmc0)
-            if self.irq55_aff.is_symlink() or self.irq55_aff.exists():
-                self.irq55_aff.unlink()
+    def test_tune_wireless_irq_affinity_guards(self):
+        irq_cases = (
+            ("irq55", self.irq55_mmc0, self.irq55_aff),
+            ("irq38", self.irq38_ipu, self.irq38_aff),
+            ("irq44", self.irq44_vpu, self.irq44_aff),
+        )
+        for label, handler_dir, aff_file in irq_cases:
+            with self.subTest(irq=label):
 
-        # 1) Missing mmc0 directory leaves smp_affinity untouched.
-        reset_irq_run()
-        self.irq55_aff.write_text("1\n")
-        r_nommc = self.run_helper()
-        self.assertEqual(r_nommc.returncode, 0, r_nommc.stderr)
-        self.assert_released(1)
-        self.assertEqual(self.irq55_aff.read_text(), "1\n")
+                def reset_irq_run():
+                    self._reset_wireless_run()
+                    (self.feature / "wireless.on").write_text("1\n")
+                    for _, d, f in irq_cases:
+                        if d.is_symlink():
+                            d.unlink()
+                        if not d.exists():
+                            d.mkdir(mode=0o700)
+                        if f.is_symlink() or f.exists():
+                            f.unlink()
+                        f.write_text("1\n")
+                    if handler_dir.is_symlink():
+                        handler_dir.unlink()
+                    elif handler_dir.exists():
+                        shutil.rmtree(handler_dir)
+                    if aff_file.is_symlink() or aff_file.exists():
+                        aff_file.unlink()
 
-        # 2) Symlinked mmc0 directory leaves smp_affinity untouched.
-        reset_irq_run()
-        decoy_dir = self.root / "decoy-mmc0"
-        decoy_dir.mkdir(mode=0o700)
-        self.irq55_mmc0.symlink_to(decoy_dir)
-        self.irq55_aff.write_text("1\n")
-        r_symdir = self.run_helper()
-        self.assertEqual(r_symdir.returncode, 0, r_symdir.stderr)
-        self.assert_released(1)
-        self.assertEqual(self.irq55_aff.read_text(), "1\n")
+                # 1) Missing handler directory leaves smp_affinity untouched.
+                reset_irq_run()
+                aff_file.write_text("1\n")
+                r_nommc = self.run_helper()
+                self.assertEqual(r_nommc.returncode, 0, r_nommc.stderr)
+                self.assert_released(1)
+                self.assertEqual(aff_file.read_text(), "1\n")
 
-        # 3) Symlinked smp_affinity leaves target file untouched.
-        reset_irq_run()
-        self.irq55_mmc0.mkdir(mode=0o700)
-        decoy_file = self.root / "decoy-aff"
-        decoy_file.write_text("1\n")
-        self.irq55_aff.symlink_to(decoy_file)
-        r_symfile = self.run_helper()
-        self.assertEqual(r_symfile.returncode, 0, r_symfile.stderr)
-        self.assert_released(1)
-        self.assertEqual(decoy_file.read_text(), "1\n")
+                # 2) Symlinked handler directory leaves smp_affinity untouched.
+                reset_irq_run()
+                decoy_dir = self.root / f"decoy-{label}-dir"
+                decoy_dir.mkdir(mode=0o700, exist_ok=True)
+                handler_dir.symlink_to(decoy_dir)
+                aff_file.write_text("1\n")
+                r_symdir = self.run_helper()
+                self.assertEqual(r_symdir.returncode, 0, r_symdir.stderr)
+                self.assert_released(1)
+                self.assertEqual(aff_file.read_text(), "1\n")
 
-        # 4) Valid mmc0 dir + regular smp_affinity writes "2\n".
-        reset_irq_run()
-        self.irq55_mmc0.mkdir(mode=0o700)
-        self.irq55_aff.write_text("1\n")
-        r_ok = self.run_helper()
-        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
-        self.assert_released(1)
-        self.assertEqual(self.irq55_aff.read_text(), "2\n")
+                # 3) Symlinked smp_affinity leaves target file untouched.
+                reset_irq_run()
+                handler_dir.mkdir(mode=0o700)
+                decoy_file = self.root / f"decoy-{label}-aff"
+                decoy_file.write_text("1\n")
+                aff_file.symlink_to(decoy_file)
+                r_symfile = self.run_helper()
+                self.assertEqual(r_symfile.returncode, 0, r_symfile.stderr)
+                self.assert_released(1)
+                self.assertEqual(decoy_file.read_text(), "1\n")
+
+                # 4) Valid handler dir + regular smp_affinity writes "2\n".
+                reset_irq_run()
+                handler_dir.mkdir(mode=0o700)
+                aff_file.write_text("1\n")
+                r_ok = self.run_helper()
+                self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+                self.assert_released(1)
+                self.assertEqual(aff_file.read_text(), "2\n")

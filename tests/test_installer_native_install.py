@@ -4391,6 +4391,62 @@ class NativeInstall(unittest.TestCase):
             bs_ok = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
             self.assertEqual(bs_ok.returncode, 0, bs_ok.stderr)
             self.assertTrue((ram / "feature/nng-speed.sh").is_file())
+            self.assertTrue((ram / "feature/carplay-dialog.so").is_file())
+            self.assertEqual((ram / "feature/cp-unlimited-ui.on").read_text(), "1\n")
+            self.assertEqual((ram / "feature/cp-unlimited-ui.on").stat().st_mode & 0o777, 0o600)
+            self.assertIn(
+                'path="/tmp/open-connect/feature/carplay-dialog.so"',
+                (ram / "feature/sm.conf").read_text(),
+            )
+
+            # Toggling warning=1->0 while touch=3 stays active must keep carplay-dialog.so in
+            # sm-*.conf and stage carplay-dialog.so + cp-unlimited-ui.on without warning.on;
+            # then toggling touch=3->1 drops carplay-dialog.so, cp-unlimited-ui.on, and nng-speed.sh.
+            set_sess = ram / "sessions/session-set-t3"
+            set_sess.mkdir(parents=True, mode=0o700)
+            for nm in ("files.sha256", "api", "VERSION"):
+                shutil.copyfile(pkg_dir / nm, set_sess / nm)
+                (set_sess / nm).chmod(0o700 if nm == "api" else 0o600)
+            (ram / "runtime").symlink_to(set_sess)
+            cur_snap = (data / "record").read_text().strip().split("|")[5]
+            p_w0, r_w0 = self._call_api(
+                set_sess / "api", set_sess, cur_snap, "set", "warning", "1", "0", env=env
+            )
+            self.assertEqual(p_w0.returncode, 0, (r_w0, p_w0.stderr))
+            snap_w0 = r_w0["revision"]
+            for sm_name in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    'path="/tmp/open-connect/feature/carplay-dialog.so"',
+                    (data / "snapshots" / snap_w0 / sm_name).read_text(),
+                )
+            cold_ram()
+            bs_w0 = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
+            self.assertEqual(bs_w0.returncode, 0, bs_w0.stderr)
+            self.assertTrue((ram / "feature/carplay-dialog.so").is_file())
+            self.assertEqual((ram / "feature/cp-unlimited-ui.on").read_text(), "1\n")
+            self.assertFalse((ram / "feature/warning.on").exists())
+
+            set_sess2 = ram / "sessions/session-set-t3-off"
+            set_sess2.mkdir(parents=True, mode=0o700)
+            for nm in ("files.sha256", "api", "VERSION"):
+                shutil.copyfile(pkg_dir / nm, set_sess2 / nm)
+                (set_sess2 / nm).chmod(0o700 if nm == "api" else 0o600)
+            (ram / "runtime").symlink_to(set_sess2)
+            p_t1, r_t1 = self._call_api(
+                set_sess2 / "api", set_sess2, snap_w0, "set", "touch", "3", "1", env=env
+            )
+            self.assertEqual(p_t1.returncode, 0, (r_t1, p_t1.stderr))
+            snap_t1 = r_t1["revision"]
+            for sm_name in ("sm-normal.conf", "sm-wcp.conf"):
+                sm_txt = (data / "snapshots" / snap_t1 / sm_name).read_text()
+                self.assertNotIn("carplay-dialog.so", sm_txt)
+                self.assertIn('path="/tmp/open-connect/feature/blmjcicarplay.so"', sm_txt)
+            cold_ram()
+            bs_t1 = subprocess.run([str(bs_bin), "select", str(root)], env=env, capture_output=True)
+            self.assertEqual(bs_t1.returncode, 0, bs_t1.stderr)
+            self.assertFalse((ram / "feature/carplay-dialog.so").exists())
+            self.assertFalse((ram / "feature/cp-unlimited-ui.on").exists())
+            self.assertFalse((ram / "feature/nng-speed.sh").exists())
 
     def test_pre_aa_touch_upgrade_defaults_on_and_rejects_sm_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:

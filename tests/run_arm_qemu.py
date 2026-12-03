@@ -1197,6 +1197,7 @@ def part_b_full_lifecycle(
         assert (ram / "feature/aa-touch.on").is_file()
         assert not (ram / "feature/aa-wireless.on").exists()
         assert not (ram / "feature/hud-nav.on").exists()
+        assert not (ram / "feature/cp-unlimited-ui.on").exists()
         assert not (ram / "feature/aa-nms.so").exists()
         assert not (ram / "feature/aa-tcp.so").exists()
         assert not (ram / "feature/aap_service").exists()

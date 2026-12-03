@@ -26,7 +26,7 @@ BEGIN {
     aa_hud=(prefs["hud-nav"]=="1" && prefs["service.android-auto"]!="0")
     aa_dialog=(prefs["warning"]=="1" && prefs["service.android-auto"]!="0")
     aa_any=(aa_touch || aa_wireless || aa_hud || aa_dialog)
-    cp_dialog=(prefs["warning"]=="1" || prefs["hud-nav"]=="1")
+    cp_dialog=(prefs["warning"]=="1" || prefs["hud-nav"]=="1" || prefs["touch"]=="3")
     need_wireless_svc=(prefs["wireless"]=="1" || aa_wireless)
     carplay_enh=(prefs["carplay-enhanced"]=="1")
     carplay_any=(carplay_enh || prefs["carplay-hd"]=="1")

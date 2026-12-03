@@ -23,7 +23,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from tests.host_bins import ROOT, _build_cached
+from tests.host_bins import ROOT, _build_cached, _cache_dir
 
 FUZZ_DIR = ROOT / "tests/fuzz"
 CORPUS_DIR = FUZZ_DIR / "corpus"
@@ -107,7 +107,7 @@ TARGETS: tuple[FuzzTarget, ...] = (
             ROOT / "cmu/features/aa/aa-internal.h",
             ROOT / "cmu/features/hud/vbs-hud.h",
         ),
-        flags=("-DOC_AA_HUD_HOST_TEST", "-lpthread"),
+        flags=("-DOC_AA_HUD_HOST_TEST", "-pthread"),
     ),
     FuzzTarget(
         name="fuzz_carplay_hud_bplist",
@@ -119,7 +119,7 @@ TARGETS: tuple[FuzzTarget, ...] = (
             ROOT / "cmu/features/carplay/hud.c",
             ROOT / "cmu/features/hud/vbs-hud.h",
         ),
-        flags=("-DOC_CARPLAY_HUD_HOST_TEST", "-lpthread"),
+        flags=("-DOC_CARPLAY_HUD_HOST_TEST", "-pthread"),
     ),
     FuzzTarget(
         name="fuzz_aa_wireless_proto",
@@ -131,7 +131,7 @@ TARGETS: tuple[FuzzTarget, ...] = (
             ROOT / "cmu/features/aa/wireless.c",
             ROOT / "cmu/features/aa/aa-internal.h",
         ),
-        flags=("-DOC_AA_WIRELESS_HOST_TEST", "-lpthread"),
+        flags=("-DOC_AA_WIRELESS_HOST_TEST", "-pthread"),
     ),
 )
 
@@ -154,6 +154,7 @@ class FuzzCorpusReplayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         super().setUpClass()
+        _cache_dir()
         with ThreadPoolExecutor(max_workers=len(TARGETS)) as pool:
             futures = {target.name: pool.submit(_compile_target, target) for target in TARGETS}
             cls._bins = {name: fut.result() for name, fut in futures.items()}

@@ -9,6 +9,9 @@
  *   - oc_cp_disabled_cap_cb(), oc_cp_device_notify_cb(), cp_emit_frame(),
  *     chdbus_inspect_msg(), format_cp_diag()
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -163,18 +166,35 @@ static void assert_valid_utf8_street(const char s[OC_HUD_STREET_CAP]) {
             assert(b0 >= 0x20u && b0 != 0x7fu);
             ++pos;
         } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            assert(pos + 1u < len && ((uint8_t)s[pos + 1u] & 0xC0u) == 0x80u);
+            assert(pos + 1u < len);
+            uint8_t b1 = (uint8_t)s[pos + 1u];
+            assert((b1 & 0xC0u) == 0x80u);
             pos += 2u;
         } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
             assert(pos + 2u < len);
-            assert(((uint8_t)s[pos + 1u] & 0xC0u) == 0x80u &&
-                   ((uint8_t)s[pos + 2u] & 0xC0u) == 0x80u);
+            uint8_t b1 = (uint8_t)s[pos + 1u];
+            uint8_t b2 = (uint8_t)s[pos + 2u];
+            assert((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u);
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) |
+                          ((uint32_t)(b1 & 0x3Fu) << 6) |
+                          (uint32_t)(b2 & 0x3Fu);
+            assert(cp >= 0x800u);
+            assert(!(cp >= 0xD800u && cp <= 0xDFFFu));
+            assert(!(cp >= 0xFDD0u && cp <= 0xFDEFu));
+            assert((cp & 0xFFFEu) != 0xFFFEu);
             pos += 3u;
         } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
             assert(pos + 3u < len);
-            assert(((uint8_t)s[pos + 1u] & 0xC0u) == 0x80u &&
-                   ((uint8_t)s[pos + 2u] & 0xC0u) == 0x80u &&
-                   ((uint8_t)s[pos + 3u] & 0xC0u) == 0x80u);
+            uint8_t b1 = (uint8_t)s[pos + 1u];
+            uint8_t b2 = (uint8_t)s[pos + 2u];
+            uint8_t b3 = (uint8_t)s[pos + 3u];
+            assert((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u);
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) |
+                          ((uint32_t)(b1 & 0x3Fu) << 12) |
+                          ((uint32_t)(b2 & 0x3Fu) << 6) |
+                          (uint32_t)(b3 & 0x3Fu);
+            assert(cp >= 0x10000u && cp <= 0x10FFFFu);
+            assert((cp & 0xFFFEu) != 0xFFFEu);
             pos += 4u;
         } else {
             assert(0 && "invalid UTF-8 byte in CarPlay HUD street");
@@ -183,6 +203,14 @@ static void assert_valid_utf8_street(const char s[OC_HUD_STREET_CAP]) {
 }
 
 static void reset_cp_hud_state(void *proc_h, void *dev_h) {
+    static int mono_frozen_once = 0;
+    if (!mono_frozen_once) {
+        oc_test_cp_hud_freeze_mono(1);
+        __atomic_store_n(&g_test_cp_mono_frozen_ms, 1000u, __ATOMIC_RELEASE);
+        mono_frozen_once = 1;
+    }
+    __atomic_store_n(&g_test_cp_mono_offset_ms, 0u, __ATOMIC_RELEASE);
+
     cp_ensure_sync();
     pthread_mutex_lock(&g_cp_hud_lock);
     g_orig_disabled_cb = NULL;
@@ -196,10 +224,43 @@ static void reset_cp_hud_state(void *proc_h, void *dev_h) {
     cp_reset_session_fields_locked();
     g_active_dev = dev_h;
     g_desired_seq = 0u;
+    __atomic_store_n(&g_diag_reg_proc, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_reg_mirror, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_open_ok, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_open_miss, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_start_rc, -999, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_detach, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_guid_cnt, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_guid_drop, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_man_cnt, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_man_drop, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_rg_valid, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_rg_state, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_comp_id, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_active_idx, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mlcnt, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_cache_miss, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mn_valid, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_mn_type, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_raw_units, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_parse_fail, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_ok, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_err, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_derr, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_rc, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_rc_err, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_icon, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_dist, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_unit, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_sync, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_test_cp_diag_writes, 0u, __ATOMIC_RELAXED);
+    g_cp_send1_rc = 1;
+    g_cp_send2_rc = 1;
     pthread_mutex_unlock(&g_cp_hud_lock);
 }
 
 static void fuzz_distance_parser_mode(const uint8_t *data, size_t size) {
+    reset_cp_hud_state(NULL, NULL);
     /* First 6 bytes configure flags/meters/unit; remainder is exact-size non-NUL string. */
     uint8_t flags = (size > 0u) ? data[0] : 0u;
     uint32_t meters = (size >= 5u) ? r_u32(data + 1u) : 0u;

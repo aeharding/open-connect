@@ -268,10 +268,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         oc_test_iap_idle_reset();
     }
 
-    /* Direct helper fuzzing with arbitrary 64-bit inputs if enough bytes remain. */
-    if (img_len >= 16u && img != NULL) {
-        uintptr_t raw_a = (uintptr_t)r_le64(img);
-        size_t raw_l = (size_t)r_le64(img + 8u);
+    /* Direct helper fuzzing with arbitrary 64-bit inputs (from unmutated data, independent of ASLR). */
+    if (img_len >= 16u) {
+        uintptr_t raw_a = (uintptr_t)r_le64(data + hdr_bytes);
+        size_t raw_l = (size_t)r_le64(data + hdr_bytes + 8u);
         (void)cp_iap_find_load_seg(&info, raw_a, raw_l, OC_PF_R, NULL);
         (void)cp_iap_overlaps_relro(&info, raw_a, raw_l);
     }

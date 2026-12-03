@@ -75,7 +75,11 @@ static int get_plan_fixture_dir(void) {
     memcpy(g_plan_fixture_dir, tmpl, n + 1u);
 
     int dfd = open(g_plan_fixture_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd < 0) return -1;
+    if (dfd < 0) {
+        (void)rmdir(g_plan_fixture_dir);
+        g_plan_fixture_dir[0] = '\0';
+        return -1;
+    }
     int ffd = openat(dfd, "f", O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
     if (ffd >= 0) {
         ssize_t wr = write(ffd, "ok\n", 3u);
@@ -367,6 +371,13 @@ static void fuzz_misc_primitives_mode(const uint8_t *data, size_t size) {
     (void)oc_append(out, sizeof(out), &at, b1);
     (void)oc_join(out, sizeof(out), b1, "/tail");
     free(b1);
+}
+
+int LLVMFuzzerInitialize(int *argc, char ***argv) {
+    (void)argc;
+    (void)argv;
+    (void)get_plan_fixture_dir();
+    return 0;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

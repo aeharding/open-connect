@@ -304,6 +304,7 @@ static void reset_wireless_globals(void) {
     g_wstop_pipe[0] = -1;
     g_wstop_pipe[1] = -1;
     pthread_mutex_unlock(&g_wlock);
+    oc_test_wireless_reset_diag();
 }
 
 static void fuzz_bds_payload_mode(const uint8_t *data, size_t size) {

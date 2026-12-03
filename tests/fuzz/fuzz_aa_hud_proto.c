@@ -8,11 +8,15 @@
  *   - oc_hud_div_u32(), oc_hud_mod_u32() exact arithmetic
  *   - hdbus_inspect_msg(), hud_emit_frame(), format_hud_diag()
  */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../../cmu/features/aa/aa-internal.h"
 #include "../../cmu/features/hud/vbs-hud.h"
@@ -64,10 +68,23 @@ struct DBusMessage {
     int32_t i32;
 };
 
+static int fuzz_hud_clock_gettime(clockid_t clk, struct timespec *ts) {
+    (void)clk;
+    if (ts) {
+        ts->tv_sec = 1;
+        ts->tv_nsec = 0;
+    }
+    return 0;
+}
+
+#define clock_gettime fuzz_hud_clock_gettime
+
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunused-function"
 #include "../../cmu/features/aa/hud.c"
 #pragma clang diagnostic pop
+
+#undef clock_gettime
 
 uint32_t dbus_connection_get_is_connected(DBusConnection *conn) {
     return (conn && conn->connected) ? 1u : 0u;
@@ -207,6 +224,32 @@ static void reset_aa_hud_state(void) {
     g_desired_street[0] = '\0';
     g_desired_seq = 0u;
     g_hud_ever_sent = 0;
+    __atomic_store_n(&g_diag_wrap_cnt, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_sess_cnt, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_ev_status, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_ev_turn, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_ev_dist, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_status, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_turn_ev, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_side, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_angle, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_num, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_road_len, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_dist_m, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_dist_e3, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_aa_unit, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_ok, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_err, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_derr, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_rc, -1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_vbs_rc_err, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_icon, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_dist, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_unit, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_diag_last_sync, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_test_hud_diag_writes, 0u, __ATOMIC_RELAXED);
+    g_mock_send1_rc = 1;
+    g_mock_send2_rc = 1;
     pthread_mutex_unlock(&g_hud_lock);
 }
 
@@ -385,6 +428,7 @@ static void fuzz_nav_event_stream_mode(const uint8_t *data, size_t size) {
 }
 
 static void fuzz_dbus_and_diag_mode(const uint8_t *data, size_t size) {
+    reset_aa_hud_state();
     size_t pos = 0u;
     while (pos + 8u <= size) {
         DBusMessage msg;
@@ -414,6 +458,7 @@ static void fuzz_dbus_and_diag_mode(const uint8_t *data, size_t size) {
     size_t out_len = format_hud_diag(buf, &snap);
     assert(out_len < sizeof(buf));
     assert(buf[out_len] == '\0');
+    reset_aa_hud_state();
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {

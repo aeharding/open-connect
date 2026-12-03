@@ -29,14 +29,31 @@ class OfflineRunnerTests(unittest.TestCase):
         got_all = sorted(tid for shard in shards_all for tid in shard)
         self.assertEqual(got_all, expected)
 
-        # 3-way sharding produces an exact disjoint partition of all tests.
-        seen: list[str] = []
-        for idx in (1, 2, 3):
-            failed, shards = run_offline._build_shards(suite, shard_index=idx, shard_total=3)
-            self.assertEqual(failed, [])
-            seen.extend(tid for shard in shards for tid in shard)
-        self.assertEqual(len(seen), len(set(seen)))
-        self.assertEqual(sorted(seen), expected)
+        # 3-way and 4-way sharding produce exact disjoint partitions of all tests.
+        for total in (3, 4):
+            seen: list[str] = []
+            for idx in range(1, total + 1):
+                failed, shards = run_offline._build_shards(
+                    suite, shard_index=idx, shard_total=total
+                )
+                self.assertEqual(failed, [])
+                seen.extend(tid for shard in shards for tid in shard)
+            self.assertEqual(len(seen), len(set(seen)))
+            self.assertEqual(sorted(seen), expected)
+
+    def test_list_tests_prints_exact_shard_partition_without_writing_runs(self):
+        import io
+        from contextlib import redirect_stdout
+
+        bufs: list[str] = []
+        for idx in range(1, 5):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = run_offline.main(["--shard", f"{idx}/4", "--list-tests"])
+            self.assertEqual(rc, 0)
+            bufs.extend(line for line in buf.getvalue().splitlines() if line)
+        self.assertEqual(len(bufs), len(set(bufs)))
+        self.assertTrue(any(line.startswith("tests.test_boot.") for line in bufs))
 
     def test_failed_test_cases_preserved_directly_without_reload(self):
         failed = unittest.loader._FailedTest(

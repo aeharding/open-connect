@@ -456,7 +456,7 @@ static int cp_iap_overlaps_relro(const oc_dl_phdr_info_t *info, uintptr_t addr, 
         uintptr_t memsz = (uintptr_t)ph->p_memsz;
         if (memsz == 0u) continue;
         uintptr_t seg_start = base + (uintptr_t)ph->p_vaddr;
-        if (seg_start > UINTPTR_MAX - memsz) continue;
+        if (seg_start > UINTPTR_MAX - memsz) return 1;
         uintptr_t seg_end = seg_start + memsz;
         if (addr < seg_end && end > seg_start) return 1;
     }

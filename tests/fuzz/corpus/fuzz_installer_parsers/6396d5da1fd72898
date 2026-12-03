@@ -1,0 +1,7 @@
+OCPREFS1
+# uss
+touch=2
+warning=1
+hud-nav=1
+service.pandora=0
+service.nriod=1

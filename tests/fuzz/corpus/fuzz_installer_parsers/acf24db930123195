@@ -1,0 +1,5 @@
+signal AvailablePairedListResp
+   uint32 1
+   array of bytes [
+  DDDDD
+0

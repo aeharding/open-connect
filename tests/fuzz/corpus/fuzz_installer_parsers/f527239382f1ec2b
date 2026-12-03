@@ -1,0 +1,13 @@
+	POST /control HTTP/1.1
+Host: 127.0.0.OST /control HTTP/1.1
+Host: 127.0.0.1:15555HTTP/1.1
+Host: 127.0.0.1:15555
+Content-Typ`: text/plain; char_audio.so	/jci/v.i/plugins/vui_pluginiado_u	POST /control HTTP/1.1
+Host: 127.0.01:15555HTTP/1.1
+Host: 127.0.0.1:15555
+Content-Typ`: text/plain; char_audio.so	/jci/v.i/plugins/vui_pluginiado_u	POST /control HTTP/1.1
+Host: 127.0.0.1:15555
+Content-Type: text/plain; charset=UTF-8
+Content-Length: 111
+
+01

@@ -1,0 +1,7 @@
+
+POST /control HTTP/1.1
+Host: 1271:15555
+Content-Type: text/plain;charset=UTF-8
+Conten 52
+
+01

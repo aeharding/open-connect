@@ -1,0 +1,13 @@
+OC2
+aa-touch=1
+aa-wireless=1
+base=1
+carplay-autoshow=1
+metadata=0755:0:0
+nvram=disaXle
+package=0
+prefer-wireless=1
+service-ids=android-auto,pan
+touch=1
+warning=0
+wireless=1

@@ -99,6 +99,11 @@ omit_service {
         put_attribute("path","/tmp/open-connect/feature/aap_service")
         append_attribute("sched_priority","-15")
     }
+    if(sm_name=="Opera" && need_wireless_svc) {
+        opera_aff++
+        if(attribute("affinity_mask")!="0x02") refuse()
+        put_attribute("affinity_mask","0x01")
+    }
     if(sm_name=="stage_1") stage++
     if(sm_name=="stage_3") stage3++
     if(sm_name=="stage_navi") navi_stage++
@@ -317,7 +322,7 @@ END {
     if(cp_dialog && cp_dlg_so!=1) exit 1
     if(!cp_dialog && carplay_any && cp_so!=1) exit 1
     if(carplay_prio && (carplayd!=1 || cp_so_prio!=1)) exit 1
-    if(need_wireless_svc && start_wifi!=1) exit 1
+    if(need_wireless_svc && (start_wifi!=1 || opera_aff!=1)) exit 1
     if(aa_wireless && (bds_aa!=1 || network_aa!=1 || aa_prio!=1 || aap_svc_prio!=1)) exit 1
     if(aa_wireless && prefs["wireless"]!="1" && blm_nms_aa!=1) exit 1
     if(prefs["prefer-wireless"]=="1" && (prefs["wireless"]=="1" || aa_wireless) && usbmgr_pw!=1) exit 1

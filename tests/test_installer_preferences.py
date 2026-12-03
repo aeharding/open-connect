@@ -263,6 +263,7 @@ class InstallerPreferences(unittest.TestCase):
             "jcifav",
             "JVMM",
             "jciUSBM",
+            "Opera",
             "jciMMUI",
             "jciVUI",
             "jciBLMSettings",
@@ -317,6 +318,9 @@ class InstallerPreferences(unittest.TestCase):
                 attributes["path"] = "/usr/bin/carplayd"
             elif name == "aap_service":
                 attributes["path"] = "/usr/bin/aap_service"
+            elif name == "Opera":
+                attributes["path"] = "/jci/opera/opera"
+                attributes["affinity_mask"] = "0x02"
             elif name == "jciAAPA":
                 attributes["path"] = "/jci/aapa/blmjciaapa.so"
             elif name == "blm_nms_svc":
@@ -472,6 +476,8 @@ class InstallerPreferences(unittest.TestCase):
                             expected.set("sched_priority", "-15")
                         if name == "carplayd":
                             expected.set("path", "/tmp/open-connect/feature/carplayd")
+                        if name == "Opera":
+                            expected.set("affinity_mask", "0x01")
                         if name == "bds":
                             expected.set("args", "-interface dbus -wcp")
                         if name == "start_network":
@@ -581,6 +587,7 @@ class InstallerPreferences(unittest.TestCase):
             "jciBCA",
             "blm_nms_svc",
             "jciMMUI",
+            "Opera",
             "bds",
             "start_network",
             "start_wifi",
@@ -941,6 +948,7 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs["jciAAPA"].get("sched_priority"), "-15")
         self.assertEqual(jobs["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service")
         self.assertEqual(jobs["aap_service"].get("sched_priority"), "-15")
+        self.assertEqual(jobs["Opera"].get("affinity_mask"), "0x01")
         self.assertEqual(jobs["blm_nms_svc"].get("path"), "/tmp/open-connect/feature/aa-nms.so")
         self.assertEqual(jobs["blm_nms_svc"].get("args"), "wcp")
         self.assertEqual(jobs["bds"].get("args"), "-interface dbus")
@@ -963,6 +971,7 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs_c["jciAAPA"].get("sched_priority"), "-15")
         self.assertEqual(jobs_c["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service")
         self.assertEqual(jobs_c["aap_service"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_c["Opera"].get("affinity_mask"), "0x01")
         self.assertEqual(jobs_c["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_c["blm_nms_svc"].get("args"), "wcp")
         self.assertEqual(jobs_c["bds"].get("args"), "-interface dbus -wcp")
@@ -983,6 +992,7 @@ class InstallerPreferences(unittest.TestCase):
             jobs_fw["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service"
         )
         self.assertEqual(jobs_fw["aap_service"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_fw["Opera"].get("affinity_mask"), "0x01")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertEqual(jobs_fw["blm_nms_svc"].get("args"), "wcp")
         self.assertEqual(jobs_fw["jciUSBMGR"].get("args"), "wcp")
@@ -1002,6 +1012,7 @@ class InstallerPreferences(unittest.TestCase):
         self.assertEqual(jobs_e["jciAAPA"].get("sched_priority"), "-15")
         self.assertEqual(jobs_e["aap_service"].get("path"), "/tmp/open-connect/feature/aap_service")
         self.assertEqual(jobs_e["aap_service"].get("sched_priority"), "-15")
+        self.assertEqual(jobs_e["Opera"].get("affinity_mask"), "0x01")
         self.assertEqual(jobs_e["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_e["bds"]])
         self.assertIn("jciUSBMGR", [d.get("value") for d in jobs_e["bds"]])
@@ -1019,6 +1030,7 @@ class InstallerPreferences(unittest.TestCase):
         self.assertIsNone(jobs_o["jciAAPA"].get("sched_priority"))
         self.assertEqual(jobs_o["aap_service"].get("path"), "/usr/bin/aap_service")
         self.assertIsNone(jobs_o["aap_service"].get("sched_priority"))
+        self.assertEqual(jobs_o["Opera"].get("affinity_mask"), "0x02")
         self.assertEqual(jobs_o["blm_nms_svc"].get("path"), "/jci/nms/blm_nms.so")
         self.assertIn("open_connect_wireless", jobs_o)
         self.assertIn("open_connect_wireless", [d.get("value") for d in jobs_o["devicemanager"]])
@@ -1182,6 +1194,57 @@ class InstallerPreferences(unittest.TestCase):
             ).returncode,
             0,
         )
+
+    def test_opera_cpu0_affinity_when_wireless_enabled(self):
+        for wcp, wl, aaw, aa_svc, expected in (
+            (False, "0", "0", "1", "0x02"),
+            (True, "0", "0", "1", "0x02"),
+            (False, "0", "1", "0", "0x02"),
+            (False, "1", "0", "1", "0x01"),
+            (True, "1", "0", "1", "0x01"),
+            (False, "0", "1", "1", "0x01"),
+            (False, "1", "1", "1", "0x01"),
+        ):
+            with self.subTest(wcp=wcp, wl=wl, aaw=aaw, aa_svc=aa_svc):
+                cfg = self.fresh(
+                    **{
+                        "wireless": wl,
+                        "aa-wireless": aaw,
+                        "service.android-auto": aa_svc,
+                    }
+                )
+                res = self.compose(self.profile(wcp), cfg)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                jobs = {n.get("name"): n for n in ET.fromstring(res.stdout)}
+                self.assertEqual(jobs["Opera"].get("affinity_mask"), expected)
+
+        # Fail closed when Opera has unexpected/missing affinity_mask or is missing/duplicated.
+        for cfg in (
+            self.fresh(**{"wireless": "1"}),
+            self.fresh(**{"aa-wireless": "1", "service.android-auto": "1"}),
+        ):
+            for bad_src in (
+                self.profile().replace(
+                    'name="Opera" autorun="yes" reset_board="yes" path="/jci/opera/opera" affinity_mask="0x02"',
+                    'name="Opera" autorun="yes" reset_board="yes" path="/jci/opera/opera" affinity_mask="0x01"',
+                ),
+                self.profile().replace(
+                    'name="Opera" autorun="yes" reset_board="yes" path="/jci/opera/opera" affinity_mask="0x02"',
+                    'name="Opera" autorun="yes" reset_board="yes" path="/jci/opera/opera"',
+                ),
+            ):
+                self.assertNotEqual(self.compose(bad_src, cfg).returncode, 0)
+            for duplicate in (False, True):
+                root = ET.fromstring(self.profile())
+                node = next(n for n in root if n.get("name") == "Opera")
+                if duplicate:
+                    root.append(copy.deepcopy(node))
+                else:
+                    root.remove(node)
+                ET.indent(root)
+                self.assertNotEqual(
+                    self.compose(ET.tostring(root, encoding="unicode"), cfg).returncode, 0
+                )
 
 
 @unittest.skipUnless(BUSYBOX, "BusyBox awk required")

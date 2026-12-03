@@ -2093,7 +2093,7 @@ int oc_usb_export_diag_err(int root, const char *reason, const char **err_out) {
             {"feature/carplay.xml","carplay_xml",4096,4},
             {"hud-cp.diag","hud_cp_diag",768,4},
             {"hud-aa.diag","hud_aa_diag",512,4},
-            {"touch-cp.diag","touch_cp_diag",512,4},
+            {"touch-cp.diag","touch_cp_diag",768,4},
             {"touch-aa.diag","touch_aa_diag",512,4},
             {"usbmgr.diag","usbmgr_diag",512,4},
             {"aa-wireless.diag","aa_wireless_diag",512,4},

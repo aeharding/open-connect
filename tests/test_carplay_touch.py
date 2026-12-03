@@ -73,6 +73,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "SocketTransportRead",
                 "NetSocket_ReadInternal",
                 "NetSocket_Wait",
+                "ScreenStreamProcessData",
             },
         )
         # Guard exact UND imports so compiler changes cannot silently emit libc/libgcc calls.
@@ -175,7 +176,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
         self.assertTrue(diag_path.is_file(), "touch-cp.diag should be written by flusher_main")
         self.assertFalse(diag_tmp.exists())
         text = diag_path.read_text()
-        self.assertLessEqual(len(text.encode()), 511)
+        self.assertLessEqual(len(text.encode()), 767)
         diag_kv = dict(tok.split("=", 1) for tok in text.strip().split())
         return res.stdout, diag_kv
 
@@ -295,6 +296,19 @@ class CarPlayTouchInterposer(unittest.TestCase):
         self.assertEqual(int(diag_kv["calls"]), 2)
         self.assertEqual(int(diag_kv["in"]), 0)
 
+    def test_video_frame_pacing_interposition_and_diag_counters(self):
+        stdout, diag_kv = self._run_host_scenario("video_pacing")
+        self.assertIn("video_pacing passed", stdout)
+        self.assertEqual(int(diag_kv["vf"]), 256)
+        self.assertEqual(int(diag_kv["vf25"]), 2)
+        self.assertEqual(int(diag_kv["vf40"]), 2)
+        self.assertEqual(int(diag_kv["vf70"]), 2)
+        self.assertEqual(int(diag_kv["vf150"]), 2)
+        self.assertEqual(int(diag_kv["vfgap"]), 249)
+        self.assertEqual(int(diag_kv["vpmax"]), 37)
+        self.assertEqual(int(diag_kv["calls"]), 2)
+        self.assertEqual(int(diag_kv["in"]), 0)
+
     def test_tsan_all_scenarios(self):
         program = self.folder / "fixture_tsan"
         diag_path = self.folder / "touch-cp.diag"
@@ -310,6 +324,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
             ("live_stall", "live_stall passed"),
             ("rtt1_separation", "rtt1_separation passed"),
             ("tcp_quickack", "tcp_quickack passed"),
+            ("video_pacing", "video_pacing passed"),
         ):
             stdout, _ = self._run_built_scenario(
                 program, shim_default, diag_path, diag_tmp, mode=mode

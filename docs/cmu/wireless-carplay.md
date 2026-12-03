@@ -199,13 +199,20 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    enabling thin-stream recovery (`tcp_slow_start_after_idle=0`,
    `tcp_thin_dupack=1`, `tcp_thin_linear_timeouts=1`), disabling TCP
    route-metrics caching (`tcp_no_metrics_save=1`), routing `wl12xx` SDIO
-   `IRQ 55` (`mmc0`) to `CPU1` (`/proc/irq/55/smp_affinity=2`, co-locating
-   Wi-Fi SDIO interrupts on the same core as `carplayd`/`aap_service` and
-   cutting cross-CPU rescheduling IPIs by ~70%), re-arming `TCP_QUICKACK`
-   on `carplayd`'s CoreUtils reads and read-side `NetSocket_Wait` calls inside
+   `IRQ 55` (`mmc0`), `IRQ 38` (`imx-ipuv3`), and `IRQ 44` (`VPU_CODEC_IRQ`) to
+   `CPU1` (`/proc/irq/{55,38,44}/smp_affinity=2`, co-locating Wi-Fi SDIO and
+   hardware video decode/display interrupts on the same core as
+   `carplayd`/`aap_service` and cutting cross-CPU rescheduling IPIs), evicting
+   `Opera` from `CPU1` (`affinity_mask="0x02"`) to `CPU0` (`"0x01"`) whenever
+   wireless projection is enabled so its 154 Hz timer loop no longer preempts
+   CarPlay/AA video or Wi-Fi threads, re-arming `TCP_QUICKACK` on `carplayd`'s
+   CoreUtils reads and read-side `NetSocket_Wait` calls inside
    `carplay-touch.so` (avoiding Linux 3.0.35's 40 ms delayed ACK vs iOS's
-   ~15–25 ms Tail Loss Probe), and setting `sched_priority="-15"` on `carplayd`
-   and `jciCARPLAY` reduce queuing jitter and spurious retransmissions.
+   ~15–25 ms Tail Loss Probe), tracking lock-free video frame-pacing counters
+   (`vf`, `vf25`, `vf40`, `vf70`, `vf150`, `vfgap`, `vpmax` via
+   `ScreenStreamProcessData`), and setting `sched_priority="-15"` on `carplayd`
+   and `jciCARPLAY` reduce queuing jitter, micro-stutters, and spurious
+   retransmissions.
 
 **Observed hardware limit:** TI `wl1285q` firmware supports only 3 simultaneous
 RX Block-Ack (`BA_RX`) sessions across all associated stations. Keeping a

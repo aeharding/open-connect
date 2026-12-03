@@ -123,6 +123,14 @@ tune_wireless() {
         test -f /proc/irq/55/smp_affinity && test ! -L /proc/irq/55/smp_affinity; then
         { printf '2\n' > /proc/irq/55/smp_affinity; } 2>/dev/null || :
     fi
+    if test -d /proc/irq/38/imx-ipuv3 && test ! -L /proc/irq/38/imx-ipuv3 &&
+        test -f /proc/irq/38/smp_affinity && test ! -L /proc/irq/38/smp_affinity; then
+        { printf '2\n' > /proc/irq/38/smp_affinity; } 2>/dev/null || :
+    fi
+    if test -d /proc/irq/44/VPU_CODEC_IRQ && test ! -L /proc/irq/44/VPU_CODEC_IRQ &&
+        test -f /proc/irq/44/smp_affinity && test ! -L /proc/irq/44/smp_affinity; then
+        { printf '2\n' > /proc/irq/44/smp_affinity; } 2>/dev/null || :
+    fi
     bind_composed ap_profiles.xml /jci/nms/ap_profiles.xml 600
     bind_composed start_wifi.sh /jci/scripts/start_wifi.sh 700
 }

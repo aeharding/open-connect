@@ -3962,6 +3962,10 @@ class NativeInstall(unittest.TestCase):
             fake_lin.write_text("1\n")
             fake_nms = fake_proc / "tcp_no_metrics_save"
             fake_nms.write_text("1\n")
+            fake_irq38 = fake_proc / "irq38_smp_affinity"
+            fake_irq38.write_text("2\n")
+            fake_irq44 = fake_proc / "irq44_smp_affinity"
+            fake_irq44.write_text("2\n")
             fake_irq55 = fake_proc / "irq55_smp_affinity"
             fake_irq55.write_text("2\n")
             fake_txqlen = fake_proc / "wlan0_txqlen"
@@ -4009,6 +4013,8 @@ class NativeInstall(unittest.TestCase):
                 .replace("/proc/sys/net/ipv4/tcp_thin_dupack", str(fake_dupack))
                 .replace("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", str(fake_lin))
                 .replace("/proc/sys/net/ipv4/tcp_no_metrics_save", str(fake_nms))
+                .replace("/proc/irq/38/smp_affinity", str(fake_irq38))
+                .replace("/proc/irq/44/smp_affinity", str(fake_irq44))
                 .replace("/proc/irq/55/smp_affinity", str(fake_irq55))
                 .replace("/sys/class/net/wlan0/tx_queue_len", str(fake_txqlen))
                 .replace("/proc/driver/usbroleswitch/0/mode", str(fake_usb_role))
@@ -4035,6 +4041,8 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("tcp_thin_dupack=1\n", flt.stdout)
             self.assertIn("tcp_thin_linear_timeouts=1\n", flt.stdout)
             self.assertIn("tcp_no_metrics_save=1\n", flt.stdout)
+            self.assertIn("irq38_affinity=2\n", flt.stdout)
+            self.assertIn("irq44_affinity=2\n", flt.stdout)
             self.assertIn("irq55_affinity=2\n", flt.stdout)
             self.assertIn("wlan0_txqlen=1000\n", flt.stdout)
             self.assertIn("usb_role_mode=0\n", flt.stdout)

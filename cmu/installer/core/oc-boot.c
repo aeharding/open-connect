@@ -207,6 +207,8 @@ static int oc_stage(OcBoot *b) {
         if (!oc_package_copy(b,"aa.so",b->stage,"aa.so",0755)) return 0;
         if (aa_t && !oc_new_text(b->stage,"aa-touch.on","1\n",0600)) return 0;
         if (aa_w && (!oc_new_text(b->stage,"aa-wireless.on","1\n",0600)||
+                     !oc_package_copy(b,"aa-tcp.so",b->stage,"aa-tcp.so",0755)||
+                     !oc_package_copy(b,"aap-service-wrap.sh",b->stage,"aap_service",0700)||
                      !oc_composed_link(b,"wl128x-fw-4-sr.bin")||
                      !oc_composed_link(b,"BdsConfiguration.xml")||
                      !oc_composed_link(b,"jci-fw.sh"))) return 0;

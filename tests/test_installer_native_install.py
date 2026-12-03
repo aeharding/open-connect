@@ -345,6 +345,7 @@ class NativeInstall(unittest.TestCase):
             "startup-hook.sh",
             "startup-join.sh",
             "carplayd-wrap.sh",
+            "aap-service-wrap.sh",
             "nng-speed.sh",
             "system-hook.js",
             "base-logging.js",
@@ -377,6 +378,8 @@ class NativeInstall(unittest.TestCase):
         (usb_sess / "aa.so").chmod(0o600)
         (usb_sess / "aa-nms.so").write_bytes(b"aa-nms-shim\n")
         (usb_sess / "aa-nms.so").chmod(0o600)
+        (usb_sess / "aa-tcp.so").write_bytes(b"aa-tcp-shim\n")
+        (usb_sess / "aa-tcp.so").chmod(0o600)
         (usb_sess / "usbmgr.so").write_bytes(b"usbmgr-shim\n")
         (usb_sess / "usbmgr.so").chmod(0o600)
         (usb_sess / "native.bin").write_bytes(b"\x01\x02\x03\x04" * 16)
@@ -612,6 +615,10 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("fw._ocAaWireless = 1;", idx_waa_on)
             self.assertIn("patchNetmgmt", idx_waa_on)
             self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_on)
+            self.assertIn(
+                'path="/tmp/open-connect/feature/aap_service"',
+                (data / "snapshots" / snap_waa_on / "sm-normal.conf").read_text(),
+            )
 
             # Toggling prefer-wireless 0 -> 1 and 1 -> 0 with aa-wireless=1 MUST regenerate
             # sm-normal.conf / sm-wcp.conf with usbmgr.so and restore stock svcjciusbmgr.so.
@@ -650,6 +657,10 @@ class NativeInstall(unittest.TestCase):
             self.assertNotIn("_ocAaWireless", idx_waa_off)
             self.assertNotIn("patchNetmgmt", idx_waa_off)
             self.assertNotIn("OPEN_CONNECT_WAA", idx_waa_off)
+            self.assertIn(
+                'path="/usr/bin/aap_service"',
+                (data / "snapshots" / snap_mod / "sm-normal.conf").read_text(),
+            )
 
             # With wireless=0 and aa-wireless=0, toggling prefer-wireless 0 -> 1 -> 0 updates
             # ONLY sm-wcp.conf (factory WCP) while leaving sm-normal.conf on stock svcjciusbmgr.so.

@@ -120,9 +120,12 @@ committing it. It preserves the distinction between absent, enable and disable.
 multi-touch via `touch.c`, Wireless Android Auto via `wireless.c`, Active Driving
 Display turn-by-turn HUD forwarding via `hud.c` + shared `features/hud/vbs-hud.h`,
 and native `MDModeDisplayFirstDialog` consent bypass, gated independently by
-`aa-touch.on`, `aa-wireless.on`, `hud-nav.on`, and `warning.on`) plus `aa-nms.so`
+`aa-touch.on`, `aa-wireless.on`, `hud-nav.on`, and `warning.on`), `aa-nms.so`
 (`blm_nms_svc` interposer used only when `aa-wireless=1` with `wireless=0` so
-stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and
+stock `libjciuianetmgmt.so` does not tear down `wlan0` AP mode), and `aa-tcp.so`
+(freestanding `aap_service` `LD_PRELOAD` interposer launched via
+`aap-service-wrap.sh` when `aa-wireless=1` to re-arm `TCP_QUICKACK` after
+positive `recv()` reads without disrupting pthread cancellation), and
 `features/carplay/` holds the CarPlay multi-touch shim (`carplay-touch.so`) and
 the `jciCARPLAY` interposer (`carplay-dialog.so`, linking `dialog.c` for native
 `DisplayDialogSignal` consent bypass gated on `warning.on` and `hud.c` + shared

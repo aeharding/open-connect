@@ -52,6 +52,7 @@ Suites (``--suite lifecycle|features|all|screenshots``; ``all`` runs ``lifecycle
               ``Apply changes`` -> ``Restart``.
     Phase F3: Verification of all staged runtime artifacts (``open_connect_nng`` /
               ``nng-ready``, ``aa.so``, ``aa-touch.on``, ``aa-wireless.on``, ``aa-nms.so``,
+              ``aa-tcp.so``, ``aap_service`` wrapper,
               ``open_connect_wireless`` / ``wireless.sh`` execution + ``wireless-device.awk``,
               ``carplay.js`` + ``data-boot`` UUID, ``blmjcicarplay.so``, ``carplay-touch.so``,
               ``carplayd`` wrapper, ``blm_ira_pandora`` disabled, SiriusXM omitted, UI
@@ -1984,6 +1985,8 @@ def _run_features_suite(
                 ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
                 ("hud-nav.on staged", "test -f /tmp/open-connect/feature/hud-nav.on"),
                 ("aa-nms.so staged", "test -f /tmp/open-connect/feature/aa-nms.so"),
+                ("aa-tcp.so staged", "test -f /tmp/open-connect/feature/aa-tcp.so"),
+                ("aap_service wrapper staged", "test -x /tmp/open-connect/feature/aap_service"),
                 ("usbmgr.so staged", "test -x /tmp/open-connect/feature/usbmgr.so"),
                 (
                     "prefer-wireless-aa.on staged",
@@ -2051,6 +2054,11 @@ def _run_features_suite(
                 (
                     "sm.conf aa.so",
                     "grep -Fq '/tmp/open-connect/feature/aa.so' /tmp/open-connect/feature/sm.conf",
+                ),
+                (
+                    "sm.conf aap_service wrapper",
+                    "grep -F 'name=\"aap_service\"' /tmp/open-connect/feature/sm.conf | "
+                    "grep -Fq 'path=\"/tmp/open-connect/feature/aap_service\"'",
                 ),
                 (
                     "sm.conf blm_nms_svc aa-nms.so + wcp",
@@ -2471,6 +2479,18 @@ def _run_features_suite(
                     ("blm_nms.so",),
                 ),
                 (
+                    "aa-tcp.so + aap_service",
+                    "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
+                    "LD_PRELOAD=/tmp/open-connect/feature/aa-tcp.so "
+                    "LD_TRACE_LOADED_OBJECTS=1 LD_WARN=1 LD_BIND_NOW=1 "
+                    "/usr/bin/aap_service",
+                    (
+                        "/tmp/open-connect/feature/aa-tcp.so (0x",
+                        "libdl.so.2",
+                        "libc.so.6",
+                    ),
+                ),
+                (
                     "carplay-touch.so + carplayd",
                     "LD_LIBRARY_PATH=/jci/lib:/usr/lib:/lib "
                     "LD_PRELOAD=/tmp/open-connect/feature/carplay-touch.so "
@@ -2567,7 +2587,7 @@ def _run_features_suite(
             phases["staged_features_and_boot_recover"] = "ok"
             print(
                 "[phase F3] Verified staged feature matrix (nng-ready, touch-disable.so, "
-                "aa-touch, aa-wireless, aa-nms, wireless.sh, carplay.js, CarPlay Enhanced/HD, "
+                "aa-touch, aa-wireless, aa-nms, aa-tcp, wireless.sh, carplay.js, CarPlay Enhanced/HD, "
                 "Audio sources, glibc 2.13 dynamic link, menuLoop, SSH/UART) & real "
                 "--boot-recover recovery",
                 flush=True,

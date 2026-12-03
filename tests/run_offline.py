@@ -25,9 +25,14 @@ ROOT = Path(__file__).resolve().parents[1]
 # Note: InstallerService binds fixed localhost ports 15555/15557, so it intentionally stays
 # out of HEAVY_CLASSES and executes inside a single unsplit shard.
 HEAVY_CLASSES = {
+    "tests.test_ignition.IgnitionObserverTests",
     "tests.test_installer_boot_selection.NativeBootSelection",
-    "tests.test_installer_native_maintenance.NativeMaintenance",
     "tests.test_installer_native_install.NativeInstall",
+    "tests.test_installer_native_maintenance.NativeMaintenance",
+    "tests.test_installer_regions.RegionalEndToEndMatrixTest",
+    "tests.test_installer_runtime.InstallerRuntime",
+    "tests.test_publication.DifferentSizePublication",
+    "tests.test_publication.LinkedTests",
 }
 
 
@@ -106,7 +111,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--shard",
         default=os.environ.get("OC_TEST_SHARD"),
-        help="Optional 1-based shard selector K/N (e.g. 1/3) for CI matrix parallelization.",
+        help="Optional 1-based shard selector K/N (e.g. 1/4) for CI matrix parallelization.",
+    )
+    parser.add_argument(
+        "--list-tests",
+        action="store_true",
+        help="Print the test IDs selected for --shard and exit without running tests.",
     )
     args = parser.parse_args(argv)
     shard_index, shard_total = _parse_shard_spec(args.shard)
@@ -115,6 +125,19 @@ def main(argv: list[str] | None = None) -> int:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     os.environ["OC_WORKSPACE"] = str(ROOT)
+
+    if args.list_tests:
+        suite = unittest.defaultTestLoader.discover(str(ROOT / "tests"), top_level_dir=str(ROOT))
+        failed_cases, shards = _build_shards(
+            suite, shard_index=shard_index, shard_total=shard_total
+        )
+        for case in failed_cases:
+            print(case.id())
+        for group in shards:
+            for tid in group:
+                print(tid)
+        return 0
+
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     path = ROOT / "runs/tests" / stamp
     path.mkdir(parents=True, mode=0o700)

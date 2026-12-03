@@ -119,6 +119,10 @@ tune_wireless() {
     { printf '1\n' > /proc/sys/net/ipv4/tcp_thin_dupack; } 2>/dev/null || :
     { printf '1\n' > /proc/sys/net/ipv4/tcp_thin_linear_timeouts; } 2>/dev/null || :
     { printf '1\n' > /proc/sys/net/ipv4/tcp_no_metrics_save; } 2>/dev/null || :
+    if test -d /proc/irq/55/mmc0 && test ! -L /proc/irq/55/mmc0 &&
+        test -f /proc/irq/55/smp_affinity && test ! -L /proc/irq/55/smp_affinity; then
+        { printf '2\n' > /proc/irq/55/smp_affinity; } 2>/dev/null || :
+    fi
     bind_composed ap_profiles.xml /jci/nms/ap_profiles.xml 600
     bind_composed start_wifi.sh /jci/scripts/start_wifi.sh 700
 }

@@ -539,6 +539,8 @@ class SessionDiagBodyTests(unittest.TestCase):
             f_lin.write_text("1")
             f_nms = td / "tcp_no_metrics_save"
             f_nms.write_text("1\n")
+            f_irq55 = td / "irq55_smp_affinity"
+            f_irq55.write_text("2\n")
             f_txqlen = td / "wlan0_txqlen"
             f_txqlen.write_text("1000\n")
             f_ll = td / "tcp_low_latency"
@@ -563,6 +565,7 @@ class SessionDiagBodyTests(unittest.TestCase):
                     "/proc/sys/net/ipv4/tcp_thin_dupack": str(f_dupack),
                     "/proc/sys/net/ipv4/tcp_thin_linear_timeouts": str(f_lin),
                     "/proc/sys/net/ipv4/tcp_no_metrics_save": str(f_nms),
+                    "/proc/irq/55/smp_affinity": str(f_irq55),
                     "/sys/class/net/wlan0/tx_queue_len": str(f_txqlen),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq": str(f_khz),
                     "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor": str(f_gov),
@@ -586,13 +589,24 @@ class SessionDiagBodyTests(unittest.TestCase):
             self.assertIn("tcp_thin_dupack=1\n", out)
             self.assertIn("tcp_thin_linear_timeouts=1\n", out)
             self.assertIn("tcp_no_metrics_save=1\n", out)
+            self.assertIn("irq55_affinity=2\n", out)
             self.assertIn("wlan0_txqlen=1000\n", out)
             self.assertIn("cpu0_khz=792000\n", out)
             self.assertNotIn("396000", out)
             self.assertIn("cpu0_gov=<unavailable>\n", out)
             self.assertIn("thermal_c=<unavailable>\n", out)
             cat_calls = cat_log.read_text().splitlines()
-            for expected_path in (f_rmem, f_wmem, f_ssai, f_dupack, f_lin, f_nms, f_txqlen, f_ll):
+            for expected_path in (
+                f_rmem,
+                f_wmem,
+                f_ssai,
+                f_dupack,
+                f_lin,
+                f_nms,
+                f_irq55,
+                f_txqlen,
+                f_ll,
+            ):
                 self.assertIn(str(expected_path), cat_calls)
 
             # Missing new sysctl/net files fall back cleanly to <unavailable>.

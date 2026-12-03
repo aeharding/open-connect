@@ -198,7 +198,10 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    stock 17–40 MiB), raising default `tcp_wmem` to `4096 65536 770048`,
    enabling thin-stream recovery (`tcp_slow_start_after_idle=0`,
    `tcp_thin_dupack=1`, `tcp_thin_linear_timeouts=1`), disabling TCP
-   route-metrics caching (`tcp_no_metrics_save=1`), re-arming `TCP_QUICKACK`
+   route-metrics caching (`tcp_no_metrics_save=1`), routing `wl12xx` SDIO
+   `IRQ 55` (`mmc0`) to `CPU1` (`/proc/irq/55/smp_affinity=2`, co-locating
+   Wi-Fi SDIO interrupts on the same core as `carplayd`/`aap_service` and
+   cutting cross-CPU rescheduling IPIs by ~70%), re-arming `TCP_QUICKACK`
    on `carplayd`'s CoreUtils reads and read-side `NetSocket_Wait` calls inside
    `carplay-touch.so` (avoiding Linux 3.0.35's 40 ms delayed ACK vs iOS's
    ~15–25 ms Tail Loss Probe), and setting `sched_priority="-15"` on `carplayd`

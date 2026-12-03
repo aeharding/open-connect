@@ -45,6 +45,7 @@ extern uint32_t oc_test_hud_worker_iters(void);
 extern void oc_test_hud_set_diag_paths(const char *path, const char *tmp_path);
 extern uint32_t oc_test_hud_diag_writes(void);
 extern void oc_test_hud_diag_write(void);
+extern size_t oc_test_hud_format_max(char buf[512]);
 
 typedef struct DBusConnection {
     int connected;
@@ -987,6 +988,19 @@ static void test_retry_backoff_partial_emit_and_edge_cases(void) {
     assert(aap_destroy_session(&h5) == 0);
 }
 
+static uint32_t parse_diag_u32(const char *buf, const char *key) {
+    const char *p = strstr(buf, key);
+    assert(p != NULL);
+    p += strlen(key);
+    uint32_t val = 0u;
+    assert(*p >= '0' && *p <= '9');
+    while (*p >= '0' && *p <= '9') {
+        val = val * 10u + (uint32_t)(*p - '0');
+        ++p;
+    }
+    return val;
+}
+
 static int wait_diag_contains(const char *path, uint32_t min_writes, const char *needle,
                               char *buf, size_t cap, int timeout_ms) {
     uint32_t waited = 0u;
@@ -1003,6 +1017,12 @@ static int wait_diag_contains(const char *path, uint32_t min_writes, const char 
 }
 
 static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
+    char max_buf[512];
+    size_t max_len = oc_test_hud_format_max(max_buf);
+    assert(max_len > 0u && max_len <= 511u);
+    assert(max_buf[max_len - 1u] == '\n');
+    assert(strstr(max_buf, "sync=4294967295 ts_ms=4294967295\n") != NULL);
+
     char diag_path[256];
     char diag_tmp[256];
     char diag_buf[1024];
@@ -1026,6 +1046,8 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     assert(access(diag_tmp, F_OK) != 0);
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "en=1 wrap=") != NULL);
+    uint32_t ts_first = parse_diag_u32(diag_buf, "ts_ms=");
+    assert(ts_first > 0u);
 
     /* 2. D1: hdbus_flush_bounded inspects BYTE/UINT32/INT32/ERROR and ignores SIGNAL/empty/'s' */
     DBusConnection fake_conn = { 1, -1, 0 };
@@ -1133,6 +1155,9 @@ static void test_l2_d1_d3_atomic_diag_throttle_and_teardown(const char *dir) {
     assert(access(diag_tmp, F_OK) != 0);
     read_file_str(diag_path, diag_buf, sizeof(diag_buf));
     assert(strstr(diag_buf, "icon=0 dist=0 unit=0 sync=0") != NULL);
+    uint32_t ts_last = parse_diag_u32(diag_buf, "ts_ms=");
+    assert(ts_last > 0u);
+    assert((int32_t)(ts_last - ts_first) >= 0);
 
     oc_test_hud_set_diag_paths(NULL, NULL);
 }

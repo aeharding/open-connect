@@ -542,6 +542,236 @@ class StartupHookAndJoinTests(unittest.TestCase):
                     self.assertNotEqual(rc_bad, 0, f"oc_diag_run must return non-zero on {bad}")
                     self.assertFalse(ran_bad, f"oc_diag_run must fail closed on {bad}")
 
+    def test_oc_diag_run_prestages_reuses_and_restages_on_pkg_change_or_tamper(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            tools = root / "tools"
+            tools.mkdir(mode=0o700)
+            (tools / "timeout").write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if len(args) >= 2 and args[0] == '-t': args = args[2:]\n"
+                "os.execvp(args[0], args)\n"
+            )
+            (tools / "timeout").chmod(0o700)
+            (tools / "stat").write_text(
+                f"#!{sys.executable}\nimport sys\nfrom pathlib import Path\n"
+                "a = sys.argv[1:]\n"
+                "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
+                "st = Path(a[-1]).lstat()\n"
+                "vals = {'a': format(st.st_mode & 0o777, 'o'), 'u': 0, 'g': 0}\n"
+                "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
+                "print(fmt)\n"
+            )
+            (tools / "stat").chmod(0o700)
+            (tools / "readlink").write_text(
+                f"#!{sys.executable}\nimport os, sys\nprint(os.path.realpath(sys.argv[-1]))\n"
+            )
+            (tools / "readlink").chmod(0o700)
+
+            data = root / "data"
+            ram = root / "ram"
+            ig = ram / "ignition"
+            ig.mkdir(parents=True)
+            data.mkdir(mode=0o700)
+            data.chmod(0o700)
+            ram.chmod(0o700)
+            capture = root / "captured.txt"
+            flush_log = root / "flush.log"
+
+            flush_bin = ig / "flush"
+            flush_bin.write_text(
+                f"#!{sys.executable}\nimport hashlib, sys\nfrom pathlib import Path\n"
+                "assert sys.argv[1] == 'h'\n"
+                f"with open({str(flush_log)!r}, 'a') as f: f.write(sys.argv[2] + '\\n')\n"
+                "print(hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest())\n"
+            )
+            flush_bin.chmod(0o700)
+
+            def install_pkg(tag: str, *, tamper_install: bool = False) -> str:
+                sess_src = (
+                    f'#!/bin/sh\nif [ "${{1:-}}" = --diag-body ]; then '
+                    f"printf '{tag}:%s\\n' \"${{2:-}}\"; exit 0; fi\n"
+                )
+                inst_src = (
+                    "#!/bin/sh\n"
+                    f'body=$(cat); printf \'{tag}|%s|%s\\n\' "$2" "$body" > '
+                    f"{shlex.quote(str(capture))}\n"
+                )
+                sess_sha = hashlib.sha256(sess_src.encode()).hexdigest()
+                inst_sha = hashlib.sha256(inst_src.encode()).hexdigest()
+                mf_text = f"{inst_sha}  install\n{sess_sha}  session.sh\n"
+                pkg_id = hashlib.sha256(mf_text.encode()).hexdigest()
+                pkg_dir = data / "packages" / pkg_id
+                pkg_dir.mkdir(parents=True, exist_ok=True)
+                pkg_dir.chmod(0o700)
+                (pkg_dir / "install").write_text(
+                    inst_src + ("# tampered\n" if tamper_install else "")
+                )
+                (pkg_dir / "install").chmod(0o700)
+                (pkg_dir / "session.sh").write_text(sess_src)
+                (pkg_dir / "session.sh").chmod(0o700)
+                (pkg_dir / "files.sha256").write_text(mf_text)
+                return pkg_id
+
+            def set_active_pkg(pkg_id: str) -> None:
+                (data / "record").write_text(
+                    f"OC1|active|{'a' * 32}|{pkg_id}|{'b' * 64}|{'c' * 64}|-|-|-|3|-|-|-\n"
+                )
+
+            hook = (ASSETS / "startup-hook.sh").read_text()
+            fn_end = hook.index("oc_finish_selection() {")
+            fn_src = hook[hook.index("oc_diag_run() {") : fn_end]
+            fn_src = fn_src.replace("/tmp/mnt/data_persist/open-connect", str(data))
+            fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+            fn_src = fn_src.replace("timeout -t ", f"{shlex.quote(str(tools / 'timeout'))} -t ")
+
+            def invoke(reason: str) -> tuple[int, str]:
+                capture.unlink(missing_ok=True)
+                driver = root / "run_diag.sh"
+                driver.write_text(
+                    f'export PATH={shlex.quote(str(tools))}:"$PATH"\n'
+                    + fn_src
+                    + f"\noc_diag_run {shlex.quote(reason)}\n"
+                )
+                res = subprocess.run(
+                    [*shell, str(driver)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    env={**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"]},
+                )
+                self.assertEqual(list(ram.glob(".diag-*")), [])
+                return res.returncode, (capture.read_text().strip() if capture.exists() else "")
+
+            pkg1 = install_pkg("PKG1")
+            set_active_pkg(pkg1)
+
+            # 1) First call stages diag-bin with 3x SHA-256 and strict modes.
+            rc, out = invoke("boot")
+            self.assertEqual(rc, 0)
+            self.assertEqual(out, "PKG1|boot|PKG1:boot")
+            self.assertEqual(len(flush_log.read_text().splitlines()), 3)
+            diag_bin = ram / "diag-bin"
+            self.assertTrue(diag_bin.is_dir() and not diag_bin.is_symlink())
+            self.assertEqual(diag_bin.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((diag_bin / "install").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((diag_bin / "session.sh").stat().st_mode & 0o777, 0o700)
+            self.assertEqual((diag_bin / "pkg").stat().st_mode & 0o777, 0o600)
+            self.assertEqual((diag_bin / "pkg").read_text(), f"{pkg1}\n")
+
+            # 2) Subsequent periodic and acc_off calls reuse diag-bin with 0 SHA-256 calls.
+            rc_per, out_per = invoke("periodic")
+            self.assertEqual(rc_per, 0)
+            self.assertEqual(out_per, "PKG1|periodic|PKG1:periodic")
+            rc_off, out_off = invoke("acc_off")
+            self.assertEqual(rc_off, 0)
+            self.assertEqual(out_off, "PKG1|acc_off|PKG1:acc_off")
+            self.assertEqual(len(flush_log.read_text().splitlines()), 3)
+
+            # 3) Package update changes record hash -> re-stages with 3x SHA-256, then caches.
+            pkg2 = install_pkg("PKG2")
+            set_active_pkg(pkg2)
+            rc_up, out_up = invoke("periodic")
+            self.assertEqual(rc_up, 0)
+            self.assertEqual(out_up, "PKG2|periodic|PKG2:periodic")
+            self.assertEqual(len(flush_log.read_text().splitlines()), 6)
+            self.assertEqual((diag_bin / "pkg").read_text(), f"{pkg2}\n")
+            rc_up2, out_up2 = invoke("acc_off")
+            self.assertEqual(rc_up2, 0)
+            self.assertEqual(out_up2, "PKG2|acc_off|PKG2:acc_off")
+            self.assertEqual(len(flush_log.read_text().splitlines()), 6)
+
+            # 4) Tampered package update fails closed and leaves previous valid diag-bin intact.
+            pkg3 = install_pkg("PKG3", tamper_install=True)
+            set_active_pkg(pkg3)
+            rc_bad_up, out_bad_up = invoke("periodic")
+            self.assertNotEqual(rc_bad_up, 0)
+            self.assertEqual(out_bad_up, "")
+            self.assertEqual((diag_bin / "pkg").read_text(), f"{pkg2}\n")
+            set_active_pkg(pkg2)
+
+            # 5) Tampered/symlinked diag-bin or ram states must always fail closed.
+            canary = root / "canary.txt"
+            canary.write_text("KEEP")
+            evil_sh = root / "evil.sh"
+            evil_sh.write_text(f"#!/bin/sh\necho EVIL > {shlex.quote(str(capture))}\n")
+            evil_sh.chmod(0o700)
+
+            def reset_staged_pkg2() -> None:
+                ram.chmod(0o700)
+                if diag_bin.is_symlink():
+                    diag_bin.unlink()
+                elif diag_bin.is_file():
+                    diag_bin.unlink()
+                elif diag_bin.is_dir():
+                    shutil.rmtree(diag_bin)
+                rc_r, _ = invoke("boot")
+                self.assertEqual(rc_r, 0)
+
+            for case in (
+                "bad_ram_mode",
+                "symlink_diag_bin",
+                "file_diag_bin",
+                "bad_dir_mode",
+                "symlink_install",
+                "bad_install_mode",
+                "symlink_session",
+                "bad_session_mode",
+                "symlink_pkg",
+                "bad_pkg_mode",
+                "corrupt_pkg",
+                "multiline_pkg",
+                "empty_pkg",
+                "missing_pkg",
+            ):
+                with self.subTest(tamper=case):
+                    reset_staged_pkg2()
+                    if case == "bad_ram_mode":
+                        ram.chmod(0o755)
+                    elif case == "symlink_diag_bin":
+                        real_b = root / "real-diag-bin"
+                        if real_b.exists():
+                            shutil.rmtree(real_b)
+                        diag_bin.rename(real_b)
+                        diag_bin.symlink_to(real_b)
+                    elif case == "file_diag_bin":
+                        shutil.rmtree(diag_bin)
+                        diag_bin.write_text("not-a-dir\n")
+                    elif case == "bad_dir_mode":
+                        diag_bin.chmod(0o755)
+                    elif case == "symlink_install":
+                        (diag_bin / "install").unlink()
+                        (diag_bin / "install").symlink_to(evil_sh)
+                    elif case == "bad_install_mode":
+                        (diag_bin / "install").chmod(0o755)
+                    elif case == "symlink_session":
+                        (diag_bin / "session.sh").unlink()
+                        (diag_bin / "session.sh").symlink_to(evil_sh)
+                    elif case == "bad_session_mode":
+                        (diag_bin / "session.sh").chmod(0o755)
+                    elif case == "symlink_pkg":
+                        (diag_bin / "pkg").unlink()
+                        (diag_bin / "pkg").symlink_to(canary)
+                    elif case == "bad_pkg_mode":
+                        (diag_bin / "pkg").chmod(0o644)
+                    elif case == "corrupt_pkg":
+                        (diag_bin / "pkg").write_text("not-a-hash\n")
+                    elif case == "multiline_pkg":
+                        (diag_bin / "pkg").write_text(f"{pkg2}\nextra\n")
+                    elif case == "empty_pkg":
+                        (diag_bin / "pkg").write_text("")
+                    elif case == "missing_pkg":
+                        (diag_bin / "pkg").unlink()
+
+                    rc_t, out_t = invoke("periodic")
+                    self.assertNotEqual(rc_t, 0, f"must fail closed on {case}")
+                    self.assertEqual(out_t, "", f"must not execute on {case}")
+                    self.assertEqual(canary.read_text(), "KEEP")
+                    ram.chmod(0o700)
+
     def test_diag_watcher_runs_on_normal_and_oc_stock_and_exits_on_boot_id_removal(self):
         busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
         shell = [busybox, "sh"] if busybox else ["/bin/bash"]

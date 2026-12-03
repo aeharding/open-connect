@@ -1314,16 +1314,14 @@ static void *video_burst_thread(void *arg) {
     return NULL;
 }
 
-static void run_video_pacing(const char *diag_path, const char *diag_tmp) {
-    void *st_dev = (void *)0xA109;
+static void run_video_preinit(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA108;
     static const uint8_t frame[16] = { 0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
     char buf[768];
 
-    assert_diag_max_len_fits();
-
-    /* Phase 1: Pre-init call before HIDDeviceSetProperty / flusher_main must forward cleanly
+    /* Pre-init call before HIDDeviceSetProperty / flusher_main must forward cleanly
      * with exact 7-arg preservation (including 64-bit display_ticks) and no crash. */
-    __atomic_store_n(&g_fake_clock_ms, 1000u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fake_clock_ms, 0u, __ATOMIC_RELEASE); /* also exercises enter_ms == 0 */
     __atomic_store_n(&g_fake_clock_enabled, 1, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_m);
     g_screen_rc = 42;
@@ -1345,68 +1343,144 @@ static void run_video_pacing(const char *diag_path, const char *diag_tmp) {
     g_screen_rc = 0;
     pthread_mutex_unlock(&g_m);
 
-    /* Phase 2: Register device (starts flusher_main & resets g_vf_has_last).
-     * NULL data or len==0 must forward untouched without incrementing vf. */
+    /* Second pre-init frame at +30ms tests enter_ms==0 -> 30ms gap (0 does not collide with unset). */
+    __atomic_store_n(&g_fake_clock_ms, 30u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
+                                1ULL, NULL, NULL, NULL) == 0);
+
     set_send_mode(0, 1);
     register_st_device(st_dev);
-    wait_diag_kv(diag_path, diag_tmp, "vf", 1u, 1000, buf, sizeof(buf));
+    wait_diag_kv(diag_path, diag_tmp, "vf", 2u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf25") == 1u);
+    assert(must_diag_u32(buf, "vfgap") == 30u);
+    __atomic_store_n(&g_fake_clock_enabled, 0, __ATOMIC_RELEASE);
+
+    printf("video_preinit passed\n");
+}
+
+static void run_video_pacing(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA109;
+    static const uint8_t frame[16] = { 0, 0, 0, 1, 0x65, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+    char buf[768];
+
+    assert_diag_max_len_fits();
+
+    /* Phase 1: Start flusher_main first, then verify n == 1 wakes live flusher_main directly
+     * (no HIDDeviceSetProperty / SetDelegate call after frame 1) while preserving 7 args. */
+    __atomic_store_n(&g_fake_clock_ms, 1000u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_fake_clock_enabled, 1, __ATOMIC_RELEASE);
+    set_send_mode(0, 1);
+    register_st_device(st_dev);
+    wait_diag_kv(diag_path, diag_tmp, "calls", 0u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf") == 0u);
+
+    /* NULL data or len==0 must forward untouched without incrementing vf. */
+    pthread_mutex_lock(&g_m);
+    g_screen_rc = 0;
+    g_screen_advance_ms = 0u;
+    g_screen_calls = 0;
+    pthread_mutex_unlock(&g_m);
     assert(g_sym_screen_process((void *)0x1111, NULL, 16u, 1ULL, NULL, NULL, NULL) == 0);
     assert(g_sym_screen_process((void *)0x1111, frame, 0u, 2ULL, NULL, NULL, NULL) == 0);
     pthread_mutex_lock(&g_m);
-    assert(g_screen_calls == 3);
+    assert(g_screen_calls == 2);
+    g_screen_rc = 42;
     pthread_mutex_unlock(&g_m);
 
-    /* Phase 3: Exact boundary tests via deterministic monotonic clock:
-     *   baseline -> +24ms (smooth) -> +25ms & +39ms (vf25=2) -> +40ms & +69ms (vf40=2)
-     *   -> +70ms & +149ms (vf70=2) -> +150ms & +249ms (vf150=2, vfgap=249)
-     *   -> +250ms (idle pause ignored!) -> slow decode (+37ms inside callback -> vpmax=37). */
+    /* Frame 1 (n == 1) establishes baseline and wakes flusher_main -> touch-cp.diag updates to vf=1. */
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
+                                0x1122334455667788ULL, (void *)0x2222,
+                                (void *)0x3333, (void *)0x4444) == 42);
+    pthread_mutex_lock(&g_m);
+    assert(g_screen_calls == 3);
+    assert(g_screen_last_me == (void *)0x1111);
+    assert(g_screen_last_data == frame);
+    assert(g_screen_last_len == sizeof(frame));
+    assert(g_screen_last_ticks == 0x1122334455667788ULL);
+    assert(g_screen_last_opts == (void *)0x2222);
+    assert(g_screen_last_comp == (void *)0x3333);
+    assert(g_screen_last_ctx == (void *)0x4444);
+    g_screen_rc = 0;
+    pthread_mutex_unlock(&g_m);
+    wait_diag_kv(diag_path, diag_tmp, "vf", 1u, 1000, buf, sizeof(buf));
+
+    /* Phase 2: Exact boundary tests via deterministic monotonic clock (baseline already set at vf=1):
+     *   +0ms (diff==0 ignored) -> +24ms (smooth) -> +25ms & +39ms (vf25=2)
+     *   -> +40ms & +69ms (vf40=2) -> +70ms & +149ms (vf70=2)
+     *   -> +150ms & +249ms (vf150=2, vfgap=249) -> +250ms (idle pause ignored). */
     static const uint32_t deltas[] = { 0u, 24u, 25u, 39u, 40u, 69u, 70u, 149u, 150u, 249u, 250u };
     for (size_t i = 0; i < sizeof(deltas) / sizeof(deltas[0]); ++i) {
         (void)__atomic_add_fetch(&g_fake_clock_ms, deltas[i], __ATOMIC_ACQ_REL);
         assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame),
                                     (uint64_t)(10u + i), NULL, NULL, NULL) == 0);
     }
-    /* vf is now 1 + 11 = 12. Exercise slow decode (+37ms inside callback -> vpmax=37). */
-    (void)__atomic_add_fetch(&g_fake_clock_ms, 16u, __ATOMIC_ACQ_REL);
-    pthread_mutex_lock(&g_m);
-    g_screen_advance_ms = 37u;
-    pthread_mutex_unlock(&g_m);
-    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 25ULL, NULL, NULL, NULL) == 0); /* vf=13 */
+    /* vf is now 12. Test negative diff (backward clock step -5ms -> ignored). */
+    (void)__atomic_sub_fetch(&g_fake_clock_ms, 5u, __ATOMIC_ACQ_REL);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 21ULL, NULL, NULL, NULL) == 0); /* vf=13 */
 
-    /* Phase 4: Reconnect reset (AirPlayReceiverSessionSetDelegate) prevents measuring
-     * a 60ms gap across session teardown/reconnect. */
+    /* Phase 3: 31-bit wraparound (0x7ffffff0 -> 0x80000010, +32ms -> vf25=3) and
+     * 32-bit wraparound (0xffffffe0 -> 0x00000010, +48ms -> vf40=3) + slow decode across 32-bit wrap
+     * (0xfffffff0 -> 0x0000001e, +46ms -> vpmax=46). */
+    g_sym_set_del(g_session_ptr, (const void *)0xD054);
+    __atomic_store_n(&g_fake_clock_ms, 0x7ffffff0u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 22ULL, NULL, NULL, NULL) == 0); /* vf=14, baseline */
+    __atomic_store_n(&g_fake_clock_ms, 0x80000010u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 23ULL, NULL, NULL, NULL) == 0); /* vf=15, +32ms -> vf25=3 */
+
     g_sym_set_del(g_session_ptr, (const void *)0xD055);
-    wait_diag_kv(diag_path, diag_tmp, "gen", 1u, 1000, buf, sizeof(buf));
-    assert(must_diag_u32(buf, "vf") == 13u);
-    assert(must_diag_u32(buf, "vf25") == 2u);
-    assert(must_diag_u32(buf, "vf40") == 2u);
+    __atomic_store_n(&g_fake_clock_ms, 0xffffffe0u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 24ULL, NULL, NULL, NULL) == 0); /* vf=16, baseline */
+    __atomic_store_n(&g_fake_clock_ms, 0x00000010u, __ATOMIC_RELEASE);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 25ULL, NULL, NULL, NULL) == 0); /* vf=17, +48ms -> vf40=3 */
+
+    /* Slow decode across 32-bit wrap (0xfffffff0 -> 0x0000001e = 46ms -> vpmax=46). */
+    g_sym_set_del(g_session_ptr, (const void *)0xD056);
+    __atomic_store_n(&g_fake_clock_ms, 0xfffffff0u, __ATOMIC_RELEASE);
+    pthread_mutex_lock(&g_m);
+    g_screen_advance_ms = 46u;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 26ULL, NULL, NULL, NULL) == 0); /* vf=18 */
+
+    /* Phase 4: Reconnect resets (AirPlayReceiverSessionSetDelegate & HIDDeregisterDevice)
+     * prevent measuring +60ms gaps across teardown/reconnect. */
+    g_sym_set_del(g_session_ptr, (const void *)0xD057);
+    wait_diag_kv(diag_path, diag_tmp, "gen", 4u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vf") == 18u);
+    assert(must_diag_u32(buf, "vf25") == 3u);
+    assert(must_diag_u32(buf, "vf40") == 3u);
     assert(must_diag_u32(buf, "vf70") == 2u);
     assert(must_diag_u32(buf, "vf150") == 2u);
     assert(must_diag_u32(buf, "vfgap") == 249u);
-    assert(must_diag_u32(buf, "vpmax") == 37u);
+    assert(must_diag_u32(buf, "vpmax") == 46u);
 
     (void)__atomic_add_fetch(&g_fake_clock_ms, 60u, __ATOMIC_ACQ_REL);
-    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 26ULL, NULL, NULL, NULL) == 0); /* vf=14, first frame after reset */
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 27ULL, NULL, NULL, NULL) == 0); /* vf=19, post-SetDelegate baseline */
+
+    /* HIDDeregisterDevice resets g_vf_last_state so +60ms gap after deregister is NOT counted. */
+    assert(g_sym_dereg(st_dev) == 0);
+    (void)__atomic_add_fetch(&g_fake_clock_ms, 60u, __ATOMIC_ACQ_REL);
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 28ULL, NULL, NULL, NULL) == 0); /* vf=20, post-dereg baseline */
+    register_st_device(st_dev);
 
     /* Phase 5: Concurrent burst up to vf=256 (triggers (n & 255) == 0 periodic diag publish)
      * interleaved with touch events under TSan. */
     pthread_t vt;
-    struct VideoBurstArg vba = { frame, sizeof(frame), 241 };
+    struct VideoBurstArg vba = { frame, sizeof(frame), 235 };
     assert(pthread_create(&vt, NULL, video_burst_thread, &vba) == 0);
     uint8_t down[5] = { 1, 10, 0, 20, 0 };
     uint8_t up[5] = { 0, 10, 0, 20, 0 };
     assert(g_sym_post(st_dev, down, 5) == 0);
     assert(g_sym_post(st_dev, up, 5) == 0);
     assert(pthread_join(vt, NULL) == 0);
-    /* 14 + 241 + 1 = 256 -> hits (n & 255u) == 0u deterministically after join. */
-    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 27ULL, NULL, NULL, NULL) == 0);
+    /* 20 + 235 + 1 = 256 -> hits (n & 255u) == 0u deterministically after join. */
+    assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), 29ULL, NULL, NULL, NULL) == 0);
     wait_diag_kv(diag_path, diag_tmp, "vf", 256u, 1000, buf, sizeof(buf));
-    assert(must_diag_u32(buf, "vf25") == 2u);
-    assert(must_diag_u32(buf, "vf40") == 2u);
+    assert(must_diag_u32(buf, "vf25") == 3u);
+    assert(must_diag_u32(buf, "vf40") == 3u);
     assert(must_diag_u32(buf, "vf70") == 2u);
     assert(must_diag_u32(buf, "vf150") == 2u);
     assert(must_diag_u32(buf, "vfgap") == 249u);
-    assert(must_diag_u32(buf, "vpmax") == 37u);
+    assert(must_diag_u32(buf, "vpmax") == 46u);
     assert(must_diag_u32(buf, "calls") == 2u);
     assert(must_diag_u32(buf, "in") == 0u);
     __atomic_store_n(&g_fake_clock_enabled, 0, __ATOMIC_RELEASE);
@@ -1462,6 +1536,10 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[4], "tcp_quickack") == 0) {
             run_tcp_quickack(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "video_preinit") == 0) {
+            run_video_preinit(argv[2], argv[3]);
             return 0;
         }
         if (strcmp(argv[4], "video_pacing") == 0) {

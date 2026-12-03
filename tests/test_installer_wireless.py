@@ -1156,6 +1156,8 @@ class InstallerWireless(unittest.TestCase):
         self.assertEqual(self.tcp_tlin.read_text(), "1\n")
         self.assertEqual(self.tcp_nms.read_text(), "1\n")
         self.assertEqual(self.irq55_aff.read_text(), "2\n")
+        self.assertEqual(self.irq38_aff.read_text(), "2\n")
+        self.assertEqual(self.irq44_aff.read_text(), "2\n")
         staged_bds.unlink()
 
         # 2) wireless=1: applied_policy() must reject unrewritten/missing/duplicate threshold
@@ -1963,7 +1965,7 @@ class InstallerWireless(unittest.TestCase):
         finally:
             reset_preflight()
 
-    def test_tune_wireless_irq55_affinity_guards(self):
+    def test_tune_wireless_irq_affinity_guards(self):
         irq_cases = (
             ("irq55", self.irq55_mmc0, self.irq55_aff),
             ("irq38", self.irq38_ipu, self.irq38_aff),
@@ -1978,7 +1980,7 @@ class InstallerWireless(unittest.TestCase):
                     for _, d, f in irq_cases:
                         if d.is_symlink():
                             d.unlink()
-                        elif not d.exists():
+                        if not d.exists():
                             d.mkdir(mode=0o700)
                         if f.is_symlink() or f.exists():
                             f.unlink()

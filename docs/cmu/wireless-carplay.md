@@ -221,10 +221,13 @@ the active phone's video `TID 04` session.
 
 Scope and delivery split by feature:
 
-- **Shared AP and TCP sysctl tuning** (`ap_profiles.xml`, `start_wifi.sh`, and
+- **Shared AP, CPU/IRQ, and TCP sysctl tuning** (`ap_profiles.xml`,
+  `start_wifi.sh`, `Opera` `affinity_mask="0x01"` in `sm-profile.awk`, and
   `wireless.sh`'s `tune_wireless()` helper) runs whenever Wireless CarPlay
   (`wireless=1`) is enabled, or when Wireless Android Auto is enabled with the
   Android Auto service active (`aa-wireless=1` and `service.android-auto != 0`).
+  Factory-WCP units with both toggles off (`wireless=0`, `aa-wireless=0`) keep
+  stock `Opera` affinity and skip `tune_wireless()`.
   When `wireless=1`, a `prepare_devmgr` failure exits before `tune_wireless()`
   runs (`status=fail_open reason=devmgr_fail`); when `wireless=0` and
   `aa-wireless=1`, `prepare_devmgr` fails open and still runs `tune_wireless()`.

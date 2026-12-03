@@ -54,7 +54,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
-#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -219,8 +218,7 @@ static uint32_t g_vf_70;
 static uint32_t g_vf_150;
 static uint32_t g_vf_gap_max;
 static uint32_t g_vf_proc_max;
-static uint32_t g_vf_last_ms;
-static uint32_t g_vf_has_last;
+static uint32_t g_vf_last_state; /* 0u = unset, (enter_ms << 1) | 1u = valid */
 static uint32_t g_send_ts[OC_SEND_TS_CAP];
 static uint8_t g_send_unqueued[OC_SEND_TS_CAP];
 static uint32_t g_ts_head;
@@ -764,12 +762,11 @@ int ScreenStreamProcessData(void *me, const void *data, size_t len,
         return fn(me, data, len, display_ticks, options, completion, ctx);
     }
     uint32_t enter_ms = touch_now_ms();
-    uint32_t prev_ms = __atomic_exchange_n(&g_vf_last_ms, enter_ms, __ATOMIC_RELAXED);
-    uint32_t had_last = __atomic_exchange_n(&g_vf_has_last, 1u, __ATOMIC_ACQ_REL);
-    if (had_last != 0u) {
-        int32_t diff = (int32_t)(enter_ms - prev_ms);
-        if (diff > 0 && diff < 250) {
-            uint32_t gap = (uint32_t)diff;
+    uint32_t cur_state = (enter_ms << 1) | 1u;
+    uint32_t prev_state = __atomic_exchange_n(&g_vf_last_state, cur_state, __ATOMIC_RELAXED);
+    if ((prev_state & 1u) != 0u) {
+        uint32_t gap = (cur_state - prev_state) >> 1;
+        if (gap > 0u && gap < 250u) {
             atomic_max_u32(&g_vf_gap_max, gap);
             if (gap >= 150u) __atomic_add_fetch(&g_vf_150, 1u, __ATOMIC_RELAXED);
             else if (gap >= 70u) __atomic_add_fetch(&g_vf_70, 1u, __ATOMIC_RELAXED);
@@ -889,7 +886,7 @@ int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
             g_has_last_sent = 0u;
             g_last_sent_len = 0u;
             g_in_move = 0u;
-            __atomic_store_n(&g_vf_has_last, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_vf_last_state, 0u, __ATOMIC_RELAXED);
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
             (void)pthread_mutex_unlock(&g_lock);
@@ -919,7 +916,7 @@ int HIDDeregisterDevice(void *dev) {
             g_ts_head = 0u;
             g_ts_tail = 0u;
             g_in_move = 0u;
-            __atomic_store_n(&g_vf_has_last, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_vf_last_state, 0u, __ATOMIC_RELAXED);
             g_diag_dirty = 1u;
             (void)pthread_cond_signal(&g_cond);
         }
@@ -944,7 +941,7 @@ void AirPlayReceiverSessionSetDelegate(void *session, const void *delegate) {
     g_ts_head = 0u;
     g_ts_tail = 0u;
     g_in_move = 0u;
-    __atomic_store_n(&g_vf_has_last, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_vf_last_state, 0u, __ATOMIC_RELAXED);
     g_diag_dirty = 1u;
     (void)pthread_cond_signal(&g_cond);
     (void)pthread_mutex_unlock(&g_lock);

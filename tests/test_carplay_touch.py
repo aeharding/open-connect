@@ -297,15 +297,21 @@ class CarPlayTouchInterposer(unittest.TestCase):
         self.assertEqual(int(diag_kv["in"]), 0)
 
     def test_video_frame_pacing_interposition_and_diag_counters(self):
+        stdout_pre, diag_pre = self._run_host_scenario("video_preinit")
+        self.assertIn("video_preinit passed", stdout_pre)
+        self.assertEqual(int(diag_pre["vf"]), 2)
+        self.assertEqual(int(diag_pre["vf25"]), 1)
+        self.assertEqual(int(diag_pre["vfgap"]), 30)
+
         stdout, diag_kv = self._run_host_scenario("video_pacing")
         self.assertIn("video_pacing passed", stdout)
         self.assertEqual(int(diag_kv["vf"]), 256)
-        self.assertEqual(int(diag_kv["vf25"]), 2)
-        self.assertEqual(int(diag_kv["vf40"]), 2)
+        self.assertEqual(int(diag_kv["vf25"]), 3)
+        self.assertEqual(int(diag_kv["vf40"]), 3)
         self.assertEqual(int(diag_kv["vf70"]), 2)
         self.assertEqual(int(diag_kv["vf150"]), 2)
         self.assertEqual(int(diag_kv["vfgap"]), 249)
-        self.assertEqual(int(diag_kv["vpmax"]), 37)
+        self.assertEqual(int(diag_kv["vpmax"]), 46)
         self.assertEqual(int(diag_kv["calls"]), 2)
         self.assertEqual(int(diag_kv["in"]), 0)
 
@@ -324,6 +330,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
             ("live_stall", "live_stall passed"),
             ("rtt1_separation", "rtt1_separation passed"),
             ("tcp_quickack", "tcp_quickack passed"),
+            ("video_preinit", "video_preinit passed"),
             ("video_pacing", "video_pacing passed"),
         ):
             stdout, _ = self._run_built_scenario(

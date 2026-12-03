@@ -3510,7 +3510,12 @@ class NativeInstall(unittest.TestCase):
             )
             (ram / "hud-cp.diag").write_text(hud_cp_line)
             (ram / "hud-aa.diag").write_text("en=1 wrap=1 sess=1 vbs_ok=2\n")
-            (ram / "touch-cp.diag").write_text("mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n")
+            touch_cp_line = (
+                "mt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18 pad="
+                + ("T" * 540)
+                + " vf=100 vpmax=12 ts_ms=123456\n"
+            )
+            (ram / "touch-cp.diag").write_text(touch_cp_line)
             (ram / "touch-aa.diag").write_text("en=1 down=5 up=5 move=40 cap=" + ("Z" * 600) + "\n")
             (ram / "usbmgr.diag").write_text("en=1 sup_cp=2 sup_aa=1 aoa_skip=1\n")
             (ram / "aa-wireless.diag").write_text(
@@ -3535,9 +3540,7 @@ class NativeInstall(unittest.TestCase):
             self.assertIn("ring_seq=1\n", man_text)
             self.assertIn(f"--- hud_cp_diag ---\n{hud_cp_line}", man_text)
             self.assertIn("--- hud_aa_diag ---\nen=1 wrap=1 sess=1 vbs_ok=2\n", man_text)
-            self.assertIn(
-                "--- touch_cp_diag ---\nmt=1 gen=1 calls=42 sent=10 coal=32 rtt_max=18\n", man_text
-            )
+            self.assertIn(f"--- touch_cp_diag ---\n{touch_cp_line}", man_text)
             self.assertIn("--- touch_aa_diag ---\nen=1 down=5 up=5 move=40 cap=", man_text)
             touch_aa_val = man_text.split("--- touch_aa_diag ---\n", 1)[1].split("\n--- ", 1)[0]
             self.assertEqual(len(touch_aa_val), 512)

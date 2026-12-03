@@ -72,6 +72,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "SocketReadData",
                 "SocketTransportRead",
                 "NetSocket_ReadInternal",
+                "NetSocket_Wait",
             },
         )
         # Guard exact UND imports so compiler changes cannot silently emit libc/libgcc calls.
@@ -291,7 +292,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
         stdout, diag_kv = self._run_host_scenario("tcp_quickack")
         self.assertIn("tcp_quickack passed", stdout)
         self.assertEqual(int(diag_kv["qa"]), 1024)
-        self.assertEqual(int(diag_kv["calls"]), 0)
+        self.assertEqual(int(diag_kv["calls"]), 2)
         self.assertEqual(int(diag_kv["in"]), 0)
 
     def test_tsan_all_scenarios(self):

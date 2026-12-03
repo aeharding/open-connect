@@ -31,6 +31,11 @@
  *      session delegate registration so reconnects (even at a recycled session
  *      pointer) start clean and ignore stale completions.
  *
+ * 4. SocketReadData / SocketTransportRead / NetSocket_ReadInternal / NetSocket_Wait:
+ *    - Re-arms Linux TCP_QUICKACK via direct ARM EABI setsockopt(294) after
+ *      positive CoreUtils reads and before read-side NetSocket_Wait sleeps,
+ *      eliminating Linux 3.0.35's 40 ms delayed ACK vs iOS's ~15-25 ms TLP.
+ *
  * ELF constraint for Mazda v74 glibc 2.13:
  *    Do NOT use __attribute__((constructor)) / .init_array here. Combined with
  *    -z now (BIND_NOW), glibc 2.13's ELF_DYNAMIC_DO_REL misapplies DT_RELCOUNT
@@ -105,6 +110,7 @@ typedef int (*socket_read_data_fn)(int fd, void *buf, size_t len, size_t *io_off
 typedef int (*socket_transport_read_fn)(void *buf, size_t max_len, size_t *out_len, void *ctx);
 typedef int (*netsocket_read_internal_fn)(void *sock, size_t min_len, size_t max_len, void *buf,
                                           size_t *out_len, int flags, int32_t timeout_secs);
+typedef int (*netsocket_wait_fn)(void *sock, int fd, int wait_type, int32_t timeout_secs);
 typedef int (*netsocket_get_native_fn)(void *sock);
 
 static hid_set_prop_fn real_hid_set_prop;
@@ -115,6 +121,7 @@ static ap_set_delegate_fn real_ap_set_delegate;
 static socket_read_data_fn real_socket_read_data;
 static socket_transport_read_fn real_socket_transport_read;
 static netsocket_read_internal_fn real_netsocket_read_internal;
+static netsocket_wait_fn real_netsocket_wait;
 static netsocket_get_native_fn real_netsocket_get_native;
 
 /*
@@ -678,14 +685,24 @@ int NetSocket_ReadInternal(void *sock, size_t min_len, size_t max_len, void *buf
                            size_t *out_len, int flags, int32_t timeout_secs) {
     netsocket_read_internal_fn fn = (netsocket_read_internal_fn)resolve_next(
         (void **)&real_netsocket_read_internal, "NetSocket_ReadInternal");
+    netsocket_get_native_fn get_fd = (netsocket_get_native_fn)resolve_next(
+        (void **)&real_netsocket_get_native, "NetSocket_GetNative");
     int rc = fn(sock, min_len, max_len, buf, out_len, flags, timeout_secs);
     if (sock != NULL &&
         ((out_len != NULL && *out_len > 0u) || (out_len == NULL && rc == 0 && min_len > 0u))) {
-        netsocket_get_native_fn get_fd = (netsocket_get_native_fn)resolve_next(
-            (void **)&real_netsocket_get_native, "NetSocket_GetNative");
         arm_tcp_quickack(get_fd(sock));
     }
     return rc;
+}
+
+__attribute__((visibility("default")))
+int NetSocket_Wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
+    netsocket_wait_fn fn = (netsocket_wait_fn)resolve_next(
+        (void **)&real_netsocket_wait, "NetSocket_Wait");
+    if (sock != NULL && fd >= 0 && wait_type == 0) {
+        arm_tcp_quickack(fd);
+    }
+    return fn(sock, fd, wait_type, timeout_secs);
 }
 
 static void on_touch_command_done(int status, void *resp, void *ctx) {

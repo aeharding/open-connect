@@ -2070,12 +2070,13 @@ def part_b_full_lifecycle(
                 ],
                 input_text=req,
             )
-            assert r_p.returncode == 0 and "\r\n\r\n" in r_p.stdout, (
+            sep = "\r\n\r\n" if "\r\n\r\n" in r_p.stdout else "\n\n"
+            assert r_p.returncode == 0 and sep in r_p.stdout, (
                 r_p.returncode,
                 r_p.stdout,
                 r_p.stderr,
             )
-            return json.loads(r_p.stdout.split("\r\n\r\n", 1)[1])
+            return json.loads(r_p.stdout.split(sep, 1)[1])
 
         fr_base_mounts = (chroot / "proc/self/mounts").read_text()
         usb_vol.mkdir(parents=True, exist_ok=True)

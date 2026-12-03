@@ -550,6 +550,14 @@ int main(void) {
     assert(oc_test_iap_idle_got_slot() == NULL);
     assert(g_dso_img.got[1] == (void *)(uintptr_t)stock_usleep);
 
+    /* Overflowing PT_GNU_RELRO segment bounds -> fail closed (refuse GOT patch) */
+    oc_test_iap_idle_reset();
+    setup_mock_dso("/jci/carplay/blmjcicarplay.so", 1, 1, 1, 0, 0, 0, 0);
+    g_dso_phdrs[3].p_memsz = ~(oc_elf_addr_t)0u;
+    assert(_ZNKSt5queueI19carplayIAPDataSet_sSt5dequeIS0_SaIS0_EEE4sizeEv(&g_q) == 0u);
+    assert(oc_test_iap_idle_got_slot() == NULL);
+    assert(g_dso_img.got[1] == (void *)(uintptr_t)stock_usleep);
+
     /* Non-writable GOT PT_LOAD -> fail open */
     oc_test_iap_idle_reset();
     setup_mock_dso("/jci/carplay/blmjcicarplay.so", 1, 0, 0, 0, 0, 0, 0);

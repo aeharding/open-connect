@@ -1,0 +1,5 @@
+	POST /control HTTP/1.1
+t: =F-8
+Content-Length:  abcdef0123f|
+
+01234f|053

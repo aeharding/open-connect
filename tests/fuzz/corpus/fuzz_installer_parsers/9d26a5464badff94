@@ -1,0 +1,6 @@
+	POST /control HTTP/1.1
+Ho.0.1:15555
+Content-Type: text/plain; charset=UTF-8
+Content-Length: 50
+
+0123456789abcdef0123456789abcdef|-|aa|connect|06|-

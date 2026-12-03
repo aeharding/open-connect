@@ -1,0 +1,6 @@
+	POST /control HTTP/1.1
+Host: 127.0.0.1:15555
+Content-Type: text/plain; charset=UTF-8
+Content-Length: 111
+
+0123456789abcdef0123456789abcdef|0123456789abcdef0123456789abcdef0123456w89abcdef0123456789abcdef|set|touch|0|3

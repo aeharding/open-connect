@@ -1,0 +1,6 @@
+	POST /control HTTP/1.1
+Host: 1ÿ7.0.0.1:15555
+Content-Type: text/plain; charset=UTF-8
+Content-Length: 54
+
+0123456789abcdef-123456789abcdef|-|status|seutings|-|-

@@ -1640,6 +1640,177 @@ class StartupHookAndJoinTests(unittest.TestCase):
                 except ProcessLookupError:
                     pass
 
+    def test_diag_watcher_uptime_edge_cases_and_bad_ram_dir(self):
+        busybox = os.environ.get("OC_TEST_BUSYBOX") or shutil.which("busybox")
+        shell = [busybox, "sh"] if busybox else ["/bin/bash"]
+        hook_src = (ASSETS / "startup-hook.sh").read_text()
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ram = root / "ram"
+            (ram / "ignition").mkdir(parents=True)
+            # Start with non-700 ram dir: watcher must refuse to touch diag-armed or diag-mark.req.
+            ram.chmod(0o755)
+            (ram / "boot-id").symlink_to("12345678-1234-1234-1234-123456789abc")
+            mnt_sda1 = root / "mnt/sda1"
+            mnt_sda1.mkdir(parents=True)
+            sentinel = mnt_sda1 / "open-connect-log"
+            sentinel.write_text("")
+            acc_val = root / "acc_value"
+            acc_val.write_text("1\n")
+            uptime = root / "uptime"
+            # Fresh boot (< 20 s) with octal-trap fractional digits .08.
+            uptime.write_text("5.08 1.00\n")
+
+            tools = root / "tools"
+            tools.mkdir(mode=0o700)
+            logger_log = root / "logger.log"
+            (tools / "stat").write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "a = sys.argv[1:]\n"
+                "fmt = a[0][2:] if a[0].startswith('-c') and a[0] != '-c' else a[1]\n"
+                "st = Path(a[-1]).lstat()\n"
+                "vals = {'a': format(st.st_mode & 0o777, 'o'), 'u': 0, 'g': 0}\n"
+                "for k, v in vals.items(): fmt = fmt.replace('%' + k, str(v))\n"
+                "print(fmt)\n"
+            )
+            (tools / "stat").chmod(0o700)
+            (tools / "logger").write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                f"with open({str(logger_log)!r}, 'a') as f:\n"
+                "    f.write('|'.join(sys.argv[1:]) + '\\n')\n"
+            )
+            (tools / "logger").chmod(0o700)
+
+            events_log = root / "events.log"
+            checks_log = root / "checks.log"
+            step_file = root / "step.count"
+            step_file.write_text("0\n")
+            pid_file = root / "watcher.pid"
+
+            # Plant a pre-existing 0644 diag-armed + valid diag-mark.req while ram is 0755.
+            (ram / "diag-armed").write_text("WRONG")
+            (ram / "diag-armed").chmod(0o644)
+            (ram / "diag-mark.req").write_text("5080\n")
+            (ram / "diag-mark.req").chmod(0o600)
+
+            step_sleep = root / "step-sleep"
+            step_sleep.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"ram = Path({str(ram)!r})\n"
+                f"uptime = Path({str(uptime)!r})\n"
+                f"checks = Path({str(checks_log)!r})\n"
+                f"step_f = Path({str(step_file)!r})\n"
+                "s = int(step_f.read_text().strip())\n"
+                "armed = ram / 'diag-armed'\n"
+                "req = ram / 'diag-mark.req'\n"
+                "if s == 0:\n"
+                "    # ram was 0755: neither diag-armed nor diag-mark.req may be touched.\n"
+                "    assert armed.read_text() == 'WRONG'\n"
+                "    assert (armed.lstat().st_mode & 0o777) == 0o644\n"
+                "    assert req.is_file()\n"
+                "    ram.chmod(0o700)\n"
+                "    checks.open('a').write('s0:bad_dir_rejected\\n')\n"
+                "elif s == 1:\n"
+                "    # ram is now 0700: wrong-mode diag-armed was replaced with 0600, and 5.08 mark ran.\n"
+                "    assert armed.read_text() == ''\n"
+                "    assert (armed.lstat().st_mode & 0o777) == 0o600\n"
+                "    assert not req.exists()\n"
+                "    # Next request at 25.09 (octal-trap .09, delta 20.01 s >= 20 s) must run.\n"
+                "    uptime.write_text('25.09 2.00\\n')\n"
+                "    req.write_text('25090\\n')\n"
+                "    req.chmod(0o600)\n"
+                "    checks.open('a').write('s1:fresh_boot_5_08_ok\\n')\n"
+                "elif s == 2:\n"
+                "    assert not req.exists()\n"
+                "    # Leading-zero integer '08.00' must fall back safely (not octal crash) to mark_cd=10.\n"
+                "    uptime.write_text('08.00 2.00\\n')\n"
+                "    req.write_text('8000\\n')\n"
+                "    req.chmod(0o600)\n"
+                "    checks.open('a').write('s2:octal_25_09_ok\\n')\n"
+                "elif s == 3:\n"
+                "    assert not req.exists()\n"
+                "    # Unreadable/missing uptime while mark_cd > 0 must suppress rapid second mark.\n"
+                "    uptime.unlink()\n"
+                "    req.write_text('8001\\n')\n"
+                "    req.chmod(0o600)\n"
+                "    checks.open('a').write('s3:leading_zero_fallback_ok\\n')\n"
+                "elif s == 4:\n"
+                "    assert not req.exists()\n"
+                "    checks.open('a').write('s4:unreadable_uptime_cd_suppressed\\n')\n"
+                "    (ram / 'boot-id').unlink()\n"
+                "step_f.write_text(f'{s + 1}\\n')\n"
+            )
+            step_sleep.chmod(0o700)
+
+            start = hook_src.index("oc_finish_selection() {")
+            end = hook_src.index('\n        if test "$oc_result" = 95', start)
+            fn_src = hook_src[start:end]
+            fn_src = fn_src.replace(
+                "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+                f"PATH={shlex.quote(str(tools))}:/usr/bin:/bin:/usr/sbin:/sbin",
+            )
+            fn_src = fn_src.replace("/tmp/open-connect", str(ram))
+            fn_src = fn_src.replace(
+                "/tmp/mnt/$v/open-connect-log", f"{mnt_sda1.parent}/$v/open-connect-log"
+            )
+            fn_src = fn_src.replace("/sys/class/gpio/ACC_Sense/value", str(acc_val))
+            fn_src = fn_src.replace("/proc/uptime", str(uptime))
+            fn_src = fn_src.replace("sleep 2", f"{shlex.quote(str(step_sleep))} 2")
+            fn_src = fn_src.replace("sleep 1", f"{shlex.quote(str(step_sleep))} 1")
+            fn_src = fn_src.replace(
+                "done\n                        ) </dev/null >/dev/null 2>&1 &",
+                f"done\n                        ) </dev/null >/dev/null 2>&1 &\n"
+                f"                        printf '%s\\n' \"$!\" > {shlex.quote(str(pid_file))}",
+            )
+            stub = (
+                "oc_diag_run() {\n"
+                f"  read -r s < {shlex.quote(str(step_file))}\n"
+                f'  printf "%s@%s\\n" "$1" "$s" >> {shlex.quote(str(events_log))}\n'
+                "  return 0\n"
+                "}\n"
+            )
+            driver = root / "watch.sh"
+            driver.write_text(stub + "oc_result=0\n" + fn_src + "\noc_finish_selection\n")
+            res = subprocess.run([*shell, str(driver)], capture_output=True, text=True, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            wpid = int(pid_file.read_text().strip())
+            try:
+                deadline = time.monotonic() + 5.0
+                exited = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(wpid, 0)
+                    except ProcessLookupError:
+                        exited = True
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(exited, f"watcher pid {wpid} did not exit cleanly")
+                self.assertEqual(
+                    checks_log.read_text().splitlines(),
+                    [
+                        "s0:bad_dir_rejected",
+                        "s1:fresh_boot_5_08_ok",
+                        "s2:octal_25_09_ok",
+                        "s3:leading_zero_fallback_ok",
+                        "s4:unreadable_uptime_cd_suppressed",
+                    ],
+                )
+                self.assertEqual(
+                    events_log.read_text().splitlines(),
+                    ["boot@0", "mark@1", "mark@2", "mark@3"],
+                )
+            finally:
+                try:
+                    os.kill(wpid, 9)
+                except ProcessLookupError:
+                    pass
+
 
 if __name__ == "__main__":
     unittest.main()

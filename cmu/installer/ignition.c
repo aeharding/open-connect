@@ -92,15 +92,21 @@ static int oc_ig_event_leaf(const char *s, unsigned n) {
 static int oc_ig_open_dev_leaf(int idir, const char *name) {
     OcMeta m;
     if (oc_metadata(idir,name,&m)<0) return -1;
-    char target[16];
+    char target[32];
     const char *leaf=name;
     if ((m.mode&OC_TYPE)==0120000) {
         if (m.size<6u || m.size>=sizeof target) return -1;
         long n=oc_readlink(idir,name,target,sizeof target-1u);
         if (n<6 || (oc_u64)n!=m.size) return -1;
         target[n]=0;
-        if (!oc_ig_event_leaf(target,(unsigned)n)) return -1;
-        leaf=target;
+        const char *cand=target;
+        unsigned clen=(unsigned)n;
+        if (oc_prefix(cand,"/dev/input/")) {
+            cand+=11u;
+            clen-=11u;
+        }
+        if (!oc_ig_event_leaf(cand,clen)) return -1;
+        leaf=cand;
     } else if ((m.mode&OC_TYPE)!=OC_CHR) {
         return -1;
     }
@@ -194,23 +200,6 @@ static void oc_mark_event(OcMark *mk, const OcInputEvent *ev, oc_u64 now) {
     }
 }
 
-static void oc_mark_check_timer(OcMark *mk, int ram, long owner, long group, oc_u64 now) {
-    if (!mk->hold_active || mk->fired || mk->down_count!=1u) return;
-    if (now<mk->hold_start_ms || now-mk->hold_start_ms<(oc_u64)mk->hold_ms) return;
-    if (!oc_ig_armed(ram,owner,group)) {
-        oc_mark_close(mk);
-        return;
-    }
-    mk->fired=1;
-    mk->hold_active=0;
-    if (!mk->has_last_mark ||
-        (now>=mk->last_mark_ms && now-mk->last_mark_ms>=(oc_u64)mk->cooldown_ms)) {
-        mk->last_mark_ms=now;
-        mk->has_last_mark=1;
-        oc_ig_write_mark(ram,now);
-    }
-}
-
 static unsigned oc_mark_drain(OcMark *mk, oc_u64 now) {
     unsigned drained=0;
     while (mk->fd>=0 && drained<64u) {
@@ -242,6 +231,27 @@ static unsigned oc_mark_drain(OcMark *mk, oc_u64 now) {
         for (unsigned i=0; i<mk->part_len; ++i) mk->part[i]=buf[(count<<4)+i];
     }
     return drained;
+}
+
+static void oc_mark_check_timer(OcMark *mk, int ram, long owner, long group, oc_u64 now) {
+    if (!mk->hold_active || mk->fired || mk->down_count!=1u) return;
+    if (now<mk->hold_start_ms || now-mk->hold_start_ms<(oc_u64)mk->hold_ms) return;
+    /* Drain any queued release, chord key, SYN_DROPPED, or EOF before firing. */
+    if (mk->fd>=0 && oc_mark_drain(mk,now)>=64u) return;
+    if (mk->fd<0 || !mk->hold_active || mk->fired || mk->down_count!=1u) return;
+    if (now<mk->hold_start_ms || now-mk->hold_start_ms<(oc_u64)mk->hold_ms) return;
+    if (!oc_ig_armed(ram,owner,group)) {
+        oc_mark_close(mk);
+        return;
+    }
+    mk->fired=1;
+    mk->hold_active=0;
+    if (!mk->has_last_mark ||
+        (now>=mk->last_mark_ms && now-mk->last_mark_ms>=(oc_u64)mk->cooldown_ms)) {
+        mk->last_mark_ms=now;
+        mk->has_last_mark=1;
+        oc_ig_write_mark(ram,now);
+    }
 }
 
 /* Returns 1 to continue, 0 to exit cleanly (boot-id removed), -1 to exit with error. */

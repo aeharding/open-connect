@@ -191,15 +191,16 @@
                                 read -r acc < /sys/class/gpio/ACC_Sense/value 2>/dev/null || :
                                 if [ "$has_usb" = 1 ]; then
                                     if [ "$armed" = 0 ] || [ ! -f /tmp/open-connect/diag-armed ] || [ -L /tmp/open-connect/diag-armed ]; then
-                                        if [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ]; then
-                                            if [ -L /tmp/open-connect/diag-armed ] || [ ! -f /tmp/open-connect/diag-armed ]; then
+                                        armed=0
+                                        if [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ] &&
+                                            [ "$(stat -c %a:%u:%g /tmp/open-connect 2>/dev/null)" = 700:0:0 ]; then
+                                            if [ ! -f /tmp/open-connect/diag-armed ] || [ -L /tmp/open-connect/diag-armed ] ||
+                                                [ "$(stat -c %a:%u:%g /tmp/open-connect/diag-armed 2>/dev/null)" != 600:0:0 ]; then
                                                 rm -f /tmp/open-connect/diag-armed 2>/dev/null || :
-                                            fi
-                                            if [ ! -e /tmp/open-connect/diag-armed ] && [ ! -L /tmp/open-connect/diag-armed ]; then
                                                 (set -C; : > /tmp/open-connect/diag-armed) 2>/dev/null || :
                                             fi
-                                            if [ -f /tmp/open-connect/diag-armed ] && [ ! -L /tmp/open-connect/diag-armed ]; then
-                                                chmod 600 /tmp/open-connect/diag-armed 2>/dev/null || :
+                                            if [ -f /tmp/open-connect/diag-armed ] && [ ! -L /tmp/open-connect/diag-armed ] &&
+                                                [ "$(stat -c %a:%u:%g /tmp/open-connect/diag-armed 2>/dev/null)" = 600:0:0 ]; then
                                                 armed=1
                                             fi
                                         fi
@@ -236,7 +237,7 @@
                                                     mark_now=-1
                                                     if read -r mark_up _ < /proc/uptime 2>/dev/null; then
                                                         case "$mark_up" in
-                                                            *[!0-9.]*|*.*.*|""|.*) ;;
+                                                            *[!0-9.]*|*.*.*|""|.*|0[0-9]*) ;;
                                                             *.*)
                                                                 mark_s=${mark_up%.*}
                                                                 mark_f=${mark_up#*.}
@@ -282,7 +283,8 @@
                                 else
                                     if [ "$armed" = 1 ] || [ -e /tmp/open-connect/diag-armed ] || [ -L /tmp/open-connect/diag-armed ] ||
                                         [ -e /tmp/open-connect/diag-mark.req ] || [ -L /tmp/open-connect/diag-mark.req ]; then
-                                        if [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ]; then
+                                        if [ -d /tmp/open-connect ] && [ ! -L /tmp/open-connect ] &&
+                                            [ "$(stat -c %a:%u:%g /tmp/open-connect 2>/dev/null)" = 700:0:0 ]; then
                                             rm -f /tmp/open-connect/diag-armed /tmp/open-connect/diag-mark.req 2>/dev/null || :
                                         fi
                                         armed=0

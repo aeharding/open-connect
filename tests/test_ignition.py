@@ -4,6 +4,7 @@ import errno
 import fcntl
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -501,20 +502,47 @@ class IgnitionObserverTests(unittest.TestCase):
                 self.assertFalse(req.exists(), "pre-held Nav must prevent Back hold")
                 os.write(wfd, _key(KEY_BACKSPACE, 0) + _key(KEY_NAV, 0))
 
-                # 3) Out-of-range EV_KEY code (>= 768) is ignored cleanly under ASan/UBSan.
+                # 3) Out-of-range EV_KEY code (>= 768) and duplicate/unmatched releases
+                #    must not underflow down_count or corrupt bitmap state.
                 os.write(wfd, _key(768, 1) + _key(768, 0))
+                os.write(
+                    wfd,
+                    _key(KEY_NAV, 0) + _key(KEY_BACKSPACE, 0) + _key(KEY_BACKSPACE, 0),
+                )
 
-                # 4) SYN_DROPPED mid-hold cancels hold cleanly, and next fresh press fires.
+                # 4) SYN_DROPPED mid-hold cancels hold cleanly, and next fresh press
+                #    (delivered in split <16 B chunks exercising mk.part) fires.
                 os.write(wfd, _key(KEY_BACKSPACE, 1))
                 time.sleep(0.05)
                 os.write(wfd, _ev(EV_SYN, SYN_DROPPED, 0))
                 time.sleep(0.32)
                 self.assertFalse(req.exists(), "SYN_DROPPED must cancel active hold")
 
-                # Because SYN_DROPPED cleared the bitmap, a fresh press fires immediately.
-                os.write(wfd, _key(KEY_BACKSPACE, 1))
+                # Because SYN_DROPPED cleared the bitmap, a split fresh press fires cleanly.
+                press = _key(KEY_BACKSPACE, 1)
+                os.write(wfd, press[:7])
+                time.sleep(0.03)
+                os.write(wfd, press[7:])
                 self._wait_mark_req(req, proc)
+                req.unlink()
                 os.write(wfd, _key(KEY_BACKSPACE, 0))
+                time.sleep(0.15)  # clear 100 ms cooldown
+
+                # 5) Drain-before-fire (B1): if ignition stalls past hold_ms while a Back
+                #    release is already queued in mk.fd, draining before firing prevents a
+                #    phantom diag-mark.req.
+                os.write(wfd, _key(KEY_BACKSPACE, 1))
+                time.sleep(0.06)
+                os.kill(proc.pid, signal.SIGSTOP)
+                try:
+                    os.write(wfd, _key(KEY_BACKSPACE, 0))
+                    time.sleep(0.24)  # exceed 220 ms hold_ms while stopped
+                finally:
+                    os.kill(proc.pid, signal.SIGCONT)
+                time.sleep(0.15)
+                self.assertFalse(
+                    req.exists(), "queued Back release must prevent phantom fire after stall"
+                )
 
                 (ram / "boot-id").unlink()
                 _, err = proc.communicate(timeout=3)
@@ -636,9 +664,11 @@ class IgnitionObserverTests(unittest.TestCase):
                 stop_flood.set()
                 flood_thread.join(timeout=2.0)
 
-                # 2) Disarm (diag-armed removed mid-hold while writer stays open) closes
-                #    input fd (writer gets EPIPE, subsequent non-blocking open gets ENXIO)
-                #    and cancels the pending hold without exiting ignition.
+                # 2) Wait briefly for FIFO flood backlog to clear, then press Back and
+                #    disarm mid-hold while writer stays open: ignition closes input fd
+                #    (writer gets EPIPE, subsequent non-blocking open gets ENXIO) and
+                #    cancels the pending hold without exiting.
+                time.sleep(0.08)
                 back_deadline = time.monotonic() + 2.0
                 while True:
                     try:
@@ -648,6 +678,7 @@ class IgnitionObserverTests(unittest.TestCase):
                         if time.monotonic() >= back_deadline:
                             raise
                         time.sleep(0.01)
+                time.sleep(0.05)
                 armed.unlink()
                 epipe_deadline = time.monotonic() + 3.0
                 got_epipe = False
@@ -667,6 +698,17 @@ class IgnitionObserverTests(unittest.TestCase):
                 time.sleep(0.42)
                 self.assertFalse(req.exists(), "disarm mid-hold must cancel hold")
                 self.assertIsNone(proc.poll(), "ignition must stay alive after disarm")
+
+                # 2b) Re-arming after disarm reopens input cleanly, does not resurrect
+                #     the cancelled hold, and fires on a new solo Back hold.
+                armed.write_text("")
+                armed.chmod(0o600)
+                wfd = self._open_fifo_writer(fifo, proc)
+                time.sleep(0.42)
+                self.assertFalse(req.exists(), "re-arm must not resurrect stale hold")
+                os.write(wfd, _key(KEY_BACKSPACE, 1))
+                self._wait_mark_req(req, proc)
+                os.write(wfd, _key(KEY_BACKSPACE, 0))
 
                 (ram / "boot-id").unlink()
                 _, err = proc.communicate(timeout=3)

@@ -69,6 +69,10 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "AirPlayReceiverSessionSetDelegate",
                 "AirPlayReceiverSessionSendCommand",
                 "HIDDevicePostReport",
+                "SocketReadData",
+                "SocketTransportRead",
+                "NetSocket_ReadInternal",
+                "NetSocket_Wait",
             },
         )
         # Guard exact UND imports so compiler changes cannot silently emit libc/libgcc calls.
@@ -284,6 +288,13 @@ class CarPlayTouchInterposer(unittest.TestCase):
         self.assertEqual(int(diag_kv["derr"]), 2)
         self.assertEqual(int(diag_kv["gap50"]), 0)
 
+    def test_tcp_quickack_interposition_and_diag_counter(self):
+        stdout, diag_kv = self._run_host_scenario("tcp_quickack")
+        self.assertIn("tcp_quickack passed", stdout)
+        self.assertEqual(int(diag_kv["qa"]), 1024)
+        self.assertEqual(int(diag_kv["calls"]), 2)
+        self.assertEqual(int(diag_kv["in"]), 0)
+
     def test_tsan_all_scenarios(self):
         program = self.folder / "fixture_tsan"
         diag_path = self.folder / "touch-cp.diag"
@@ -298,6 +309,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
             ("overflow_done", "overflow_done passed"),
             ("live_stall", "live_stall passed"),
             ("rtt1_separation", "rtt1_separation passed"),
+            ("tcp_quickack", "tcp_quickack passed"),
         ):
             stdout, _ = self._run_built_scenario(
                 program, shim_default, diag_path, diag_tmp, mode=mode

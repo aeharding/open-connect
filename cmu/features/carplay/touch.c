@@ -31,6 +31,11 @@
  *      session delegate registration so reconnects (even at a recycled session
  *      pointer) start clean and ignore stale completions.
  *
+ * 4. SocketReadData / SocketTransportRead / NetSocket_ReadInternal / NetSocket_Wait:
+ *    - Re-arms Linux TCP_QUICKACK via direct ARM EABI setsockopt(294) after
+ *      positive CoreUtils reads and before read-side NetSocket_Wait sleeps,
+ *      eliminating Linux 3.0.35's 40 ms delayed ACK vs iOS's ~15-25 ms TLP.
+ *
  * ELF constraint for Mazda v74 glibc 2.13:
  *    Do NOT use __attribute__((constructor)) / .init_array here. Combined with
  *    -z now (BIND_NOW), glibc 2.13's ELF_DYNAMIC_DO_REL misapplies DT_RELCOUNT
@@ -101,12 +106,23 @@ typedef int (*hid_post_report_fn)(void *dev, const void *report, size_t len);
 typedef void (*ap_cmd_completion_fn)(int status, void *resp, void *ctx);
 typedef int (*ap_send_cmd_fn)(void *session, void *cmd, ap_cmd_completion_fn done, void *ctx);
 typedef void (*ap_set_delegate_fn)(void *session, const void *delegate);
+typedef int (*socket_read_data_fn)(int fd, void *buf, size_t len, size_t *io_offset);
+typedef int (*socket_transport_read_fn)(void *buf, size_t max_len, size_t *out_len, void *ctx);
+typedef int (*netsocket_read_internal_fn)(void *sock, size_t min_len, size_t max_len, void *buf,
+                                          size_t *out_len, int flags, int32_t timeout_secs);
+typedef int (*netsocket_wait_fn)(void *sock, int fd, int wait_type, int32_t timeout_secs);
+typedef int (*netsocket_get_native_fn)(void *sock);
 
 static hid_set_prop_fn real_hid_set_prop;
 static hid_deregister_fn real_hid_deregister;
 static hid_post_report_fn real_hid_post_report;
 static ap_send_cmd_fn real_ap_send_cmd;
 static ap_set_delegate_fn real_ap_set_delegate;
+static socket_read_data_fn real_socket_read_data;
+static socket_transport_read_fn real_socket_transport_read;
+static netsocket_read_internal_fn real_netsocket_read_internal;
+static netsocket_wait_fn real_netsocket_wait;
+static netsocket_get_native_fn real_netsocket_get_native;
 
 /*
  * Strict lock hierarchy (acyclic):
@@ -170,6 +186,7 @@ typedef struct {
     uint32_t b_gt250;
     uint32_t in_gap_max_ms;
     uint32_t in_gap_gt50;
+    uint32_t quickack_ok;
     uint32_t ts_ms;
 } oc_touch_diag_t;
 
@@ -177,6 +194,7 @@ typedef struct {
 #define OC_SEND_TS_MASK (OC_SEND_TS_CAP - 1u)
 
 static oc_touch_diag_t g_diag;
+static uint32_t g_quickack_ok;
 static uint32_t g_send_ts[OC_SEND_TS_CAP];
 static uint8_t g_send_unqueued[OC_SEND_TS_CAP];
 static uint32_t g_ts_head;
@@ -211,6 +229,26 @@ static long touch_sys3(long nr, long a0, long a1, long a2) {
     register long r2 __asm__("r2") = a2;
     __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory", "cc");
     return r0;
+}
+
+static long touch_sys5(long nr, long a0, long a1, long a2, long a3, long a4) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    register long r3 __asm__("r3") = a3;
+    register long r4 __asm__("r4") = a4;
+    __asm__ volatile("svc #0"
+                     : "+r"(r0)
+                     : "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r7)
+                     : "memory", "cc");
+    return r0;
+}
+
+static int touch_set_quickack(int fd) {
+    int one = 1;
+    /* ARM EABI __NR_setsockopt = 294, IPPROTO_TCP = 6, TCP_QUICKACK = 12 */
+    return touch_sys5(294, (long)fd, 6L, 12L, (long)&one, (long)sizeof(one)) == 0 ? 0 : -1;
 }
 
 static uint32_t touch_now_ms(void) {
@@ -257,6 +295,16 @@ static void touch_write_file(const char *buf, size_t len) {
     }
 }
 #else
+static int touch_set_quickack(int fd) {
+#ifdef OC_CARPLAY_TOUCH_HOST_TEST
+    extern int oc_test_set_quickack(int fd);
+    return oc_test_set_quickack(fd);
+#else
+    (void)fd;
+    return -1;
+#endif
+}
+
 static uint32_t touch_now_ms(void) {
 #ifdef OC_CARPLAY_TOUCH_HOST_TEST
     struct timespec ts;
@@ -357,6 +405,7 @@ static size_t format_touch_diag(char *buf, size_t cap, const oc_touch_diag_t *d)
     pos = diag_append_kv(buf, cap, pos, "b250p", d->b_gt250);
     pos = diag_append_kv(buf, cap, pos, "gap_max", d->in_gap_max_ms);
     pos = diag_append_kv(buf, cap, pos, "gap50", d->in_gap_gt50);
+    pos = diag_append_kv(buf, cap, pos, "qa", d->quickack_ok);
     pos = diag_append_kv(buf, cap, pos, "ts_ms", d->ts_ms);
     if (pos + 1u < cap) buf[pos++] = '\n';
     if (cap > 0u) buf[pos] = '\0';
@@ -402,6 +451,7 @@ size_t oc_test_carplay_touch_format_max(char buf[512]) {
     d.b_gt250 = 0xffffffffu;
     d.in_gap_max_ms = 0xffffffffu;
     d.in_gap_gt50 = 0xffffffffu;
+    d.quickack_ok = 0xffffffffu;
     d.ts_ms = 0xffffffffu;
     return format_touch_diag(buf, 512u, &d);
 }
@@ -535,6 +585,7 @@ static void *flusher_main(void *arg) {
             snap.is_mt = g_touch_is_mt;
             snap.gen = g_generation;
             snap.inflight = g_inflight;
+            snap.quickack_ok = __atomic_load_n(&g_quickack_ok, __ATOMIC_RELAXED);
             snap.ts_ms = now;
             g_diag_dirty = 0u;
             g_diag_last_ms = now;
@@ -575,12 +626,83 @@ static void *flusher_main(void *arg) {
 
 /* Called under g_post_lock only (never under leaf mutex g_lock). */
 static void ensure_flusher_under_post_lock(void) {
-    if (g_flusher_started) return;
+    if (__atomic_load_n(&g_flusher_started, __ATOMIC_ACQUIRE)) return;
     oc_thread_t tid = 0;
     if (pthread_create(&tid, NULL, flusher_main, NULL) == 0) {
         (void)pthread_detach(tid);
-        g_flusher_started = 1;
+        __atomic_store_n(&g_flusher_started, 1, __ATOMIC_RELEASE);
     }
+}
+
+/*
+ * Re-arm Linux TCP_QUICKACK after TCP reads in libCoreUtils.so / libAirPlay.so.
+ * Linux 3.0.35 otherwise leaves incoming CarPlay video/control streams in 40 ms
+ * delayed ACK while iOS's Tail Loss Probe fires at ~15-25 ms, causing ~85/min
+ * spurious iOS retransmissions (DelayedACKLost == TCPDSACKOldSent).
+ */
+static void arm_tcp_quickack(int fd) {
+    if (fd < 0) return;
+    if (touch_set_quickack(fd) == 0) {
+        uint32_t n = __atomic_add_fetch(&g_quickack_ok, 1u, __ATOMIC_RELAXED);
+        if ((n == 1u || (n & 1023u) == 0u) &&
+            __atomic_load_n(&g_sync_state, __ATOMIC_ACQUIRE) == 2 &&
+            __atomic_load_n(&g_flusher_started, __ATOMIC_ACQUIRE)) {
+            (void)pthread_mutex_lock(&g_lock);
+            if (!g_diag_dirty) {
+                g_diag_dirty = 1u;
+                (void)pthread_cond_signal(&g_cond);
+            }
+            (void)pthread_mutex_unlock(&g_lock);
+        }
+    }
+}
+
+__attribute__((visibility("default")))
+int SocketReadData(int fd, void *buf, size_t len, size_t *io_offset) {
+    socket_read_data_fn fn = (socket_read_data_fn)resolve_next(
+        (void **)&real_socket_read_data, "SocketReadData");
+    size_t before = io_offset ? *io_offset : 0u;
+    int rc = fn(fd, buf, len, io_offset);
+    if (fd >= 0 && io_offset && *io_offset > before) {
+        arm_tcp_quickack(fd);
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int SocketTransportRead(void *buf, size_t max_len, size_t *out_len, void *ctx) {
+    socket_transport_read_fn fn = (socket_transport_read_fn)resolve_next(
+        (void **)&real_socket_transport_read, "SocketTransportRead");
+    int rc = fn(buf, max_len, out_len, ctx);
+    if (rc == 0 && out_len && *out_len > 0u) {
+        arm_tcp_quickack((int)(intptr_t)ctx);
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int NetSocket_ReadInternal(void *sock, size_t min_len, size_t max_len, void *buf,
+                           size_t *out_len, int flags, int32_t timeout_secs) {
+    netsocket_read_internal_fn fn = (netsocket_read_internal_fn)resolve_next(
+        (void **)&real_netsocket_read_internal, "NetSocket_ReadInternal");
+    netsocket_get_native_fn get_fd = (netsocket_get_native_fn)resolve_next(
+        (void **)&real_netsocket_get_native, "NetSocket_GetNative");
+    int rc = fn(sock, min_len, max_len, buf, out_len, flags, timeout_secs);
+    if (sock != NULL &&
+        ((out_len != NULL && *out_len > 0u) || (out_len == NULL && rc == 0 && min_len > 0u))) {
+        arm_tcp_quickack(get_fd(sock));
+    }
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int NetSocket_Wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
+    netsocket_wait_fn fn = (netsocket_wait_fn)resolve_next(
+        (void **)&real_netsocket_wait, "NetSocket_Wait");
+    if (sock != NULL && fd >= 0 && wait_type == 0) {
+        arm_tcp_quickack(fd);
+    }
+    return fn(sock, fd, wait_type, timeout_secs);
 }
 
 static void on_touch_command_done(int status, void *resp, void *ctx) {

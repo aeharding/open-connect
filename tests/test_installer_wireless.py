@@ -153,6 +153,18 @@ class InstallerWireless(unittest.TestCase):
             )
         self.tcp_ll = self.root / "tcp_low_latency"
         self.tcp_rm = self.root / "tcp_rmem"
+        self.tcp_wm = self.root / "tcp_wmem"
+        self.tcp_ssai = self.root / "tcp_slow_start_after_idle"
+        self.tcp_tdup = self.root / "tcp_thin_dupack"
+        self.tcp_tlin = self.root / "tcp_thin_linear_timeouts"
+        self.tcp_sysctls = (
+            self.tcp_ll,
+            self.tcp_rm,
+            self.tcp_wm,
+            self.tcp_ssai,
+            self.tcp_tdup,
+            self.tcp_tlin,
+        )
         self.ap_path = self.root / "ap_profiles.xml"
         self.sw_path = self.root / "start_wifi.sh"
         self.wf_path = self.root / "wl128x-fw-4-sr.bin"
@@ -166,6 +178,10 @@ class InstallerWireless(unittest.TestCase):
         self.mount_stub.chmod(0o700)
         source = source.replace("/proc/sys/net/ipv4/tcp_low_latency", str(self.tcp_ll))
         source = source.replace("/proc/sys/net/ipv4/tcp_rmem", str(self.tcp_rm))
+        source = source.replace("/proc/sys/net/ipv4/tcp_wmem", str(self.tcp_wm))
+        source = source.replace("/proc/sys/net/ipv4/tcp_slow_start_after_idle", str(self.tcp_ssai))
+        source = source.replace("/proc/sys/net/ipv4/tcp_thin_dupack", str(self.tcp_tdup))
+        source = source.replace("/proc/sys/net/ipv4/tcp_thin_linear_timeouts", str(self.tcp_tlin))
         source = source.replace("/jci/nms/ap_profiles.xml", str(self.ap_path))
         source = source.replace("/jci/scripts/start_wifi.sh", str(self.sw_path))
         self.composed_root = self.root / "data_persist/open-connect/composed"
@@ -619,7 +635,7 @@ class InstallerWireless(unittest.TestCase):
                 self.orig_dir.unlink()
             elif self.orig_dir.exists():
                 shutil.rmtree(self.orig_dir)
-            for p in (self.mount_log, self.umount_log, self.tcp_ll, self.tcp_rm):
+            for p in (self.mount_log, self.umount_log, *self.tcp_sysctls):
                 p.unlink(missing_ok=True)
             if link:
                 staged_ap.symlink_to(comp_ap)
@@ -632,6 +648,10 @@ class InstallerWireless(unittest.TestCase):
         self.assert_released(1)
         self.assertEqual(self.tcp_ll.read_text(), "1\n")
         self.assertEqual(self.tcp_rm.read_text(), "4096 262144 1048576\n")
+        self.assertEqual(self.tcp_wm.read_text(), "4096 65536 770048\n")
+        self.assertEqual(self.tcp_ssai.read_text(), "0\n")
+        self.assertEqual(self.tcp_tdup.read_text(), "1\n")
+        self.assertEqual(self.tcp_tlin.read_text(), "1\n")
         self.assertTrue(staged_ap.is_symlink())
         self.assertTrue(staged_sw.is_symlink())
         self.assertTrue(orig_ap.is_file() and orig_ap.stat().st_size == 0)
@@ -703,8 +723,8 @@ class InstallerWireless(unittest.TestCase):
         r_prefail = self.run_helper()
         self.assertEqual(r_prefail.returncode, 0, r_prefail.stderr)
         self.assert_released(0)
-        self.assertFalse(self.tcp_ll.exists())
-        self.assertFalse(self.tcp_rm.exists())
+        for p in self.tcp_sysctls:
+            self.assertFalse(p.exists())
         self.assertFalse(self.mount_log.exists())
 
     def test_prepare_aa_wireless_independent_and_coexisting_modes(self):
@@ -1005,8 +1025,8 @@ class InstallerWireless(unittest.TestCase):
                     (self.feature / name).unlink(missing_ok=True)
                 (self.feature / "wireless-applied").write_text("0\n")
                 self.target.write_bytes(board_xml)
-                self.tcp_ll.unlink(missing_ok=True)
-                self.tcp_rm.unlink(missing_ok=True)
+                for p in self.tcp_sysctls:
+                    p.unlink(missing_ok=True)
                 self.mount_log.unlink(missing_ok=True)
                 res = self.run_helper()
                 self.assertEqual(res.returncode, 0, res.stderr)
@@ -1018,8 +1038,8 @@ class InstallerWireless(unittest.TestCase):
                         b"<name>uiIAPRestartChargingThreshold</name><value>101</value>",
                     ),
                 )
-                self.assertFalse(self.tcp_ll.exists())
-                self.assertFalse(self.tcp_rm.exists())
+                for p in self.tcp_sysctls:
+                    self.assertFalse(p.exists())
                 self.assertFalse(self.mount_log.exists())
         # CRLF preservation on uiIAPRestartChargingThreshold.
         crlf_xml = XML.replace(
@@ -1081,8 +1101,8 @@ class InstallerWireless(unittest.TestCase):
         (self.feature / "aa-wireless.on").write_text("1\n")
         bad_xml = XML.replace(b"<value>90</value>", b"<value>bad</value>")
         self.target.write_bytes(bad_xml)
-        self.tcp_ll.unlink(missing_ok=True)
-        self.tcp_rm.unlink(missing_ok=True)
+        for p in self.tcp_sysctls:
+            p.unlink(missing_ok=True)
         res = self.run_helper()
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assert_released(0)
@@ -1093,6 +1113,10 @@ class InstallerWireless(unittest.TestCase):
         )
         self.assertEqual(self.tcp_ll.read_text(), "1\n")
         self.assertEqual(self.tcp_rm.read_text(), "4096 262144 1048576\n")
+        self.assertEqual(self.tcp_wm.read_text(), "4096 65536 770048\n")
+        self.assertEqual(self.tcp_ssai.read_text(), "0\n")
+        self.assertEqual(self.tcp_tdup.read_text(), "1\n")
+        self.assertEqual(self.tcp_tlin.read_text(), "1\n")
         staged_bds.unlink()
 
         # 2) wireless=1: applied_policy() must reject unrewritten/missing/duplicate threshold
@@ -1455,7 +1479,7 @@ class InstallerWireless(unittest.TestCase):
             self.orig_dir.unlink()
         elif self.orig_dir.exists():
             shutil.rmtree(self.orig_dir)
-        for p in (self.mount_log, self.umount_log, self.tcp_ll, self.tcp_rm):
+        for p in (self.mount_log, self.umount_log, *self.tcp_sysctls):
             p.unlink(missing_ok=True)
         (self.feature / "wireless-applied").write_text("0\n")
 

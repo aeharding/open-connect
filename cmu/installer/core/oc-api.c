@@ -145,8 +145,10 @@ static int oc_snap_read(int data, const char *snap_id, OcSnapInfo *out,
         if (oc_prefix(out->cfg_buf,"OC2\n")) {
             char tmp_cfg[1024]; OcPrefs pre;
             ok=oc_join(tmp_cfg,sizeof tmp_cfg,"",out->cfg_buf) && oc_prefs_parse(tmp_cfg,0,1,&pre);
-            const char *cpkg=(cat_pkg_override && *cat_pkg_override) ? cat_pkg_override : pre.package;
-            if (ok && cat_opt) ok=oc_load_package_catalog(data,cpkg,cat_buf,cat_cap,cat_opt);
+            if (ok && cat_opt) {
+                const char *cpkg=(cat_pkg_override && *cat_pkg_override) ? cat_pkg_override : pre.package;
+                ok=oc_load_package_catalog(data,cpkg,cat_buf,cat_cap,cat_opt);
+            }
             if (ok) ok=oc_prefs_parse(out->cfg_buf,cat_opt,1,&out->prefs);
         } else {
             ok=oc_prefs_parse(out->cfg_buf,0,0,&out->prefs);

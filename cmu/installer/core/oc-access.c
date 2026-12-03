@@ -142,14 +142,14 @@ static int oc_passwd_uid0_is_cmu(int root) {
         char *ln=p;
         while (*p && *p!='\n') ++p;
         if (*p=='\n') *p++=0;
-        char *f[7]; unsigned n=0; char *q=ln;
-        while (n<7) {
-            f[n++]=q;
+        char *f[7]; unsigned nf=0; char *q=ln;
+        while (nf<7) {
+            f[nf++]=q;
             while (*q && *q!=':') ++q;
             if (!*q) break;
             *q++=0;
         }
-        if (n>=3 && oc_equal(f[2],"0")) {
+        if (nf>=3 && oc_equal(f[2],"0")) {
             if (!oc_equal(f[0],"cmu")) return 0;
             ++hits;
         }

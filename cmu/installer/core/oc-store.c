@@ -279,7 +279,6 @@ int oc_seal_publish(const char *root_path, const char *expected_current, const c
         if (ok) ok=oc_sync((int)work)>=0;
     }
     if (work>=0 && oc_close((int)work)<0) ok=0;
-    work=-1;
     if (ok) {
         snaps=oc_open_private(b->data,"snapshots");
         ok=snaps>=0 && oc_absent_at((int)snaps,snap_id) && oc_rename((int)snaps,work_leaf,snap_id)>=0 && oc_sync((int)snaps)>=0;

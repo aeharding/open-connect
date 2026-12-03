@@ -57,6 +57,8 @@ jobs:
           fi
       - name: UI checks
         run: make check-ui
+      - name: C static analysis
+        run: make -j"$(nproc)" check-static-analysis
       - name: Build native patch and USB package with standard tools
         run: make release OUT=runs/release
       - name: Save USB installer

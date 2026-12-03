@@ -10,13 +10,17 @@ LLD := $(or $(shell command -v $(LLD)),$(wildcard /opt/homebrew/opt/lld/bin/ld.l
 OBJCOPY := $(or $(shell command -v $(OBJCOPY)),$(wildcard /opt/homebrew/opt/llvm/bin/llvm-objcopy))
 endif
 
-ARM_FLAGS = --target=armv7-linux-gnueabi -marm -mfloat-abi=soft -Os -fno-pic -fvisibility=hidden \
+WARN_FLAGS = -Wall -Wextra -Werror -Wshadow -Wformat=2 -Wundef -Wstrict-prototypes \
+    -Wold-style-definition -Wnull-dereference -Wimplicit-fallthrough \
+    -Wdouble-promotion -Wpointer-arith -Wconditional-uninitialized
+ARM_FLAGS = --target=armv7-linux-gnueabi -marm -mfloat-abi=soft -Os -fno-builtin -fno-pic -fvisibility=hidden \
     -ffunction-sections -fdata-sections -ffreestanding -fno-stack-protector \
-    -fno-unwind-tables -fno-asynchronous-unwind-tables -nostdlib -static -Wall -Wextra -Werror
+    -fno-unwind-tables -fno-asynchronous-unwind-tables -ftrivial-auto-var-init=zero \
+    -nostdlib -static $(WARN_FLAGS)
 THUMB_FLAGS = --target=armv7-linux-gnueabi -march=armv7-a -mthumb -fomit-frame-pointer -mfloat-abi=soft \
     -Oz -mllvm -enable-machine-outliner -fno-builtin -fno-pic -fvisibility=hidden -ffunction-sections -fdata-sections -ffreestanding \
-    -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -nostdlib -static \
-    -Wall -Wextra -Werror
+    -fno-stack-protector -fno-unwind-tables -fno-asynchronous-unwind-tables -ftrivial-auto-var-init=zero -nostdlib -static \
+    $(WARN_FLAGS)
 LINK_FLAGS = --ld-path=$(LLD) -Wl,-e,_start,--build-id=none,--gc-sections,--icf=all,-z,max-page-size=4096,--strip-all
 SHARED_CORE_SRCS = cmu/installer/core/oc-hash.c cmu/installer/core/oc-io.c \
     cmu/installer/core/oc-manifest.c cmu/installer/core/oc-record.c \
@@ -36,9 +40,23 @@ CORE_HDR = cmu/installer/core/oc-core.h
 NATIVE_FLAGS = --target=armv7-none-eabi -march=armv7-a -marm -mfloat-abi=hard \
     -mfpu=vfpv3 -Oz -ffreestanding -fPIC -fvisibility=hidden \
     -fno-unwind-tables -fno-asynchronous-unwind-tables -fno-stack-protector \
-    -Wall -Wextra -Werror
+    -ftrivial-auto-var-init=zero $(WARN_FLAGS)
+ANALYZE_BASE = --analyze --analyzer-output text -Xanalyzer -analyzer-output=text \
+    -Xanalyzer -analyzer-werror $(WARN_FLAGS)
+ANALYZE_ARM_FLAGS = --target=armv7-linux-gnueabi -marm -mfloat-abi=soft -Os \
+    -ffreestanding -fno-builtin $(ANALYZE_BASE)
+ANALYZE_THUMB_FLAGS = --target=armv7-linux-gnueabi -march=armv7-a -mthumb -mfloat-abi=soft -Oz \
+    -ffreestanding -fno-builtin $(ANALYZE_BASE)
+ANALYZE_NATIVE_FLAGS = --target=armv7-none-eabi -march=armv7-a -marm -mfloat-abi=hard \
+    -mfpu=vfpv3 -Oz -ffreestanding -fno-builtin $(ANALYZE_BASE)
+ANALYZE_ARM_SRCS := cmu/startup/flush.c
+ANALYZE_INSTALLER_SRCS := $(sort $(wildcard cmu/installer/*.c cmu/installer/*/*.c cmu/installer/*/*/*.c))
+ANALYZE_FEATURE_SRCS := $(sort $(wildcard cmu/features/*.c cmu/features/*/*.c cmu/features/*/*/*.c))
+ANALYZE_ARM_TARGETS := $(addprefix analyze-arm/,$(ANALYZE_ARM_SRCS))
+ANALYZE_THUMB_TARGETS := $(addprefix analyze-thumb/,$(ANALYZE_INSTALLER_SRCS))
+ANALYZE_NATIVE_TARGETS := $(addprefix analyze-native/,$(ANALYZE_FEATURE_SRCS))
 
-.PHONY: release native check-ui
+.PHONY: release native check-ui check-static-analysis $(ANALYZE_ARM_TARGETS) $(ANALYZE_THUMB_TARGETS) $(ANALYZE_NATIVE_TARGETS)
 ifeq ($(origin VERSION),command line)
 release: export OC_VERSION := $(VERSION)
 endif
@@ -59,6 +77,17 @@ check-ui:
 	node tests/fixtures/usb-loader.js cmu/installer/loader.js
 	node tests/fixtures/usb-receiver.js cmu/installer
 	node tests/fixtures/carplay.js cmu/installer
+
+check-static-analysis: $(ANALYZE_ARM_TARGETS) $(ANALYZE_THUMB_TARGETS) $(ANALYZE_NATIVE_TARGETS)
+
+$(ANALYZE_ARM_TARGETS): analyze-arm/%: %
+	$(CLANG) $(ANALYZE_ARM_FLAGS) -o /dev/null "$<"
+
+$(ANALYZE_THUMB_TARGETS): analyze-thumb/%: %
+	$(CLANG) $(ANALYZE_THUMB_FLAGS) -o /dev/null "$<"
+
+$(ANALYZE_NATIVE_TARGETS): analyze-native/%: %
+	$(CLANG) $(ANALYZE_NATIVE_FLAGS) -o /dev/null "$<"
 
 $(OUT):
 	mkdir -p "$@"
@@ -110,8 +139,10 @@ $(OUT)/vui-path.bin: cmu/installer/vui.S | $(OUT)
 	$(CLANG) --target=armv7-none-eabi -marm -c "$<" -o "$(OUT)/vui.o"
 	$(OBJCOPY) -O binary --only-section=.vui_path "$(OUT)/vui.o" "$@"
 
+# Injected PIC stub links only 7 OEM uia.so symbols (no __aeabi_memclr*) and
+# must preserve the established patch layout in 0x6f79c..0x70000.
 $(OUT)/native.o: $(NATIVE_DIR)/native.c | $(OUT)
-	$(CLANG) $(NATIVE_FLAGS) -c "$<" -o "$@"
+	$(CLANG) $(filter-out -ftrivial-auto-var-init=zero,$(NATIVE_FLAGS)) -c "$<" -o "$@"
 
 # Preserve source string order so the linker produces the established patch bytes.
 $(OUT)/native-ordered.o: $(OUT)/native.o
@@ -149,24 +180,29 @@ $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OU
 $(OUT)/touch-stubs/svcjciusbmgr.so $(OUT)/touch-stubs/libudev.so.0 $(OUT)/touch-stubs/libjcisettings_client.so: $(OUT)/touch-stubs/empty.o
 	$(LLD) -shared --soname=$(@F) -o "$@" "$<"
 
+$(OUT)/aeabi-mem.o: cmu/features/common/aeabi-mem.c | $(OUT)
+	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -ffunction-sections -c "$<" -o "$@"
+
 # Unwind tables are required: OEM getDevice can throw through this C frame.
 $(OUT)/touch-disable.o: cmu/features/touch/disable.c | $(OUT)
 	$(CLANG) $(filter-out -fno-unwind-tables -fno-asynchronous-unwind-tables,$(NATIVE_FLAGS)) -funwind-tables -c "$<" -o "$@"
 
-$(OUT)/touch-disable.so: $(OUT)/touch-disable.o $(OUT)/touch-stubs/svc-com-jci-cpp-devices.so $(OUT)/touch-stubs/libdl.so.2
+$(OUT)/touch-disable.so: $(OUT)/touch-disable.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/svc-com-jci-cpp-devices.so $(OUT)/touch-stubs/libdl.so.2
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/devices:/jci/lib -o "$@.tmp" "$<" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so" "$(OUT)/touch-stubs/libdl.so.2"; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/carplay-touch.o: cmu/features/carplay/touch.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/carplay-touch.so: $(OUT)/carplay-touch.o $(OUT)/touch-stubs/libCoreUtils.so $(OUT)/touch-stubs/libAirPlay.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0
+$(OUT)/carplay-touch.so: $(OUT)/carplay-touch.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/libCoreUtils.so $(OUT)/touch-stubs/libAirPlay.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -o "$@.tmp" "$<" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/libCoreUtils.so" "$(OUT)/touch-stubs/libAirPlay.so" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0"; \
 	mv "$@.tmp" "$@"
@@ -183,10 +219,11 @@ $(OUT)/carplay-limited-ui.o: cmu/features/carplay/limited-ui.c | $(OUT)
 $(OUT)/carplay-iap-idle.o: cmu/features/carplay/iap-idle.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/carplay-hud.o $(OUT)/carplay-limited-ui.o $(OUT)/carplay-iap-idle.o $(OUT)/touch-stubs/blmjcicarplay.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libCarPlayClient.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/carplay-hud.o $(OUT)/carplay-limited-ui.o $(OUT)/carplay-iap-idle.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/blmjcicarplay.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libCarPlayClient.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /tmp/open-connect/feature:/jci/carplay:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/carplay-dialog.o" "$(OUT)/carplay-hud.o" "$(OUT)/carplay-limited-ui.o" "$(OUT)/carplay-iap-idle.o" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/blmjcicarplay.so" "$(OUT)/touch-stubs/libjcidbus.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libCarPlayClient.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
@@ -201,10 +238,11 @@ $(OUT)/aa-wireless.o: cmu/features/aa/wireless.c cmu/features/aa/aa-internal.h |
 $(OUT)/aa-hud.o: cmu/features/aa/hud.c cmu/features/aa/aa-internal.h cmu/features/hud/vbs-hud.h | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/aa-hud.o $(OUT)/touch-stubs/blmjciaapa.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libaap_interface.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/aa-hud.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/blmjciaapa.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libaap_interface.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/aapa:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/aa-touch.o" "$(OUT)/aa-wireless.o" "$(OUT)/aa-hud.o" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/blmjciaapa.so" "$(OUT)/touch-stubs/libjcidbus.so" "$(OUT)/touch-stubs/libaap_interface.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \
 	    "$(OUT)/touch-stubs/libdl.so.2" "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \
@@ -213,30 +251,33 @@ $(OUT)/aa.so: $(OUT)/aa-touch.o $(OUT)/aa-wireless.o $(OUT)/aa-hud.o $(OUT)/touc
 $(OUT)/aa-nms.o: cmu/features/aa/nms.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/aa-nms.so: $(OUT)/aa-nms.o $(OUT)/touch-stubs/blm_nms.so $(OUT)/touch-stubs/libdl.so.2
+$(OUT)/aa-nms.so: $(OUT)/aa-nms.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/blm_nms.so $(OUT)/touch-stubs/libdl.so.2
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/nms:/jci/lib:/usr/lib -o "$@.tmp" "$<" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/blm_nms.so" "$(OUT)/touch-stubs/libdl.so.2"; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/aa-tcp.o: cmu/features/aa/tcp.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/aa-tcp.so: $(OUT)/aa-tcp.o $(OUT)/touch-stubs/libdl.so.2
+$(OUT)/aa-tcp.so: $(OUT)/aa-tcp.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/libdl.so.2
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /usr/lib:/lib -o "$@.tmp" "$<" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/libdl.so.2"; \
 	mv "$@.tmp" "$@"
 
 $(OUT)/usbmgr.o: cmu/features/usbmgr/prefer-wireless.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/usbmgr.so: $(OUT)/usbmgr.o $(OUT)/touch-stubs/svcjciusbmgr.so $(OUT)/touch-stubs/libudev.so.0 $(OUT)/touch-stubs/libjcisettings_client.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/usbmgr.so: $(OUT)/usbmgr.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/svcjciusbmgr.so $(OUT)/touch-stubs/libudev.so.0 $(OUT)/touch-stubs/libjcisettings_client.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
 	    --disable-new-dtags -rpath /jci/usbmgr:/jci/lib:/usr/lib -o "$@.tmp" "$<" \
+	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/svcjciusbmgr.so" "$(OUT)/touch-stubs/libudev.so.0" \
 	    "$(OUT)/touch-stubs/libjcisettings_client.so" "$(OUT)/touch-stubs/libdl.so.2" \
 	    "$(OUT)/touch-stubs/libpthread.so.0" "$(OUT)/touch-stubs/libc.so.6"; \

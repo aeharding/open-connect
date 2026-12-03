@@ -817,11 +817,8 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
     (void)kStockWcp;
     (void)kStockUcp;
 
-    pthread_mutex_lock(&g_xml_lock);
-
     int in_fd = open(orig_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
     if (in_fd < 0) {
-        pthread_mutex_unlock(&g_xml_lock);
         return orig_path;
     }
 
@@ -830,14 +827,12 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
     for (;;) {
         if (total >= sizeof(buf)) {
             close(in_fd);
-            pthread_mutex_unlock(&g_xml_lock);
             return orig_path;
         }
         oc_ssize_t r = read(in_fd, buf + total, sizeof(buf) - total);
         if (r < 0) {
             if (OC_ERRNO == OC_EINTR) continue;
             close(in_fd);
-            pthread_mutex_unlock(&g_xml_lock);
             return orig_path;
         }
         if (r == 0) break;
@@ -846,7 +841,6 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
     close(in_fd);
 
     if (total == 0) {
-        pthread_mutex_unlock(&g_xml_lock);
         return orig_path;
     }
 
@@ -883,7 +877,6 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
     }
 
     if (n_edits == 0) {
-        pthread_mutex_unlock(&g_xml_lock);
         return orig_path;
     }
     /* Order edits ascending and reject any overlap. */
@@ -894,10 +887,10 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
         s_start[1] = ts; s_end[1] = te; s_rep[1] = tr; s_rlen[1] = tl;
     }
     if (n_edits == 2 && s_end[0] > s_start[1]) {
-        pthread_mutex_unlock(&g_xml_lock);
         return orig_path;
     }
 
+    pthread_mutex_lock(&g_xml_lock);
     (void)unlink(tmp_path);
     int out_fd = open(tmp_path, OC_O_WRONLY | OC_O_CREAT | OC_O_EXCL | OC_O_CLOEXEC, 0600);
     if (out_fd < 0) {

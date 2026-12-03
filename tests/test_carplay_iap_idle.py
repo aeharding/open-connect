@@ -118,17 +118,17 @@ static int g_stock_usleep_rc = 0;
 
 static pthread_mutex_t g_stat_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_stock_usleep_calls = 0;
-static unsigned int g_last_stock_usec = 0u;
+__attribute__((unused)) static unsigned int g_last_stock_usec = 0u;
 
 static pthread_mutex_t g_futex_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_futex_cv = PTHREAD_COND_INITIALIZER;
 static pthread_cond_t g_park_cv = PTHREAD_COND_INITIALIZER;
-static int g_waiter_parked = 0;
+__attribute__((unused)) static int g_waiter_parked = 0;
 static int g_futex_wait_calls = 0;
 static int g_futex_eagain_calls = 0;
 static int g_futex_timeout_calls = 0;
 static int g_futex_woken_calls = 0;
-static int g_futex_wake_calls = 0;
+__attribute__((unused)) static int g_futex_wake_calls = 0;
 
 static pthread_mutex_t g_tid_mu = PTHREAD_MUTEX_INITIALIZER;
 static int32_t g_tid_override = 0;
@@ -754,9 +754,20 @@ class CarPlayIapIdleFutex(unittest.TestCase):
             "-fno-unwind-tables",
             "-fno-asynchronous-unwind-tables",
             "-fno-stack-protector",
+            "-ftrivial-auto-var-init=zero",
             "-Wall",
             "-Wextra",
             "-Werror",
+            "-Wshadow",
+            "-Wformat=2",
+            "-Wundef",
+            "-Wstrict-prototypes",
+            "-Wold-style-definition",
+            "-Wnull-dereference",
+            "-Wimplicit-fallthrough",
+            "-Wdouble-promotion",
+            "-Wpointer-arith",
+            "-Wconditional-uninitialized",
             "-c",
             str(ROOT / "cmu/features/carplay/iap-idle.c"),
             "-o",

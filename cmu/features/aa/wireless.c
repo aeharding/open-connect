@@ -3750,7 +3750,10 @@ void oc_aa_wireless_before_destroy(void *handle) {
     pthread_mutex_lock(&g_wlock);
     int match = (g_aap_handle == handle);
     pthread_mutex_unlock(&g_wlock);
-    if (match) stop_supervisor_life_locked();
+    if (match) {
+        stop_supervisor_life_locked();
+        aa_transport_mark_inactive();
+    }
     pthread_mutex_unlock(&g_sup_life_lock);
 }
 

@@ -903,11 +903,11 @@ var OpenConnect = (function () {
 
     var cpTransport = null;
     var lastCpTransport = null;
+    var lastCpDisconnectedAt = 0;
     var pendingCpType = null;
     var liveCpSbn = null;
     var lastAaTransport = null;
-    var aaPending = {};
-    var aaSeq = 0;
+    var aaPending = null;
     var rawStartSbn = null;
 
     function cloneProps(props) {
@@ -986,11 +986,12 @@ var OpenConnect = (function () {
       if (!liveCpSbn || Date.now() - liveCpSbn.at > 5000) {
         return false;
       }
+      var uniqueId = "carplayCarPlay_ConnectionStatus_Sbn";
       var hasQueue = !!(common && common._sbnQueue && typeof common._sbnQueue.indexOf === "function");
       if (common && (typeof common._displayedSbnId !== "undefined" || hasQueue)) {
         return (
-          common._displayedSbnId === "CarPlay_ConnectionStatus_Sbn" ||
-          (hasQueue && common._sbnQueue.indexOf("CarPlay_ConnectionStatus_Sbn") !== -1)
+          common._displayedSbnId === uniqueId ||
+          (hasQueue && common._sbnQueue.indexOf(uniqueId) !== -1)
         );
       }
       return true;
@@ -999,6 +1000,7 @@ var OpenConnect = (function () {
     function setCpTransport(tr) {
       cpTransport = tr;
       lastCpTransport = tr;
+      lastCpDisconnectedAt = 0;
       if (liveCpSbn && rawStartSbn && fw.common) {
         var saved = liveCpSbn;
         var stillLive = cpSbnStillLive(fw.common);
@@ -1016,11 +1018,11 @@ var OpenConnect = (function () {
     }
 
     function cancelAaQuery(sbnId) {
-      var prev = aaPending[sbnId];
-      if (!prev) {
+      if (!aaPending || (sbnId && aaPending.sbnId !== sbnId)) {
         return;
       }
-      delete aaPending[sbnId];
+      var prev = aaPending;
+      aaPending = null;
       if (typeof prev.abort === "function") {
         prev.abort();
       }
@@ -1051,6 +1053,7 @@ var OpenConnect = (function () {
         if (parsed) {
           cpTransport = parsed;
           lastCpTransport = parsed;
+          lastCpDisconnectedAt = 0;
           pendingCpType = parsed;
         }
         try {
@@ -1097,17 +1100,6 @@ var OpenConnect = (function () {
           }
           if (audio.audioSource === "CarPlayWifi") {
             setCpTransport("wireless");
-          } else if (audio.audioSource === "CarPlay" && !cpTransport) {
-            setCpTransport("wired");
-          }
-        });
-        wrapAfter(table, "StatusMenuVisibleAndroidAuto", function (msg) {
-          var payload = msg && msg.params && msg.params.payload;
-          if (!payload || payload.appName !== "androidauto") {
-            return;
-          }
-          if (payload.state === "Visible" && fw._ocAaWireless !== 1) {
-            lastAaTransport = "wired";
           }
         });
       } else if (id === "carplay") {
@@ -1117,6 +1109,7 @@ var OpenConnect = (function () {
             var payload = msg && msg.params && msg.params.payload;
             if (payload && payload.state === false) {
               cpTransport = null;
+              lastCpDisconnectedAt = Date.now();
               liveCpSbn = null;
             }
           });
@@ -1147,7 +1140,12 @@ var OpenConnect = (function () {
         }
 
         if (uiaId === "carplay" && sbnId === "Carplay_NotResponding_Sbn") {
-          var lostTr = cpTransport || lastCpTransport;
+          var recentLost =
+            lastCpTransport &&
+            (!lastCpDisconnectedAt || Date.now() - lastCpDisconnectedAt <= 10000)
+              ? lastCpTransport
+              : null;
+          var lostTr = cpTransport || recentLost;
           if (lostTr) {
             return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, lostTr, false));
           }
@@ -1156,42 +1154,35 @@ var OpenConnect = (function () {
 
         if (uiaId === "androidauto" && (sbnId === "AndroidAutoConnected" || sbnId === "NotResponding")) {
           var withIcon = sbnId === "AndroidAutoConnected";
+          cancelAaQuery(null);
           if (fw._ocAaWireless !== 1) {
             lastAaTransport = "wired";
             return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, "wired", withIcon));
           }
-          if (!withIcon && lastAaTransport) {
-            return origStart.call(
-              this,
-              uiaId,
-              sbnId,
-              sbnType,
-              formatProps(uiaId, props, lastAaTransport, false)
-            );
-          }
           if (!hasToken) {
             return origStart.apply(this, arguments);
           }
-          cancelAaQuery(sbnId);
           var self = this;
           var savedProps = props ? cloneProps(props) : props;
-          var entry = {seq: ++aaSeq, abort: null};
-          aaPending[sbnId] = entry;
+          var entry = {sbnId: sbnId, abort: null};
+          aaPending = entry;
           var abortFn = ctrl(
             token + "|-|aa|transport|-|-",
             function (answer) {
-              if (aaPending[sbnId] !== entry) {
+              if (aaPending !== entry) {
                 return;
               }
-              delete aaPending[sbnId];
-              var tr =
-                answer &&
-                answer.ok === true &&
-                (answer.transport === "wired" || answer.transport === "wireless")
-                  ? answer.transport
-                  : null;
-              if (tr) {
-                lastAaTransport = tr;
+              aaPending = null;
+              var tr = null;
+              if (answer && answer.ok === true) {
+                if (answer.transport === "wired" || answer.transport === "wireless") {
+                  tr = answer.transport;
+                  lastAaTransport = tr;
+                } else {
+                  lastAaTransport = null;
+                }
+              } else if (!withIcon && lastAaTransport) {
+                tr = lastAaTransport;
               }
               origStart.call(
                 self,
@@ -1203,7 +1194,7 @@ var OpenConnect = (function () {
             },
             250
           );
-          if (aaPending[sbnId] === entry) {
+          if (aaPending === entry) {
             entry.abort = abortFn;
           }
           return;

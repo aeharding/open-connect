@@ -1860,6 +1860,15 @@ esac
             rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
             self.assertEqual(rc, 0)
             self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+
+            # Symlinked aa-wireless.on is also refused.
+            fake_flag = root / "fake-aa-wireless.on"
+            fake_flag.write_text("")
+            (feat / "aa-wireless.on").symlink_to(fake_flag)
+            rc, _, data = post_raw(sess / "token", f"{tok}|-|aa|transport|-|-")
+            self.assertEqual(rc, 0)
+            self.assertEqual(data, {"ok": False, "error": "invalid_request"})
+            (feat / "aa-wireless.on").unlink()
             (feat / "aa-wireless.on").write_text("")
 
             rc, _, data = post_raw(usb_sess / "token", f"{tok}|-|aa|transport|-|-")
@@ -1888,18 +1897,22 @@ esac
             self.assertEqual(data, unknown_resp)
             tr_path.unlink()
 
-            # 7. Malformed, truncated, oversized, NUL-containing, or extra-token contents -> unknown.
+            # 7. Malformed, truncated, oversized (exact 127/128 B boundary), NUL-containing,
+            #    empty gen, u64 overflow, or extra-token contents -> unknown.
             for bad_bytes in (
                 b"",
                 b"active=1 transport=wired gen=1",
                 b"active=1 transport=wired gen=1\nextra\n",
                 b"active=2 transport=wired gen=1\n",
                 b"active=1 transport=bt gen=1\n",
+                b"active=1 transport=wired gen=\n",
                 b"active=1 transport=wired gen=01\n",
                 b"active=1 transport=wired gen=4294967296\n",
+                b"active=1 transport=wired gen=18446744073709551616\n",
                 b"active=1 transport=wired gen=1 extra\n",
                 b"active=1 transport=wired gen=\x001\n",
-                b"active=1 transport=wired gen=" + b"1" * 120 + b"\n",
+                (b"active=1 transport=wired gen=" + b"1" * 97 + b"\n"),  # 127 bytes
+                (b"active=1 transport=wired gen=" + b"1" * 98 + b"\n"),  # 128 bytes
             ):
                 with self.subTest(bad=bad_bytes):
                     tr_path.write_bytes(bad_bytes)

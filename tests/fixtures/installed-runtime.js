@@ -918,7 +918,7 @@ assert.match(f.dialog.props.title,/Unable to finish/);
  const ICON_CP='common/images/icons/CarPlay.png';
 
  function makeToastEnv(opts={}){
-  const x=fixture(folder);
+  const x=fixture(folder,opts.noToken?{installed:false}:{});
   const sbns=[];
   const cancels=[];
   let lang=opts.lang||'en_US';
@@ -937,7 +937,7 @@ assert.match(f.dialog.props.title,/Unable to finish/);
    }
   };
   x.fw.localize={
-   getCurrentLanguage(){return lang;},
+   _currentLang:lang,
    getLocStr(u,id){
     if(opts.locMode==='throw')throw Error('loc boom');
     if(opts.locMode==='raw')return id;
@@ -945,16 +945,21 @@ assert.match(f.dialog.props.title,/Unable to finish/);
     return (dict[lang]&&dict[lang][`${u}:${id}`])||id;
    }
   };
+  if(!opts.onlyCurrentLang){
+   x.fw.localize.getCurrentLanguage=function(){return lang;};
+  }
   if(!opts.lateCommon){
    x.fw.common._displayedSbnId=null;
    x.fw.common._sbnQueue=[];
    x.fw.common.startTimedSbn=function(u,id,t,p){
-    this._displayedSbnId=id;
+    this._displayedSbnId=u+id;
     sbns.push({u,id,t,p});
     return 'sbn-ok';
    };
    x.fw.common.cancelTimedSbn=function(u,id){
-    if(this._displayedSbnId===id)this._displayedSbnId=null;
+    if(this._displayedSbnId===u+id)this._displayedSbnId=null;
+    const idx=this._sbnQueue.indexOf(u+id);
+    if(idx!==-1)this._sbnQueue.splice(idx,1);
     cancels.push({u,id});
     return 'cancel-ok';
    };
@@ -962,8 +967,13 @@ assert.match(f.dialog.props.title,/Unable to finish/);
    x.fw._commonFinishedLoading=function(){
     this.common._displayedSbnId=null;
     this.common._sbnQueue=[];
-    this.common.startTimedSbn=function(u,id,t,p){this._displayedSbnId=id;sbns.push({u,id,t,p});};
-    this.common.cancelTimedSbn=function(u,id){if(this._displayedSbnId===id)this._displayedSbnId=null;cancels.push({u,id});};
+    this.common.startTimedSbn=function(u,id,t,p){this._displayedSbnId=u+id;sbns.push({u,id,t,p});};
+    this.common.cancelTimedSbn=function(u,id){
+     if(this._displayedSbnId===u+id)this._displayedSbnId=null;
+     const idx=this._sbnQueue.indexOf(u+id);
+     if(idx!==-1)this._sbnQueue.splice(idx,1);
+     cancels.push({u,id});
+    };
    };
   }
   const sysApp={
@@ -1008,7 +1018,7 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   }
   return {
    x,sbns,cancels,sysApp,cpApp,
-   setLang(v){lang=v;},
+   setLang(v){lang=v;x.fw.localize._currentLang=v;},
    setDefer(v){deferring=v;}
   };
  }
@@ -1036,7 +1046,7 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.sbns[1].p.text1Id,'');
   assert.equal(t.sbns[1].p.imagePath1,ICON_WIFI);
 
-  // SendCPSessionState(false) clears active cpTransport but preserves lastCpTransport for ConnectionLost (keeps IcnSbnApps).
+  // SendCPSessionState(false) clears active cpTransport but preserves lastCpTransport for 10 s ConnectionLost (keeps IcnSbnApps).
   t.cpApp._messageTable.SendCPSessionState({params:{payload:{state:false}}});
   const lostCallerProps={sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ConnectionLost'};
   t.x.fw.common.startTimedSbn('carplay','Carplay_NotResponding_Sbn','errorNotification',lostCallerProps);
@@ -1047,29 +1057,40 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.sbns[2].p.text1Id,'');
   assert.equal(t.sbns[2].p.imagePath1,ICON_APPS);
 
+  // After >10 s since disconnect, stale lastCpTransport expires so unrelated later failures stay stock.
+  t.x.advance(11000);
+  t.x.fw.common.startTimedSbn('carplay','Carplay_NotResponding_Sbn','errorNotification',lostCallerProps);
+  assert.equal(t.sbns.length,4);
+  assert.equal(t.sbns[3].p.text1Id,'ConnectionLost');
+  assert.equal(t.sbns[3].p.text1,undefined);
+
   // ConnectingDevice 100 ms defer retry preserves payload.type across setTimeout bind.
   t.setDefer(true);
   t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{type:0}}});
-  assert.equal(t.sbns.length,3);
-  t.x.advance(100);
   assert.equal(t.sbns.length,4);
-  assert.equal(t.sbns[3].p.text1,'Apple CarPlay Connected (Wired)');
-  assert.equal(t.sbns[3].p.imagePath1,ICON_USB);
+  t.x.advance(100);
+  assert.equal(t.sbns.length,5);
+  assert.equal(t.sbns[4].p.text1,'Apple CarPlay Connected (Wired)');
+  assert.equal(t.sbns[4].p.imagePath1,ICON_USB);
 
   // Non-target SBN passes through completely untouched.
   const otherProps={sbnStyle:'Style02',imagePath1:ICON_USB,text1Id:'USBError'};
   assert.equal(t.x.fw.common.startTimedSbn('carplay','CarPlay_SessionFailure_Sbn','errorNotification',otherProps),'sbn-ok');
-  assert.equal(t.sbns[4].p,otherProps);
+  assert.equal(t.sbns[5].p,otherProps);
  }
 
- // 2) Out-of-order TimedSbn_CarplayConnected (no payload.type) -> StatusMenu* in-place live update & expiry/cancel guards.
+ // 2) Out-of-order TimedSbn_CarplayConnected (no payload.type) -> StatusMenu* in-place live update (using Common.js uiaId+sbnId), _sbnQueue, & expiry/cancel guards.
  {
   const t=makeToastEnv({preInit:true});
   t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{}}});
   assert.equal(t.sbns.length,1);
   assert.equal(t.sbns[0].p.text1Id,'AppleCarPlayConnected');
   assert.equal(t.sbns[0].p.imagePath1,ICON_CP);
-  assert.equal(t.x.fw.common._displayedSbnId,'CarPlay_ConnectionStatus_Sbn');
+  assert.equal(t.x.fw.common._displayedSbnId,'carplayCarPlay_ConnectionStatus_Sbn');
+
+  // Ambiguous StatusUpdateAudioSource "CarPlay" must NOT falsely classify as wired!
+  t.sysApp._messageTable.StatusUpdateAudioSource({params:{payload:{statusAudio:{audioSource:'CarPlay',audioActive:'Play'}}}});
+  assert.equal(t.sbns.length,1,'ambiguous audioSource CarPlay must not trigger wired update');
 
   // StatusMenuCarPlayWifi arrives within 5 s -> updates displayed SBN in place with text1Id: '' to clear stock text1Id.
   t.x.advance(200);
@@ -1079,21 +1100,32 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.sbns[1].p.text1Id,'');
   assert.equal(t.sbns[1].p.imagePath1,ICON_WIFI);
 
-  // After disconnect + another unknown SBN, cancelling prevents late StatusMenu from firing a ghost update.
+  // Live update also works when SBN is queued in _sbnQueue (not yet _displayedSbnId).
   t.sysApp._messageTable.StatusMenuCarPlayWifi({params:{payload:{appName:'carplay',appStatus:'NotAvailable'}}});
   t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{}}});
   assert.equal(t.sbns.length,3);
+  t.x.fw.common._displayedSbnId='systemOtherSbn';
+  t.x.fw.common._sbnQueue.push('carplayCarPlay_ConnectionStatus_Sbn');
+  t.sysApp._messageTable.StatusMenuVisibleCarPlay({params:{payload:{appName:'carplay',state:'Visible'}}});
+  assert.equal(t.sbns.length,4);
+  assert.equal(t.sbns[3].p.text1,'Apple CarPlay Connected (Wired)');
+  assert.equal(t.sbns[3].p.imagePath1,ICON_USB);
+
+  // After disconnect + another unknown SBN, cancelling prevents late StatusMenu from firing a ghost update.
+  t.sysApp._messageTable.StatusMenuVisibleCarPlay({params:{payload:{appName:'carplay',state:'Hidden'}}});
+  t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{}}});
+  assert.equal(t.sbns.length,5);
   t.x.fw.common.cancelTimedSbn('carplay','CarPlay_ConnectionStatus_Sbn');
   t.sysApp._messageTable.StatusMenuVisibleCarPlay({params:{payload:{appName:'carplay',state:'Visible'}}});
-  assert.equal(t.sbns.length,3,'cancelled SBN must not re-fire on trailing StatusMenu');
+  assert.equal(t.sbns.length,5,'cancelled SBN must not re-fire on trailing StatusMenu');
 
   // Stale (>5 s) unknown SBN does not live-update either.
   t.sysApp._messageTable.StatusMenuVisibleCarPlay({params:{payload:{appName:'carplay',state:'Hidden'}}});
   t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{}}});
-  assert.equal(t.sbns.length,4);
+  assert.equal(t.sbns.length,6);
   t.x.advance(5500);
   t.sysApp._messageTable.StatusUpdateAudioSource({params:{payload:{statusAudio:{audioSource:'CarPlayWifi',audioActive:'Play'}}}});
-  assert.equal(t.sbns.length,4,'expired SBN must not re-fire after 5 s');
+  assert.equal(t.sbns.length,6,'expired SBN must not re-fire after 5 s');
  }
 
  // 3) Android Auto with aa-wireless=0 -> synchronous Wired with zero XHRs.
@@ -1134,14 +1166,40 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.sbns[0].p.text1Id,'');
   assert.equal(t.sbns[0].p.imagePath1,ICON_WIFI);
 
-  // 4b. Subsequent NotResponding uses cached lastAaTransport synchronously (no XHR).
+  // 4b. Subsequent NotResponding queries authoritative aa|transport so transport switches
+  //     (e.g. Wireless session 1 -> Wired session 2 failing before AndroidAutoConnected) are accurate!
   t.x.fw.common.startTimedSbn('androidauto','NotResponding','errorNotification',{
    sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoNotRes'
   });
-  assert.equal(t.x.requests.length,1);
+  assert.equal(t.x.requests.length,2);
+  t.x.reply(t.x.requests[1],{ok:true,transport:'wired',active:true,gen:2});
   assert.equal(t.sbns.length,2);
-  assert.equal(t.sbns[1].p.text1,'Android Auto is not responding. (Wireless)');
+  assert.equal(t.sbns[1].p.text1,'Android Auto is not responding. (Wired)');
   assert.equal(t.sbns[1].p.imagePath1,ICON_APPS);
+
+  // 4b2. NotResponding falls back to lastAaTransport ONLY on XHR timeout/error (not ok+unknown).
+  t.x.fw.common.startTimedSbn('androidauto','NotResponding','errorNotification',{
+   sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoNotRes'
+  });
+  t.x.advance(250);
+  assert.equal(t.sbns.length,3);
+  assert.equal(t.sbns[2].p.text1,'Android Auto is not responding. (Wired)');
+
+  // 4b3. Cross-SBN race: NotResponding arriving while AndroidAutoConnected XHR is in flight
+  //      aborts the older AndroidAutoConnected XHR so it can never clobber NotResponding.
+  t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
+   sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoConnect'
+  });
+  const reqConn=t.x.requests.at(-1);
+  t.x.fw.common.startTimedSbn('androidauto','NotResponding','errorNotification',{
+   sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoNotRes'
+  });
+  const reqNotRes=t.x.requests.at(-1);
+  assert.equal(reqConn.aborted,true,'newer NotResponding must abort in-flight AndroidAutoConnected XHR');
+  t.x.reply(reqNotRes,{ok:true,transport:'wireless',active:false,gen:3});
+  assert.equal(t.sbns.length,4);
+  assert.equal(t.sbns[3].id,'NotResponding');
+  assert.equal(t.sbns[3].p.text1,'Android Auto is not responding. (Wireless)');
 
   // 4c. Superseded connect race (e.g., wired USB preempts wireless): first XHR aborted with no ghost fallback!
   t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
@@ -1153,11 +1211,11 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   });
   const req2=t.x.requests.at(-1);
   assert.equal(req1.aborted,true);
-  assert.equal(t.sbns.length,2,'aborting superseded XHR must not fire stock fallback');
-  t.x.reply(req2,{ok:true,transport:'wired',active:true,gen:2});
-  assert.equal(t.sbns.length,3);
-  assert.equal(t.sbns[2].p.text1,'Android Auto Connected (Wired)');
-  assert.equal(t.sbns[2].p.imagePath1,ICON_USB);
+  assert.equal(t.sbns.length,4,'aborting superseded XHR must not fire stock fallback');
+  t.x.reply(req2,{ok:true,transport:'wired',active:true,gen:4});
+  assert.equal(t.sbns.length,5);
+  assert.equal(t.sbns[4].p.text1,'Android Auto Connected (Wired)');
+  assert.equal(t.sbns[4].p.imagePath1,ICON_USB);
 
   // 4d. cancelTimedSbn while XHR in flight aborts XHR and suppresses toast completely.
   t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
@@ -1167,19 +1225,19 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.x.fw.common.cancelTimedSbn('androidauto','AndroidAutoConnected'),'cancel-ok');
   assert.equal(reqCancel.aborted,true);
   t.x.advance(300);
-  assert.equal(t.sbns.length,3,'cancelled AA toast must never fire stock fallback');
+  assert.equal(t.sbns.length,5,'cancelled AA toast must never fire stock fallback');
 
   // 4e. 250 ms timeout -> fails open to untouched stock props.
   t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
    sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoConnect'
   });
   t.x.advance(250);
-  assert.equal(t.sbns.length,4);
-  assert.equal(t.sbns[3].p.text1Id,'ADAutoConnect');
-  assert.equal(t.sbns[3].p.text1,undefined);
-  assert.equal(t.sbns[3].p.imagePath1,ICON_APPS);
+  assert.equal(t.sbns.length,6);
+  assert.equal(t.sbns[5].p.text1Id,'ADAutoConnect');
+  assert.equal(t.sbns[5].p.text1,undefined);
+  assert.equal(t.sbns[5].p.imagePath1,ICON_APPS);
 
-  // 4f. HTTP error / unknown transport -> fails open to untouched stock props.
+  // 4f. HTTP error / unknown transport -> fails open to untouched stock props, and ok+unknown clears stale cache.
   for(const badResp of [null,{ok:false,error:'invalid_request'},{ok:true,transport:'unknown',active:false,gen:0}]){
    const before=t.sbns.length;
    t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
@@ -1190,6 +1248,13 @@ assert.match(f.dialog.props.title,/Unable to finish/);
    assert.equal(t.sbns.at(-1).p.text1Id,'ADAutoConnect');
    assert.equal(t.sbns.at(-1).p.imagePath1,ICON_APPS);
   }
+  // Because ok+unknown cleared lastAaTransport, subsequent NotResponding timeout falls back to stock (not stale Wired).
+  t.x.fw.common.startTimedSbn('androidauto','NotResponding','errorNotification',{
+   sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoNotRes'
+  });
+  t.x.advance(250);
+  assert.equal(t.sbns.at(-1).p.text1Id,'ADAutoNotRes');
+  assert.equal(t.sbns.at(-1).p.text1,undefined);
  }
 
  // 5) Cold Opera reload NotResponding queries aa|transport even when active=false.
@@ -1205,9 +1270,9 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.sbns[0].p.imagePath1,ICON_APPS);
  }
 
- // 6) Non-English locale uses universal (USB)/(Wi-Fi) tags & late _commonFinishedLoading attaches cleanly.
+ // 6) Non-English locale via _currentLang (no getCurrentLanguage) uses universal (USB)/(Wi-Fi) tags & late _commonFinishedLoading attaches cleanly.
  {
-  const t=makeToastEnv({lang:'de_DE',lateCommon:true});
+  const t=makeToastEnv({lang:'de_DE',onlyCurrentLang:true,lateCommon:true});
   t.x.fw._commonFinishedLoading();
   t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{type:1}}});
   assert.equal(t.sbns.length,1);
@@ -1221,7 +1286,34 @@ assert.match(f.dialog.props.title,/Unable to finish/);
   assert.equal(t.sbns[1].p.imagePath1,ICON_USB);
  }
 
- // 7) getLocStr failures (raw key, empty, throw) keep stock text1Id intact while preserving icon differentiation.
+ // 7) Missing/invalid token (!hasToken) and synchronous xhr.send() throw both fail open to untouched stock props.
+ {
+  const t=makeToastEnv({aaWireless:true,noToken:true});
+  t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
+   sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoConnect'
+  });
+  assert.equal(t.x.requests.length,0);
+  assert.equal(t.sbns.length,1);
+  assert.equal(t.sbns[0].p.text1Id,'ADAutoConnect');
+  assert.equal(t.sbns[0].p.imagePath1,ICON_APPS);
+ }
+ {
+  const t=makeToastEnv({aaWireless:true});
+  const OrigXHR=t.x.ctx.XMLHttpRequest;
+  t.x.ctx.XMLHttpRequest=function(){
+   const r=new OrigXHR();
+   r.send=function(){throw Error('sync send boom');};
+   return r;
+  };
+  t.x.fw.common.startTimedSbn('androidauto','AndroidAutoConnected','deviceConnected',{
+   sbnStyle:'Style02',imagePath1:ICON_APPS,text1Id:'ADAutoConnect'
+  });
+  assert.equal(t.sbns.length,1);
+  assert.equal(t.sbns[0].p.text1Id,'ADAutoConnect');
+  assert.equal(t.sbns[0].p.imagePath1,ICON_APPS);
+ }
+
+ // 8) getLocStr failures (raw key, empty, throw) keep stock text1Id intact while preserving icon differentiation.
  for(const locMode of ['raw','empty','throw']){
   const t=makeToastEnv({locMode});
   t.cpApp._messageTable.TimedSbn_CarplayConnected({params:{payload:{type:1}}});

@@ -1,0 +1,28 @@
+* Open Connect Bench USB Matrix - Analog Sim 1: DTR Auto-Reset Blocker
+* Verifies that J7 (C9 = 10uF across NANO_RST -> GND) prevents macOS /dev/cu.usbserial-*
+* DTR assertion from resetting the ATmega328P, while removing J7 allows normal avrdude flashing.
+
+* CH340 DTR pulse: 5V idle, drops to 0V at t=1ms for 20ms (standard macOS serial open)
+VDTR dtr 0 PULSE(5 0 1m 10u 10u 20m 50m)
+* Arduino Nano 5V rail
+V5V vcc 0 DC 5.0
+
+* --- Case A: J7 CLOSED (RUN mode: C9 = 10uF connected to RST) ---
+RPU_A vcc rst_run 10k
+CDTR_A dtr rst_run 100n
+CBLOCK_A rst_run 0 10u IC=5.0
+
+* --- Case B: J7 OPEN (FLASH mode: C9 disconnected) ---
+RPU_B vcc rst_flash 10k
+CDTR_B dtr rst_flash 100n
+RLEAK_B rst_flash 0 100Meg
+
+.tran 50u 30m UIC
+.control
+  run
+  meas tran vmin_run MIN v(rst_run) FROM=0.5m TO=25m
+  meas tran vmin_flash MIN v(rst_flash) FROM=0.5m TO=25m
+  echo "RESULT vmin_run=$&vmin_run vmin_flash=$&vmin_flash"
+  quit
+.endc
+.end

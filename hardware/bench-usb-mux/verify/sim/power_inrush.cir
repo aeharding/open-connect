@@ -1,0 +1,53 @@
+* Open Connect Bench USB Matrix - Analog Sim 2: Schottky-OR Rail & Relay Coil Inrush
+* Compares TBD62003AFG (DMOS, Ron=1.0 Ohm) vs worst-case 3-relay simultaneous turn-on
+* (K1 DEV0 + K4 KAC_BLEED + K5 ACC_12V: 3 x 70 Ohm / 100 mH coils) on KAC_5V -> F1 -> D1 (SS34) -> C10 (470uF).
+
+* 5.0V USB-C power brick with realistic 0.20 Ohm cable + connector resistance + 0.05 Ohm PTC (F1)
+VKAC kac_src 0 DC 5.0
+RCABLE kac_src kac_in 0.25
+
+* SS34 3A 40V Schottky diode model (Vf ~ 0.30V @ 200mA)
+.model DSS34 D(IS=20u N=1.05 RS=0.05 CJO=180p BV=40)
+D1 kac_in board_5v DSS34
+
+* 470uF bulk electrolytic reservoir (C10) with 0.15 Ohm ESR + 0.5uF ceramic decoupling
+C10 board_5v c10_esr 470u IC=4.68
+RESR c10_esr 0 0.15
+CDEC board_5v 0 0.5u IC=4.68
+
+* Static logic + Nano + LED load (~45mA -> ~105 Ohm)
+RLOGIC board_5v 0 105
+
+* 3x Omron G5LE-1-DC5 relay coils (70 Ohm, 100 mH each) driven by TBD62003AFG (Ron=1.0 Ohm) + internal clamp diodes
+.model SW_DMOS SW(VT=2.5 VH=0.1 RON=1.0 ROFF=10Meg)
+VCTRL ctrl 0 PULSE(0 5 2m 10u 10u 40m 100m)
+
+* Coil 1 (K1 DEV0)
+L1 board_5v k1_m 100m
+RK1 k1_m k1_n 70
+S1 k1_n 0 ctrl 0 SW_DMOS
+DCLAMP1 k1_n board_5v DSS34
+
+* Coil 2 (K4 KAC_BLEED)
+L2 board_5v k4_m 100m
+RK4 k4_m k4_n 70
+S2 k4_n 0 ctrl 0 SW_DMOS
+DCLAMP2 k4_n board_5v DSS34
+
+* Coil 3 (K5 ACC_12V)
+L3 board_5v k5_m 100m
+RK5 k5_m k5_n 70
+S3 k5_n 0 ctrl 0 SW_DMOS
+DCLAMP3 k5_n board_5v DSS34
+
+.tran 50u 60m UIC
+.control
+  run
+  meas tran vmin_rail MIN v(board_5v) FROM=1m TO=55m
+  let vcoil = v(board_5v) - v(k1_n)
+  meas tran vcoil_ss FIND vcoil AT=35m
+  meas tran vmax_flyback MAX v(k1_n) FROM=40m TO=55m
+  echo "RESULT vmin_rail=$&vmin_rail vcoil_ss=$&vcoil_ss vmax_flyback=$&vmax_flyback"
+  quit
+.endc
+.end

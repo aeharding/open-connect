@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "bench-usb-mux")(type "KiCad")(uri "${KIPRJMOD}/bench-usb-mux.kicad_sym")(options "")(descr "Open Connect Bench USB Matrix custom symbols (CH442E)"))
+)

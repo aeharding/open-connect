@@ -457,11 +457,16 @@ def main(argv=None):
         from open_connect.ops import watch_main
 
         return watch_main(argv[1:])
+    if argv and argv[0] == "mux":
+        from open_connect.mux import mux_main
+
+        return mux_main(argv[1:])
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
             "Additional bench commands: oc bench sample --help (SSH resource traces), "
-            "oc bench acc --help (LCUS-1 ACC relay), oc bench sync-time --help (RAM UTC sync), "
+            "oc bench acc --help (LCUS-1 ACC relay), oc bench mux --help (USB matrix & ACC board), "
+            "oc bench sync-time --help (RAM UTC sync), "
             "oc bench watch --help (continuous running_log & watchdog forensic recorder)."
         ),
     )

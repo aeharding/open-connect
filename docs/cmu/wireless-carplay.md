@@ -191,8 +191,9 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    syslog/stdout severity threshold.
 2. **Radio priority and native WMM isolation:** Loading `wl12xx.ko ap_ch_is_dominant=1`
    gives the CarPlay AP radio priority without overriding AirPlay's native
-   `SocketSetQoS` DSCP markings (`AC_VI` `0x80` for H.264 video, `AC_VO` `0xc0`
-   for TimeSync/audio, `AC_BE` `0x02` for control/HID). Earlier blanket
+   `SocketSetQoS` `IP_TOS` markings (`0x80` = `DSCP 0x20`/CS4 -> `AC_VI` for
+   H.264 video, `0xc0` = `DSCP 0x30`/CS6 -> `AC_VO` for TimeSync/audio, `0x02`
+   = `DSCP 0x00`/CS0 + `ECT(0)` -> `AC_BE` for control/HID). Earlier blanket
    `DSCP EF` (`AC_VO`) mangling on `wlan0` was removed after microsecond TX+RX
    drag traces showed it starved `AC_VI` video A-MPDUs and inflated `40–70 ms`
    frame stutters ~3×.

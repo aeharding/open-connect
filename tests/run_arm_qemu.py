@@ -3600,7 +3600,7 @@ void stub_devices_stats(int *gets, int *derefs, int *sends, int *refs) {
 static int g_post_calls;
 static size_t g_last_post_len;
 static int g_sock_read_calls;
-static int g_wait_calls;
+static int g_ns_read_calls;
 
 unsigned long CFGetTypeID(const void *cf) {
     (void)cf;
@@ -3664,7 +3664,7 @@ int NetSocket_ReadInternal(void *sock, size_t min_len, size_t max_len, void *buf
     (void)buf;
     (void)flags;
     (void)timeout_secs;
-    ++g_wait_calls;
+    ++g_ns_read_calls;
     if (out_len) *out_len = (sock != NULL) ? 1u : 0u;
     return 0;
 }
@@ -3673,20 +3673,11 @@ int NetSocket_GetNative(void *sock) {
     return (sock != NULL) ? (int)(intptr_t)sock : -1;
 }
 
-int NetSocket_Wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
-    (void)sock;
-    (void)fd;
-    (void)wait_type;
-    (void)timeout_secs;
-    ++g_wait_calls;
-    return 0;
-}
-
-void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *waits) {
+void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *ns_reads) {
     *posts = g_post_calls;
     *last_len = g_last_post_len;
     *sock_reads = g_sock_read_calls;
-    *waits = g_wait_calls;
+    *ns_reads = g_ns_read_calls;
 }
 """,
     "libAirPlay.so": r"""

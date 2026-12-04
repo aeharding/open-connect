@@ -2247,7 +2247,8 @@ class NativeInstall(unittest.TestCase):
                 )
 
             # 9a-legacy) Legacy pre-#324 tmpfs start_wifi.sh still containing the old blanket DSCP EF
-            #     mangle lines MUST upgrade cleanly via already_composed==2 and strip all 3 lines!
+            #     mangle lines MUST fail closed when on non-tmpfs or tampered, and upgrade cleanly
+            #     via already_composed==2 when on verified tmpfs, stripping all 3 legacy lines!
             usb_leg_dscp = ram / "sessions/session-usb167dscp"
             shutil.copytree(
                 usb_leg, usb_leg_dscp, symlinks=False, ignore=shutil.ignore_patterns("admitted")
@@ -2270,10 +2271,37 @@ class NativeInstall(unittest.TestCase):
             (data / "composed" / pkg9 / "start_wifi.sh").chmod(0o600)
             sw_p = root / "jci/scripts/start_wifi.sh"
             sw_orig_b = sw_p.read_bytes()
+            # Negative 1: legacy DSCP bytes on non-tmpfs rootfs MUST fail closed.
             sw_p.write_bytes(self._start_wifi_legacy_dscp)
+            p9d_bad_fs, r9d_bad_fs = self._call_api(
+                usb_leg_dscp / "api", usb_leg_dscp, snap9, "install", env=env
+            )
+            self.assertNotEqual(p9d_bad_fs.returncode, 0, (r9d_bad_fs, p9d_bad_fs.stderr))
+            self.assertFalse(r9d_bad_fs.get("ok"), r9d_bad_fs)
+            self.assertEqual(r9d_bad_fs.get("error"), "wireless_inputs_changed", r9d_bad_fs)
+            # Negative 2: tampered/partial legacy DSCP bytes even on tmpfs MUST fail closed.
+            tampered_legacy = self._start_wifi_legacy_dscp.replace(
+                b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n",
+                b"",
+                1,
+            )
+            self.assertNotEqual(tampered_legacy, self._start_wifi_legacy_dscp)
+            sw_p.write_bytes(tampered_legacy)
             mounts_p.write_text(
                 orig_mounts + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
             )
+            p9d_bad_b, r9d_bad_b = self._call_api(
+                usb_leg_dscp / "api",
+                usb_leg_dscp,
+                snap9,
+                "install",
+                env={**env, "OC_TOUCH_WRONG_FS": "1"},
+            )
+            self.assertNotEqual(p9d_bad_b.returncode, 0, (r9d_bad_b, p9d_bad_b.stderr))
+            self.assertFalse(r9d_bad_b.get("ok"), r9d_bad_b)
+            self.assertEqual(r9d_bad_b.get("error"), "wireless_inputs_changed", r9d_bad_b)
+            # Happy path: exact legacy DSCP digest on tmpfs upgrades cleanly via already_composed==2.
+            sw_p.write_bytes(self._start_wifi_legacy_dscp)
             p9d, r9d = self._call_api(
                 usb_leg_dscp / "api",
                 usb_leg_dscp,
@@ -2284,8 +2312,9 @@ class NativeInstall(unittest.TestCase):
             mounts_p.write_text(orig_mounts)
             sw_p.write_bytes(sw_orig_b)
             self.assertEqual(p9d.returncode, 0, (r9d, p9d.stderr))
-            rec9d = (data / "record").read_text().strip().split("|")
-            pkg9, snap9 = rec9d[3], rec9d[5]
+            self.assertTrue(r9d.get("ok"), r9d)
+            rec9 = (data / "record").read_text().strip().split("|")
+            pkg9, snap9 = rec9[3], rec9[5]
             self.assertNotEqual(
                 (data / "composed" / pkg9 / "start_wifi.sh").stat().st_ino, old_sw_ino_dscp
             )
@@ -2316,6 +2345,7 @@ class NativeInstall(unittest.TestCase):
             (ram / "usb-runtime").unlink()
             (ram / "usb-runtime").symlink_to(usb_leg2)
             comp9 = data / "composed" / pkg9
+            old_api_ino_9b = (data / "packages" / pkg9 / "api").stat().st_ino
             old_ap_ino = (comp9 / "ap_profiles.xml").stat().st_ino
             old_ap_bytes = b"<AP_PROFILES>legacy-transform</AP_PROFILES>\n"
             old_ap_sha = sha(old_ap_bytes)
@@ -2379,8 +2409,12 @@ class NativeInstall(unittest.TestCase):
             (data / "record").write_text("|".join(rec9) + "\n")
             p9b, r9b = self._call_api(usb_leg2 / "api", usb_leg2, snap9_alt, "install", env=env)
             self.assertEqual(p9b.returncode, 0, (r9b, p9b.stderr))
+            self.assertTrue(r9b.get("ok"), r9b)
             rec9b = (data / "record").read_text().strip().split("|")
             pkg9b, snap9b = rec9b[3], rec9b[5]
+            # Confirm reuse_pkg was active (unchanged package file shared its inode)
+            # so oc_try_reuse_composed actually executed the wcfg_pins[k] mismatch refusal.
+            self.assertEqual((data / "packages" / pkg9b / "api").stat().st_ino, old_api_ino_9b)
             self.assertNotEqual(
                 (data / "composed" / pkg9b / "ap_profiles.xml").stat().st_ino, old_ap_ino
             )

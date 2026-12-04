@@ -307,6 +307,7 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_BT_ADD_REAPPLY_COOLDOWN_MS  2000u
 #define OC_CARPLAY_YIELD_MS            45000u
 #define OC_CARPLAY_ACTIVE_GRACE_MS     5000u
+#define OC_WIRED_DETACH_REARM_MS       1500u
 #define OC_DBUS_QUEUE_CAP              64u
 #define OC_AP_PREWARM_RETRY_MS         1000u
 #define OC_AP_PREWARM_WAIT_HANDLE_MS   500u
@@ -506,6 +507,7 @@ static void *g_dm_tbl_copy[3];
 
 static int g_wired_active;
 static int g_wired_seen_clear_manual;
+static int g_wired_detached_rearm;
 static uint32_t g_pending_wifi_deauth_gen;
 static void *g_wired_handles[OC_MAX_WIRED_HANDLES];
 static uint32_t g_wired_count;
@@ -2765,7 +2767,7 @@ static void deauth_cached_aa_peer(oc_sup_state_t *st, int stop_fd) {
     }
 }
 
-static void drain_wired_side_effects(oc_sup_state_t *st, int stop_fd) {
+static void drain_wired_side_effects(oc_sup_state_t *st, void *dbus_conn, int stop_fd) {
     if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
         st->manual_disconnect_active = 0;
     }
@@ -2776,6 +2778,24 @@ static void drain_wired_side_effects(oc_sup_state_t *st, int stop_fd) {
         pthread_mutex_unlock(&g_wlock);
         if (!still_wifi && st->aa_peer_wifi_gen == pgen) {
             deauth_cached_aa_peer(st, stop_fd);
+        }
+    }
+    if (__atomic_exchange_n(&g_wired_detached_rearm, 0, __ATOMIC_ACQ_REL)) {
+        /* A17: when the last wired AA phone unplugs while a paired HFP peer is
+         * still connected (and neither manual-disconnect hold nor CarPlay is
+         * active), arm outbound WPP RFCOMM after a 1.5 s USB-teardown settle
+         * delay so the driver transitions smoothly back to Wireless AA. */
+        pthread_mutex_lock(&g_wlock);
+        int busy = g_wired_active || g_wifi_active;
+        pthread_mutex_unlock(&g_wlock);
+        if (!busy && !st->manual_disconnect_active && !st->carplay_add_locked &&
+            !dbus_queue_has_pending_yield(st, 0) &&
+            !sup_carplay_busy(st, dbus_conn) && st->pty_fd < 0 &&
+            st->has_peer && (st->peer_profiles & 1u) != 0u &&
+            st->connect_tries <= 0) {
+            st->has_last_spp = 0;
+            st->connect_tries = 2;
+            st->connect_at_ms = now_ms() + OC_WIRED_DETACH_REARM_MS;
         }
     }
 }
@@ -3515,7 +3535,7 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
             if (!cp_busy) {
                 (void)resolve_aa_peer_wifi_mac(conn_mac);
             }
-            drain_wired_side_effects(st, stop_fd);
+            drain_wired_side_effects(st, *conn_io, stop_fd);
             pthread_mutex_lock(&g_dm_cb_lock);
             if (cp_busy) {
                 pthread_mutex_lock(&g_wlock);
@@ -3568,7 +3588,7 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
 
         pthread_mutex_unlock(&g_dm_cb_lock);
         if (ev == OC_WEV_DISC) {
-            drain_wired_side_effects(st, stop_fd);
+            drain_wired_side_effects(st, *conn_io, stop_fd);
             st->aa_peer_wifi_mac[0] = '\0';
             st->aa_peer_wifi_gen = 0u;
         }
@@ -3634,6 +3654,7 @@ static void *wireless_supervisor_main(void *arg) {
     oc_aa_zero(&st, sizeof(st));
     st.pty_fd = -1;
     __atomic_store_n(&g_wired_seen_clear_manual, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wired_detached_rearm, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pending_wifi_deauth_gen, 0u, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_wlock);
     st.bt_add_need_unlock = g_bt_add_unlock_pending;
@@ -3664,22 +3685,22 @@ static void *wireless_supervisor_main(void *arg) {
             sup_dbus_close(&conn, &dbus_fd, st.dbus_unique_name);
         }
 
-        drain_wired_side_effects(&st, stop_fd);
+        drain_wired_side_effects(&st, conn, stop_fd);
         if (wstop_requested(stop_fd)) break;
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
-        drain_wired_side_effects(&st, stop_fd);
+        drain_wired_side_effects(&st, conn, stop_fd);
         sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
         if (wstop_requested(stop_fd)) break;
-        drain_wired_side_effects(&st, stop_fd);
+        drain_wired_side_effects(&st, conn, stop_fd);
         handle_wake_events(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
-        drain_wired_side_effects(&st, stop_fd);
+        drain_wired_side_effects(&st, conn, stop_fd);
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
-        drain_wired_side_effects(&st, stop_fd);
+        drain_wired_side_effects(&st, conn, stop_fd);
         sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
@@ -3811,7 +3832,7 @@ static void *wireless_supervisor_main(void *arg) {
          * CarPlay LockAddSignal is observed before AA decides to unlock. */
         if (dbus_idx >= 0 && (pfds[dbus_idx].revents & OC_WPOLL_STOP)) {
             int stop_now = (pfds[0].revents & OC_WPOLL_STOP) ? 1 : 0;
-            if (!stop_now) drain_wired_side_effects(&st, stop_fd);
+            if (!stop_now) drain_wired_side_effects(&st, conn, stop_fd);
             if (pfds[dbus_idx].revents & OC_POLLNVAL) {
                 sup_dbus_close(&conn, &dbus_fd, st.dbus_unique_name);
             } else {
@@ -3821,22 +3842,22 @@ static void *wireless_supervisor_main(void *arg) {
         if (pfds[0].revents & OC_WPOLL_STOP) break;
         if (pfds[1].revents & OC_POLLIN) {
             drain_fd(wake_fd);
-            drain_wired_side_effects(&st, stop_fd);
+            drain_wired_side_effects(&st, conn, stop_fd);
             if (wstop_requested(stop_fd)) break;
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
-            drain_wired_side_effects(&st, stop_fd);
+            drain_wired_side_effects(&st, conn, stop_fd);
             sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
             if (wstop_requested(stop_fd)) break;
-            drain_wired_side_effects(&st, stop_fd);
+            drain_wired_side_effects(&st, conn, stop_fd);
             handle_wake_events(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
-            drain_wired_side_effects(&st, stop_fd);
+            drain_wired_side_effects(&st, conn, stop_fd);
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
-            drain_wired_side_effects(&st, stop_fd);
+            drain_wired_side_effects(&st, conn, stop_fd);
             sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
@@ -4130,6 +4151,7 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
     en_cb = g_dm_enabled_cb;
     dis_cb = g_dm_disabled_cb;
     if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
+        __atomic_store_n(&g_wired_detached_rearm, 0, __ATOMIC_RELEASE);
         wired_add_locked(real_h);
         had_wifi = g_wifi_active;
         if (had_wifi && g_wifi_session_id != 0u) {
@@ -4194,6 +4216,9 @@ static void oc_dm_disabled_wrap(void *dm_handle, const void *dev_info,
         wired_remove_locked(real_h);
         canceled_pending = wired_pending_cancel_locked(real_h);
         if (was_wired && !g_wired_active) {
+            if (!canceled_pending) {
+                __atomic_store_n(&g_wired_detached_rearm, 1, __ATOMIC_RELEASE);
+            }
             wake_supervisor_locked();
         }
     }

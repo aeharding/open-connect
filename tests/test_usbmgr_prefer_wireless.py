@@ -93,6 +93,56 @@ HOST_HARNESS = textwrap.dedent(
     static int g_wcp_nul_len_macs = 0;
     static struct udev_device *g_next_dev = NULL;
 
+    /* Optional real-pipe udev monitor queue for testing poll() loop across suppressed events. */
+    typedef struct {
+        struct udev_device *dev;
+        int err;
+    } mock_mon_item_t;
+    static pthread_mutex_t g_mon_mu = PTHREAD_MUTEX_INITIALIZER;
+    static int g_mon_fd = -1;
+    static int g_mon_use_queue = 0;
+    static mock_mon_item_t g_mon_q[32];
+    static int g_mon_q_head = 0;
+    static int g_mon_q_tail = 0;
+
+    static void mon_queue_reset(int fd) {
+        pthread_mutex_lock(&g_mon_mu);
+        g_mon_fd = fd;
+        g_mon_use_queue = (fd >= 0);
+        g_mon_q_head = 0;
+        g_mon_q_tail = 0;
+        pthread_mutex_unlock(&g_mon_mu);
+    }
+
+    static void mon_queue_push(int write_fd, struct udev_device *dev, int err) {
+        pthread_mutex_lock(&g_mon_mu);
+        assert(g_mon_q_tail < 32);
+        g_mon_q[g_mon_q_tail].dev = dev;
+        g_mon_q[g_mon_q_tail].err = err;
+        g_mon_q_tail++;
+        pthread_mutex_unlock(&g_mon_mu);
+        char b = 1;
+        assert(write(write_fd, &b, 1) == 1);
+    }
+
+    typedef struct {
+        int write_fd;
+        struct udev_device *dev;
+        unsigned delay_us;
+    } mon_delayed_push_t;
+
+    static void *mon_delayed_push_fn(void *arg) {
+        mon_delayed_push_t *a = (mon_delayed_push_t *)arg;
+        usleep(a->delay_us);
+        mon_queue_push(a->write_fd, a->dev, 0);
+        return NULL;
+    }
+
+    static void *mon_cancel_recv_fn(void *arg) {
+        struct udev_monitor *mon = (struct udev_monitor *)arg;
+        return (void *)udev_monitor_receive_device(mon);
+    }
+
     static void set_aoa_proto(uint16_t proto) {
         g_aoa_seq_len = 0;
         g_aoa_seq_idx = 0;
@@ -257,7 +307,33 @@ HOST_HARNESS = textwrap.dedent(
 
     struct udev_device *mock_udev_monitor_receive_device(struct udev_monitor *mon) {
         (void)mon;
-        return g_next_dev;
+        pthread_mutex_lock(&g_mon_mu);
+        if (!g_mon_use_queue) {
+            pthread_mutex_unlock(&g_mon_mu);
+            return g_next_dev;
+        }
+        int fd = g_mon_fd;
+        if (g_mon_q_head >= g_mon_q_tail) {
+            pthread_mutex_unlock(&g_mon_mu);
+            errno = EAGAIN;
+            return NULL;
+        }
+        mock_mon_item_t item = g_mon_q[g_mon_q_head++];
+        pthread_mutex_unlock(&g_mon_mu);
+        if (fd >= 0) {
+            char b = 0;
+            ssize_t r = read(fd, &b, 1);
+            (void)r;
+        }
+        if (item.err) errno = item.err;
+        return item.dev;
+    }
+    int udev_monitor_get_fd(struct udev_monitor *mon) {
+        (void)mon;
+        pthread_mutex_lock(&g_mon_mu);
+        int fd = g_mon_fd;
+        pthread_mutex_unlock(&g_mon_mu);
+        return fd;
     }
     struct udev_device *mock_udev_device_new_from_syspath(struct udev *udev, const char *syspath) {
         (void)udev;
@@ -1932,6 +2008,107 @@ HOST_HARNESS = textwrap.dedent(
         g_next_dev = &mchp_all;
         assert(udev_monitor_receive_device(&m) == &mchp_all);
 
+        /* =====================================================================
+         * Test 27: udev_monitor_receive_device() NEVER returns NULL after
+         * suppressing a phone (would kill svcjciusbmgr.so CUDevMonitor::run()!).
+         * ===================================================================== */
+        /* 27a: Cold-boot race — 1-1.1 (suppressed iPhone) arrives BEFORE
+         *      2-1.1 (Media Reader) and 2-1.3 (Apple USB Ethernet 05ac:1402).
+         *      Both non-phone devices MUST be delivered with zero NULL returns. */
+        reset_all(0, 0);
+        g_flag_all = 1;
+        g_iface_class = OC_IFACE_PURE_MSC;
+        struct udev_device race_iphone = {
+            .syspath = "/sys/devices/platform/usb/1-1/1-1.1",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/003",
+            .vid = "05ac",
+            .pid = "12a8",
+            .serial = "deadbeef00001111222233334444555566667777",
+            .devclass = "00",
+        };
+        struct udev_device race_reader = {
+            .syspath = "/sys/devices/platform/usb/2-1/2-1.1",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/002/003",
+            .vid = "0424",
+            .pid = "4063",
+            .serial = "READER1",
+            .devclass = "00",
+        };
+        struct udev_device race_eth = {
+            .syspath = "/sys/devices/platform/usb/2-1/2-1.3",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/002/004",
+            .vid = "05ac",
+            .pid = "1402",
+            .serial = "ETH001",
+            .devclass = "00",
+        };
+        int mon_pipe[2];
+        assert(pipe(mon_pipe) == 0);
+        mon_queue_reset(mon_pipe[0]);
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        mon_queue_push(mon_pipe[1], &race_reader, 0);
+        mon_queue_push(mon_pipe[1], &race_eth, 0);
+        assert(udev_monitor_receive_device(&m) == &race_reader);
+        assert(race_iphone.unref_count == 1);
+        assert(race_reader.unref_count == 0);
+        assert(udev_monitor_receive_device(&m) == &race_eth);
+        assert(race_eth.unref_count == 0);
+
+        /* 27b: Blocking poll() wakeup + intermediate libudev-filtered NULLs
+         *      (errno=0 and errno=EAGAIN) while waiting for the next real device. */
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        mon_queue_push(mon_pipe[1], NULL, 0);
+        mon_queue_push(mon_pipe[1], NULL, EAGAIN);
+        mon_delayed_push_t dpush = {
+            .write_fd = mon_pipe[1],
+            .dev = &race_eth,
+            .delay_us = 30000u,
+        };
+        pthread_t push_thr;
+        assert(pthread_create(&push_thr, NULL, mon_delayed_push_fn, &dpush) == 0);
+        assert(udev_monitor_receive_device(&m) == &race_eth);
+        assert(pthread_join(push_thr, NULL) == 0);
+        assert(race_iphone.unref_count == 2);
+
+        /* 27c: Initial unsuppressed NULL preserves stock libudev behavior immediately. */
+        mon_queue_push(mon_pipe[1], NULL, 0);
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        /* 27d: Fatal errors after suppression (ENOMEM, 8x EIO, and POLLHUP) exit cleanly. */
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        mon_queue_push(mon_pipe[1], NULL, ENOMEM);
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        for (int k = 0; k < 8; ++k) mon_queue_push(mon_pipe[1], NULL, EIO);
+        assert(udev_monitor_receive_device(&m) == NULL);
+
+        /* 27e: pthread_cancel() responsiveness (CUDevMonitor::stop()) while blocked in poll(). */
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        pthread_t cancel_thr;
+        assert(pthread_create(&cancel_thr, NULL, mon_cancel_recv_fn, &m) == 0);
+        usleep(30000u);
+        assert(pthread_cancel(cancel_thr) == 0);
+        void *cancel_ret = NULL;
+        assert(pthread_join(cancel_thr, &cancel_ret) == 0);
+        assert(cancel_ret == PTHREAD_CANCELED);
+
+        /* POLLHUP (closed write-end) after suppression exits cleanly with NULL. */
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        close(mon_pipe[1]);
+        assert(udev_monitor_receive_device(&m) == NULL);
+        close(mon_pipe[0]);
+        mon_queue_reset(-1);
+
         printf("ALL_USBMGR_TESTS_OK\n");
         return 0;
     }
@@ -2105,6 +2282,10 @@ DIAG_HARNESS = textwrap.dedent(
         struct udev_device *d = g_next_dev;
         pthread_mutex_unlock(&g_mock_mu);
         return d;
+    }
+    int udev_monitor_get_fd(struct udev_monitor *mon) {
+        (void)mon;
+        return -1;
     }
     struct udev_device *mock_udev_device_new_from_syspath(struct udev *udev, const char *syspath) {
         (void)udev;

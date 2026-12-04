@@ -42,6 +42,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <sys/ioctl.h>
@@ -51,10 +52,19 @@
 #define OC_ENOENT ENOENT
 #define OC_EINTR EINTR
 #define OC_ENXIO ENXIO
+#define OC_EBADF EBADF
 #define OC_EAGAIN EAGAIN
+#define OC_ENOMEM ENOMEM
 #define OC_EBUSY EBUSY
+#define OC_EINVAL EINVAL
 #define OC_EPIPE EPIPE
+#define OC_ENOTSOCK ENOTSOCK
 #define OC_ETIMEDOUT ETIMEDOUT
+#define OC_POLLIN POLLIN
+#define OC_POLLERR POLLERR
+#define OC_POLLHUP POLLHUP
+#define OC_POLLNVAL POLLNVAL
+typedef struct pollfd oc_upollfd_t;
 #define OC_O_WRONLY O_WRONLY
 #define OC_O_CREAT O_CREAT
 #define OC_O_TRUNC O_TRUNC
@@ -85,8 +95,10 @@ extern char *mock_SerialID_BufGetWCP(
     uint32_t *connect_mode, uint32_t *last_video,
     uint32_t *last_audio, uint32_t *connected_wcp);
 extern struct udev_device *mock_udev_monitor_receive_device(struct udev_monitor *mon);
+extern int udev_monitor_get_fd(struct udev_monitor *mon);
 extern struct udev_device *mock_udev_device_new_from_syspath(struct udev *udev,
                                                              const char *syspath);
+extern int udev_monitor_get_fd(struct udev_monitor *mon);
 extern struct udev_device *udev_device_unref(struct udev_device *dev);
 extern const char *udev_device_get_syspath(struct udev_device *dev);
 extern const char *udev_device_get_subsystem(struct udev_device *dev);
@@ -116,10 +128,25 @@ extern struct udev_device *udev_device_get_parent_with_subsystem_devtype(
 #define OC_ENOENT 2
 #define OC_EINTR 4
 #define OC_ENXIO 6
+#define OC_EBADF 9
 #define OC_EAGAIN 11
+#define OC_ENOMEM 12
 #define OC_EBUSY 16
+#define OC_EINVAL 22
 #define OC_EPIPE 32
+#define OC_ENOTSOCK 88
 #define OC_ETIMEDOUT 110
+#define OC_POLLIN 0x0001
+#define OC_POLLERR 0x0008
+#define OC_POLLHUP 0x0010
+#define OC_POLLNVAL 0x0020
+
+typedef struct {
+    int fd;
+    short events;
+    short revents;
+} oc_upollfd_t;
+_Static_assert(sizeof(oc_upollfd_t) == 8u, "ARMv7 pollfd must be 8 bytes");
 
 typedef struct {
     long long opaque[16];
@@ -147,12 +174,14 @@ extern long write(int fd, const void *buf, size_t count);
 extern int rename(const char *oldpath, const char *newpath);
 extern int unlink(const char *path);
 extern int ioctl(int fd, unsigned long req, ...);
+extern int poll(oc_upollfd_t *fds, unsigned long nfds, int timeout);
 extern long syscall(long number, ...);
 extern int usleep(unsigned usec);
 extern int pthread_mutex_lock(oc_umutex_t *m);
 extern int pthread_mutex_unlock(oc_umutex_t *m);
 extern oc_tid_t pthread_self(void);
 
+extern int udev_monitor_get_fd(struct udev_monitor *mon);
 extern struct udev_device *udev_device_unref(struct udev_device *dev);
 extern const char *udev_device_get_syspath(struct udev_device *dev);
 extern const char *udev_device_get_subsystem(struct udev_device *dev);
@@ -1581,22 +1610,78 @@ char *SerialID_BufGetWCP(
 
 __attribute__((visibility("default")))
 struct udev_device *udev_monitor_receive_device(struct udev_monitor *mon) {
-#ifdef OC_USBMGR_HOST_TEST
-    struct udev_device *dev = mock_udev_monitor_receive_device(mon);
-#else
+#ifndef OC_USBMGR_HOST_TEST
     oc_udev_recv_fn fn = __atomic_load_n(&g_real_udev_recv, __ATOMIC_ACQUIRE);
     if (!fn) {
         fn = (oc_udev_recv_fn)dlsym(RTLD_NEXT, "udev_monitor_receive_device");
         if (!fn) return NULL;
         __atomic_store_n(&g_real_udev_recv, fn, __ATOMIC_RELEASE);
     }
-    struct udev_device *dev = fn(mon);
 #endif
-    if (dev && should_suppress_udev_device(dev)) {
-        udev_device_unref(dev);
-        return NULL;
+    int suppressed = 0;
+    int poll_hup_err = 0;
+    uint32_t err_streak = 0u;
+    for (;;) {
+        OC_ERRNO = 0;
+#ifdef OC_USBMGR_HOST_TEST
+        struct udev_device *dev = mock_udev_monitor_receive_device(mon);
+#else
+        struct udev_device *dev = fn(mon);
+#endif
+        if (dev) {
+            err_streak = 0u;
+            if (!should_suppress_udev_device(dev)) {
+                return dev;
+            }
+            udev_device_unref(dev);
+            /*
+             * Do NOT return NULL to Mazda's CUDevMonitor::run() after
+             * suppressing a phone uevent: svcjciusbmgr.so treats a NULL
+             * return (CUDevDevice::IsValid() == false) as a fatal monitor
+             * error and permanently exits its udev hotplug thread for the
+             * remainder of the boot (breaking authorization of all later USB
+             * devices, including SD/Media readers, flash drives, and USB
+             * Ethernet). Instead, wait on the monitor fd with poll() (matching
+             * CUDevMonitor::run()'s own loop and preserving POSIX
+             * pthread_cancel() responsiveness for CUDevMonitor::stop() with
+             * zero locks held) until a non-suppressed udev event arrives.
+             */
+            suppressed = 1;
+        } else {
+            if (!suppressed || poll_hup_err) return NULL;
+            int err = OC_ERRNO;
+            if (err == OC_EBADF || err == OC_EINVAL ||
+                err == OC_ENOTSOCK || err == OC_ENOMEM) {
+                return NULL;
+            }
+            if (err != 0 && err != OC_EAGAIN && err != OC_EINTR) {
+                if (++err_streak >= 8u) return NULL;
+            } else {
+                err_streak = 0u;
+            }
+        }
+
+        int fd = udev_monitor_get_fd(mon);
+        if (fd < 0) return NULL;
+        for (;;) {
+            oc_upollfd_t pfd;
+            pfd.fd = fd;
+            pfd.events = OC_POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1u, -1);
+            if (pr > 0) {
+                poll_hup_err = (pfd.revents & (OC_POLLERR | OC_POLLHUP | OC_POLLNVAL)) != 0;
+                if (poll_hup_err && !(pfd.revents & OC_POLLIN)) {
+                    return NULL;
+                }
+                if (!(pfd.revents & OC_POLLIN)) return NULL;
+                break;
+            }
+            if (pr < 0 && OC_ERRNO == OC_EINTR) continue;
+            if (pr == 0) continue;
+            return NULL;
+        }
     }
-    return dev;
 }
 
 __attribute__((visibility("default")))

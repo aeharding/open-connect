@@ -636,7 +636,7 @@ var OpenConnectSettings = (function () {
             text1: entry.title,
             label1: summary,
             itemStyle: "style06",
-            labelWidth: entryIndex ? "normal" : "wide",
+            labelWidth: entryIndex === 0 || entryIndex === 4 ? "wide" : "normal",
             hasCaret: true,
             appData: entryIndex
           };

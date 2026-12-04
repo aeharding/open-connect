@@ -2599,6 +2599,116 @@ int main(int argc, char **argv) {
         g_carplay_active = 0;
         pthread_mutex_unlock(&g_mu);
         assert(aap_destroy_session(&aap_h) == 0);
+
+        /* 7f: A17 wired AA detach -> immediate Wireless AA fallback after 1.5 s settle delay. */
+        pthread_mutex_lock(&g_mu);
+        g_ap_started = 1;
+        g_ap_allow_prewarm = 0;
+        g_carplay_active = 0;
+        g_clock_ms = 270000u;
+        int bds_before_7f = g_bds_connect_calls;
+        int en_before_7f = g_en_calls;
+        int dis_before_7f = g_dis_calls;
+        pthread_mutex_unlock(&g_mu);
+
+        assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+        /* Establish HFP peer (device_id=3, service_id=1) while wired AA is active so initial HFP
+         * attach does NOT send outbound connect yet, then unplug wired AA to trigger A17. */
+        uint8_t wired7f[2184] = {0};
+        void *wired7f_h = (void *)(uintptr_t)0x7f01u;
+        memcpy(wired7f + 4, &wired7f_h, sizeof(wired7f_h));
+        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+
+        test_bds_event_t hfp7f = {0};
+        hfp7f.msg_type = 130u;
+        hfp7f.status = 100u;
+        hfp7f.service_id = 1u;
+        hfp7f.device_id = 3u;
+        memcpy(hfp7f.bd_addr, (uint8_t[6]){0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, 6);
+        snprintf(hfp7f.bd_addr_str, sizeof(hfp7f.bd_addr_str), "02:11:22:33:44:55");
+        push_bds_event(&hfp7f);
+        usleep(40000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        pthread_mutex_unlock(&g_mu);
+
+        /* Detach wired AA: let supervisor drain at t=270000 ms, then verify it
+         * must NOT fire before the 1500 ms settle window. */
+        uint8_t wired7f_cause[8] = {0};
+        g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
+        wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        g_clock_ms = 271000u; /* +1000 ms < 1500 ms */
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        usleep(30000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        /* Advance past 1500 ms settle window -> outbound WPP RFCOMM fires! */
+        g_clock_ms = 271600u;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        wait_cond(&g_bds_connect_calls, bds_before_7f + 1, __LINE__);
+
+        /* Wired detach while CarPlay is active must NOT arm A17. */
+        pthread_mutex_lock(&g_mu);
+        g_carplay_active = 1;
+        g_clock_ms = 280000u;
+        bds_before_7f = g_bds_connect_calls;
+        en_before_7f = g_en_calls;
+        dis_before_7f = g_dis_calls;
+        pthread_mutex_unlock(&g_mu);
+        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
+        wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 282000u;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        usleep(40000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        g_carplay_active = 0;
+        pthread_mutex_unlock(&g_mu);
+
+        /* Wired detach followed immediately by another wired attach clears rearm. */
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 290000u;
+        bds_before_7f = g_bds_connect_calls;
+        en_before_7f = g_en_calls;
+        dis_before_7f = g_dis_calls;
+        pthread_mutex_unlock(&g_mu);
+        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
+        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 2, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 292000u;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        usleep(40000);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        pthread_mutex_unlock(&g_mu);
+        g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
+        assert(aap_destroy_session(&aap_h) == 0);
     }
 
     /* 8. Native Android Auto NoteOnUseData bypass (#300): gated strictly on warning=1

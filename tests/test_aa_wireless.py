@@ -3703,7 +3703,7 @@ typedef struct {
     uint32_t a2dp_blk, prewarm;
     uint32_t lock_add, unlock_add;
     uint32_t wdev_1, wdev_2, wdev_3, wdev_4;
-    uint32_t cdrp_1, cdrp_0, ctl_conn, ctl_disc, add_match_fail, ts_ms;
+    uint32_t cdrp_1, cdrp_0, ctl_conn, ctl_disc, deauth, add_match_fail, ts_ms;
 } diag_vals_t;
 
 static int parse_diag_str(const char *s, size_t len, diag_vals_t *v) {
@@ -3714,14 +3714,15 @@ static int parse_diag_str(const char *s, size_t len, diag_vals_t *v) {
         "wifi=%u wired=%u bt_ready=%u add_held=%u cp_add_lock=%u cp_yield=%u "
         "cp_usb_yield=%u man_disc=%u a2dp_blk=%u prewarm=%u lock_add=%u unlock_add=%u "
         "wdev_1=%u wdev_2=%u wdev_3=%u wdev_4=%u cdrp_1=%u cdrp_0=%u ctl_conn=%u "
-        "ctl_disc=%u add_match_fail=%u ts_ms=%u\n",
+        "ctl_disc=%u deauth=%u add_match_fail=%u ts_ms=%u\n",
         &v->wifi, &v->wired, &v->bt_ready, &v->add_held,
         &v->cp_add_lock, &v->cp_yield, &v->cp_usb_yield, &v->man_disc,
         &v->a2dp_blk, &v->prewarm,
         &v->lock_add, &v->unlock_add,
         &v->wdev_1, &v->wdev_2, &v->wdev_3, &v->wdev_4,
-        &v->cdrp_1, &v->cdrp_0, &v->ctl_conn, &v->ctl_disc, &v->add_match_fail, &v->ts_ms);
-    return n == 22;
+        &v->cdrp_1, &v->cdrp_0, &v->ctl_conn, &v->ctl_disc, &v->deauth,
+        &v->add_match_fail, &v->ts_ms);
+    return n == 23;
 }
 
 static int read_diag_file(const char *path, diag_vals_t *v, char raw[512]) {
@@ -4464,3 +4465,387 @@ int main(int argc, char **argv) {
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "AA_TRANSPORT_OK")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_aa_wireless_host_wlan0_sta_deauth(self):
+        sock_dir_obj = tempfile.TemporaryDirectory(prefix="oc-hd-", dir="/tmp")
+        self.addCleanup(sock_dir_obj.cleanup)
+        sock_dir = Path(sock_dir_obj.name).resolve()
+
+        harness = self.folder / "deauth_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+typedef struct test_aap_update_info {
+    uint32_t type;
+    char ip_address[128];
+    uint32_t port;
+    char bssid[128];
+    char ssid[128];
+    char passphrase[256];
+    uint32_t security_mode;
+    uint32_t num_channels;
+    uint32_t channels[10];
+    uint32_t tcp_recv_wind;
+} test_aap_update_info_t;
+
+typedef struct test_ap_creds {
+    int ready;
+    char ssid[128];
+    char passphrase[256];
+    char bssid[32];
+    uint32_t freq_mhz;
+} test_ap_creds_t;
+
+typedef struct test_bds_event {
+    uint32_t msg_type;
+    uint8_t bd_addr[6];
+    char bd_addr_str[18];
+    uint32_t device_id;
+    uint32_t service_id;
+    uint32_t service_type;
+    uint32_t status;
+    char pty_path[24];
+    char serial[64];
+} test_bds_event_t;
+
+extern int aap_create_session(const char *xml, void *ctx, void *cbs, void **out);
+extern int aap_start_session(void *handle, void *start_info);
+extern int aap_stop_session(void *handle);
+extern int aap_destroy_session(void *handle);
+extern int eDevMgrRegisterProcess(void **out, uint32_t cap, void *cbs, void *ctx);
+extern void oc_test_wireless_set_deauth_paths(const char *tcp_path, const char *arp_path,
+                                              const char *hostapd_sock, const char *client_sock);
+extern int oc_test_resolve_aa_peer_wifi_mac(char mac_out[18]);
+extern int oc_test_hostapd_deauth_wlan0_sta(const char *mac);
+
+typedef void (*status_cb_t)(void *ctx, const void *info);
+typedef void (*dm_en_cb_t)(void *dm_h, const void *info, void *ctx);
+typedef void (*dm_dis_cb_t)(void *dm_h, const void *info, const void *cause, void *ctx);
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static status_cb_t g_status_cb = NULL;
+static dm_en_cb_t g_wrapped_en = NULL;
+static dm_dis_cb_t g_wrapped_dis = NULL;
+static void *g_dm_ctx = NULL;
+static int g_en_calls = 0;
+static int g_dis_calls = 0;
+static int g_dbus_pipe[2] = {-1, -1};
+static int g_dbus_tok = 1;
+static test_bds_event_t g_ev_q[8];
+static int g_ev_head = 0;
+static int g_ev_tail = 0;
+
+static int g_hapd_fd = -1;
+static volatile int g_hapd_stop = 0;
+static int g_hapd_rx_count = 0;
+static char g_hapd_last_cmd[64];
+
+static void *mock_hostapd_thread(void *arg) {
+    (void)arg;
+    while (!__atomic_load_n(&g_hapd_stop, __ATOMIC_ACQUIRE)) {
+        struct pollfd pfd = {g_hapd_fd, POLLIN, 0};
+        int pr = poll(&pfd, 1, 20);
+        if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
+        char buf[64];
+        struct sockaddr_un peer;
+        socklen_t plen = sizeof(peer);
+        ssize_t n = recvfrom(g_hapd_fd, buf, sizeof(buf) - 1u, 0,
+                             (struct sockaddr *)&peer, &plen);
+        if (n > 0) {
+            buf[n] = '\0';
+            pthread_mutex_lock(&g_mu);
+            g_hapd_rx_count++;
+            snprintf(g_hapd_last_cmd, sizeof(g_hapd_last_cmd), "%s", buf);
+            pthread_mutex_unlock(&g_mu);
+            (void)sendto(g_hapd_fd, "OK\n", 3, 0, (struct sockaddr *)&peer, plen);
+        }
+    }
+    return NULL;
+}
+
+static void push_bds_ev(const test_bds_event_t *ev) {
+    pthread_mutex_lock(&g_mu);
+    g_ev_q[g_ev_tail++ & 7] = *ev;
+    pthread_mutex_unlock(&g_mu);
+    char b = 1;
+    (void)write(g_dbus_pipe[1], &b, 1);
+}
+
+static void wait_int_at(const char *tag, int *var, int want) {
+    for (int i = 0; i < 400; ++i) {
+        pthread_mutex_lock(&g_mu);
+        int v = *var;
+        pthread_mutex_unlock(&g_mu);
+        if (v >= want) return;
+        usleep(5000);
+    }
+    fprintf(stderr, "timeout %s: en=%d dis=%d hapd=%d\n", tag, g_en_calls, g_dis_calls, g_hapd_rx_count);
+    assert(0 && "timed out waiting for counter");
+}
+#define wait_int(var, want) wait_int_at(#var, (var), (want))
+
+static void write_file_str(const char *path, const char *s) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    assert(fd >= 0);
+    size_t n = strlen(s);
+    assert(write(fd, s, n) == (ssize_t)n);
+    close(fd);
+}
+
+int mock_aa_touch_enabled(void) { return 0; }
+int mock_aa_warning_enabled(void) { return 0; }
+int mock_aa_wireless_enabled(void) { return 1; }
+int mock_aa_touch_is_active(void) { return 0; }
+int mock_aa_get_video_caps(uint32_t *w, uint32_t *h) { (void)w; (void)h; return 0; }
+int mock_open_touch_dev(void) { return -1; }
+int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (void)arg; return -1; }
+int mock_xml_in_allowed(const char *p) { (void)p; return 0; }
+const char *mock_xml_out_path(void) { return NULL; }
+const char *mock_xml_tmp_path(void) { return NULL; }
+int mock_aap_send_touch_input(void *h, const void *e) { (void)h; (void)e; return 0; }
+int mock_aap_create_session(const char *x, void *c, void *cbs, void **out) {
+    (void)x; (void)c;
+    void **words = (void **)cbs;
+    g_status_cb = (status_cb_t)words[1];
+    if (out) *out = (void *)(uintptr_t)0xaa000010u;
+    return 0;
+}
+int mock_aap_start_session(void *h, void *si) { (void)h; (void)si; return 0; }
+int mock_aap_stop_session(void *h) { (void)h; return 0; }
+int mock_aap_destroy_session(void *h) { (void)h; return 0; }
+int mock_aap_send_stream_focus_state(void *h, uint32_t t, uint32_t s, uint8_t u) {
+    (void)h; (void)t; (void)s; (void)u; return 0;
+}
+int mock_aap_update_info(void *h, const test_aap_update_info_t *i) { (void)h; (void)i; return 0; }
+int mock_dm_register_process(void **out, uint32_t cap, void *cbs, void *ctx) {
+    (void)cap;
+    void **cb = (void **)cbs;
+    void **tbl = (void **)cb[3];
+    g_wrapped_en = (dm_en_cb_t)tbl[0];
+    g_wrapped_dis = (dm_dis_cb_t)tbl[1];
+    g_dm_ctx = ctx;
+    if (out) *out = (void *)(uintptr_t)0xdd000010u;
+    return 1;
+}
+int mock_dm_get_device_settings(void *d, void *h, uint32_t *s) { (void)d; (void)h; (void)s; return 1; }
+static int g_sig_dummy = 0;
+void *mock_jcidbus_signal_create(const char *p, const char *i, const char *n) { (void)p; (void)i; (void)n; return &g_sig_dummy; }
+int mock_aa_send_agree(void) { return 1; }
+int mock_jcidbus_add_boolean_param(void *c, int v) { (void)c; (void)v; return 0; }
+int mock_jcidbus_signal_send(void *c, void *s) { (void)c; (void)s; return 0; }
+void mock_jcidbus_signal_free(void *s) { (void)s; }
+int mock_nms_should_prewarm_ap(void) { return 0; }
+int mock_nms_start_ap(void) { return 1; }
+int mock_nms_get_ap_creds(test_ap_creds_t *out) { memset(out, 0, sizeof(*out)); return 0; }
+int mock_bds_send_connect(const uint8_t p[44]) { (void)p; return 1; }
+int mock_bds_send_disconnect(const uint8_t p[44]) { (void)p; return 1; }
+int mock_bds_send_connect_filter(const uint8_t p[184]) { (void)p; return 1; }
+int mock_bca_set_add_lock(void *c, int l) { (void)c; (void)l; return 1; }
+int mock_carplay_is_active(void) { return 0; }
+int mock_open_pty(const char *p) { (void)p; return -1; }
+uint32_t mock_now_ms(void) { return 10000u; }
+void *mock_dbus_open(int subscribe, int *fd_out) {
+    if (fd_out) *fd_out = subscribe ? g_dbus_pipe[0] : -1;
+    return &g_dbus_tok;
+}
+int mock_dbus_add_match(void *c, const char *r, int t) { (void)c; (void)r; (void)t; return 1; }
+int mock_dbus_is_connected(void *c) { (void)c; return 1; }
+void mock_dbus_close(void *c) { (void)c; }
+int mock_dbus_pop_bds_event(void *c, test_bds_event_t *out) {
+    (void)c;
+    char drain[16];
+    while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
+    pthread_mutex_lock(&g_mu);
+    int has = (g_ev_head != g_ev_tail);
+    if (has) *out = g_ev_q[g_ev_head++ & 7];
+    pthread_mutex_unlock(&g_mu);
+    return has;
+}
+
+static void fake_orig_status_cb(void *ctx, const void *info) { (void)ctx; (void)info; }
+static void fake_dm_en(void *d, const void *i, void *c) {
+    (void)d; (void)i; (void)c;
+    pthread_mutex_lock(&g_mu); g_en_calls++; pthread_mutex_unlock(&g_mu);
+}
+static void fake_dm_dis(void *d, const void *i, const void *k, void *c) {
+    (void)d; (void)i; (void)k; (void)c;
+    pthread_mutex_lock(&g_mu); g_dis_calls++; pthread_mutex_unlock(&g_mu);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    const char *work_dir = argv[1];
+    const char *sock_dir = argv[2];
+    char tcp_path[256], arp_path[256], hapd_sock[96], cli_sock[96];
+    snprintf(tcp_path, sizeof(tcp_path), "%s/proc_tcp", work_dir);
+    snprintf(arp_path, sizeof(arp_path), "%s/proc_arp", work_dir);
+    snprintf(hapd_sock, sizeof(hapd_sock), "%s/s", sock_dir);
+    snprintf(cli_sock, sizeof(cli_sock), "%s/c", sock_dir);
+
+    /* 1. Unit-test /proc/net/tcp + /proc/net/arp parsing and edge cases. */
+    oc_test_wireless_set_deauth_paths(tcp_path, arp_path, hapd_sock, cli_sock);
+    /* Valid AA peer 192.168.100.100 (0x6464A8C0) on local port 5277 (0x149D), st=01;
+     * plus CarPlay iPhone 192.168.100.101 on port 7000 (0x1B58), loopback, and LISTENING 5277. */
+    write_file_str(tcp_path,
+        "  sl  local_address rem_address   st tx_queue rx_queue\n"
+        "   0: 00000000:149D 00000000:0000 0A 00000000:00000000\n"
+        "   1: 0164A8C0:1B58 6564A8C0:C001 01 00000000:00000000\n"
+        "   2: 0100007F:149D 0100007F:9999 01 00000000:00000000\n"
+        "   3: 0164A8C0:149D 6464A8C0:B832 01 00000000:00000000\n");
+    write_file_str(arp_path,
+        "IP address       HW type     Flags       HW address            Mask     Device\n"
+        "192.168.100.100  0x1         0x0         00:00:00:00:00:00     *        wlan0\n"
+        "192.168.100.100  0x1         0x2         de:ad:be:ef:00:99     *        usb0\n"
+        "192.168.100.101  0x1         0x2         11:22:33:44:55:66     *        wlan0\n"
+        "192.168.100.100  0x1         0x2         AA:BB:CC:DD:EE:11     *        wlan0\n");
+    char mac[18] = {0};
+    assert(oc_test_resolve_aa_peer_wifi_mac(mac) == 1);
+    assert(strcmp(mac, "aa:bb:cc:dd:ee:11") == 0);
+
+    /* Broadcast MAC and missing socket fail safely. */
+    assert(oc_test_hostapd_deauth_wlan0_sta("ff:ff:ff:ff:ff:ff") == 0);
+    assert(oc_test_hostapd_deauth_wlan0_sta("00:00:00:00:00:00") == 0);
+    assert(oc_test_hostapd_deauth_wlan0_sta("aa:bb:cc:dd:ee:11") == 0); /* No server yet */
+
+    /* 2. Start real AF_UNIX SOCK_DGRAM mock hostapd server. */
+    g_hapd_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    assert(g_hapd_fd >= 0);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sun_family = AF_UNIX;
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", hapd_sock);
+    unlink(hapd_sock);
+    assert(bind(g_hapd_fd, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    pthread_t hapd_thr;
+    assert(pthread_create(&hapd_thr, NULL, mock_hostapd_thread, NULL) == 0);
+
+    /* Direct helper test. */
+    assert(oc_test_hostapd_deauth_wlan0_sta("AA:BB:CC:DD:EE:11") == 1);
+    pthread_mutex_lock(&g_mu);
+    assert(g_hapd_rx_count == 1);
+    assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
+    g_hapd_rx_count = 0;
+    g_hapd_last_cmd[0] = '\0';
+    pthread_mutex_unlock(&g_mu);
+
+    /* 3. Supervisor integration: Wireless AA connect -> manual disconnect sends DEAUTHENTICATE
+     *    for the exact AA peer MAC; CarPlay yield when was_wifi==0 sends ZERO DEAUTHENTICATE;
+     *    Wireless AA reconnect -> wired AA preemption sends DEAUTHENTICATE! */
+    assert(pipe(g_dbus_pipe) == 0);
+    fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK);
+    void *dm_tbl[3] = {(void *)fake_dm_en, (void *)fake_dm_dis, NULL};
+    void *dm_cbs[5] = {NULL, NULL, NULL, dm_tbl, NULL};
+    void *dm_h = NULL;
+    assert(eDevMgrRegisterProcess(&dm_h, 8u, dm_cbs, (void *)0x55) == 1);
+    void *aap_cbs[19] = {0};
+    aap_cbs[1] = (void *)fake_orig_status_cb;
+    void *aap_h = NULL;
+    assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
+
+    /* Activate Wireless AA (event 0x303). */
+    uint32_t ev_wifi_conn = 0x303u;
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 1);
+    usleep(30000); /* Let refresh_aa_peer_wifi_mac complete after en_cb */
+
+    /* Manual disconnect (OC_AA_CTL_DISCONNECT = 1006u) -> triggers DEAUTHENTICATE! */
+    test_bds_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1006u;
+    push_bds_ev(&ev);
+    wait_int(&g_dis_calls, 1);
+    wait_int(&g_hapd_rx_count, 1);
+    pthread_mutex_lock(&g_mu);
+    assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
+    pthread_mutex_unlock(&g_mu);
+
+    /* CarPlay ResetAA (OC_CDRP_REQ_RESET_AA = 1003u) while Wireless AA is NOT active -> ZERO DEAUTHENTICATE! */
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1003u;
+    ev.status = 4u;
+    push_bds_ev(&ev);
+    usleep(50000);
+    pthread_mutex_lock(&g_mu);
+    assert(g_hapd_rx_count == 1);
+    pthread_mutex_unlock(&g_mu);
+
+    /* Clear manual disconnect via OC_AA_CTL_CONNECT (1007u) and bring Wireless AA back up. */
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1007u;
+    ev.device_id = 1u;
+    ev.status = 1u;
+    snprintf(ev.bd_addr_str, sizeof(ev.bd_addr_str), "AA:BB:CC:DD:EE:11");
+    push_bds_ev(&ev);
+    usleep(30000);
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 2);
+    usleep(30000);
+
+    /* Wired USB AA attaches while Wireless AA is active -> preempts & sends DEAUTHENTICATE! */
+    uint8_t wired_info[2184] = {0};
+    void *wired_h = (void *)(uintptr_t)0xdead0009u;
+    memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
+    g_wrapped_en(dm_h, wired_info, g_dm_ctx);
+    wait_int(&g_dis_calls, 2);
+    wait_int(&g_hapd_rx_count, 2);
+    pthread_mutex_lock(&g_mu);
+    assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
+    pthread_mutex_unlock(&g_mu);
+
+    uint8_t detach_cause[8] = {0};
+    g_wrapped_dis(dm_h, wired_info, detach_cause, g_dm_ctx);
+    assert(aap_destroy_session(&aap_h) == 0);
+
+    __atomic_store_n(&g_hapd_stop, 1, __ATOMIC_RELEASE);
+    pthread_join(hapd_thr, NULL);
+    close(g_hapd_fd);
+    unlink(hapd_sock);
+    close(g_dbus_pipe[0]);
+    close(g_dbus_pipe[1]);
+    puts("AA_DEAUTH_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_deauth_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_TOUCH_HOST_TEST",
+            "-DOC_AA_WIRELESS_HOST_TEST",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            str(ROOT / "cmu/features/aa/touch.c"),
+            str(ROOT / "cmu/features/aa/wireless.c"),
+            str(harness),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+
+        res = subprocess.run(
+            [str(exe), str(self.folder), str(sock_dir)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "AA_DEAUTH_OK")

@@ -4665,6 +4665,7 @@ def part_d_armv7_so_shims(work: Path, release_dir: Path, qemu: Path) -> None:
         "aa-wireless.on",
         "prefer-wireless-cp.on",
         "prefer-wireless-aa.on",
+        "prefer-wireless-all.on",
     ):
         flag_path = Path("/tmp/open-connect/feature") / flag
         assert not flag_path.exists(), f"unexpected host feature flag present: {flag_path}"

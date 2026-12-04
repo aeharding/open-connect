@@ -231,6 +231,7 @@ typedef struct {
 } OcPrefs;
 int oc_bit(const char *p);
 int oc_touch_mode(const char *p);
+int oc_usb_policy(const char *p);
 int oc_touch_unlocks_lvds(const char *p);
 int oc_nvram_value(const char *p);
 int oc_metadata_mode(const char *text, unsigned *mode, unsigned *uid, unsigned *gid);

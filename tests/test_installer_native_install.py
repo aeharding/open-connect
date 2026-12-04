@@ -725,6 +725,37 @@ class NativeInstall(unittest.TestCase):
                 (data / "snapshots" / snap_mod / "sm-wcp.conf").read_text(),
             )
 
+            # Mode 2 (Wireless only) wraps usbmgr.so in BOTH sm-normal.conf and sm-wcp.conf
+            # even when wireless=0 and aa-wireless=0; invalid value 3 is rejected.
+            p_pw2_on, r_pw2_on = self._call_api(
+                api_bin, set_sess, snap_mod, "set", "prefer-wireless", "0", "2", env=env
+            )
+            self.assertEqual(p_pw2_on.returncode, 0, (r_pw2_on, p_pw2_on.stderr))
+            self.assertEqual(r_pw2_on["preferWireless"], 2)
+            self.assertEqual(r_pw2_on["preferWirelessCurrent"], 0)
+            self.assertTrue(r_pw2_on["restart"])
+            snap_pw2_on = r_pw2_on["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    "/tmp/open-connect/feature/usbmgr.so",
+                    (data / "snapshots" / snap_pw2_on / prof).read_text(),
+                )
+            p_pw_bad, _ = self._call_api(
+                api_bin, set_sess, snap_pw2_on, "set", "prefer-wireless", "2", "3", env=env
+            )
+            self.assertNotEqual(p_pw_bad.returncode, 0)
+            p_pw2_off, r_pw2_off = self._call_api(
+                api_bin, set_sess, snap_pw2_on, "set", "prefer-wireless", "2", "0", env=env
+            )
+            self.assertEqual(p_pw2_off.returncode, 0, (r_pw2_off, p_pw2_off.stderr))
+            self.assertEqual(r_pw2_off["preferWireless"], 0)
+            snap_mod = r_pw2_off["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertNotIn(
+                    "/tmp/open-connect/feature/usbmgr.so",
+                    (data / "snapshots" / snap_mod / prof).read_text(),
+                )
+
             # Toggling hud-nav 0 -> 1 -> 0 updates config and reports hudNav/hudNavCurrent.
             p_hn_on, r_hn_on = self._call_api(
                 api_bin, set_sess, snap_mod, "set", "hud-nav", "0", "1", env=env
@@ -3072,9 +3103,20 @@ class NativeInstall(unittest.TestCase):
                 ).returncode,
                 0,
             )
+            (vol / "open-connect.prefs").write_text("OCPREFS1\nprefer-wireless=2\n")
+            p_pw_im2, r_pw_im2 = self._call_api(
+                api_bin, set_sess, snap4_pw0, "import", "prefs", env=env_wl
+            )
+            self.assertEqual(p_pw_im2.returncode, 0, (r_pw_im2, p_pw_im2.stderr))
+            self.assertEqual(r_pw_im2["preferWireless"], 2)
+            snap4_pw2 = r_pw_im2["revision"]
+            self.assertIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap4_pw2 / "sm-normal.conf").read_text(),
+            )
             (vol / "open-connect.prefs").write_text("OCPREFS1\nprefer-wireless=1\n")
             p_pw_im1, r_pw_im1 = self._call_api(
-                api_bin, set_sess, snap4_pw0, "import", "prefs", env=env_wl
+                api_bin, set_sess, snap4_pw2, "import", "prefs", env=env_wl
             )
             self.assertEqual(p_pw_im1.returncode, 0, (r_pw_im1, p_pw_im1.stderr))
             self.assertEqual(r_pw_im1["preferWireless"], 1)

@@ -648,11 +648,11 @@ int oc_factory_wireless(int root, const char *root_path) {
     return (wrc<0 || wrc>=126) ? 2 : (wrc==2 ? 0 : 1);
 }
 
-static char *oc_static_val(const char *v, int allow_touch) {
+static char *oc_static_val(const char *v, int max_val) {
     if (oc_equal(v,"0")) return "0";
     if (oc_equal(v,"1")) return "1";
-    if (allow_touch && oc_equal(v,"2")) return "2";
-    if (allow_touch && oc_equal(v,"3")) return "3";
+    if (max_val>=2 && oc_equal(v,"2")) return "2";
+    if (max_val>=3 && oc_equal(v,"3")) return "3";
     return 0;
 }
 
@@ -698,7 +698,7 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
         for (unsigned i=0; i<14; ++i) {
             if (!oc_equal(k,skeys[i])) continue;
             if (seen_scalar&(1u<<i)) return 0;
-            char *sv=oc_static_val(v,i==11);
+            char *sv=oc_static_val(v,i==11?3:i==9?2:1);
             if (!sv) return 0;
             seen_scalar|=1u<<i;
             if (!oc_equal(*slots[i],sv)) chg|=1u<<i;
@@ -709,7 +709,7 @@ int oc_prefs_preset_apply(char *text, unsigned bytes, const OcCatalog *cat, OcPr
         if (matched) continue;
         if (!oc_prefix(k,"service.")) return 0;
         const char *sid=k+8;
-        char *sv=oc_static_val(v,0);
+        char *sv=oc_static_val(v,1);
         if (!sv) return 0;
         for (unsigned i=0; i<cat->count; ++i) {
             if (!oc_equal(sid,cat->rows[i].id)) continue;

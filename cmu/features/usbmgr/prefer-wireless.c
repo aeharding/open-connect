@@ -64,6 +64,7 @@ struct udev_device;
 
 extern int oc_test_flag_cp(void);
 extern int oc_test_flag_aa(void);
+extern int oc_test_flag_all(void);
 extern size_t oc_test_read_cmdline(char *buf, size_t cap);
 extern int oc_test_probe_aoa(const char *devnode, uint16_t *proto_out, int *err_out);
 extern int oc_test_classify_interfaces(const char *syspath);
@@ -252,6 +253,7 @@ typedef struct {
 typedef struct {
     uint32_t cp_en;
     uint32_t aa_en;
+    uint32_t blk_all;
     uint32_t wcp_loaded;
     uint32_t wcp_cnt;
     uint32_t wait_iters;
@@ -281,6 +283,7 @@ static uint32_t g_test_diag_writes;
 static int g_flags_init;
 static int g_cp_enabled;
 static int g_aa_enabled;
+static int g_block_all;
 
 static char g_wcp_serials[OC_WCP_SLOTS][OC_SERIAL_MAX];
 static uint32_t g_wcp_count;
@@ -542,6 +545,7 @@ static size_t format_usbmgr_diag(char buf[512], const oc_usbmgr_diag_snap_t *s) 
     size_t pos = 0u;
     pos = udiag_kv_u32(buf, 512u, pos, "cp_en", s->cp_en);
     pos = udiag_kv_u32(buf, 512u, pos, "aa_en", s->aa_en);
+    pos = udiag_kv_u32(buf, 512u, pos, "blk_all", s->blk_all);
     pos = udiag_kv_u32(buf, 512u, pos, "wcp_loaded", s->wcp_loaded);
     pos = udiag_kv_u32(buf, 512u, pos, "wcp_cnt", s->wcp_cnt);
     pos = udiag_kv_u32(buf, 512u, pos, "wait_iters", s->wait_iters);
@@ -620,6 +624,7 @@ static void usbmgr_diag_flush(int force) {
     pthread_mutex_lock(&g_lock);
     snap.cp_en = __atomic_load_n(&g_cp_enabled, __ATOMIC_RELAXED) ? 1u : 0u;
     snap.aa_en = __atomic_load_n(&g_aa_enabled, __ATOMIC_RELAXED) ? 1u : 0u;
+    snap.blk_all = __atomic_load_n(&g_block_all, __ATOMIC_RELAXED) ? 1u : 0u;
     snap.wcp_loaded = __atomic_load_n(&g_wcp_loaded, __ATOMIC_ACQUIRE) ? 1u : 0u;
     snap.wcp_cnt = g_wcp_count;
     snap.wait_iters = g_diag.wait_iters;
@@ -658,13 +663,15 @@ static void init_flags(int flush_on_init) {
 #ifdef OC_USBMGR_HOST_TEST
     int cp = oc_test_flag_cp() ? 1 : 0;
     int aa = oc_test_flag_aa() ? 1 : 0;
+    int blk_all = oc_test_flag_all() ? 1 : 0;
 #else
     int cp = access("/tmp/open-connect/feature/prefer-wireless-cp.on", OC_F_OK) == 0 ? 1 : 0;
     int aa = access("/tmp/open-connect/feature/prefer-wireless-aa.on", OC_F_OK) == 0 ? 1 : 0;
+    int blk_all = access("/tmp/open-connect/feature/prefer-wireless-all.on", OC_F_OK) == 0 ? 1 : 0;
 #endif
     /* Factory-WCP CMUs run sm_WCP.conf (passing '-a wcp' to sm_svclauncher) even
      * when Open Connect's wireless=0, so treat '-a wcp' as CP-active for coldplug. */
-    if (!cp && proc_cmdline_has_wcp()) {
+    if (!cp && !blk_all && proc_cmdline_has_wcp()) {
         cp = 1;
     }
     int did_init = 0;
@@ -672,6 +679,7 @@ static void init_flags(int flush_on_init) {
     if (!__atomic_load_n(&g_flags_init, __ATOMIC_RELAXED)) {
         __atomic_store_n(&g_cp_enabled, cp, __ATOMIC_RELAXED);
         __atomic_store_n(&g_aa_enabled, aa, __ATOMIC_RELAXED);
+        __atomic_store_n(&g_block_all, blk_all, __ATOMIC_RELAXED);
         __atomic_store_n(&g_flags_init, 1, __ATOMIC_RELEASE);
         did_init = 1;
     }
@@ -1187,11 +1195,13 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     init_flags(1);
     int cp_on = __atomic_load_n(&g_cp_enabled, __ATOMIC_RELAXED);
     int aa_on = __atomic_load_n(&g_aa_enabled, __ATOMIC_RELAXED);
+    int blk_all = __atomic_load_n(&g_block_all, __ATOMIC_RELAXED);
     int wcp_ready = __atomic_load_n(&g_wcp_loaded, __ATOMIC_ACQUIRE);
     /* Factory-WCP CMUs launch usbmgr.so with args="wcp" even when wireless=0;
      * SerialID_BufGetWCP is only ever invoked when jciUSBMGR has WCP enabled. */
-    int cp_active = cp_on || wcp_ready;
-    if (!cp_active && !aa_on) return 0;
+    int cp_active = blk_all || cp_on || wcp_ready;
+    int aa_active = blk_all || aa_on;
+    if (!cp_active && !aa_active) return 0;
     if (!dev) return 0;
 
     const char *syspath = udev_device_get_syspath(dev);
@@ -1309,7 +1319,8 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     }
     track_exposed = 1;
 
-    /* 1) Apple mobile device: match paired Wireless CarPlay USB serial (UDID). */
+    /* 1) Apple mobile device: block unconditionally in Wireless-only mode, or
+     *    match paired Wireless CarPlay USB serial (UDID) in Prefer-wireless mode. */
     if (oc_streq_ci(vid, "05ac")) {
         if (!cp_active || !is_apple_mobile_pid(pid)) {
             cache_allow = 1;
@@ -1317,6 +1328,11 @@ static int should_suppress_udev_device(struct udev_device *dev) {
                 check_wcp_gen = 1;
                 seen_wcp_gen = 0;
             }
+            goto commit_verdict;
+        }
+        if (blk_all) {
+            suppress = 1;
+            sup_kind = 1;
             goto commit_verdict;
         }
         const char *serial = udev_device_get_sysattr_value(usb_dev, "serial");
@@ -1359,7 +1375,7 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     }
 
     /* 2) Android AOA device: suppress before jciUSBMGR can issue AOA_START. */
-    if (!aa_on) {
+    if (!aa_active) {
         cache_allow = 1;
         goto commit_verdict;
     }
@@ -1636,6 +1652,7 @@ size_t oc_usbmgr_test_format_max(char buf[512]) {
     oc_usbmgr_diag_snap_t s;
     s.cp_en = 1u;
     s.aa_en = 1u;
+    s.blk_all = 1u;
     s.wcp_loaded = 1u;
     s.wcp_cnt = 14u;
     s.wait_iters = 0xffffffffu;
@@ -1658,6 +1675,7 @@ void oc_usbmgr_test_reset(void) {
     __atomic_store_n(&g_flags_init, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_cp_enabled, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_aa_enabled, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_block_all, 0, __ATOMIC_RELAXED);
     g_wcp_count = 0;
     g_wcp_gen = 0;
     __atomic_store_n(&g_wcp_loaded, 0, __ATOMIC_RELEASE);

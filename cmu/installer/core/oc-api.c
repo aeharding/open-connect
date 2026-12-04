@@ -209,11 +209,11 @@ static int oc_api_emit_status_view(int root, const char *root_path, int data, in
                                    int conflict, int removed_now) {
     int installed=0, retained=0, restart=removed_now, pending=empty_state, restart_fixed=0;
     int developer=0, uart_cur=0, ssh_cur=0, wl_cur=0, aa_cur=0, has_aa=0, aaw_cur=0, has_aaw=0, as_cur=0, has_as=0, ce_cur=0, has_ce=0, ch_cur=0, has_ch=0;
-    int so_cur=0, has_so=0, ml_cur=0, has_ml=0, hs_cur=0, has_hs=0, hn_cur=0, has_hn=0, pw_cur=0, has_pw=0, has_oc2=0;
+    int so_cur=0, has_so=0, ml_cur=0, has_ml=0, hs_cur=0, has_hs=0, hn_cur=0, has_hn=0, has_pw=0, has_oc2=0;
     int has_touch_cur=0, has_base_cur=0, has_pandora=0, has_base=0, has_wl=0;
     const char *rev="-", *notice="-", *touch="0", *warning="0", *uart="0", *owner_ssh="0";
     const char *key="-", *pandora="", *base="", *wireless="", *aa_touch="", *aa_wireless="", *autoshow="", *carplay_enhanced="", *carplay_hd="", *source_order="", *menu_loop="", *hold_scroll="", *hud_nav="", *prefer_wireless="";
-    const char *touch_cur="", *warning_cur="", *base_cur="", *sel_key="-";
+    const char *touch_cur="", *warning_cur="", *base_cur="", *pw_cur="0", *sel_key="-";
     char inst_ver[64], run_ver[64], fp[128], acc_sel[65];
     int has_acc_sel=oc_read_owned_hex64(ram,"access-selected",owner,group,0,acc_sel)==1;
     (void)oc_join(inst_ver,sizeof inst_ver,"","-");
@@ -277,7 +277,7 @@ static int oc_api_emit_status_view(int root, const char *root_path, int data, in
                 as_cur=oc_equal(v_snap.prefs.autoshow,"1"); ce_cur=oc_equal(v_snap.prefs.carplay_enhanced,"1");
                 ch_cur=oc_equal(v_snap.prefs.carplay_hd,"1"); so_cur=oc_equal(v_snap.prefs.source_order,"1");
                 ml_cur=oc_equal(v_snap.prefs.menu_loop,"1"); hs_cur=oc_equal(v_snap.prefs.hold_scroll,"1");
-                hn_cur=oc_equal(v_snap.prefs.hud_nav,"1"); pw_cur=oc_equal(v_snap.prefs.prefer_wireless,"1");
+                hn_cur=oc_equal(v_snap.prefs.hud_nav,"1"); pw_cur=v_snap.prefs.prefer_wireless;
                 touch_cur=touch; warning_cur=warning; base_cur=base; has_touch_cur=1; if (has_base) has_base_cur=1;
             } else if (sel_snap && *sel_snap && oc_snap_read(data,sel_snap,s_snap,0,0,0,1,settings_pkg)) {
                 s_snap_loaded=2; sel_wl=oc_equal(s_snap->prefs.wireless,"1");
@@ -286,7 +286,7 @@ static int oc_api_emit_status_view(int root, const char *root_path, int data, in
                 as_cur=oc_equal(s_snap->prefs.autoshow,"1"); ce_cur=oc_equal(s_snap->prefs.carplay_enhanced,"1");
                 ch_cur=oc_equal(s_snap->prefs.carplay_hd,"1"); so_cur=oc_equal(s_snap->prefs.source_order,"1");
                 ml_cur=oc_equal(s_snap->prefs.menu_loop,"1"); hs_cur=oc_equal(s_snap->prefs.hold_scroll,"1");
-                hn_cur=oc_equal(s_snap->prefs.hud_nav,"1"); pw_cur=oc_equal(s_snap->prefs.prefer_wireless,"1");
+                hn_cur=oc_equal(s_snap->prefs.hud_nav,"1"); pw_cur=s_snap->prefs.prefer_wireless;
                 touch_cur=s_snap->prefs.touch; warning_cur=s_snap->prefs.warning; has_touch_cur=1;
                 if (s_snap->prefs.is_oc2) { base_cur=s_snap->prefs.base; has_base_cur=1; }
                 if (has_acc_sel && oc_equal(acc_sel,sel_snap) && s_snap->has_access) {
@@ -323,7 +323,7 @@ static int oc_api_emit_status_view(int root, const char *root_path, int data, in
     if (has_ml && (oc_equal(menu_loop,"1")?1:0)!=ml_cur) restart=1;
     if (has_hs && (oc_equal(hold_scroll,"1")?1:0)!=hs_cur) restart=1;
     if (has_hn && (oc_equal(hud_nav,"1")?1:0)!=hn_cur) restart=1;
-    if (has_pw && (oc_equal(prefer_wireless,"1")?1:0)!=pw_cur) restart=1;
+    if (has_pw && !oc_equal(prefer_wireless,pw_cur)) restart=1;
 
     long sdir=oc_openat(OC_CWD,session_dir,OC_DIRECTORY,0);
     int vok=sdir>=0 && oc_read_version_file((int)sdir,0,run_ver);
@@ -410,7 +410,7 @@ static int oc_api_emit_status_view(int root, const char *root_path, int data, in
     }
     if (has_pw) {
         j_kv_raw(&j,"preferWireless",prefer_wireless);
-        j_kv_raw(&j,"preferWirelessCurrent",pw_cur?"1":"0");
+        j_kv_raw(&j,"preferWirelessCurrent",pw_cur);
     }
     j_kv_bool(&j,"completionReady",0);
     j_raw(&j,"}\n");
@@ -975,6 +975,7 @@ static __attribute__((noinline)) int oc_handle_fast_set(OcApiCtx *c) {
     if (oc_prepare_prefs_ctx(c,bs_path,&cat)!=OC_API_DONE) return OC_API_ERR;
     char **slot=0;
     int is_touch=oc_equal(c->arg,"touch");
+    int is_pw=oc_equal(c->arg,"prefer-wireless");
     if (is_touch) slot=&api_snap_a.prefs.touch;
     else if (oc_equal(c->arg,"warning")) slot=&api_snap_a.prefs.warning;
     else if (oc_equal(c->arg,"base")) slot=&api_snap_a.prefs.base;
@@ -993,8 +994,8 @@ static __attribute__((noinline)) int oc_handle_fast_set(OcApiCtx *c) {
         for (unsigned i=0; i<api_snap_a.prefs.svc_count; ++i)
             if (oc_equal(api_snap_a.prefs.svc_ids[i],c->arg)) { slot=&api_snap_a.prefs.svc_vals[i]; break; }
     }
-    if (!slot || !(is_touch?oc_touch_mode(c->exp):oc_bit(c->exp)) ||
-        !(is_touch?oc_touch_mode(c->des):oc_bit(c->des))) return api_err(c,"invalid_setting");
+    if (!slot || !(is_touch?oc_touch_mode(c->exp):is_pw?oc_usb_policy(c->exp):oc_bit(c->exp)) ||
+        !(is_touch?oc_touch_mode(c->des):is_pw?oc_usb_policy(c->des):oc_bit(c->des))) return api_err(c,"invalid_setting");
     if (!oc_equal(*slot,c->exp)) return api_err(c,"stale_setting");
 
     if (oc_equal(c->exp,c->des)) {

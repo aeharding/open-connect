@@ -228,6 +228,9 @@ static int oc_stage(OcBoot *b) {
         if (!oc_package_copy(b,"usbmgr.so",b->stage,"usbmgr.so",0755)) return 0;
         if (cp_w && !oc_new_text(b->stage,"prefer-wireless-cp.on","1\n",0600)) return 0;
         if (aa_w && !oc_new_text(b->stage,"prefer-wireless-aa.on","1\n",0600)) return 0;
+    } else if (oc_equal(b->flags[17],"2")) {
+        if (!oc_package_copy(b,"usbmgr.so",b->stage,"usbmgr.so",0755) ||
+            !oc_new_text(b->stage,"prefer-wireless-all.on","1\n",0600)) return 0;
     }
     if (cp_e||cp_h) {
         const char *cpx=cp_e?(cp_h?"carplay-eh.xml":"carplay-e.xml"):"carplay-h.xml";

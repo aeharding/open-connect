@@ -1045,7 +1045,7 @@ static void *resampler_main(void *arg) {
                     g_rs_idle_wait = 1u;
                     g_rs_missed = 0u;
                 } else {
-                    g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us + 6000ULL,
+                    g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us, 6000ULL,
                                                                g_rs_phase_us);
                     int allow_emit = immediate || (!any_streaming && any_dirty) ||
                                      g_rs_last_emit_us == 0u ||
@@ -1266,8 +1266,8 @@ int SocketWriteData(int fd, void *io_array, int *io_count) {
         maybe_tag_touch_ac_vo(fd);
     }
     int rc = fn(fd, io_array, io_count);
-    /* Ignore normal non-blocking EAGAIN (11) / CoreUtils kWouldBlockErr (-6722); evict only failed fd. */
-    if (rc != 0 && rc != 11 && rc != -6722 && fd >= 0) {
+    /* Ignore normal non-blocking EAGAIN/EWOULDBLOCK (11); evict only the failed fd on real errors. */
+    if (rc != 0 && rc != 11 && fd >= 0) {
         evict_tos_cache_fd(fd);
     }
     return rc;
@@ -1713,7 +1713,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
                             }
                         }
                         g_rs_last_emit_us = now_us;
-                        g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us + 6000ULL,
+                        g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us, 6000ULL,
                                                                    g_rs_phase_us);
                         g_rs_missed = 0u;
                         g_rs_idle_wait = 0u;
@@ -1736,7 +1736,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
                 (void)pthread_cond_signal(&g_rs_cond);
             } else if (any_dirty && g_rs_idle_wait) {
                 g_rs_idle_wait = 0u;
-                g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us + 6000ULL,
+                g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us, 6000ULL,
                                                            g_rs_phase_us);
                 (void)pthread_cond_signal(&g_rs_cond);
             }
@@ -1853,7 +1853,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
             g_rs_tip_mask = tip_mask;
             g_rs_missed = 0u;
             g_rs_idle_wait = trans_need_tick ? 0u : 1u;
-            g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us + 6000ULL,
+            g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us, 6000ULL,
                                                        g_rs_phase_us);
             g_rs_active = 1u;
             rs_commit_trans = 1;

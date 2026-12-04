@@ -1641,12 +1641,14 @@ static void run_resample_math(void) {
     oc_rs_pll_t pll;
     memset(&pll, 0, sizeof(pll));
     assert(oc_rs_pll_is_locked(&pll) == 0);
+    /* Unlocked fallback paces at true 60 Hz (now_us + 16667), never adding min_gap_us. */
+    assert(oc_rs_pll_next_tick_us(&pll, 50000ULL, 6000ULL, 12000u) == 50000ULL + OC_RS_FRAME_US);
     oc_rs_pll_observe_frame(&pll, 0ULL);
     assert(oc_rs_pll_is_locked(&pll) == 0);
     oc_rs_pll_observe_frame(&pll, 16667ULL);
     assert(oc_rs_pll_is_locked(&pll) == 1);
-    /* base >= min_us branch: anchor=16667, phase=12000 -> base=28667 >= min_us=20000. */
-    assert(oc_rs_pll_next_tick_us(&pll, 20000ULL, 12000u) == 28667ULL);
+    /* base >= min_us branch: anchor=16667, phase=12000 -> base=28667 >= now+6000=20000. */
+    assert(oc_rs_pll_next_tick_us(&pll, 14000ULL, 6000ULL, 12000u) == 28667ULL);
 
     /* Reset wraparound across 0xfffffffe -> 0x00000000 never collides with unlocked sentinel. */
     pll.reset_gen = 0xfffffffeu;
@@ -1665,14 +1667,14 @@ static void run_resample_math(void) {
     /* Clean 16.667ms frame locks PLL. */
     oc_rs_pll_observe_frame(&pll, 1066667ULL);
     assert(oc_rs_pll_is_locked(&pll) == 1);
-    uint64_t next_tick = oc_rs_pll_next_tick_us(&pll, 1070000ULL, 12000u);
+    uint64_t next_tick = oc_rs_pll_next_tick_us(&pll, 1064000ULL, 6000ULL, 12000u);
     assert(next_tick == 1066667ULL + 12000ULL);
     /* 32-bit anchor_lo wraparound (~71.58 min uptime). */
     oc_rs_pll_reset(&pll);
     oc_rs_pll_observe_frame(&pll, 0x00000000fffff000ULL);
     oc_rs_pll_observe_frame(&pll, 0x000000010000311bULL); /* +16667 us across 2^32 boundary */
     assert(oc_rs_pll_is_locked(&pll) == 1);
-    uint64_t wrap_tick = oc_rs_pll_next_tick_us(&pll, 0x0000000100004000ULL, 12000u);
+    uint64_t wrap_tick = oc_rs_pll_next_tick_us(&pll, 0x0000000100002890ULL, 6000ULL, 12000u);
     assert(wrap_tick == 0x000000010000311bULL + 12000ULL);
 
     printf("resample_math passed\n");
@@ -1709,19 +1711,26 @@ static void run_resample_live(const char *diag_path, const char *diag_tmp) {
     usleep(18000);
     uint8_t hd_m2[12] = { 0, 1, 0xb6, 0x03, 0x26, 0x02, 1, 0, 0, 0, 0, 0 }; /* (950, 550) */
     assert(g_sym_post(hd_dev, hd_m2, 12) == 0);
-    usleep(40000);
-    pthread_mutex_lock(&g_m);
-    assert(g_nposted >= 3);
+    /* Bounded poll so TSan/CI scheduler jitter cannot flake before resampler flushes (950, 550). */
     uint16_t max_hd_x = 0u, max_hd_y = 0u;
-    for (int i = 0; i < g_nposted; ++i) {
-        uint16_t x = (uint16_t)((uint16_t)g_posted[i].data[2] | ((uint16_t)g_posted[i].data[3] << 8));
-        uint16_t y = (uint16_t)((uint16_t)g_posted[i].data[4] | ((uint16_t)g_posted[i].data[5] << 8));
-        if (x > max_hd_x) max_hd_x = x;
-        if (y > max_hd_y) max_hd_y = y;
+    for (int tries = 0; tries < 100; ++tries) {
+        pthread_mutex_lock(&g_m);
+        max_hd_x = 0u;
+        max_hd_y = 0u;
+        for (int i = 0; i < g_nposted; ++i) {
+            uint16_t x = (uint16_t)((uint16_t)g_posted[i].data[2] | ((uint16_t)g_posted[i].data[3] << 8));
+            uint16_t y = (uint16_t)((uint16_t)g_posted[i].data[4] | ((uint16_t)g_posted[i].data[5] << 8));
+            if (x > max_hd_x) max_hd_x = x;
+            if (y > max_hd_y) max_hd_y = y;
+        }
+        int n_now = g_nposted;
+        pthread_mutex_unlock(&g_m);
+        if (n_now >= 3 && max_hd_x >= 950u && max_hd_y >= 550u) break;
+        usleep(5000);
     }
+    assert(get_nposted() >= 3);
     assert(max_hd_x >= 950u && max_hd_x <= 1024u);
     assert(max_hd_y >= 550u && max_hd_y <= 608u);
-    pthread_mutex_unlock(&g_m);
     uint8_t hd_up[12] = { 0, 0, 0xb6, 0x03, 0x26, 0x02, 1, 0, 0, 0, 0, 0 };
     assert(g_sym_post(hd_dev, hd_up, 12) == 0);
 
@@ -1953,25 +1962,21 @@ static void run_touch_ac_vo(const char *diag_path, const char *diag_tmp) {
     assert(g_tos_calls == 5 && g_tos_last_fd == 12);
     pthread_mutex_unlock(&g_m);
 
-    /* 6. Normal non-blocking EAGAIN (11) / kWouldBlockErr (-6722) must NOT evict cache;
-     * real SocketWriteData error (-1) evicts ONLY the failed fd (leaving fd 10 cached!). */
+    /* 6. Normal non-blocking EAGAIN (11) must NOT evict cache; real SocketWriteData errors
+     * (-6722 kTimeoutErr / -1) evict ONLY the failed fd (leaving fd 10 cached!). */
     pthread_mutex_lock(&g_m);
     g_swd_rc = 11; /* EAGAIN */
     pthread_mutex_unlock(&g_m);
     assert(g_sym_socket_write_data(11, iov, &ioc) == 11);
-    pthread_mutex_lock(&g_m);
-    g_swd_rc = -6722; /* CoreUtils kWouldBlockErr */
-    pthread_mutex_unlock(&g_m);
-    assert(g_sym_socket_write_data(11, iov, &ioc) == -6722);
     pthread_mutex_lock(&g_m);
     g_swd_rc = 0;
     pthread_mutex_unlock(&g_m);
     assert(g_sym_socket_write_data(11, iov, &ioc) == 0); /* still cached! */
     pthread_mutex_lock(&g_m);
     assert(g_tos_calls == 5);
-    g_swd_rc = -1; /* real error on fd 11 -> evicts ONLY fd 11 */
+    g_swd_rc = -6722; /* CoreUtils kTimeoutErr on fd 11 -> evicts ONLY fd 11 */
     pthread_mutex_unlock(&g_m);
-    assert(g_sym_socket_write_data(11, iov, &ioc) == -1);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == -6722);
     pthread_mutex_lock(&g_m);
     g_swd_rc = 0;
     pthread_mutex_unlock(&g_m);

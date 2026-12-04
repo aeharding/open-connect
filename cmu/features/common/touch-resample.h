@@ -184,10 +184,12 @@ static inline int oc_rs_pll_read_anchor(const oc_rs_pll_t *pll, uint64_t *anchor
 }
 
 static inline uint64_t oc_rs_pll_next_tick_us(const oc_rs_pll_t *pll,
-                                              uint64_t min_us,
+                                              uint64_t now_us,
+                                              uint64_t min_gap_us,
                                               uint32_t phase_us) {
     uint64_t anchor = 0u;
     if (oc_rs_pll_read_anchor(pll, &anchor)) {
+        uint64_t min_us = now_us + min_gap_us;
         uint64_t base = anchor + (uint64_t)phase_us;
         if (base >= min_us) {
             uint64_t back = oc_rs_udiv64_u32(base - min_us, (uint32_t)OC_RS_FRAME_US, NULL);
@@ -200,7 +202,8 @@ static inline uint64_t oc_rs_pll_next_tick_us(const oc_rs_pll_t *pll,
                                           (uint32_t)OC_RS_FRAME_US, NULL);
         return base + steps * OC_RS_FRAME_US;
     }
-    return min_us + OC_RS_FRAME_US;
+    /* Unlocked fallback: true 60 Hz pacing from now_us (never add min_gap_us). */
+    return now_us + OC_RS_FRAME_US;
 }
 
 typedef struct {

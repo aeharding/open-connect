@@ -209,11 +209,32 @@ class NativeInstall(unittest.TestCase):
             b"#!/bin/sh\n"
             b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
             b"ifconfig wlan0 up\n"
-            b"if test ! -d /sys/kernel/debug/ieee80211 && /bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null; then\n"
-            b"    printf '1000\\n' > /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout 2>/dev/null || :\n"
-            b"    /bin/umount /sys/kernel/debug 2>/dev/null || :\n"
-            b"elif test -w /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout; then\n"
-            b"    printf '1000\\n' > /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout 2>/dev/null || :\n"
+            b"oc_dbg_mounted=0\n"
+            b"oc_dbg_ready=0\n"
+            b"if /bin/busybox grep -Fq ' /sys/kernel/debug debugfs ' /proc/self/mounts 2>/dev/null; then\n"
+            b"    oc_dbg_ready=1\n"
+            b"elif test -d /sys/kernel/debug && test ! -L /sys/kernel/debug && /bin/busybox mount -i -n -t debugfs none /sys/kernel/debug 2>/dev/null; then\n"
+            b"    oc_dbg_mounted=1\n"
+            b"    oc_dbg_ready=1\n"
+            b"fi\n"
+            b'if test "$oc_dbg_ready" = 1; then\n'
+            b"    oc_elp_try=0\n"
+            b'    while test "$oc_elp_try" -lt 20; do\n'
+            b"        oc_elp_ok=0\n"
+            b"        for oc_elp in /sys/kernel/debug/ieee80211/phy*/wl12xx/elp_timeout; do\n"
+            b'            if test -w "$oc_elp"; then\n'
+            b'                { printf \'1000\\n\' > "$oc_elp"; } 2>/dev/null && oc_elp_ok=1 || :\n'
+            b"            fi\n"
+            b"        done\n"
+            b'        if test "$oc_elp_ok" = 1; then\n'
+            b"            break\n"
+            b"        fi\n"
+            b"        oc_elp_try=$((oc_elp_try + 1))\n"
+            b"        /bin/busybox usleep 50000 2>/dev/null || break\n"
+            b"    done\n"
+            b'    if test "$oc_dbg_mounted" = 1; then\n'
+            b"        /bin/busybox umount -n /sys/kernel/debug 2>/dev/null || /bin/busybox umount -n -l /sys/kernel/debug 2>/dev/null || :\n"
+            b"    fi\n"
             b"fi\n"
             b"touch /var/run/start_wifi_ready\n"
         )
@@ -2330,6 +2351,59 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(
                 (data / "composed" / pkg9 / "start_wifi.sh").stat().st_mode & 0o777, 0o700
             )
+            # Negative 3: post-#411 start_wifi.sh (no DSCP, no elp_timeout) WITHOUT /tmp/open-connect-orig
+            # MUST fail closed with wireless_inputs_changed even on tmpfs, and succeed cleanly when
+            # /tmp/open-connect-orig/start_wifi.sh holds verified stock bytes!
+            sw_post411 = (
+                b"#!/bin/sh\n"
+                b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+                b"ifconfig wlan0 up\n"
+                b"touch /var/run/start_wifi_ready\n"
+            )
+            (data / "composed" / pkg9 / "start_wifi.sh").chmod(0o600)
+            sw_p.write_bytes(sw_post411)
+            mounts_p.write_text(
+                orig_mounts + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
+            )
+            p9p_fail, r9p_fail = self._call_api(
+                usb_leg_dscp / "api",
+                usb_leg_dscp,
+                snap9,
+                "install",
+                env={**env, "OC_TOUCH_WRONG_FS": "1"},
+            )
+            self.assertNotEqual(p9p_fail.returncode, 0, (r9p_fail, p9p_fail.stderr))
+            self.assertEqual(r9p_fail.get("error"), "wireless_inputs_changed", r9p_fail)
+            orig_dir_p9 = root / "tmp/open-connect-orig"
+            orig_dir_p9.mkdir(mode=0o700, exist_ok=True)
+            (orig_dir_p9 / "start_wifi.sh").write_bytes(sw_orig_b)
+            (orig_dir_p9 / "start_wifi.sh").chmod(0o755)
+            p9p_ok, r9p_ok = self._call_api(
+                usb_leg_dscp / "api",
+                usb_leg_dscp,
+                snap9,
+                "install",
+                env=env,
+            )
+            (orig_dir_p9 / "start_wifi.sh").unlink()
+            orig_dir_p9.rmdir()
+            mounts_p.write_text(orig_mounts)
+            sw_p.write_bytes(sw_orig_b)
+            self.assertEqual(p9p_ok.returncode, 0, (r9p_ok, p9p_ok.stderr))
+            self.assertTrue(r9p_ok.get("ok"), r9p_ok)
+            rec9 = (data / "record").read_text().strip().split("|")
+            pkg9, snap9 = rec9[3], rec9[5]
+            self.assertEqual(
+                (data / "composed" / pkg9 / "start_wifi.sh").read_bytes(), self._start_wifi_exp
+            )
+            # Verify /bin/sh -n syntax check on the composed start_wifi.sh emitted by oc-compose.c.
+            syn = subprocess.run(
+                ["/bin/sh", "-n", str(data / "composed" / pkg9 / "start_wifi.sh")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(syn.returncode, 0, syn.stderr)
 
             # 9b) Digest mismatch on an old composed wireless config (simulating an upgrade whose
             #     previous package had an older ap_profiles.xml transform digest, anchored in its

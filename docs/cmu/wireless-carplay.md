@@ -191,9 +191,13 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    syslog/stdout severity threshold.
 2. **Radio priority, ELP timeout, and native WMM isolation:** Loading
    `wl12xx.ko ap_ch_is_dominant=1` gives the CarPlay AP radio priority, and
-   raising `/sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout` from `20 ms`
-   to `1000 ms` right after `ifconfig wlan0 up` (mounting `debugfs` transiently
-   and immediately unmounting it so `/proc/self/mounts` stays clean) prevents
+   raising `/sys/kernel/debug/ieee80211/phy*/wl12xx/elp_timeout` from `20 ms`
+   to `1000 ms` at the end of composed `start_wifi.sh` right before
+   `touch /var/run/start_wifi_ready` (checking `/proc/self/mounts`, mounting
+   `debugfs` transiently via `/bin/busybox mount -i -n` only if absent, polling
+   briefly up to `1.0 s` if `wl1271_debugfs_init()` is still racing, and
+   unmounting via `/bin/busybox umount -n` with `-l` fallback so
+   `/proc/self/mounts` stays clean) prevents
    the WL128x radio from entering ELP micro-sleeps between active video frames
    without overriding AirPlay's native
    `SocketSetQoS` `IP_TOS` markings (`0x80` = `DSCP 0x20`/CS4 -> `AC_VI` for

@@ -42,7 +42,7 @@ Plug in a stock **TZT Arduino Nano 3.0 (ATmega328P, CH340 USB, 16 MHz, 5V)** int
 JLCPCB does not support unauthenticated share-cart links, so upload these **3 pre-generated, verified files** directly at **[https://cart.jlcpcb.com/quote](https://cart.jlcpcb.com/quote)**:
 
 1. **Gerber ZIP:** `fab/jlcpcb-gerbers.zip`
-2. **PCBA BOM:** `fab/bom-jlcpcb-pcba.csv` (39 grouped lines, 91 assembled parts, 100% live-stock LCSC codes)
+2. **PCBA BOM:** `fab/bom-jlcpcb-pcba.csv` (27 unique SKU lines, 91 assembled parts, 100% live-stock LCSC codes — zero duplicate-part warnings)
 3. **PCBA CPL:** `fab/cpl-jlcpcb-pcba.csv` (91 top-side placements: 77 SMD + 14 THT soldered-pad bounding-box centroids, with JLCPCB tape-and-reel rotation offsets applied)
 
 ### Exact JLCPCB Order Settings

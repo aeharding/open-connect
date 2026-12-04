@@ -2721,18 +2721,31 @@ def generate_boms(parts: list[Part]) -> None:
         groups.setdefault(key, []).append(p)
 
     # 1. Primary JLCPCB PCBA Upload BOM (upload directly to https://cart.jlcpcb.com/quote!)
-    #    IMPORTANT: Excludes non-soldered clip-on jumper shunts so JLCPCB matches 100% of designators to CPL!
+    #    IMPORTANT:
+    #    - Excludes non-soldered clip-on jumper shunts so JLCPCB matches 100% of designators to CPL!
+    #    - Grouped strictly 1 row per unique LCSC SKU so JLCPCB never flags "Multiple lines matched to the same part"!
+    jlc_sku_groups: dict[tuple, list[Part]] = {}
+    for p in parts:
+        if not p.in_bom:
+            continue
+        sku_key = (p.lcsc, p.footprint.split(":")[-1], p.mpn)
+        jlc_sku_groups.setdefault(sku_key, []).append(p)
+
     jlc_pcba_lines = ["Comment,Designator,Footprint,LCSC Part #"]
+    for (lcsc, fp, mpn), plist in sorted(jlc_sku_groups.items(), key=lambda kv: kv[1][0].ref):
+        refs_comma = ",".join(p.ref for p in plist)
+        unique_vals = list(dict.fromkeys(p.value for p in plist))
+        comment = unique_vals[0] if len(unique_vals) == 1 else mpn
+        jlc_pcba_lines.append(f'"{comment}","{refs_comma}","{fp}","{lcsc}"')
+
     lcsc_lines = ["Comment,Designator,Footprint,Qty,LCSC Part #,Tier,Mount,MPN,Description"]
     dk_lines = ["Comment,Designator,Footprint,Qty,DigiKey Part #,MPN,Description"]
     total_board_parts = 0
     for (val, fp, mpn, lcsc, dk, tier, mount), plist in sorted(groups.items(), key=lambda kv: kv[1][0].ref):
-        refs_comma = ",".join(p.ref for p in plist)
         refs_space = " ".join(p.ref for p in plist)
         qty = len(plist)
         total_board_parts += qty
         desc = plist[0].desc.replace(",", ";")
-        jlc_pcba_lines.append(f'"{val}","{refs_comma}","{fp}","{lcsc}"')
         lcsc_lines.append(f'"{val}","{refs_space}","{fp}",{qty},"{lcsc}","{tier}","{mount}","{mpn}","{desc}"')
         dk_lines.append(f'"{val}","{refs_space}","{fp}",{qty},"{dk}","{mpn}","{desc}"')
 
@@ -2740,7 +2753,7 @@ def generate_boms(parts: list[Part]) -> None:
     (fab_dir / "bom-lcsc.csv").write_text("\n".join(lcsc_lines) + "\n")
     (fab_dir / "bom-digikey.csv").write_text("\n".join(dk_lines) + "\n")
 
-    print(f"Generated Rev 2.0 JLCPCB Turnkey BOMs ({len(groups)} BOM lines, {total_board_parts} assembled parts) in {fab_dir}")
+    print(f"Generated Rev 2.0 JLCPCB Turnkey BOMs ({len(jlc_sku_groups)} unique SKU PCBA lines, {total_board_parts} assembled parts) in {fab_dir}")
 
 
 def main() -> int:

@@ -244,6 +244,7 @@ def build_parts() -> list[Part]:
             digikey="S7048-ND",
             jlc_type="Extended",
             jlc_mount="THT",
+            jlc_rot_offset=90.0,
             desc="1x15 2.54mm Female Header (Arduino Nano Pins 1-15)",
         )
     )
@@ -280,6 +281,7 @@ def build_parts() -> list[Part]:
             digikey="S7048-ND",
             jlc_type="Extended",
             jlc_mount="THT",
+            jlc_rot_offset=90.0,
             desc="1x15 2.54mm Female Header (Arduino Nano Pins 16-30)",
         )
     )
@@ -572,7 +574,7 @@ def build_parts() -> list[Part]:
             digikey="N/A (JLCPCB C165948)",
             jlc_type="Extended",
             jlc_mount="SMD",
-            jlc_rot_offset=180.0,
+            jlc_rot_offset=0.0,
             desc="HRO USB-C 16-pin 5A USB 2.0 Receptacle (Mazda CMU Port 1 Upstream)",
         )
     )
@@ -593,7 +595,7 @@ def build_parts() -> list[Part]:
             digikey="N/A (JLCPCB C165948)",
             jlc_type="Extended",
             jlc_mount="SMD",
-            jlc_rot_offset=180.0,
+            jlc_rot_offset=0.0,
             desc="HRO USB-C 16-pin 5A USB 2.0 Receptacle (PC Wired Host Upstream)",
         )
     )
@@ -614,7 +616,7 @@ def build_parts() -> list[Part]:
             digikey="N/A (JLCPCB C165948)",
             jlc_type="Extended",
             jlc_mount="SMD",
-            jlc_rot_offset=180.0,
+            jlc_rot_offset=0.0,
             desc="HRO USB-C 16-pin 5A Receptacle (Keep-Alive Charge 5V/3A Input)",
         )
     )
@@ -688,6 +690,7 @@ def build_parts() -> list[Part]:
             digikey="S1011EC-02-ND",
             jlc_type="Extended",
             jlc_mount="THT",
+            jlc_rot_offset=90.0,
             desc="2-pin 2.54mm male header: CLOSED=RUN (block macOS DTR reset), OPEN=FLASH",
         )
     )
@@ -708,6 +711,7 @@ def build_parts() -> list[Part]:
             digikey="S1011EC-02-ND",
             jlc_type="Extended",
             jlc_mount="THT",
+            jlc_rot_offset=90.0,
             desc="2-pin 2.54mm male header: CLOSED ONLY for host-unplugged standalone pushbutton use",
         )
     )
@@ -1105,7 +1109,7 @@ def build_parts() -> list[Part]:
             pins={"1": "BOARD_5V", "2": "GND"},
             sch_x=218.44, sch_y=325.12, pcb_x=4.6, pcb_y=55.2, pcb_ang=270.0,
             mpn="MVK 16V470 8*10", lcsc="C165531", digikey="PCE4058CT-ND",
-            jlc_type="Extended", jlc_mount="SMD", jlc_rot_offset=180.0,
+            jlc_type="Extended", jlc_mount="SMD", jlc_rot_offset=0.0,
             desc="470uF 16V SMD Electrolytic D8x10mm (BOARD_5V Bulk Reservoir)",
         )
     )

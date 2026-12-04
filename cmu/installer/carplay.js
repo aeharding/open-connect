@@ -30,6 +30,9 @@ var ocCarPlay = (function (fw, win) {
   var reverseResumeSeq = 0;
   var connectBoundarySeq = 0;
   var skipConnectUntil = 0;
+  var reclaimUntil = 0;
+  var reclaimCount = 0;
+  var lastReclaim = 0;
 
   var api = {
     busy: 0,
@@ -107,10 +110,49 @@ var ocCarPlay = (function (fw, win) {
     connectBoundarySeq = seqNum;
   }
 
+  function clearSkip() {
+    skipConnectUntil = 0;
+    reclaimUntil = 0;
+    reclaimCount = 0;
+    lastReclaim = 0;
+  }
+
   function suppressPendingConnect() {
     clearConnectingAlert();
     skipConnectUntil = Date.now() + 60000;
+    reclaimUntil = skipConnectUntil;
+    reclaimCount = 0;
+    lastReclaim = 0;
     stop();
+  }
+
+  function tryReclaimNativeCarPlay() {
+    var now = Date.now();
+    if (!reclaimUntil || now >= reclaimUntil || reclaimCount >= 3) {
+      reclaimUntil = 0;
+      reclaimCount = 0;
+      return;
+    }
+    if (reclaimCount > 0 && now - lastReclaim < 1000) {
+      return;
+    }
+    if (
+      (focusList && focusList[0] && /^(backupparking|phone)$/.test(focusList[0].id)) ||
+      (typeof fw.getCurrentApp === "function" && /^(backupparking|phone)$/.test(fw.getCurrentApp())) ||
+      typeof fw.sendEventToMmui !== "function"
+    ) {
+      return;
+    }
+    reclaimCount++;
+    lastReclaim = now;
+    if (reclaimUntil > now + 3000) {
+      reclaimUntil = now + 3000;
+    }
+    try {
+      fw.sendEventToMmui("common", "Global.IntentHome");
+    } catch (err) {
+      reclaimUntil = 0;
+    }
   }
 
   function observeContext(uiaId, ctxtId, params, fromFocus, ctxSeq) {
@@ -149,6 +191,9 @@ var ocCarPlay = (function (fw, win) {
     } else if (uiaId !== "backupparking") {
       reverseResumeApp = "";
       reverseResumeSeq = 0;
+    }
+    if (uiaId === "carplay" && ctxtId === "CarPlayUI") {
+      tryReclaimNativeCarPlay();
     }
   }
 
@@ -224,14 +269,17 @@ var ocCarPlay = (function (fw, win) {
 
     if (msg.uiaId === "carplay" && msgId === "TimedSbn_CarplaySessionFailure") {
       clearConnectingAlert();
-      skipConnectUntil = 0;
+      clearSkip();
     }
 
     if (msg.uiaId === "carplay" && msgId === "SendCPSessionState" && payload) {
       if (payload.state === false) {
+        var hadLive = !!liveDevice;
         stop();
         clearConnectingAlert();
-        skipConnectUntil = 0;
+        if (hadLive) {
+          clearSkip();
+        }
         liveDevice = "";
         armed = saveMarker("A");
         firstConnection = false;
@@ -250,14 +298,22 @@ var ocCarPlay = (function (fw, win) {
         clearConnectingAlert();
         liveDevice = deviceKey;
         var wasArmed = armed;
-        var skipped = !!(skipConnectUntil && Date.now() < skipConnectUntil);
+        var now = Date.now();
+        var skipped = !!(skipConnectUntil && now < skipConnectUntil);
         skipConnectUntil = 0;
+        if (skipped) {
+          reclaimUntil = Math.min(reclaimUntil || now + 6000, now + 6000);
+        } else {
+          reclaimUntil = 0;
+          reclaimCount = 0;
+          lastReclaim = 0;
+        }
         armed = false;
         if (saveMarker("C") && wasArmed && !skipped && (!firstConnection || !inputCount)) {
           var tmplt = fw._currTmpltInstance;
           edge = msg._cp;
           edge.origin = api.copy(tmplt && tmplt.contextInfo);
-          ttlTimer = setTimeout(stop, Math.max(0, edge.end - Date.now()));
+          ttlTimer = setTimeout(stop, Math.max(0, edge.end - now));
         }
         firstConnection = false;
       }
@@ -335,6 +391,11 @@ var ocCarPlay = (function (fw, win) {
     wrap(fw, "sendEventToMmui", function (uiaId, eventId) {
       if (connectingAlert && uiaId === "common" && eventId === "Global.IntentHome") {
         suppressPendingConnect();
+      } else if (
+        (uiaId === "system" && eventId === "SelectCarPlay") ||
+        (uiaId === "carplay" && typeof eventId === "string" && eventId && eventId.indexOf("Global.") !== 0)
+      ) {
+        clearSkip();
       }
     });
   }

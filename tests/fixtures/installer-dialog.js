@@ -13,7 +13,22 @@ assert.equal(f.fw.common.handleControllerEvent,f.oldInput);assert.equal(f.fw.com
 ui.about(f.fw,f.version,()=>{});assert.match(f.dialog.props.text1,/Open Connect/);f.pick('done');
 ui.confirmUninstall(f.fw,false,()=>{});assert.deepEqual(Object.values(f.dialog.props.buttonConfig).map(b=>b.appData),['cancel','uninstall']);
 f.pick('cancel');assert.equal(f.fw.common._openConnectDialog,undefined);
-console.log('Installed dialog helper: native input, progress, About and uninstall lifecycle passed');
+// Translucent connecting overlay: style14, fullScreen:false (DialogBG_Style01), top != 0px, Home untouched, goBack cancels.
+let connCancelled=0;
+const conn=ui.connecting(f.fw,'Connecting Pixel 7a',()=>{connCancelled+=1;});
+assert.ok(conn);
+assert.equal(f.dialog.props.contentStyle,'style14');
+assert.equal(f.dialog.props.fullScreen,false);
+assert.equal(f.dialog.props.text1,'Connecting Pixel 7a');
+assert.notEqual(f.dialog.divElt.style.top,'0px','connecting scrim must preserve 64px StatusBar');
+assert.equal(f.fw.common.handleControllerEvent('cw',false),undefined);
+assert.equal(conn.update('Connecting Pixel 8'),true);
+assert.equal(f.dialog.props.text1,'Connecting Pixel 8');
+f.fw.common.handleControllerEvent('goBack',false);
+assert.equal(connCancelled,1,'goBack must cancel translucent connecting overlay');
+assert.equal(f.dialog,undefined);
+assert.equal(f.fw.common.handleControllerEvent,f.oldInput);
+console.log('Installed dialog helper: native input, progress, connecting scrim, About and uninstall lifecycle passed');
 for(const event of ['Global.StartHelp','Global.StartExamples']){
  const x=fixture(path.dirname(process.argv[2]));x.install();const helper=x.ctx.OpenConnectInstaller,home=x.armHome();
  assert.equal(helper.claim(x.fw),true);const progress=helper.progress(x.fw,'Applying','Keep power on',()=>{});

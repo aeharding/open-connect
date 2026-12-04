@@ -1379,13 +1379,14 @@ esac
                 logged.index("OpenConnectCtl string:connect"),
             )
 
-            # 3. aa|disconnect emits OpenConnectCtl("disconnect", id, "") and calls DisconnectAll.
+            # 3. aa|disconnect emits OpenConnectCtl("disconnect", id, "") WITHOUT calling
+            #    DisconnectAll (preserves active Bluetooth HFP calls!).
             calls_log.unlink(missing_ok=True)
             hdr, data = post(sess / "token", f"{tok}|-|aa|disconnect|3|-")
             self.assertEqual(data, {"ok": True, "id": 3})
             logged = calls_log.read_text()
             self.assertIn("com.jci.aapa.OpenConnectCtl string:disconnect uint32:3 string:", logged)
-            self.assertIn("com.jci.bca.DisconnectAll", logged)
+            self.assertNotIn("com.jci.bca.DisconnectAll", logged)
 
             # 4. Failure & security edge cases (B4, B5, I1, I2, I6):
             # 4a. Phone name containing "boolean false" cannot spoof GetConnectDeviceInfo (I2).

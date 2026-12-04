@@ -435,14 +435,18 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
     }
 
     if (oc_equal(action, "disconnect")) {
-        /* jciBCA exposes only global DisconnectAll; emit OpenConnectCtl
-         * "disconnect" first so wireless.c drops TCP :5277 and enters yield. */
+        /* Tear down only AA projection via OpenConnectCtl("disconnect") so
+         * wireless.c closes TCP :5277 / 0xaa02 and enters manual-disconnect
+         * hold WITHOUT calling jciBCA.DisconnectAll (which would drop active
+         * Bluetooth HFP phone calls). Poll briefly for AA session teardown. */
         int sig_ok = aa_dbus_signal("disconnect", (unsigned)id, "");
-        int ok = aa_dbus_send("--address=unix:path=/tmp/dbus_hmi_socket",
-                              "--dest=com.jci.bca", "/com/jci/bca",
-                              "com.jci.bca.DisconnectAll", 0, 0,
-                              aa_out_buf, sizeof aa_out_buf);
-        if (!sig_ok || !ok) return aa_write("{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
+        if (!sig_ok) return aa_write("{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
+        unsigned poll_ms = aa_poll_ms();
+        if (poll_ms > 150u) poll_ms = 150u;
+        for (unsigned t = 0; t < 6u; ++t) {
+            if (aa_query_aa_active() == 0) break;
+            oc_sleep_ms(poll_ms);
+        }
         return aa_write("{\"ok\":true,\"id\":") && aa_write(num) && aa_write("}\n");
     }
 

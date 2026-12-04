@@ -24,7 +24,10 @@ var OpenConnectInstaller = (function () {
     }
   }
 
-  function show(fw, title, text, buttons, done, settings, progress) {
+  function show(fw, title, text, buttons, done, settings, mode, initialFocus) {
+    var progress = mode === true || mode === "progress";
+    var connecting = mode === "connecting";
+    var spinner = progress || connecting;
     var host = fw._currTmpltInstance;
     var app = fw.getCurrentApp();
     var context = fw.getCurrCtxtId();
@@ -121,6 +124,17 @@ var OpenConnectInstaller = (function () {
         finish("cancel");
         return previousInput.apply(this, arguments);
       }
+      if (connecting) {
+        if (event === "goBack") {
+          finish("cancel");
+          return;
+        }
+        if (/^(touchActive|controllerActive|cw|ccw|lostFocus|(?:select|left|right|up|down)(?:Start|Hold)?|goBack(?:Start|Hold))$/.test(event)) {
+          return;
+        }
+        finish("cancel");
+        return previousInput.apply(this, arguments);
+      }
       if (event === "goBack") {
         finish("cancel");
         return;
@@ -138,7 +152,17 @@ var OpenConnectInstaller = (function () {
       return previousInput.apply(this, arguments);
     }
 
-    var props = progress
+    var props = connecting
+      ? {
+          contentStyle: "style14",
+          fullScreen: false,
+          text1: title,
+          meter: {
+            meterType: "indeterminate",
+            meterPath: "common/images/IndeterminateMeter_2.png"
+          }
+        }
+      : progress
       ? {
           contentStyle: "style27",
           fullScreen: true,
@@ -154,7 +178,7 @@ var OpenConnectInstaller = (function () {
           titleStyle: "titleStyle01",
           title: title,
           text1: text,
-          initialFocus: 0,
+          initialFocus: typeof initialFocus === "number" ? initialFocus : 0,
           buttonConfig: buttons,
           defaultSelectCallback: function (control, action) {
             if (control !== dialog) {
@@ -185,11 +209,16 @@ var OpenConnectInstaller = (function () {
     var previousInput = replace(common, "handleControllerEvent", input);
     var previousTransition = replace(common, "getCommonTransitionData", transition);
 
-    if (progress) {
-      dialog.divElt.style.top = "0px";
+    if (spinner) {
+      if (progress) {
+        dialog.divElt.style.top = "0px";
+      }
       var capture = function (event) {
         if (!eligible()) {
           finish("cancel");
+          return;
+        }
+        if (connecting && event && typeof event.clientY === "number" && event.clientY < 64) {
           return;
         }
         event.preventDefault();
@@ -201,8 +230,8 @@ var OpenConnectInstaller = (function () {
           document.removeEventListener(key, capture, true);
         });
       });
-      // Release pre-armed Home holds without firing callbacks.
-      if (home) {
+      // Release pre-armed Home holds without firing callbacks for blocking progress only.
+      if (progress && home) {
         ["selectCallback", "holdStartCallback", "holdStopCallback"].forEach(function (key) {
           replace(home.properties, key, function () {});
         });
@@ -240,7 +269,7 @@ var OpenConnectInstaller = (function () {
           if (title !== action) {
             dialog.setText1((title = action));
           }
-          if (text !== warning) {
+          if (progress && text !== warning) {
             dialog.setText2((text = warning));
           }
           return true;
@@ -274,8 +303,8 @@ var OpenConnectInstaller = (function () {
     );
   }
 
-  function message(fw, title, text, buttons, done) {
-    return show(fw, title, text, buttons, done, hostOverlay(fw));
+  function message(fw, title, text, buttons, done, initialFocus) {
+    return show(fw, title, text, buttons, done, hostOverlay(fw), false, initialFocus);
   }
 
   return {
@@ -283,8 +312,11 @@ var OpenConnectInstaller = (function () {
     release: release,
     foreign: foreign,
     message: message,
+    connecting: function (fw, text, done) {
+      return show(fw, text, "", null, done, hostOverlay(fw), "connecting");
+    },
     progress: function (fw, action, warning, suspended) {
-      return show(fw, action, warning, null, suspended, hostOverlay(fw), true);
+      return show(fw, action, warning, null, suspended, hostOverlay(fw), "progress");
     },
     about: function (fw, version, done) {
       return message(

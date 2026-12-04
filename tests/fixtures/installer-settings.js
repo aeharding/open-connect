@@ -28,6 +28,7 @@ const fw = {getCurrentApp: () => "syssettings", getCurrCtxtId: () => "SystemTab"
     instantiateTemplate(app, container, type, props) {
         assert.equal(type, "List2Tmplt"); assert.ok(app === "syssettings" || app === "system"); assert.equal(container, offscreen);
         const ctrl = props.List2Ctrl;
+        ctrl.setDataList = d => { ctrl.dataList = d; };
         ctrl.updateItems = (first,last) => {
             assert.ok(first>=0&&last>=first&&last<ctrl.dataList.items.length);
         };
@@ -864,20 +865,28 @@ idle();
   assert.deepEqual(stockSelects, ["SelectBluetooth"]);
 
   // 1) Opening Devices -> Android Auto sets status bar "Android Auto", uses CarPlay noTitle +
-  //    normal 35px font (no smallItemText), and settles cleanly if reply arrives pre-settle.
+  //    normal 35px font (no smallItemText), and updates in place without destroying/recreating List2Tmplt
+  //    or aborting an in-flight entry slide.
+  const pagesBeforeAaOpen = pages.length;
   devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  assert.equal(pages.length, pagesBeforeAaOpen + 1);
+  const firstAaPage = pages.at(-1);
   assert.deepEqual(sbCalls.at(-1), ["name", "Android Auto"]);
-  assert.equal(pages.at(-1).ctrl.titleConfiguration, "noTitle");
-  assert.equal(pages.at(-1).ctrl.smallItemText, undefined);
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].text1, "Show Android Auto");
-  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, true);
-  assert.equal(pages.at(-1).ctrl.dataList.items[1].text1, "Loading devices...");
+  assert.equal(firstAaPage.ctrl.titleConfiguration, "noTitle");
+  assert.equal(firstAaPage.ctrl.smallItemText, undefined);
+  assert.equal(firstAaPage.ctrl.dataList.items[0].text1, "Show Android Auto");
+  assert.equal(firstAaPage.ctrl.dataList.items[0].disabled, true);
+  assert.equal(firstAaPage.ctrl.dataList.items[1].text1, "Loading devices...");
   assert.ok(devCb);
   devCb(null);
+  assert.equal(pages.length, pagesBeforeAaOpen + 1, "Same-view load reply must update List2Ctrl in place without DOM recreate");
+  assert.equal(animations.size, 1, "Same-view load reply must NOT abort in-flight 400 ms entry slide");
   settle();
+  assert.equal(pages.at(-1), firstAaPage);
   assert.equal(pages.at(-1).ctrl.dataList.items[1].text1, "Unable to load devices");
   assert.equal(pages.at(-1).ctrl.dataList.items[2].appData, "retry");
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "retry");
+  assert.equal(pages.length, pagesBeforeAaOpen + 1, "Retry must update in place");
   assert.equal(pages.at(-1).ctrl.dataList.items[1].text1, "Loading devices...");
 
   // 2) Successful load filters out wcp:true iPhones, sorts connected first, uses style02 +
@@ -893,6 +902,7 @@ idle();
       {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false}
     ]
   });
+  assert.equal(pages.length, pagesBeforeAaOpen + 1, "Device list arrival must update existing List2Ctrl in place");
   let aaCtrl = pages.at(-1).ctrl;
   assert.deepEqual(Array.from(aaCtrl.dataList.items, r => r.appData), ["show", "dev:3", "dev:4", "addDevice"]);
   assert.equal(aaCtrl.dataList.items[0].disabled, true);
@@ -902,8 +912,9 @@ idle();
   assert.equal(aaCtrl.dataList.items[1].image1, "");
 
   // 3) Tapping a phone slides into the CarPlay-parity Device subpage (title=phone name,
-  //    Connect + Enable Android Auto). With carplayActive, Connect asks confirmation, shows
-  //    native progress spinner, and handles failure cleanly.
+  //    Connect + Enable Android Auto). With carplayActive, Connect asks confirmation (initialFocus=1),
+  //    shows translucent style14 connecting scrim (fullScreen:false, StatusBar visible, goBack-cancelable),
+  //    and handles failure cleanly.
   aaCtrl.selectCallback(aaCtrl, "dev:3");
   settle();
   aaCtrl = pages.at(-1).ctrl;
@@ -915,29 +926,38 @@ idle();
 
   aaCtrl.selectCallback(aaCtrl, "connect");
   assert.equal(modal.props.title, "Switch to Android Auto?");
+  assert.equal(modal.props.initialFocus, 1, "Switch confirm dialog must focus Connect button (factory parity)");
   assert.match(modal.props.text1, /Disconnects Apple CarPlay and connects Pixel 7a/);
   confirm("apply");
   assert.equal(connCalls.length, 1);
   assert.equal(connCalls[0][0], 3);
-  assert.equal(modal.props.contentStyle, "style27");
-  assert.equal(modal.props.text1, "Connecting...");
-  // Back is swallowed while progress spinner is active.
+  assert.equal(modal.props.contentStyle, "style14");
+  assert.equal(modal.props.fullScreen, false);
+  assert.equal(modal.props.text1, "Connecting Pixel 7a");
+  assert.notEqual(modal.divElt.style.top, "0px");
+  // Back cancels connecting cleanly and restores interactive subpage.
   fw.sendEventToMmui("common", "Global.GoBack");
-  assert.equal(modal.props.text1, "Connecting...");
-  connCalls[0][1](null);
+  assert.equal(modal, null, "Global.GoBack must dismiss translucent connecting scrim");
+  assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
+
+  // Connect backend error shows Unable to connect cleanly.
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
+  confirm("apply");
+  assert.equal(connCalls.length, 2);
+  connCalls[1][1](null);
   assert.equal(modal.props.title, "Unable to connect");
   confirm("done");
 
-  // 4) Connect success closes spinner, slides back to DeviceList, and arms refresh;
-  //    active connection shows Android_Auto_Active.png and enables Show Android Auto.
+  // 4) Connect keeps translucent Connecting scrim open until real AA activation is confirmed,
+  //    then closes scrim and slides back to DeviceList with Android_Auto_Active.png already active!
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
   confirm("apply");
-  connCalls[1][1]({ok: true, id: 3, switched: true});
-  settle();
-  assert.equal(pages.at(-1).ctrl.titleConfiguration, "noTitle");
+  assert.equal(connCalls.length, 3);
+  connCalls[2][1]({ok: true, id: 3, switched: true});
+  assert.ok(modal && modal.props.contentStyle === "style14", "Connecting scrim must remain open until AA activates");
   devCb = null;
   idle();
-  assert.ok(devCb, "refreshTimer must reload devices after connect");
+  assert.ok(devCb, "Activation poll must query aaDevices while connecting");
   devCb({
     ok: true,
     aaActive: true,
@@ -948,6 +968,9 @@ idle();
       {id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}
     ]
   });
+  settle();
+  assert.equal(modal, null, "Connecting scrim must close once AA activation is confirmed");
+  assert.equal(pages.at(-1).ctrl.titleConfiguration, "noTitle");
   aaCtrl = pages.at(-1).ctrl;
   // Connected phone sorts first with stock Android_Auto_Active.png; Show Android Auto enabled.
   assert.deepEqual(Array.from(aaCtrl.dataList.items, r => r.appData), ["show", "dev:3", "dev:4", "addDevice"]);
@@ -995,8 +1018,9 @@ idle();
   assert.equal(devHost.divElt.style.display, "");
   assert.deepEqual(mmuiSent, [["system", "SelectAndroidAuto", undefined]]);
 
-  // Add New Device from Settings -> Devices closes overlay and sends syssettings SelectBluetooth.
+  // Re-entering Devices -> Android Auto renders cached device list on frame 0 (zero "Loading devices..." flash!).
   devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  assert.deepEqual(Array.from(pages.at(-1).ctrl.dataList.items, r => r.appData), ["show", "dev:3", "dev:4", "addDevice"]);
   settle();
   devCb({ok: true, aaActive: false, carplayActive: false, hfpDeviceId: 0, devices: []});
   mmuiSent = [];
@@ -1111,31 +1135,31 @@ idle();
   // H2: Voice/foreign/non-idle blocks input while open and blocks entry from Applications.
   fw._frameworkState = 0;
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
-  assert.equal(connCalls.length, 2, "Non-idle framework must block select()");
+  assert.equal(connCalls.length, 3, "Non-idle framework must block select()");
   fw._frameworkState = fw._FWK_STATE_IDLE;
 
   // M6: Declined showWait (e.g. VUI help dialog) must NOT set busy or call aaConnect.
   fw.common._vuiHelpDialog = {};
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
-  assert.equal(connCalls.length, 2, "Declined showWait must not dispatch aaConnect");
+  assert.equal(connCalls.length, 3, "Declined showWait must not dispatch aaConnect");
   delete fw.common._vuiHelpDialog;
 
-  // Normal Connect (no CarPlay active -> direct Connecting... spinner, no confirm modal).
+  // Normal Connect (no CarPlay active -> direct translucent style14 Connecting scrim, no confirm modal).
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
-  assert.equal(connCalls.length, 3);
-  assert.equal(modal.props.contentStyle, "style27");
-  assert.equal(modal.props.text1, "Connecting...");
-  connCalls[2][1]({ok: true, id: 3, switched: false});
-  settle();
-  // StatusMenu Available while open triggers live reload (once even if _messageTable delegates).
+  assert.equal(connCalls.length, 4);
+  assert.equal(modal.props.contentStyle, "style14");
+  assert.equal(modal.props.fullScreen, false);
+  assert.equal(modal.props.text1, "Connecting Pixel 7a");
+  connCalls[3][1]({ok: true, id: 3, switched: false});
+  // StatusMenu Available while waiting immediately triggers activation check (zero 1.5 s delay)!
   devCb = null;
   let statusLoads = 0;
   const origAaDevices = aaStore.aaDevices;
   aaStore.aaDevices = cb => { statusLoads += 1; return origAaDevices(cb); };
   sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
   aaStore.aaDevices = origAaDevices;
-  assert.equal(statusLoads, 1, "StatusMenu(androidauto) must trigger exactly one live reload");
-  assert.ok(devCb, "StatusMenu(androidauto) must refresh open AA menu");
+  assert.equal(statusLoads, 1, "StatusMenu(androidauto: Available) must trigger immediate activation check");
+  assert.ok(devCb, "StatusMenu(androidauto) must query aaDevices");
   devCb({
     ok: true,
     aaActive: true,
@@ -1143,6 +1167,8 @@ idle();
     hfpDeviceId: 3,
     devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]
   });
+  settle();
+  assert.equal(modal, null);
   assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
   // Add New Device from Applications opens Settings -> Devices tab cleanly.
   mmuiSent = [];
@@ -1151,6 +1177,13 @@ idle();
   assert.equal(mmuiSent[0][0], "common");
   assert.equal(mmuiSent[0][1], "Global.IntentSettingsTab");
   assert.equal(mmuiSent[0][2].payload.settingsTab, "Devices");
+
+  // Applications -> Android Auto jumps straight to stock AndroidAutoUI in 1 tap when AA is already Available!
+  appSelects = [];
+  appsListCtrl.properties.selectCallback(appsListCtrl, appAaItem.appData);
+  assert.equal(appSelects.length, 1, "Active AA must launch directly from Applications in 1 tap");
+  assert.equal(appSelects[0].appName, "androidauto");
+  assert.equal(fw.common._openConnectPage, undefined);
 
   // Detach restores exact stock disabled state for Applications -> Android Auto (Unavailable -> true).
   sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Unavailable"}}}});

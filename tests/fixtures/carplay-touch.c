@@ -10,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include "../../cmu/features/common/touch-resample.h"
 
 typedef int (*hid_set_prop_fn)(void *, void *, void *, void *);
 typedef int (*hid_deregister_fn)(void *);
@@ -18,10 +19,12 @@ typedef void (*ap_cmd_completion_fn)(int, void *, void *);
 typedef int (*ap_send_cmd_fn)(void *, void *, ap_cmd_completion_fn, void *);
 typedef void (*ap_set_delegate_fn)(void *, const void *);
 typedef int (*socket_read_data_fn)(int, void *, size_t, size_t *);
+typedef int (*socket_write_data_fn)(int, void *, int *);
 typedef int (*socket_transport_read_fn)(void *, size_t, size_t *, void *);
 typedef int (*netsocket_read_internal_fn)(void *, size_t, size_t, void *, size_t *, int, int32_t);
 typedef int (*screen_stream_process_data_fn)(void *, const void *, size_t, uint64_t, void *, void *, void *);
 typedef size_t (*format_max_fn)(char buf[768]);
+typedef void (*set_resample_fn)(int, int32_t, uint32_t, int32_t);
 
 /* Exported mock CoreFoundation Data helpers resolved by carplay-touch.so */
 struct MockCFData {
@@ -54,10 +57,12 @@ static hid_set_prop_fn g_sym_set_prop;
 static hid_deregister_fn g_sym_dereg;
 static ap_set_delegate_fn g_sym_set_del;
 static socket_read_data_fn g_sym_socket_read_data;
+static socket_write_data_fn g_sym_socket_write_data;
 static socket_transport_read_fn g_sym_socket_transport_read;
 static netsocket_read_internal_fn g_sym_netsocket_read_internal;
 static screen_stream_process_data_fn g_sym_screen_process;
 static format_max_fn g_sym_format_max;
+static set_resample_fn g_sym_set_resample;
 
 static int g_quickack_rc;
 static int g_quickack_calls;
@@ -65,6 +70,11 @@ static int g_quickack_one_calls;
 static int g_quickack_zero_calls;
 static int g_quickack_last_fd = -999;
 static int g_quickack_last_val = -999;
+static int g_tos_rc_by_fd[64];
+static int g_tos_calls;
+static int g_tos_last_fd = -999;
+static int g_swd_rc;
+static int g_swd_calls;
 static int g_srd_rc;
 static size_t g_srd_delta;
 static int g_str_rc;
@@ -92,6 +102,42 @@ uint32_t oc_test_now_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
+}
+
+uint64_t oc_test_now_us(void) {
+    if (__atomic_load_n(&g_fake_clock_enabled, __ATOMIC_ACQUIRE) != 0) {
+        return (uint64_t)__atomic_load_n(&g_fake_clock_ms, __ATOMIC_ACQUIRE) * 1000ULL;
+    }
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+}
+
+void oc_test_sleep_until_us(uint64_t target_us) {
+    uint64_t now = oc_test_now_us();
+    if (target_us > now) {
+        uint64_t dt = target_us - now;
+        if (dt > 25000ULL) dt = 25000ULL;
+        usleep((useconds_t)dt);
+    }
+}
+
+int oc_test_tag_touch_tos(int fd) {
+    pthread_mutex_lock(&g_m);
+    g_tos_calls++;
+    g_tos_last_fd = fd;
+    int rc = (fd >= 0 && fd < 64) ? g_tos_rc_by_fd[fd] : -1;
+    pthread_mutex_unlock(&g_m);
+    return rc;
+}
+
+static int mock_socket_write_data(int fd, void *io_array, int *io_count) {
+    (void)fd; (void)io_array; (void)io_count;
+    pthread_mutex_lock(&g_m);
+    int rc = g_swd_rc;
+    g_swd_calls++;
+    pthread_mutex_unlock(&g_m);
+    return rc;
 }
 
 int oc_test_set_quickack(int fd, int val) {
@@ -309,6 +355,7 @@ void *cp_lookup(void *handle, const char *name) {
     if (strcmp(name, "AirPlayReceiverSessionSendCommand") == 0) return (void *)mock_ap_send_cmd;
     if (strcmp(name, "AirPlayReceiverSessionSetDelegate") == 0) return (void *)mock_ap_set_delegate;
     if (strcmp(name, "SocketReadData") == 0) return (void *)mock_socket_read_data;
+    if (strcmp(name, "SocketWriteData") == 0) return (void *)mock_socket_write_data;
     if (strcmp(name, "SocketTransportRead") == 0) return (void *)mock_socket_transport_read;
     if (strcmp(name, "NetSocket_ReadInternal") == 0) return (void *)mock_netsocket_read_internal;
     if (strcmp(name, "NetSocket_GetNative") == 0) return (void *)mock_netsocket_get_native;
@@ -443,9 +490,10 @@ static void assert_diag_max_len_fits(void) {
     assert(strstr(max_buf, " dedup=4294967295 ") != NULL);
     assert(strstr(max_buf, " rtt1_cnt=4294967295 rtt1_sum=4294967295 rtt1_max=4294967295 ") != NULL);
     assert(strstr(max_buf,
-                  " qa=4294967295 vf=4294967295 vf25=4294967295 vf40=4294967295 "
+                  " qa=4294967295 vo=4294967295 vf=4294967295 vf25=4294967295 vf40=4294967295 "
                   "vf70=4294967295 vf150=4294967295 vfgap=4294967295 vpmax=4294967295 "
-                  "ts_ms=4294967295\n") != NULL);
+                  "ts_ms=4294967295 rs_on=1 rs_emit=4294967295 rs_skif=4294967295 "
+                  "rs_skdd=4294967295 rs_upcl=4294967295 pll=1\n") != NULL);
 }
 
 static void run_rtt1_separation(const char *diag_path, const char *diag_tmp) {
@@ -1478,6 +1526,257 @@ static void run_video_pacing(const char *diag_path, const char *diag_tmp) {
     printf("video_pacing passed\n");
 }
 
+static void run_resample_math(void) {
+    /* 1. Division & signed-shift helpers (positive, negative, zero, 64-bit). */
+    uint32_t rem = 99u;
+    assert(oc_rs_udiv64_u32(100000000000ULL, 16667u, &rem) == 5999880ULL);
+    assert(rem == 40ULL);
+    assert(oc_rs_udiv64_u32(42ULL, 0u, &rem) == 0ULL && rem == 0u);
+    assert(oc_rs_sdiv64_u32(-123456789LL, 1000u) == -123456LL);
+    assert(oc_rs_sdiv64_u32(123456789LL, 1000u) == 123456LL);
+    assert(oc_rs_sar_pow2(-32, 4u) == -2);
+    assert(oc_rs_sar_pow2(32, 4u) == 2);
+
+    /* 2. PWL interpolation strictly between real samples (positive & negative directions). */
+    oc_rs_finger_t f;
+    memset(&f, 0, sizeof(f));
+    oc_rs_finger_down(&f, 400u, 240u, 100000ULL);
+    /* Stationary pre-move repeat refreshes anchor timestamp without setting moved. */
+    assert(oc_rs_finger_move(&f, 400u, 240u, 120000ULL) == 0);
+    assert(f.moved == 0u && f.count == 1u && f.t_us[f.head] == 120000ULL);
+    /* First movement returns start_move = 1. */
+    assert(oc_rs_finger_move(&f, 360u, 200u, 140000ULL) == 1);
+    assert(f.moved == 1u && f.count == 2u);
+    assert(oc_rs_finger_move(&f, 320u, 160u, 160000ULL) == 0);
+    assert(f.count == 3u);
+
+    /* Evaluate at now=160000, L=10000 -> t_eval=150000 = midpoint between (140000,360,200) and (160000,320,160). */
+    uint16_t ox = 0u, oy = 0u;
+    oc_rs_finger_eval(&f, 160000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 340u && oy == 180u);
+    f.emit_x = ox;
+    f.emit_y = oy;
+
+    /* 3. Bounded extrapolation capped to min(max_pred=10ms, 0.6*dt_last=12ms) = 10ms.
+     * At now=185000, L=10000 -> t_eval=175000 (15ms past t_last=160000) -> clamped to +10ms -> -20px. */
+    oc_rs_finger_eval(&f, 185000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 300u && oy == 140u);
+    f.emit_x = ox;
+    f.emit_y = oy;
+
+    /* 4. Chromium monotonicity invariant: decelerating flick must NEVER snap backward.
+     * Suppose we already emitted ahead at x=300 (moving left, chord -40px), and now next
+     * real sample arrives at t=180000 with slower step x=305 (decelerated!). Evaluating
+     * t_eval=170000 yields ~312 which is RIGHTWARD against real leftward chord (-15px):
+     * dot product < 0 -> clamped to last emit (300, 140), zero opposite-direction flick! */
+    assert(oc_rs_finger_move(&f, 305u, 145u, 180000ULL) == 0);
+    oc_rs_finger_eval(&f, 180000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 300u && oy == 140u);
+
+    /* 5. UP resolution: repeat of last raw within 24ms stays forward/monotonic; >24ms holds emit. */
+    oc_rs_finger_up(&f, 305u, 145u, 190000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox <= 300u && oy <= 140u);
+    oc_rs_finger_up(&f, 305u, 145u, 220000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 300u && oy == 140u);
+
+    /* 6. Long hold (>60ms) re-anchors cleanly without velocity spike. */
+    assert(oc_rs_finger_move(&f, 310u, 150u, 260000ULL) == 1);
+    assert(f.count == 1u && f.vx_q12 == 0 && f.vy_q12 == 0);
+
+    /* 7. 60 Hz PLL outlier gating & reset_gen. */
+    oc_rs_pll_t pll;
+    memset(&pll, 0, sizeof(pll));
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    oc_rs_pll_observe_frame(&pll, 1000000ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    /* Burst (<14ms) and stall (>19ms) must NOT lock PLL. */
+    oc_rs_pll_observe_frame(&pll, 1005000ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    oc_rs_pll_observe_frame(&pll, 1050000ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    /* Clean 16.667ms frame locks PLL. */
+    oc_rs_pll_observe_frame(&pll, 1066667ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 1);
+    uint64_t next_tick = oc_rs_pll_next_tick_us(&pll, 1070000ULL, 12000u);
+    assert(next_tick == 1066667ULL + 12000ULL);
+    /* Reset unlocks immediately until a fresh clean pair arrives. */
+    oc_rs_pll_reset(&pll);
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    oc_rs_pll_observe_frame(&pll, 1083334ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    oc_rs_pll_observe_frame(&pll, 1100001ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 1);
+
+    printf("resample_math passed\n");
+}
+
+static void run_resample_live(const char *diag_path, const char *diag_tmp) {
+    run_resample_math();
+    void *mt_dev = (void *)0xA109;
+    register_mt_device(mt_dev);
+    g_sym_set_del(g_session_ptr, (const void *)0xD090);
+    g_sym_set_resample(1, 10000, 12000u, 10000);
+    reset_counts();
+    set_send_mode(0, 1); /* auto-complete */
+
+    /* Feed real-time ~16 ms video frames (15.5 ms sleep lands cleanly inside 14..19 ms
+     * even with macOS/CI timer slack) to lock the 60 Hz PLL. */
+    uint8_t frame[16] = { 0x67 };
+    for (int i = 0; i < 6; ++i) {
+        assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), (uint64_t)(i + 1),
+                                    NULL, NULL, NULL) == 0);
+        usleep(15500);
+    }
+
+    /* Phase 1: 50 Hz 2-finger MT drag -> immediate start_move + 60 Hz resampled ticks. */
+    uint8_t f2_down[12] = { 0, 1, 100, 0, 100, 0, 1, 1, 200, 0, 200, 0 };
+    assert(g_sym_post(mt_dev, f2_down, 12) == 0);
+    assert(get_nposted() == 1);
+
+    for (int i = 1; i <= 6; ++i) {
+        usleep(18000);
+        uint16_t x0 = (uint16_t)(100 + i * 20);
+        uint16_t x1 = (uint16_t)(200 + i * 20);
+        uint8_t mv[12] = {
+            0, 1, (uint8_t)(x0 & 0xffu), (uint8_t)(x0 >> 8), 100, 0,
+            1, 1, (uint8_t)(x1 & 0xffu), (uint8_t)(x1 >> 8), 200, 0
+        };
+        assert(g_sym_post(mt_dev, mv, 12) == 0);
+    }
+    usleep(15000);
+    int n_after_drag = get_nposted();
+    assert(n_after_drag >= 5); /* DOWN + start_move + multiple resampled 60 Hz ticks */
+
+    /* Check monotonic x0 across emitted 2-finger reports. */
+    pthread_mutex_lock(&g_m);
+    uint16_t prev_x0 = 0u;
+    for (int i = 0; i < n_after_drag; ++i) {
+        assert(g_posted[i].len == 12);
+        uint16_t x0 = (uint16_t)((uint16_t)g_posted[i].data[2] | ((uint16_t)g_posted[i].data[3] << 8));
+        assert(x0 >= prev_x0);
+        prev_x0 = x0;
+    }
+    pthread_mutex_unlock(&g_m);
+
+    /* Phase 2: Hold an in-flight command past a 60 Hz tick while fresh samples keep
+     * streaming active (rs_skif >= 1, g_rs_missed = 1), then complete it and verify
+     * resampler_main wakes immediately via g_rs_cond and emits the next point. */
+    set_send_mode(0, 0); /* hold completions */
+    reset_counts();
+    usleep(15000);
+    uint8_t mv7[12] = { 0, 1, 240, 0, 100, 0, 1, 1, 84, 1, 200, 0 }; /* x0=240, x1=340 */
+    assert(g_sym_post(mt_dev, mv7, 12) == 0);
+    wait_posted_and_comps(1, 1, 500); /* tick emits #0 and leaves g_inflight == 1 */
+    /* Keep stream fresh (< 23 ms) while holding g_inflight == 1 across at least one 60 Hz tick. */
+    for (int j = 1; j <= 3; ++j) {
+        usleep(10000);
+        uint16_t x0 = (uint16_t)(240 + j * 10);
+        uint16_t x1 = (uint16_t)(340 + j * 10);
+        uint8_t mvj[12] = {
+            0, 1, (uint8_t)(x0 & 0xffu), (uint8_t)(x0 >> 8), 100, 0,
+            1, 1, (uint8_t)(x1 & 0xffu), (uint8_t)(x1 >> 8), 200, 0
+        };
+        assert(g_sym_post(mt_dev, mvj, 12) == 0);
+    }
+    assert(get_nposted() == 1); /* tick(s) fired with g_inflight == 1 -> skipped & set g_rs_missed */
+    complete_one(0, 0);
+    wait_posted_and_comps(2, 2, 500); /* woke via g_rs_cond and emitted immediately */
+    complete_one(1, 0);
+
+    /* Phase 3: Finger UP repeats raw coordinate -> resolved cleanly, resampler stops. */
+    set_send_mode(0, 1);
+    uint8_t f2_up[12] = { 0, 0, 14, 1, 100, 0, 1, 0, 114, 1, 200, 0 }; /* x0=270, x1=370 */
+    assert(g_sym_post(mt_dev, f2_up, 12) == 0);
+
+    char buf[768];
+    wait_diag_kv(diag_path, diag_tmp, "up", 1u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "rs_on") == 1u);
+    assert(must_diag_u32(buf, "pll") == 1u);
+    assert(must_diag_u32(buf, "rs_emit") >= 3u);
+    assert(must_diag_u32(buf, "rs_skif") >= 1u);
+    assert(must_diag_u32(buf, "in") == 0u);
+    g_sym_set_resample(0, 10000, 12000u, 10000);
+
+    printf("resample_live passed\n");
+}
+
+static void run_touch_ac_vo(const char *diag_path, const char *diag_tmp) {
+    void *st_dev = (void *)0xA110;
+    int ioc = 1;
+    void *iov = (void *)0x1234;
+
+    pthread_mutex_lock(&g_m);
+    for (int i = 0; i < 64; ++i) g_tos_rc_by_fd[i] = 0;
+    g_tos_rc_by_fd[10] = 0;  /* ineligible (e.g. loopback / port 7000 / video DSCP) */
+    g_tos_rc_by_fd[11] = 1;  /* eligible CarPlay HID command socket -> tags 0xC0 */
+    g_tos_rc_by_fd[12] = 2;  /* already tagged 0xC0 -> caches without incrementing vo */
+    g_tos_rc_by_fd[13] = -1; /* syscall error -> does not cache or increment */
+    g_tos_calls = 0;
+    g_swd_calls = 0;
+    g_swd_rc = 0;
+    pthread_mutex_unlock(&g_m);
+
+    /* 1. Before HIDDeviceSetProperty (g_touch_dev == NULL): never attempts tagging. */
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 0 && g_swd_calls == 1);
+    pthread_mutex_unlock(&g_m);
+
+    /* 2. Register touchscreen -> flusher starts with vo=0. */
+    register_st_device(st_dev);
+    char buf[768];
+    wait_diag_kv(diag_path, diag_tmp, "mt", 0u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vo") == 0u);
+
+    /* Zero io_count or negative fd: skipped cleanly. */
+    int zero_ioc = 0;
+    assert(g_sym_socket_write_data(11, iov, &zero_ioc) == 0);
+    assert(g_sym_socket_write_data(-1, iov, &ioc) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 0);
+    pthread_mutex_unlock(&g_m);
+
+    /* 3. Ineligible fd 10 and error fd 13: checked, NOT cached, vo stays 0. */
+    assert(g_sym_socket_write_data(10, iov, &ioc) == 0);
+    assert(g_sym_socket_write_data(13, iov, &ioc) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 2 && g_tos_last_fd == 13);
+    pthread_mutex_unlock(&g_m);
+
+    /* 4. Eligible fd 11: tagged once (vo=1) and cached -> next 5 writes skip syscall! */
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    wait_diag_kv(diag_path, diag_tmp, "vo", 1u, 1000, buf, sizeof(buf));
+    for (int i = 0; i < 5; ++i) {
+        assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    }
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 3 && g_tos_last_fd == 11);
+    pthread_mutex_unlock(&g_m);
+
+    /* 5. Already-tagged fd 12: caches without incrementing vo. */
+    assert(g_sym_socket_write_data(12, iov, &ioc) == 0);
+    assert(g_sym_socket_write_data(12, iov, &ioc) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 4 && g_tos_last_fd == 12);
+    pthread_mutex_unlock(&g_m);
+
+    /* 6. Reconnect (AirPlayReceiverSessionSetDelegate) resets cache -> fd 11 tagged again (vo=2). */
+    g_sym_set_del(g_session_ptr, (const void *)0xD091);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    wait_diag_kv(diag_path, diag_tmp, "gen", 1u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vo") == 2u);
+
+    /* 7. HIDDeregisterDevice clears device tracking -> fd 11 no longer tagged. */
+    assert(g_sym_dereg(st_dev) == 0);
+    wait_diag_kv(diag_path, diag_tmp, "gen", 2u, 1000, buf, sizeof(buf));
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 5);
+    pthread_mutex_unlock(&g_m);
+
+    printf("touch_ac_vo passed\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 4 || argc == 5);
     void *so = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -1489,14 +1788,16 @@ int main(int argc, char **argv) {
     g_sym_send_cmd = (ap_send_cmd_fn)dlsym(so, "AirPlayReceiverSessionSendCommand");
     g_sym_set_del = (ap_set_delegate_fn)dlsym(so, "AirPlayReceiverSessionSetDelegate");
     g_sym_socket_read_data = (socket_read_data_fn)dlsym(so, "SocketReadData");
+    g_sym_socket_write_data = (socket_write_data_fn)dlsym(so, "SocketWriteData");
     g_sym_socket_transport_read = (socket_transport_read_fn)dlsym(so, "SocketTransportRead");
     g_sym_netsocket_read_internal = (netsocket_read_internal_fn)dlsym(so, "NetSocket_ReadInternal");
     g_sym_screen_process = (screen_stream_process_data_fn)dlsym(so, "ScreenStreamProcessData");
     g_sym_format_max = (format_max_fn)dlsym(so, "oc_test_carplay_touch_format_max");
+    g_sym_set_resample = (set_resample_fn)dlsym(so, "oc_test_carplay_touch_set_resample");
     assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del &&
-           g_sym_socket_read_data && g_sym_socket_transport_read &&
+           g_sym_socket_read_data && g_sym_socket_write_data && g_sym_socket_transport_read &&
            g_sym_netsocket_read_internal &&
-           g_sym_screen_process && g_sym_format_max);
+           g_sym_screen_process && g_sym_format_max && g_sym_set_resample);
 
     if (argc == 5 && strcmp(argv[4], "all") != 0) {
         if (strcmp(argv[4], "move_gap") == 0) {
@@ -1533,6 +1834,18 @@ int main(int argc, char **argv) {
         }
         if (strcmp(argv[4], "video_pacing") == 0) {
             run_video_pacing(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "resample_math") == 0) {
+            run_resample_math();
+            return 0;
+        }
+        if (strcmp(argv[4], "resample_live") == 0) {
+            run_resample_live(argv[2], argv[3]);
+            return 0;
+        }
+        if (strcmp(argv[4], "touch_ac_vo") == 0) {
+            run_touch_ac_vo(argv[2], argv[3]);
             return 0;
         }
         assert(0 && "unknown scenario mode");

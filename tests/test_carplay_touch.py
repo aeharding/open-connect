@@ -70,6 +70,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "AirPlayReceiverSessionSendCommand",
                 "HIDDevicePostReport",
                 "SocketReadData",
+                "SocketWriteData",
                 "SocketTransportRead",
                 "NetSocket_ReadInternal",
                 "ScreenStreamProcessData",
@@ -314,6 +315,21 @@ class CarPlayTouchInterposer(unittest.TestCase):
         self.assertEqual(int(diag_kv["calls"]), 2)
         self.assertEqual(int(diag_kv["in"]), 0)
 
+    def test_touch_resampler_math_and_live_pll_wakeup(self):
+        stdout_live, diag_live = self._run_host_scenario("resample_live")
+        self.assertIn("resample_math passed", stdout_live)
+        self.assertIn("resample_live passed", stdout_live)
+        self.assertEqual(int(diag_live["rs_on"]), 1)
+        self.assertEqual(int(diag_live["pll"]), 1)
+        self.assertGreaterEqual(int(diag_live["rs_emit"]), 3)
+        self.assertGreaterEqual(int(diag_live["rs_skif"]), 1)
+        self.assertEqual(int(diag_live["in"]), 0)
+
+    def test_touch_socket_ac_vo_tagging(self):
+        stdout, diag_kv = self._run_host_scenario("touch_ac_vo")
+        self.assertIn("touch_ac_vo passed", stdout)
+        self.assertEqual(int(diag_kv["vo"]), 2)
+
     def test_tsan_all_scenarios(self):
         program = self.folder / "fixture_tsan"
         diag_path = self.folder / "touch-cp.diag"
@@ -331,6 +347,8 @@ class CarPlayTouchInterposer(unittest.TestCase):
             ("tcp_quickack", "tcp_quickack passed"),
             ("video_preinit", "video_preinit passed"),
             ("video_pacing", "video_pacing passed"),
+            ("resample_live", "resample_live passed"),
+            ("touch_ac_vo", "touch_ac_vo passed"),
         ):
             stdout, _ = self._run_built_scenario(
                 program, shim_default, diag_path, diag_tmp, mode=mode

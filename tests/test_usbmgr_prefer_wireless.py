@@ -27,6 +27,7 @@ HOST_HARNESS = textwrap.dedent(
     #include <assert.h>
     #include <errno.h>
     #include <pthread.h>
+    #include <signal.h>
     #include <stddef.h>
     #include <stdint.h>
     #include <stdio.h>
@@ -101,7 +102,7 @@ HOST_HARNESS = textwrap.dedent(
     static pthread_mutex_t g_mon_mu = PTHREAD_MUTEX_INITIALIZER;
     static int g_mon_fd = -1;
     static int g_mon_use_queue = 0;
-    static mock_mon_item_t g_mon_q[32];
+    static mock_mon_item_t g_mon_q[64];
     static int g_mon_q_head = 0;
     static int g_mon_q_tail = 0;
 
@@ -116,7 +117,7 @@ HOST_HARNESS = textwrap.dedent(
 
     static void mon_queue_push(int write_fd, struct udev_device *dev, int err) {
         pthread_mutex_lock(&g_mon_mu);
-        assert(g_mon_q_tail < 32);
+        assert(g_mon_q_tail < 64);
         g_mon_q[g_mon_q_tail].dev = dev;
         g_mon_q[g_mon_q_tail].err = err;
         g_mon_q_tail++;
@@ -141,6 +142,35 @@ HOST_HARNESS = textwrap.dedent(
     static void *mon_cancel_recv_fn(void *arg) {
         struct udev_monitor *mon = (struct udev_monitor *)arg;
         return (void *)udev_monitor_receive_device(mon);
+    }
+
+    static volatile sig_atomic_t g_sigusr1_seen = 0;
+    static void mon_sigusr1_handler(int sig) {
+        (void)sig;
+        g_sigusr1_seen = 1;
+    }
+
+    typedef struct {
+        pthread_t target;
+        int write_fd;
+        struct udev_device *dev;
+        struct udev_device *sup_dev;
+        int target_unrefs;
+    } mon_eintr_arg_t;
+
+    static void *mon_eintr_helper_fn(void *arg) {
+        mon_eintr_arg_t *a = (mon_eintr_arg_t *)arg;
+        for (int i = 0; i < 200; ++i) {
+            if (__atomic_load_n(&a->sup_dev->unref_count, __ATOMIC_ACQUIRE) >= a->target_unrefs) {
+                break;
+            }
+            usleep(1000u);
+        }
+        usleep(10000u);
+        (void)pthread_kill(a->target, SIGUSR1);
+        usleep(15000u);
+        mon_queue_push(a->write_fd, a->dev, 0);
+        return NULL;
     }
 
     static void set_aoa_proto(uint16_t proto) {
@@ -2083,26 +2113,81 @@ HOST_HARNESS = textwrap.dedent(
         mon_queue_push(mon_pipe[1], NULL, 0);
         assert(udev_monitor_receive_device(&m) == NULL);
 
-        /* 27d: Fatal errors after suppression (ENOMEM, 8x EIO, and POLLHUP) exit cleanly. */
+        /* 27d: Fatal errors after suppression (ENOMEM, 8x EIO) exit cleanly, while
+         *      err_streak resets on benign EAGAIN and single ENOBUFS recovers. */
         mon_queue_push(mon_pipe[1], &race_iphone, 0);
         mon_queue_push(mon_pipe[1], NULL, ENOMEM);
         assert(udev_monitor_receive_device(&m) == NULL);
 
         mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        for (int k = 0; k < 7; ++k) mon_queue_push(mon_pipe[1], NULL, EIO);
+        mon_queue_push(mon_pipe[1], NULL, EAGAIN); /* resets err_streak to 0 */
+        for (int k = 0; k < 7; ++k) mon_queue_push(mon_pipe[1], NULL, ENOBUFS);
+        mon_queue_push(mon_pipe[1], &race_eth, 0);
+        assert(udev_monitor_receive_device(&m) == &race_eth);
+
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
         for (int k = 0; k < 8; ++k) mon_queue_push(mon_pipe[1], NULL, EIO);
         assert(udev_monitor_receive_device(&m) == NULL);
 
-        /* 27e: pthread_cancel() responsiveness (CUDevMonitor::stop()) while blocked in poll(). */
-        mon_queue_push(mon_pipe[1], &race_iphone, 0);
-        pthread_t cancel_thr;
-        assert(pthread_create(&cancel_thr, NULL, mon_cancel_recv_fn, &m) == 0);
-        usleep(30000u);
-        assert(pthread_cancel(cancel_thr) == 0);
-        void *cancel_ret = NULL;
-        assert(pthread_join(cancel_thr, &cancel_ret) == 0);
-        assert(cancel_ret == PTHREAD_CANCELED);
+        /* 27e: EINTR interrupting poll() retries cleanly until real device arrives. */
+        {
+            struct sigaction sa, old_sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = mon_sigusr1_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = 0; /* no SA_RESTART -> poll() returns EINTR */
+            assert(sigaction(SIGUSR1, &sa, &old_sa) == 0);
+            g_sigusr1_seen = 0;
+            int prev_unref = __atomic_load_n(&race_iphone.unref_count, __ATOMIC_ACQUIRE);
+            mon_queue_push(mon_pipe[1], &race_iphone, 0);
+            mon_eintr_arg_t earg = {
+                .target = pthread_self(),
+                .write_fd = mon_pipe[1],
+                .dev = &race_reader,
+                .sup_dev = &race_iphone,
+                .target_unrefs = prev_unref + 1,
+            };
+            pthread_t eintr_thr;
+            assert(pthread_create(&eintr_thr, NULL, mon_eintr_helper_fn, &earg) == 0);
+            assert(udev_monitor_receive_device(&m) == &race_reader);
+            assert(pthread_join(eintr_thr, NULL) == 0);
+            assert(g_sigusr1_seen == 1);
+            assert(sigaction(SIGUSR1, &old_sa, NULL) == 0);
+        }
 
-        /* POLLHUP (closed write-end) after suppression exits cleanly with NULL. */
+        /* 27f: pthread_cancel() responsiveness (CUDevMonitor::stop()) while parked in poll().
+         *      Wait deterministically for suppression to finish before cancelling. */
+        {
+            int prev_unref = __atomic_load_n(&race_iphone.unref_count, __ATOMIC_ACQUIRE);
+            mon_queue_push(mon_pipe[1], &race_iphone, 0);
+            pthread_t cancel_thr;
+            assert(pthread_create(&cancel_thr, NULL, mon_cancel_recv_fn, &m) == 0);
+            for (int i = 0; i < 200; ++i) {
+                if (__atomic_load_n(&race_iphone.unref_count, __ATOMIC_ACQUIRE) >= prev_unref + 1) {
+                    break;
+                }
+                usleep(1000u);
+            }
+            assert(__atomic_load_n(&race_iphone.unref_count, __ATOMIC_ACQUIRE) == prev_unref + 1);
+            usleep(10000u);
+            assert(pthread_cancel(cancel_thr) == 0);
+            void *cancel_ret = NULL;
+            assert(pthread_join(cancel_thr, &cancel_ret) == 0);
+            assert(cancel_ret == PTHREAD_CANCELED);
+        }
+
+        /* 27g: POLLHUP | POLLIN drains a final non-suppressed device before returning NULL. */
+        mon_queue_push(mon_pipe[1], &race_iphone, 0);
+        mon_queue_push(mon_pipe[1], &race_eth, 0);
+        close(mon_pipe[1]);
+        assert(udev_monitor_receive_device(&m) == &race_eth);
+        assert(udev_monitor_receive_device(&m) == NULL);
+        close(mon_pipe[0]);
+
+        /* 27h: Closed pipe with only a suppressed event exits cleanly with NULL on POLLHUP. */
+        assert(pipe(mon_pipe) == 0);
+        mon_queue_reset(mon_pipe[0]);
         mon_queue_push(mon_pipe[1], &race_iphone, 0);
         close(mon_pipe[1]);
         assert(udev_monitor_receive_device(&m) == NULL);
@@ -2121,6 +2206,7 @@ DIAG_HARNESS = textwrap.dedent(
     #include <assert.h>
     #include <errno.h>
     #include <pthread.h>
+    #include <signal.h>
     #include <stddef.h>
     #include <stdint.h>
     #include <stdio.h>
@@ -2886,7 +2972,7 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         self.assertTrue(dso.is_file())
         self.assertLessEqual(dso.stat().st_size, 16384)
         info = subprocess.run(
-            [READELF, "-h", "-d", "-r", "-S", "--dyn-syms", str(dso)],
+            [READELF, "-h", "-d", "-r", "-S", "-u", "--dyn-syms", str(dso)],
             check=True,
             capture_output=True,
             text=True,
@@ -2907,7 +2993,14 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
         self.assertNotIn("R_ARM_RELATIVE", info)
         self.assertNotIn("RELCOUNT", info)
         self.assertNotIn(".init_array", info)
-        self.assertNotIn("__aeabi_", info)
+        # Allow ARM EHABI unwind personality symbols (__aeabi_unwind_cpp_pr[01])
+        # needed for pthread_cancel() unwinding through poll(), while forbidding
+        # all runtime math/memory __aeabi_* helpers.
+        aeabi_syms = set(re.findall(r"__aeabi_[A-Za-z0-9_]+", info))
+        self.assertTrue(
+            aeabi_syms <= {"__aeabi_unwind_cpp_pr0", "__aeabi_unwind_cpp_pr1"},
+            f"unexpected __aeabi_* symbols: {sorted(aeabi_syms)}",
+        )
         self.assertNotIn("__atomic_", info)
         for sym in (
             "SerialID_BufGetWCP",
@@ -2915,6 +3008,23 @@ class UsbmgrPreferWirelessTest(unittest.TestCase):
             "udev_device_new_from_syspath",
         ):
             self.assertRegex(info, rf"\bFUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+{re.escape(sym)}\b")
+        # udev_monitor_receive_device parks in poll() under CUDevMonitor::stop()
+        # pthread_cancel(); verify its .ARM.exidx entry is Compact, not CantUnwind.
+        m_addr = re.search(
+            r"\d+:\s+([0-9a-f]+)\s+\d+\s+FUNC\s+GLOBAL\s+DEFAULT\s+\d+\s+udev_monitor_receive_device\b",
+            info,
+        )
+        self.assertIsNotNone(m_addr)
+        m_entry = re.search(
+            r"FunctionAddress: 0x"
+            + f"{int(m_addr.group(1), 16):X}"
+            + r"\n(.*?)(?=\n      Entry|\n    \])",
+            info,
+            re.S,
+        )
+        self.assertIsNotNone(m_entry)
+        self.assertIn("Model: Compact", m_entry.group(1))
+        self.assertNotIn("CantUnwind", m_entry.group(1))
 
 
 if __name__ == "__main__":

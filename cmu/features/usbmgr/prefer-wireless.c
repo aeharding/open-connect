@@ -64,6 +64,7 @@
 #define OC_POLLERR POLLERR
 #define OC_POLLHUP POLLHUP
 #define OC_POLLNVAL POLLNVAL
+#define OC_PTHREAD_CANCEL_DISABLE PTHREAD_CANCEL_DISABLE
 typedef struct pollfd oc_upollfd_t;
 #define OC_O_WRONLY O_WRONLY
 #define OC_O_CREAT O_CREAT
@@ -98,7 +99,6 @@ extern struct udev_device *mock_udev_monitor_receive_device(struct udev_monitor 
 extern int udev_monitor_get_fd(struct udev_monitor *mon);
 extern struct udev_device *mock_udev_device_new_from_syspath(struct udev *udev,
                                                              const char *syspath);
-extern int udev_monitor_get_fd(struct udev_monitor *mon);
 extern struct udev_device *udev_device_unref(struct udev_device *dev);
 extern const char *udev_device_get_syspath(struct udev_device *dev);
 extern const char *udev_device_get_subsystem(struct udev_device *dev);
@@ -140,6 +140,8 @@ extern struct udev_device *udev_device_get_parent_with_subsystem_devtype(
 #define OC_POLLERR 0x0008
 #define OC_POLLHUP 0x0010
 #define OC_POLLNVAL 0x0020
+/* ARMv7 glibc 2.13 NPTL <pthread.h>: PTHREAD_CANCEL_ENABLE=0, PTHREAD_CANCEL_DISABLE=1. */
+#define OC_PTHREAD_CANCEL_DISABLE 1
 
 typedef struct {
     int fd;
@@ -179,6 +181,7 @@ extern long syscall(long number, ...);
 extern int usleep(unsigned usec);
 extern int pthread_mutex_lock(oc_umutex_t *m);
 extern int pthread_mutex_unlock(oc_umutex_t *m);
+extern int pthread_setcancelstate(int state, int *oldstate);
 extern oc_tid_t pthread_self(void);
 
 extern int udev_monitor_get_fd(struct udev_monitor *mon);
@@ -626,6 +629,10 @@ static int usbmgr_write_atomic_file(const char *tmp_path, const char *dst_path,
 
 __attribute__((noinline))
 static void usbmgr_diag_flush(int force) {
+    /* Disable deferred cancellation while holding g_diag_lock across open/write/close
+     * so CUDevMonitor::stop() (pthread_cancel) can never abandon g_diag_lock locked. */
+    int old_cancel = 0;
+    (void)pthread_setcancelstate(OC_PTHREAD_CANCEL_DISABLE, &old_cancel);
     pthread_mutex_lock(&g_diag_lock);
 
     uint32_t now = usbmgr_now_ms();
@@ -650,6 +657,7 @@ static void usbmgr_diag_flush(int force) {
     if (!force) {
         if (g_diag_tokens == 0u) {
             pthread_mutex_unlock(&g_diag_lock);
+            (void)pthread_setcancelstate(old_cancel, NULL);
             return;
         }
         g_diag_tokens--;
@@ -691,6 +699,7 @@ static void usbmgr_diag_flush(int force) {
 #endif
 
     pthread_mutex_unlock(&g_diag_lock);
+    (void)pthread_setcancelstate(old_cancel, NULL);
 }
 
 static void init_flags(int flush_on_init) {
@@ -1298,9 +1307,14 @@ static int should_suppress_udev_device(struct udev_device *dev) {
     if (is_usb_root) {
         usb_dev = dev;
     } else {
+        /* Disable cancellation across reenter_enter..reenter_leave so sysfs I/O
+         * inside libudev cannot leak a g_reenter_depth slot on pthread_cancel. */
+        int old_cancel = 0;
+        (void)pthread_setcancelstate(OC_PTHREAD_CANCEL_DISABLE, &old_cancel);
         reenter_enter();
         usb_dev = udev_device_get_parent_with_subsystem_devtype(dev, "usb", "usb_device");
         reenter_leave();
+        (void)pthread_setcancelstate(old_cancel, NULL);
     }
     if (!usb_dev) return 0;
 
@@ -1619,7 +1633,8 @@ struct udev_device *udev_monitor_receive_device(struct udev_monitor *mon) {
     }
 #endif
     int suppressed = 0;
-    int poll_hup_err = 0;
+    int poll_hup = 0;
+    int poll_err = 0;
     uint32_t err_streak = 0u;
     for (;;) {
         OC_ERRNO = 0;
@@ -1648,13 +1663,13 @@ struct udev_device *udev_monitor_receive_device(struct udev_monitor *mon) {
              */
             suppressed = 1;
         } else {
-            if (!suppressed || poll_hup_err) return NULL;
+            if (!suppressed || poll_hup) return NULL;
             int err = OC_ERRNO;
             if (err == OC_EBADF || err == OC_EINVAL ||
                 err == OC_ENOTSOCK || err == OC_ENOMEM) {
                 return NULL;
             }
-            if (err != 0 && err != OC_EAGAIN && err != OC_EINTR) {
+            if (poll_err || (err != 0 && err != OC_EAGAIN && err != OC_EINTR)) {
                 if (++err_streak >= 8u) return NULL;
             } else {
                 err_streak = 0u;
@@ -1670,11 +1685,10 @@ struct udev_device *udev_monitor_receive_device(struct udev_monitor *mon) {
             pfd.revents = 0;
             int pr = poll(&pfd, 1u, -1);
             if (pr > 0) {
-                poll_hup_err = (pfd.revents & (OC_POLLERR | OC_POLLHUP | OC_POLLNVAL)) != 0;
-                if (poll_hup_err && !(pfd.revents & OC_POLLIN)) {
-                    return NULL;
-                }
-                if (!(pfd.revents & OC_POLLIN)) return NULL;
+                if (pfd.revents & OC_POLLNVAL) return NULL;
+                poll_hup = (pfd.revents & OC_POLLHUP) != 0;
+                poll_err = (pfd.revents & OC_POLLERR) != 0;
+                if (!(pfd.revents & (OC_POLLIN | OC_POLLERR))) return NULL;
                 break;
             }
             if (pr < 0 && OC_ERRNO == OC_EINTR) continue;

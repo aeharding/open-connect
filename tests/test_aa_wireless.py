@@ -2609,16 +2609,22 @@ int main(int argc, char **argv) {
         int bds_before_7f = g_bds_connect_calls;
         int en_before_7f = g_en_calls;
         int dis_before_7f = g_dis_calls;
+        int now_before_7f = g_now_calls;
         pthread_mutex_unlock(&g_mu);
 
         assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
-        /* Establish HFP peer (device_id=3, service_id=1) while wired AA is active so initial HFP
-         * attach does NOT send outbound connect yet, then unplug wired AA to trigger A17. */
+
+        /* 7f-1: Multi-wired (2 handles) + HFP peer: detaching 1st handle must NOT arm;
+         *       detaching 2nd handle arms at +1500 ms (not earlier) and sends exact payload. */
         uint8_t wired7f[2184] = {0};
+        uint8_t wired7f_b[2184] = {0};
         void *wired7f_h = (void *)(uintptr_t)0x7f01u;
+        void *wired7f_bh = (void *)(uintptr_t)0x7f02u;
         memcpy(wired7f + 4, &wired7f_h, sizeof(wired7f_h));
+        memcpy(wired7f_b + 4, &wired7f_bh, sizeof(wired7f_bh));
         g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
-        wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        g_reg_en_cb(dm_h, wired7f_b, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 2, __LINE__);
 
         test_bds_event_t hfp7f = {0};
         hfp7f.msg_type = 130u;
@@ -2628,63 +2634,95 @@ int main(int argc, char **argv) {
         memcpy(hfp7f.bd_addr, (uint8_t[6]){0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, 6);
         snprintf(hfp7f.bd_addr_str, sizeof(hfp7f.bd_addr_str), "02:11:22:33:44:55");
         push_bds_event(&hfp7f);
-        usleep(40000);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         assert(g_bds_connect_calls == bds_before_7f);
+        now_before_7f = g_now_calls;
         pthread_mutex_unlock(&g_mu);
 
-        /* Detach wired AA: let supervisor drain at t=270000 ms, then verify it
-         * must NOT fire before the 1500 ms settle window. */
+        /* Detaching 1st of 2 wired handles must NOT arm A17. */
         uint8_t wired7f_cause[8] = {0};
         g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
         wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
-        usleep(30000);
         pthread_mutex_lock(&g_mu);
-        assert(g_bds_connect_calls == bds_before_7f);
-        g_clock_ms = 271000u; /* +1000 ms < 1500 ms */
+        g_clock_ms = 272000u;
         pthread_mutex_unlock(&g_mu);
         {
             char wb = 1;
             assert(write(g_dbus_pipe[1], &wb, 1) == 1);
         }
-        usleep(30000);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         assert(g_bds_connect_calls == bds_before_7f);
-        /* Advance past 1500 ms settle window -> outbound WPP RFCOMM fires! */
-        g_clock_ms = 271600u;
+        g_clock_ms = 275000u;
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
+
+        /* Detach 2nd (last) wired handle: supervisor drains at t=275000 ms -> armed for 276500 ms. */
+        g_reg_dis_cb(dm_h, wired7f_b, wired7f_cause, g_reg_ctx);
+        wait_cond(&g_dis_calls, dis_before_7f + 2, __LINE__);
+        /* Wait deterministically for supervisor to call now_ms() inside maybe_rearm_after_wired_detach. */
+        wait_cond(&g_now_calls, now_before_7f + 2, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        g_clock_ms = 276000u; /* +1000 ms < 1500 ms */
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        /* Advance past 1500 ms settle window -> outbound WPP RFCOMM fires with exact peer payload! */
+        g_clock_ms = 276600u;
         pthread_mutex_unlock(&g_mu);
         {
             char wb = 1;
             assert(write(g_dbus_pipe[1], &wb, 1) == 1);
         }
         wait_cond(&g_bds_connect_calls, bds_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        uint32_t req_dev_id = 0u;
+        memcpy(&req_dev_id, g_last_bds_req + 32, sizeof(req_dev_id));
+        assert(req_dev_id == 3u);
+        assert(memcmp(g_last_bds_req + 8, (uint8_t[6]){0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, 6) == 0);
+        pthread_mutex_unlock(&g_mu);
 
-        /* Wired detach while CarPlay is active must NOT arm A17. */
+        /* 7f-2: Wired detach while CarPlay is live must NOT arm A17 (proven by clearing
+         *       g_carplay_active=0 BEFORE advancing clock past 1500 ms!). */
         pthread_mutex_lock(&g_mu);
         g_carplay_active = 1;
-        g_clock_ms = 280000u;
+        g_clock_ms = 285000u;
         bds_before_7f = g_bds_connect_calls;
         en_before_7f = g_en_calls;
         dis_before_7f = g_dis_calls;
         pthread_mutex_unlock(&g_mu);
         g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
         wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
         g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
         wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        /* Now CarPlay ends; advance clock +2000 ms -> STILL zero connect because A17 never armed! */
         pthread_mutex_lock(&g_mu);
-        g_clock_ms = 282000u;
+        g_carplay_active = 0;
+        g_clock_ms = 287000u;
+        now_before_7f = g_now_calls;
         pthread_mutex_unlock(&g_mu);
         {
             char wb = 1;
             assert(write(g_dbus_pipe[1], &wb, 1) == 1);
         }
-        usleep(40000);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         assert(g_bds_connect_calls == bds_before_7f);
-        g_carplay_active = 0;
         pthread_mutex_unlock(&g_mu);
 
-        /* Wired detach followed immediately by another wired attach clears rearm. */
+        /* 7f-3: Manual disconnect (OC_AA_CTL_DISCONNECT) during wired AA blocks A17 on detach. */
         pthread_mutex_lock(&g_mu);
         g_clock_ms = 290000u;
         bds_before_7f = g_bds_connect_calls;
@@ -2693,21 +2731,116 @@ int main(int argc, char **argv) {
         pthread_mutex_unlock(&g_mu);
         g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
         wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
+        /* Let wired_seen_clear_manual drain, then send manual disconnect before unplug. */
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        test_bds_event_t disc7f = {0};
+        disc7f.msg_type = 1006u; /* OC_AA_CTL_DISCONNECT */
+        disc7f.device_id = 3u;
+        push_bds_event(&disc7f);
+        usleep(20000);
+        pthread_mutex_lock(&g_mu);
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
         g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
-        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
-        wait_cond(&g_en_calls, en_before_7f + 2, __LINE__);
+        wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         g_clock_ms = 292000u;
+        now_before_7f = g_now_calls;
         pthread_mutex_unlock(&g_mu);
         {
             char wb = 1;
             assert(write(g_dbus_pipe[1], &wb, 1) == 1);
         }
-        usleep(40000);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
         pthread_mutex_lock(&g_mu);
         assert(g_bds_connect_calls == bds_before_7f);
         pthread_mutex_unlock(&g_mu);
+
+        /* 7f-4: carplay_add_locked (LockAddSignal) blocks A17 even after UnlockAddSignal. */
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 295000u;
+        bds_before_7f = g_bds_connect_calls;
+        en_before_7f = g_en_calls;
+        dis_before_7f = g_dis_calls;
+        pthread_mutex_unlock(&g_mu);
+        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        test_bds_event_t lock7f = {0};
+        lock7f.msg_type = 1001u; /* OC_CARPLAY_SIG_LOCK_ADD */
+        push_bds_event(&lock7f);
+        usleep(20000);
+        pthread_mutex_lock(&g_mu);
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
         g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
+        wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        test_bds_event_t unlock7f = {0};
+        unlock7f.msg_type = 1002u; /* OC_CARPLAY_SIG_UNLOCK_ADD */
+        push_bds_event(&unlock7f);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 297000u;
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        pthread_mutex_unlock(&g_mu);
+
+        /* 7f-5: A2DP-only peer (HFP disconnected, only A2DP bit 2 set) must NOT arm A17. */
+        test_bds_event_t hfp_disc7f = {0};
+        hfp_disc7f.msg_type = 131u; /* OC_BDS_SIG_DISCONNECTED */
+        hfp_disc7f.service_id = 1u;
+        hfp_disc7f.device_id = 3u;
+        push_bds_event(&hfp_disc7f);
+        test_bds_event_t a2dp7f = {0};
+        a2dp7f.msg_type = 130u;
+        a2dp7f.status = 100u;
+        a2dp7f.service_id = 2u; /* A2DP only */
+        a2dp7f.device_id = 3u;
+        memcpy(a2dp7f.bd_addr, (uint8_t[6]){0x02, 0x11, 0x22, 0x33, 0x44, 0x55}, 6);
+        snprintf(a2dp7f.bd_addr_str, sizeof(a2dp7f.bd_addr_str), "02:11:22:33:44:55");
+        push_bds_event(&a2dp7f);
+        usleep(20000);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 350000u; /* past any CarPlay yield from 7f-4 */
+        bds_before_7f = g_bds_connect_calls;
+        en_before_7f = g_en_calls;
+        dis_before_7f = g_dis_calls;
+        pthread_mutex_unlock(&g_mu);
+        g_reg_en_cb(dm_h, wired7f, g_reg_ctx);
+        wait_cond(&g_en_calls, en_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
+        g_reg_dis_cb(dm_h, wired7f, wired7f_cause, g_reg_ctx);
+        wait_cond(&g_dis_calls, dis_before_7f + 1, __LINE__);
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        g_clock_ms = 352000u;
+        now_before_7f = g_now_calls;
+        pthread_mutex_unlock(&g_mu);
+        {
+            char wb = 1;
+            assert(write(g_dbus_pipe[1], &wb, 1) == 1);
+        }
+        wait_cond(&g_now_calls, now_before_7f + 1, __LINE__);
+        pthread_mutex_lock(&g_mu);
+        assert(g_bds_connect_calls == bds_before_7f);
+        pthread_mutex_unlock(&g_mu);
+
         assert(aap_destroy_session(&aap_h) == 0);
     }
 

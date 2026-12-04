@@ -272,8 +272,10 @@ $(OUT)/aa-tcp.so: $(OUT)/aa-tcp.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/libdl.so
 	    --no-as-needed "$(OUT)/touch-stubs/libdl.so.2"; \
 	mv "$@.tmp" "$@"
 
+# Unwind tables are required: CUDevMonitor::stop() calls pthread_cancel() while
+# CUDevMonitor::run() can be parked inside udev_monitor_receive_device() -> poll().
 $(OUT)/usbmgr.o: cmu/features/usbmgr/prefer-wireless.c | $(OUT)
-	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
+	$(CLANG) $(filter-out -fno-unwind-tables -fno-asynchronous-unwind-tables,$(NATIVE_FLAGS)) -funwind-tables -fno-builtin -c "$<" -o "$@"
 
 $(OUT)/usbmgr.so: $(OUT)/usbmgr.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/svcjciusbmgr.so $(OUT)/touch-stubs/libudev.so.0 $(OUT)/touch-stubs/libjcisettings_client.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \

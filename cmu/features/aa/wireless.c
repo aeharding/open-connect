@@ -515,6 +515,7 @@ static int g_wifi_pending_start;
 static int g_wifi_eligible;
 static int g_wifi_bt_ready;
 static uint32_t g_wifi_gen;
+static uint32_t g_wifi_session_id;
 static int g_bt_add_held;
 static int g_bt_add_unlock_pending;
 static uint32_t g_pending_ev;
@@ -3536,15 +3537,16 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                 break;
             }
             build_wifi_dev_info(mac);
-            uint32_t active_gen = 0u;
+            uint32_t active_sid = 0u;
             pthread_mutex_lock(&g_wlock);
             if (!g_wired_active && g_aap_handle && g_tcp_connected && !wstop_requested(stop_fd)) {
                 g_wifi_pending_start = 1;
                 g_wifi_active = 1;
                 g_wifi_eligible = 0;
                 g_wifi_bt_ready = 0;
-                active_gen = ++g_wifi_gen;
-                if (active_gen == 0u) active_gen = ++g_wifi_gen;
+                ++g_wifi_gen;
+                active_sid = ++g_wifi_session_id;
+                if (active_sid == 0u) active_sid = ++g_wifi_session_id;
             } else {
                 en_cb = NULL;
             }
@@ -3552,7 +3554,7 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
             int activated = 0;
             if (en_cb) {
                 st->connect_tries = 0;
-                st->aa_peer_wifi_gen = active_gen;
+                st->aa_peer_wifi_gen = active_sid;
                 oc_aa_strlcpy(st->aa_peer_wifi_mac, conn_mac, sizeof(st->aa_peer_wifi_mac));
                 en_cb(dm_h, g_wifi_dev_info, dm_ctx);
                 activated = 1;
@@ -4130,8 +4132,8 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
     if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
         wired_add_locked(real_h);
         had_wifi = g_wifi_active;
-        if (had_wifi && g_wifi_gen != 0u) {
-            __atomic_store_n(&g_pending_wifi_deauth_gen, g_wifi_gen, __ATOMIC_RELEASE);
+        if (had_wifi && g_wifi_session_id != 0u) {
+            __atomic_store_n(&g_pending_wifi_deauth_gen, g_wifi_session_id, __ATOMIC_RELEASE);
         }
         g_wifi_active = 0;
         g_wifi_pending_start = 0;

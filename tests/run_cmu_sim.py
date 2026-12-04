@@ -1604,7 +1604,7 @@ def _run_features_suite(
             rec_t, _ = _wait_snapshot_config(cmu, ("wireless=0",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 2: Show CarPlay on connection (cw x2 from row 0, skipping row 1 Prefer wireless over USB) -> Automatically show (confirm)
+            # Row 2: Show CarPlay on connection (cw x2 from row 0, skipping row 1 USB phone projection) -> Automatically show (confirm)
             _step_keys(cmu, "cw", 2, delay=0.25)
             _open_submenu(cmu, poll_frame)
             _step_keys(cmu, "cw", 1, delay=0.25)

@@ -3807,7 +3807,7 @@ int main(int argc, char **argv) {
     assert(fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK) == 0);
     assert(fcntl(g_dbus_pipe[1], F_SETFL, O_NONBLOCK) == 0);
 
-    /* 1. Worst-case formatted string strictly <= 511 B and parses all 22 fields. */
+    /* 1. Worst-case formatted string strictly <= 511 B and parses all 23 fields. */
     char maxbuf[512];
     size_t maxn = oc_test_wireless_format_max(maxbuf);
     assert(maxn > 0 && maxn <= 511);
@@ -3820,7 +3820,7 @@ int main(int argc, char **argv) {
     assert(mv.lock_add == 0xffffffffu && mv.unlock_add == 0xffffffffu);
     assert(mv.wdev_1 == 0xffffffffu && mv.wdev_4 == 0xffffffffu);
     assert(mv.cdrp_1 == 0xffffffffu && mv.cdrp_0 == 0xffffffffu);
-    assert(mv.ctl_conn == 0xffffffffu && mv.ctl_disc == 0xffffffffu);
+    assert(mv.ctl_conn == 0xffffffffu && mv.ctl_disc == 0xffffffffu && mv.deauth == 0xffffffffu);
     assert(mv.add_match_fail == 0xffffffffu && mv.ts_ms == 0xffffffffu);
 
     void *dm_tbl[3] = {(void *)orig_dm_en, (void *)orig_dm_dis, NULL};
@@ -4955,7 +4955,8 @@ int main(int argc, char **argv) {
     assert(g_hapd_rx_count == 3);
     pthread_mutex_unlock(&g_mu);
 
-    /* 3f. Clear CarPlay yield, reconnect Wireless AA -> wired USB preemption sends DEAUTHENTICATE (count=4). */
+    /* 3f. Clear CarPlay yield, reconnect Wireless AA, start session (bumping g_wifi_gen),
+     *     then wired USB preemption MUST still send DEAUTHENTICATE (count=4). */
     pthread_mutex_lock(&g_mu);
     g_clock_ms += 50000u;
     pthread_mutex_unlock(&g_mu);
@@ -4966,6 +4967,11 @@ int main(int argc, char **argv) {
     usleep(30000);
     g_status_cb(NULL, &ev_wifi_conn);
     wait_int(&g_en_calls, 5);
+
+    uint8_t start_info[64] = {0};
+    uint32_t usb_tr = 1u;
+    memcpy(start_info + 20, &usb_tr, sizeof(usb_tr));
+    assert(aap_start_session(&aap_h, start_info) == 0);
 
     uint8_t wired_info[2184] = {0};
     void *wired_h = (void *)(uintptr_t)0xdead0009u;
@@ -4983,6 +4989,7 @@ int main(int argc, char **argv) {
     /* 3g. P1.1 quick wired plug/unplug + new peer wireless reconnect never deauths new peer! */
     g_status_cb(NULL, &ev_wifi_conn);
     wait_int(&g_en_calls, 7); /* en=6 was wired attach, en=7 is wireless */
+    assert(aap_start_session(&aap_h, start_info) == 0);
     write_file_str(arp_path,
         "IP address       HW type     Flags       HW address            Mask     Device\n"
         "192.168.100.100  0x1         0x2         aa:bb:cc:dd:ee:22     *        wlan0\n");

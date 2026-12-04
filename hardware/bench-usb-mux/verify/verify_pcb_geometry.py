@@ -25,14 +25,18 @@ USB_PAIRS = [
     ("CMU", "CMU_DP", "CMU_DM"),
     ("MINI", "MINI_DP", "MINI_DM"),
     ("HOST", "HOST_DP", "HOST_DM"),
+    ("M01", "M01_DP", "M01_DM"),
+    ("M12", "M12_DP", "M12_DM"),
     ("DEV0", "DEV0_DP", "DEV0_DM"),
     ("DEV1", "DEV1_DP", "DEV1_DM"),
     ("DEV2", "DEV2_DP", "DEV2_DM"),
 ]
-MAX_SKEW_MM = 0.50
+MAX_SKEW_MM = 0.25
+MIN_COUPLED_FRAC = 0.70
 EXPECTED_USB_W_MM = 0.24
 MIN_ACC_ISOLATION_MM = 2.50
 MIN_H4_ACC_CLEARANCE_MM = 2.00
+THT_REFS = {"J2", "J3", "J4", "J6", "J7", "J8", "J10", "J11", "K1", "K2", "K3", "K4", "K5", "K6"}
 
 
 def microstrip_zdiff_2d_calibrated(w_mm: float, s_mm: float, h_mm: float, t_mm: float, er: float) -> float:
@@ -127,11 +131,17 @@ def parse_pads_and_vias(
     txt: str, net_names: dict[int, str]
 ) -> tuple[
     list[tuple[str, str, str, float, float, float]],
+    list[tuple[str, str, str, float, float, float, float]],
+    list[tuple[str, float, float, float, float]],
     list[tuple[str, float, float, float]],
-    list[tuple[str, float, float, float]],
+    dict[str, tuple[float, float]],
+    dict[str, float],
 ]:
     pads: list[tuple[str, str, str, float, float, float]] = []
+    smd_pad_boxes: list[tuple[str, str, str, float, float, float, float]] = []
     npth_holes: list[tuple[str, float, float, float]] = []
+    tht_bboxes: dict[str, list[float]] = {}
+    usba_fab_ymin: dict[str, float] = {}
     for fp_blk in extract_balanced_blocks(txt, "\t(footprint "):
         m_at = re.search(r"\n\t\t\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)", fp_blk)
         if not m_at:
@@ -140,33 +150,56 @@ def parse_pads_and_vias(
         fang = float(m_at.group(3)) if m_at.group(3) else 0.0
         m_ref = re.search(r'\(property "Reference" "([^"]+)"', fp_blk)
         ref = m_ref.group(1) if m_ref else "?"
+        if ref in ("J2", "J3", "J4"):
+            fab_ys: list[float] = []
+            for mf in re.finditer(r'\(fp_line.*?\(start ([-\d.]+) ([-\d.]+)\).*?\(end ([-\d.]+) ([-\d.]+)\).*?\(layer "F\.Fab"\)', fp_blk, re.S):
+                _, wy1 = pcb_transform(fx, fy, fang, float(mf.group(1)), float(mf.group(2)))
+                _, wy2 = pcb_transform(fx, fy, fang, float(mf.group(3)), float(mf.group(4)))
+                fab_ys.extend([wy1, wy2])
+            if fab_ys:
+                usba_fab_ymin[ref] = min(fab_ys)
         for pad_blk in extract_balanced_blocks(fp_blk, "\t\t(pad "):
             mp = re.search(
-                r'\(pad "([^"]*)" (\S+) (\S+)\s+\(at ([-\d.]+) ([-\d.]+)(?: [-\d.]+)?\)\s+\(size ([-\d.]+) ([-\d.]+)\)',
+                r'\(pad "([^"]*)" (\S+) (\S+)\s+\(at ([-\d.]+) ([-\d.]+)(?: ([-\d.]+))?\)\s+\(size ([-\d.]+) ([-\d.]+)\)',
                 pad_blk,
             )
             if not mp:
                 continue
-            pnum, ptype, _shape, lx, ly, sx, sy = mp.groups()
+            pnum, ptype, _shape, lx, ly, pang_s, sx, sy = mp.groups()
             bx, by = pcb_transform(fx, fy, fang, float(lx), float(ly))
-            rad = max(float(sx), float(sy)) / 2.0
+            sx_f, sy_f = float(sx), float(sy)
+            tot_ang = (float(pang_s) if pang_s else fang) % 180.0
+            bw, bh = (sy_f, sx_f) if (45.0 < tot_ang < 135.0) else (sx_f, sy_f)
+            rad = max(sx_f, sy_f) / 2.0
             if ptype == "np_thru_hole":
                 npth_holes.append((ref, bx, by, rad))
                 continue
             mn = re.search(r'\(net (?:\d+ )?"([^"]*)"\)', pad_blk)
             net_name = mn.group(1) if mn else ""
             pads.append((ref, pnum, net_name, bx, by, rad))
+            if ptype == "smd":
+                smd_pad_boxes.append((ref, pnum, net_name, bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0))
+            if ref in THT_REFS and ptype in ("thru_hole", "smd"):
+                bb = tht_bboxes.setdefault(ref, [1e9, 1e9, -1e9, -1e9])
+                bb[0] = min(bb[0], bx - bw / 2.0)
+                bb[1] = min(bb[1], by - bh / 2.0)
+                bb[2] = max(bb[2], bx + bw / 2.0)
+                bb[3] = max(bb[3], by + bh / 2.0)
 
-    vias: list[tuple[str, float, float, float]] = []
+    tht_centroids = {
+        ref: ((bb[0] + bb[2]) / 2.0, -(bb[1] + bb[3]) / 2.0) for ref, bb in tht_bboxes.items()
+    }
+
+    vias: list[tuple[str, float, float, float, float]] = []
     for m in re.finditer(
         r'\(via\s+\(at ([-\d.]+) ([-\d.]+)\)\s+\(size ([-\d.]+)\)\s+\(drill ([-\d.]+)\).*?\(net (?:"([^"]*)"|(\d+))\)',
         txt,
         re.S,
     ):
-        vx, vy, vsize = float(m.group(1)), float(m.group(2)), float(m.group(3))
+        vx, vy, vsize, vdrill = float(m.group(1)), float(m.group(2)), float(m.group(3)), float(m.group(4))
         nname = m.group(5) if m.group(5) is not None else net_names.get(int(m.group(6)), "")
-        vias.append((nname, vx, vy, vsize / 2.0))
-    return pads, vias, npth_holes
+        vias.append((nname, vx, vy, vsize / 2.0, vdrill / 2.0))
+    return pads, smd_pad_boxes, vias, npth_holes, tht_centroids, usba_fab_ymin
 
 
 def parse_filled_zones(txt: str) -> list[tuple[str, str, list[tuple[float, float]]]]:
@@ -185,7 +218,7 @@ def parse_filled_zones(txt: str) -> list[tuple[str, str, list[tuple[float, float
     return polys
 
 
-def verify_jlcpcb_turnkey_fab() -> None:
+def verify_jlcpcb_turnkey_fab(tht_centroids: dict[str, tuple[float, float]]) -> None:
     bom_path = FAB_DIR / "bom-jlcpcb-pcba.csv"
     cpl_path = FAB_DIR / "cpl-jlcpcb-pcba.csv"
     assert bom_path.exists(), f"Missing {bom_path}"
@@ -206,6 +239,7 @@ def verify_jlcpcb_turnkey_fab() -> None:
                 bom_refs.add(ref)
 
     cpl_refs: set[str] = set()
+    cpl_pos: dict[str, tuple[float, float]] = {}
     with cpl_path.open(newline="") as f:
         r = csv.DictReader(f)
         assert r.fieldnames == ["Designator", "Mid X", "Mid Y", "Layer", "Rotation"], (
@@ -219,14 +253,28 @@ def verify_jlcpcb_turnkey_fab() -> None:
             rot = float(row["Rotation"])
             assert 0.0 <= rot < 360.0, f"Rotation out of [0, 360): {row}"
             cpl_refs.add(ref)
+            cpl_pos[ref] = (float(row["Mid X"][:-2]), float(row["Mid Y"][:-2]))
 
     assert bom_refs == cpl_refs, (
         f"BOM<->CPL mismatch! only_in_bom={sorted(bom_refs - cpl_refs)} only_in_cpl={sorted(cpl_refs - bom_refs)}"
     )
     for mh in ("H1", "H2", "H3", "H4"):
         assert mh not in bom_refs, f"Mounting hole {mh} must not appear in JLCPCB PCBA BOM/CPL"
-    assert len(bom_refs) == 75, f"Expected 75 Rev 2.0 assembled parts, got {len(bom_refs)}"
-    print(f"[PASS] JLCPCB Turnkey PCBA BOM<->CPL verified: 100% 1:1 match across all {len(bom_refs)} top-side SMD+THT parts.")
+    assert len(bom_refs) == 91, f"Expected 91 Rev 2.0 assembled parts, got {len(bom_refs)}"
+
+    # Verify ALL 14 THT CPL entries match soldered-pad copper bbox center (<= 0.05mm, NOT Pin-1 anchor!)
+    assert set(tht_centroids) == THT_REFS, f"Missing THT centroids: {THT_REFS - set(tht_centroids)}"
+    max_tht_err = 0.0
+    for ref in sorted(THT_REFS):
+        ex, ey = tht_centroids[ref]
+        cx, cy = cpl_pos[ref]
+        err = math.hypot(cx - ex, cy - ey)
+        max_tht_err = max(max_tht_err, err)
+        assert err <= 0.05, f"THT CPL centroid mismatch on {ref}: CPL=({cx:.3f},{cy:.3f}) vs pad-bbox=({ex:.3f},{ey:.3f}), err={err:.3f}mm"
+    print(
+        f"[PASS] JLCPCB Turnkey PCBA BOM<->CPL verified: 100% 1:1 match across all {len(bom_refs)} top-side parts "
+        f"(all 14 THT pad-bbox centroids verified, max err={max_tht_err:.4f}mm)."
+    )
 
 
 def main() -> int:
@@ -270,9 +318,33 @@ def main() -> int:
         elif layer == "In2.Cu":
             in2_segs.append((nname, x1, y1, x2, y2, w))
 
-    pads, vias, npth_holes = parse_pads_and_vias(txt, net_names)
+    pads, smd_pad_boxes, vias, npth_holes, tht_centroids, usba_fab_ymin = parse_pads_and_vias(txt, net_names)
     filled_zones = parse_filled_zones(txt)
     assert len(filled_zones) >= 3, "Expected refilled GND copper zones (run kicad-cli pcb drc --refill-zones --save-board)"
+
+    # 3b. ZERO via-in-SMD-pad audit (JLCPCB Economic PCBA has NO via-in-pad / POFV!)
+    via_in_pad_hits: list[str] = []
+    min_via_to_smd = 999.0
+    for vnet, vx, vy, vrad, vdrill_r in vias:
+        for ref, pnum, pnet, x1, y1, x2, y2 in smd_pad_boxes:
+            cx = max(x1, min(vx, x2))
+            cy = max(y1, min(vy, y2))
+            dist_center = math.hypot(vx - cx, vy - cy)
+            ring_clr = dist_center - vrad
+            if ring_clr < min_via_to_smd:
+                min_via_to_smd = ring_clr
+            if ring_clr < 0.05:
+                via_in_pad_hits.append(
+                    f"via({vnet}@{vx:.2f},{vy:.2f}) hits SMD {ref}.{pnum}({pnet}) clr={ring_clr:.3f}mm"
+                )
+    assert not via_in_pad_hits, f"Via-in-SMD-pad violations ({len(via_in_pad_hits)}): {via_in_pad_hits[:10]}"
+    print(f"[PASS] Zero via-in-SMD-pad verified across all {len(vias)} vias & {len(smd_pad_boxes)} SMD pads (min ring-to-pad={min_via_to_smd:.3f}mm).")
+
+    # 3c. Verify USB-A receptacles J2..J4 front mating flange sits flush/proud at top board edge (y <= 0.10mm)
+    for jref in ("J2", "J3", "J4"):
+        assert jref in usba_fab_ymin, f"Missing F.Fab outline for {jref}"
+        assert usba_fab_ymin[jref] <= 0.10, f"{jref} recessed inside top edge: F.Fab y_min={usba_fab_ymin[jref]:.2f}mm > 0.10mm"
+    print(f"[PASS] USB-A J2..J4 edge alignment verified: F.Fab y_min = {', '.join(f'{k}:{v:+.2f}mm' for k, v in sorted(usba_fab_ymin.items()))}.")
 
     # 4. Verify In1.Cu AND In2.Cu (under EVERY B.Cu USB diff-pair segment with >= 2.0mm guard halo!) integrity
     assert in1_segs == 0, f"In1.Cu GND reference plane split by {in1_segs} trace segments!"
@@ -292,14 +364,15 @@ def main() -> int:
         f"min In2.Cu trace distance to B.Cu USB bridges = {min_in2_to_bcu_usb:.2f}mm (>= 2.0mm = ~10*h)."
     )
 
-    # 5. Measure ACTUAL USB 2.0 differential pair width, coupling, via symmetry, and skew across all 6 Rev 2.0 pairs!
+    # 5. Measure ACTUAL USB 2.0 differential pair width, coupling (>=70%), via symmetry, and skew across all 8 Rev 2.0 pairs!
     assert "(thickness 0.2104)" in txt and "(epsilon_r 4.4)" in txt
     vias_by_net: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
-    for nname, vx, vy, vr in vias:
+    for nname, vx, vy, vr, _vdr in vias:
         vias_by_net[nname].append((vx, vy, vr))
 
     max_skew = 0.0
     all_coupled_gaps: list[float] = []
+    pair_stats: dict[str, tuple[float, float]] = {}
     for label, dp, dm in USB_PAIRS:
         sp = segs_by_net[dp]
         sm = segs_by_net[dm]
@@ -333,6 +406,7 @@ def main() -> int:
         coupled_len = 0.0
         total_len = 0.0
         pair_gaps: list[float] = []
+        max_gap = 0.0
         for x1, y1, x2, y2, w, layer in sp_routed:
             segL = math.hypot(x2 - x1, y2 - y1)
             if segL < 1e-4:
@@ -352,14 +426,39 @@ def main() -> int:
                 if s_gap <= 0.25:
                     coupled_len += dl
                     pair_gaps.append(s_gap)
+                if s_gap < 20.0:
+                    max_gap = max(max_gap, s_gap)
         cfrac = coupled_len / total_len if total_len > 0 else 0.0
+        uncoupled_mm = total_len - coupled_len
         med_s = statistics.median(pair_gaps) if pair_gaps else 999.0
         all_coupled_gaps.extend(pair_gaps)
+        pair_stats[label] = (coupled_len, total_len)
+        # Long routed pairs (>=15mm) must be >=70% tightly coupled; short ~11mm ESD->USB-A stubs
+        # (where 2.28mm is physically inside SOT-23-6 + 2.0mm USB-A pitch) must have <= 8.0mm uncoupled & max_gap <= 2.0mm!
+        if total_len >= 15.0:
+            assert cfrac >= MIN_COUPLED_FRAC, (
+                f"{label} coupled fraction {cfrac*100:.1f}% < {MIN_COUPLED_FRAC*100:.0f}% minimum!"
+            )
+        else:
+            assert uncoupled_mm <= 8.0, f"{label} short stub uncoupled length {uncoupled_mm:.2f}mm > 8.0mm!"
+        assert max_gap <= 2.00, f"{label} max intra-pair gap {max_gap:.2f}mm > 2.00mm (loop antenna discontinuity!)"
         assert 0.11 <= med_s <= 0.17, f"{label} measured median coupled gap S={med_s:.3f}mm out of target [0.11, 0.17]mm"
         print(
             f"  [USB pair {label:4s}] D+={lp:5.2f}mm D-={lm:5.2f}mm skew={skew:.3f}mm "
-            f"coupled={cfrac*100:4.1f}% medS={med_s:.3f}mm vias={vp_cnt}+{vm_cnt} OK"
+            f"coupled={cfrac*100:4.1f}% (unc={uncoupled_mm:4.1f}mm maxGap={max_gap:.2f}mm) medS={med_s:.3f}mm vias={vp_cnt}+{vm_cnt} OK"
         )
+
+    # Also enforce >= 68% tight coupling across EVERY complete end-to-end Host -> Device path (even incl. both 2.28mm SOT-23-6 bodies)!
+    min_e2e = 1.0
+    for h_lbl in ("CMU", "MINI"):
+        for d_lbl, grp_lbl in [("DEV0", "M01"), ("DEV1", "M12"), ("DEV2", "M12")]:
+            path_c = sum(pair_stats[p][0] for p in (h_lbl, "HOST", grp_lbl, d_lbl))
+            path_t = sum(pair_stats[p][1] for p in (h_lbl, "HOST", grp_lbl, d_lbl))
+            path_frac = path_c / path_t
+            min_e2e = min(min_e2e, path_frac)
+            assert path_frac >= 0.68, (
+                f"End-to-end {h_lbl}->{d_lbl} coupled fraction {path_frac*100:.1f}% < 68%!"
+            )
 
     measured_s = statistics.median(all_coupled_gaps)
     zdiff_44 = microstrip_zdiff_2d_calibrated(EXPECTED_USB_W_MM, measured_s, 0.2104, 0.035, 4.4)
@@ -368,34 +467,36 @@ def main() -> int:
         f"Measured Zdiff={zdiff_44:.1f}/{zdiff_46:.1f} Ohm outside 90 +/- 5 Ohm!"
     )
     print(
-        f"[PASS] All 6 Rev 2.0 USB 2.0 HS pairs verified: measured W={EXPECTED_USB_W_MM:.2f}mm, S_med={measured_s:.3f}mm -> "
-        f"Zdiff={zdiff_44:.1f} Ohm (er=4.4) / {zdiff_46:.1f} Ohm (er=4.6), max skew={max_skew:.3f}mm."
+        f"[PASS] All 8 Rev 2.0 USB 2.0 HS pairs verified: measured W={EXPECTED_USB_W_MM:.2f}mm, S_med={measured_s:.3f}mm -> "
+        f"Zdiff={zdiff_44:.1f} Ohm (er=4.4) / {zdiff_46:.1f} Ohm (er=4.6), max skew={max_skew:.3f}mm, all >= {MIN_COUPLED_FRAC*100:.0f}% coupled."
     )
 
-    # 6. High-current power trunk ampacity audit (ZERO 0.5oz In2.Cu segments on 3A VBUS/KAC/HOST nets!)
+    # 6. High-current power trunk ampacity audit (ZERO 0.5oz In2.Cu segments on VBUS/KAC/HOST/NANO_5V nets!)
     for pnet in (
         "KAC_5V_RAW", "KAC_5V", "KAC_BUS", "CMU_5V", "MINI_5V",
-        "ACTIVE_HOST_5V", "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS",
+        "ACTIVE_HOST_5V", "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS", "NANO_5V",
     ):
         psegs = segs_by_net[pnet]
         assert psegs, f"Missing segments for high-current power net {pnet}"
         in2_p = [s for s in psegs if s[5] not in ("F.Cu", "B.Cu")]
         assert not in2_p, f"High-current net {pnet} routed on 0.5oz internal layer: {in2_p[:2]}"
         max_w = max(s[4] for s in psegs)
-        min_req = 0.50 if pnet == "KAC_5V_RAW" else 2.00
+        min_req = 0.50 if pnet == "KAC_5V_RAW" else (1.50 if pnet == "NANO_5V" else 2.00)
         assert max_w >= min_req, f"High-current net {pnet} max width {max_w:.2f}mm < {min_req:.2f}mm"
         # Also verify non-stub power segments (excluding short <3.5mm USBLC6/C6 taps) stay >= 0.50mm
         non_tap = [s for s in psegs if math.hypot(s[2] - s[0], s[3] - s[1]) >= 4.0]
         if non_tap:
-            assert min(s[4] for s in non_tap) >= 0.50, f"Narrow long power segment on {pnet}: {non_tap}"
+            assert min(s[4] for s in non_tap) >= (1.20 if pnet == "NANO_5V" else 0.50), (
+                f"Narrow long power segment on {pnet}: {non_tap}"
+            )
     for anet in ("ACC_COM", "ACC_NO", "ACC_NC"):
         asegs = segs_by_net[anet]
         assert asegs and all(s[5] in ("F.Cu", "B.Cu") and s[4] >= 2.5 for s in asegs), (
             f"12V ACC net {anet} must be >= 2.5mm on 1oz outer copper!"
         )
     print(
-        "[PASS] High-current ampacity verified: all 9 VBUS/KAC/HOST trunks on 1oz F.Cu/B.Cu "
-        "(2.0-2.2mm; dual 0.50mm USB-C A4/A9 feeds), ACC >= 2.8mm."
+        "[PASS] High-current ampacity verified: all 10 VBUS/KAC/HOST/NANO_5V trunks on 1oz F.Cu/B.Cu "
+        "(2.0-2.2mm; 1.5mm NANO_5V; dual 0.50mm USB-C A4/A9 feeds), ACC >= 2.8mm."
     )
 
     # 7. TRUE 4-LAYER 12V ACC GALVANIC ISOLATION AUDIT + H4 NPTH CLEARANCE:
@@ -435,7 +536,7 @@ def main() -> int:
         for _ref, _pnum, _anet, px, py, prad in acc_pads:
             min_pad_clr = min(min_pad_clr, math.hypot(px - ox, py - oy) - prad - orad)
 
-    for vnet, vx, vy, vrad in vias:
+    for vnet, vx, vy, vrad, _vdr in vias:
         if vnet in acc_nets:
             continue
         for ax1, ay1, ax2, ay2, aw, _alayer in acc_segs:
@@ -479,8 +580,8 @@ def main() -> int:
         f"filled zones={min_zone_clr:.2f}mm, H4 NPTH={min_h4_clr:.2f}mm (overall min={min_overall:.2f}mm)."
     )
 
-    # 8. JLCPCB Turnkey PCBA BOM <-> CPL 1:1 integrity
-    verify_jlcpcb_turnkey_fab()
+    # 8. JLCPCB Turnkey PCBA BOM <-> CPL 1:1 integrity + THT pad-bbox centroid verification
+    verify_jlcpcb_turnkey_fab(tht_centroids)
     return 0
 
 

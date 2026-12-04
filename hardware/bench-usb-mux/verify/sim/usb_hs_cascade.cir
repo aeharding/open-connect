@@ -1,0 +1,42 @@
+* Open Connect Bench USB Matrix (Rev 2.0) - Analog Sim 4: 3-Stage TS3USB3000RSER + 2x USBLC6-2SC6 AC S21 Bandwidth
+* Single-ended 45 Ohm source/load equivalent of 90 Ohm differential USB 2.0 High-Speed (480 Mbps, Nyquist = 240 MHz):
+*   - USBLC6-2SC6 upstream (U7/U11): C_line = 2.5pF typ (3.5pF max)
+*   - 3x TI TS3USB3000RSER (U4 -> U5 -> U6/U13, TI SCDS337F p. 5-8): Ron = 4.0 Ohm typ, Con = 1.6pF typ (MHL worst path)
+*   - USBLC6-2SC6 downstream (U8/U9/U10): C_line = 2.5pF typ (3.5pF max)
+* Measures absolute -3dB bandwidth AND insertion loss at 240 MHz HS Nyquist & 480 MHz!
+
+VIN src 0 DC 0 AC 2
+RS src n_esd1 45
+CESD1 n_esd1 0 2.5p
+
+* Stage 1: U4 (TS3USB3000 Host Mux)
+C_U4A n_esd1 0 0.8p
+R_U4 n_esd1 n_host 4.0
+C_U4B n_host 0 0.8p
+
+* Stage 2: U5 (TS3USB3000 Group Mux)
+C_U5A n_host 0 0.8p
+R_U5 n_host n_grp 4.0
+C_U5B n_grp 0 0.8p
+
+* Stage 3: U6/U13 (TS3USB3000 Leaf Mux)
+C_U6A n_grp 0 0.8p
+R_U6 n_grp n_esd2 4.0
+C_U6B n_esd2 0 0.8p
+
+* Downstream ESD + 45 Ohm termination
+CESD2 n_esd2 0 2.5p
+RL n_esd2 0 45
+
+.ac dec 100 1Meg 2G
+.control
+  run
+  let s21_db = vdb(n_esd2)
+  meas ac dc_db FIND s21_db AT=1Meg
+  meas ac nyq240_db FIND s21_db AT=240Meg
+  meas ac hs480_db FIND s21_db AT=480Meg
+  meas ac bw_abs3db WHEN s21_db=-3.0 FALL=1
+  echo "RESULT dc_db=$&dc_db nyq240_db=$&nyq240_db hs480_db=$&hs480_db bw_abs3db=$&bw_abs3db"
+  quit
+.endc
+.end

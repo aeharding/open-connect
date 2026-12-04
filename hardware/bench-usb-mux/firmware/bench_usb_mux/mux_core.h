@@ -9,23 +9,26 @@
 namespace bench_mux {
 
 // Exact pin mapping matching hardware/bench-usb-mux/bench-usb-mux.kicad_sch (Rev 2.0)
-static constexpr uint8_t PIN_USB_SEL0  = 2;   // D2  -> U2.1 (A0), U5.14 (S0)       (10k PD R3)
-static constexpr uint8_t PIN_USB_SEL1  = 3;   // D3  -> U2.2 (A1), U5.2  (S1)       (10k PD R4)
-static constexpr uint8_t PIN_USB_EN    = 4;   // D4  -> U2.6 (E3)                   (10k PD R5)
-static constexpr uint8_t PIN_MUX_OE_N  = 5;   // D5  -> U4.9 (~EN), U5.1/15 (~OE)   (10k PU R6)
-static constexpr uint8_t PIN_KAC_BLEED = 6;   // D6  -> U3.5 (I5 -> K4)             (10k PD R7)
-static constexpr uint8_t PIN_ACC_CTL   = 7;   // D7  -> U3.4 (I4 -> K5)             (10k PD R8)
+static constexpr uint8_t PIN_USB_SEL0  = 2;   // D2  -> 330R -> U2.1 (A0) + 5.1k/10k -> U6/U13 SEL
+static constexpr uint8_t PIN_USB_SEL1  = 3;   // D3  -> 330R -> U2.2 (A1) + 5.1k/10k -> U5 SEL
+static constexpr uint8_t PIN_USB_EN    = 4;   // D4  -> 330R -> U2.6 (E3)                 (10k PD R5)
+static constexpr uint8_t PIN_MUX_OE_N  = 5;   // D5  -> 330R + B5819W -> U4/5/6/13 ~OE    (10k PU R6 to 3V3)
+static constexpr uint8_t PIN_KAC_BLEED = 6;   // D6  -> U3.5 (I5 -> K4)                   (10k PD R7)
+static constexpr uint8_t PIN_ACC_CTL   = 7;   // D7  -> U3.4 (I4 -> K5)                   (10k PD R8)
 static constexpr uint8_t PIN_BTN_USB   = 8;   // D8  -> SW1 (active-LOW, INPUT_PULLUP + 100nF C7)
 static constexpr uint8_t PIN_BTN_ACC   = 9;   // D9  -> SW2 (active-LOW, INPUT_PULLUP + 100nF C8)
-static constexpr uint8_t PIN_HOST_SEL  = 10;  // D10 -> U4.1 (IN), U3.6 (I6 -> K6)  (10k PD R17: 0=CMU, 1=MINI)
+static constexpr uint8_t PIN_HOST_SEL  = 10;  // D10 -> 330R -> U3.6 (I6 -> K6) + 5.1k/10k -> U4 SEL (0=CMU, 1=MINI)
 static constexpr uint8_t PIN_LED_KAC   = 11;  // D11 -> D8 (Green KAC enabled LED)
 static constexpr uint8_t PIN_LED_STAT  = 12;  // D12 -> D9 (White heartbeat / serial activity LED)
 static constexpr uint8_t PIN_BTN_HOST  = 14;  // A0  -> SW3 (active-LOW, INPUT_PULLUP + 100nF C11)
 
-// Break-before-make timing constants (verified by ngspice vbus_bleed.cir & power_inrush.cir)
+// Break-before-make & electromechanical relay timing constants
+// (Hongfa HF3FF: 10ms max operate, 5ms bare release / ~6-12ms diode-clamped release)
 static constexpr uint32_t DATA_DISCONNECT_MS = 20;   // Hi-Z D+/D- before opening VBUS relay
+static constexpr uint32_t RELAY_RELEASE_MS   = 20;   // Wait for K1..K3 full mechanical release before K6 flips
 static constexpr uint32_t VBUS_BLEED_MS      = 250;  // 100R bleed to 0.000V (<0.5V in 23ms)
 static constexpr uint32_t VBUS_SETTLE_MS     = 25;   // Relay bounce + VBUS rise before D+/D- connect
+static constexpr uint32_t HOST_SETTLE_MS     = 25;   // K6 mechanical settle time when toggling at USB=OFF
 static constexpr uint32_t BTN_DEBOUNCE_MS    = 35;   // Software debounce on top of 100nF HW cap
 static constexpr size_t   MAX_CMD_LINE_LEN   = 95;   // Matches bench_usb_mux.ino g_line_buf[96]
 
@@ -35,7 +38,7 @@ enum class UsbHost : uint8_t {
 };
 
 enum class UsbChannel : uint8_t {
-  OFF  = 0,  // SEL=00 (all device relays OFF, U4/U5 Hi-Z)
+  OFF  = 0,  // SEL=00 (all device relays OFF, U4/U5/U6/U13 Hi-Z)
   DEV0 = 1,  // SEL=01 (iPhone SE, J2)
   DEV1 = 2,  // SEL=10 (Pixel 7a, J3)
   DEV2 = 3,  // SEL=11 (USB Installer Flash Drive, J4)
@@ -44,7 +47,8 @@ enum class UsbChannel : uint8_t {
 enum class UsbPhase : uint8_t {
   IDLE = 0,
   DISCONNECT_DATA,  // MUX_OE_N=1 for DATA_DISCONNECT_MS before opening VBUS relay
-  BLEED_VBUS,       // USB_EN=0, KAC_BLEED=1 for VBUS_BLEED_MS (true 0.0V unplug + dry K6 switch)
+  BLEED_VBUS,       // USB_EN=0, KAC_BLEED=1 for VBUS_BLEED_MS (K6 waits >=20ms for K1..K3 release!)
+  SETTLE_HOST,      // USB_EN=0, MUX_OE_N=1 for HOST_SETTLE_MS after dry K6 toggle at USB=OFF
   SETTLE_VBUS,      // USB_SEL=target, USB_EN=1, KAC_BLEED=1 held until relay settles on ACTIVE_HOST_5V
 };
 
@@ -98,6 +102,7 @@ class MuxController {
     target_host_ = UsbHost::CMU;
     usb_phase_ = UsbPhase::IDLE;
     phase_start_ms_ = now_ms;
+    bleed_wait_relay_release_ = false;
     kac_enabled_ = true;  // Keep-Alive Charge ON by default for idle phones
     acc_on_ = false;      // 12V ACC fail-safe OFF
     acc_cycle_active_ = false;
@@ -110,8 +115,9 @@ class MuxController {
 
   // Request a strictly break-before-make USB device + upstream host transition.
   // Hardware safety invariants:
-  // - K6 (HOST_SEL) NEVER switches while USB_EN=1 or MUX_OE_N=0 (100% zero-load dry switch)
-  // - K6 ALWAYS gets >= VBUS_SETTLE_MS (25ms) to settle before any device relay K1..K3 closes
+  // - K6 (HOST_SEL) NEVER switches while USB_EN=1, MUX_OE_N=0, OR within RELAY_RELEASE_MS (20ms)
+  //   of K1..K3 dropping USB_EN=0 (guarantees zero diode-clamped release overlap / zero hot-switching!)
+  // - K6 ALWAYS gets >= HOST_SETTLE_MS (25ms) to settle dry before any device relay K1..K3 closes
   // - Never aborts an active 250ms 0.0V BLEED_VBUS
   // - Never hot-switches device relays from SETTLE_VBUS while USB_EN=1
   void set_usb_and_host(
@@ -130,7 +136,7 @@ class MuxController {
     }
 
     if (usb_phase_ == UsbPhase::DISCONNECT_DATA) {
-      // Already dropping D+/D- before BLEED_VBUS; keep current_host_ until BLEED_VBUS opens USB_EN!
+      // Already dropping D+/D- before BLEED_VBUS; keep current_host_ until >=20ms into BLEED_VBUS!
       target_usb_ = ch;
       target_host_ = host;
       apply_outputs(now_ms);
@@ -138,19 +144,39 @@ class MuxController {
     }
 
     if (usb_phase_ == UsbPhase::BLEED_VBUS) {
-      // USB_EN=0 and MUX_OE_N=1 right now -> safe to mutate K6 dry during bleed!
+      uint32_t elapsed = (uint32_t)(now_ms - phase_start_ms_);
+      target_usb_ = ch;
+      target_host_ = host;
+      // Only mutate K6 immediately if K1..K3 have ALREADY cleared RELAY_RELEASE_MS (20ms)!
+      if (!bleed_wait_relay_release_ || elapsed >= RELAY_RELEASE_MS) {
+        bool host_changed = (current_host_ != host);
+        current_host_ = host;
+        bleed_wait_relay_release_ = false;
+        if (host_changed && !force_unplug && elapsed > VBUS_BLEED_MS - HOST_SETTLE_MS) {
+          phase_start_ms_ = now_ms - (VBUS_BLEED_MS - HOST_SETTLE_MS);
+        }
+      }
+      if (force_unplug) {
+        phase_start_ms_ = now_ms;
+      }
+      apply_outputs(now_ms);
+      return;
+    }
+
+    if (usb_phase_ == UsbPhase::SETTLE_HOST) {
+      // K6 is currently settling dry at USB_EN=0, MUX_OE_N=1.
       bool host_changed = (current_host_ != host);
       target_usb_ = ch;
       target_host_ = host;
-      current_host_ = host;
-      if (force_unplug) {
+      if (host_changed) {
+        current_host_ = host;
+        phase_start_ms_ = now_ms;  // Restart 25ms K6 mechanical settle window
+      }
+      if (force_unplug || (ch != UsbChannel::OFF && kac_enabled_)) {
+        // Need full 250ms 0.0V KAC bleed (which also gives K6 >> 25ms dry settle time!)
+        bleed_wait_relay_release_ = false;
+        usb_phase_ = UsbPhase::BLEED_VBUS;
         phase_start_ms_ = now_ms;
-      } else if (host_changed) {
-        // Ensure K6 always gets >= VBUS_SETTLE_MS (25ms) to settle before entering SETTLE_VBUS
-        uint32_t elapsed = (uint32_t)(now_ms - phase_start_ms_);
-        if (elapsed > VBUS_BLEED_MS - VBUS_SETTLE_MS) {
-          phase_start_ms_ = now_ms - (VBUS_BLEED_MS - VBUS_SETTLE_MS);
-        }
       }
       apply_outputs(now_ms);
       return;
@@ -162,11 +188,12 @@ class MuxController {
         apply_outputs(now_ms);
         return;
       }
-      // MUST release device relay (USB_EN=0) and run full BLEED_VBUS before switching device or host!
+      // MUST release device relay (USB_EN=0), hold current_host_ for RELAY_RELEASE_MS (20ms)
+      // while K1..K3 mechanically opens, then flip K6 dry inside BLEED_VBUS!
       current_usb_ = UsbChannel::OFF;
       target_usb_ = ch;
       target_host_ = host;
-      current_host_ = host;
+      bleed_wait_relay_release_ = true;
       usb_phase_ = UsbPhase::BLEED_VBUS;
       phase_start_ms_ = now_ms;
       apply_outputs(now_ms);
@@ -177,17 +204,24 @@ class MuxController {
     target_usb_ = ch;
     target_host_ = host;
     if (current_usb_ != UsbChannel::OFF) {
-      // Active device -> drop D+/D- first (20ms), then open VBUS + switch host dry + bleed 0.0V (250ms)
+      // Active device -> drop D+/D- first (20ms), then open VBUS, wait 20ms release, flip K6 dry, bleed 0.0V (250ms)
       usb_phase_ = UsbPhase::DISCONNECT_DATA;
       phase_start_ms_ = now_ms;
     } else if (ch == UsbChannel::OFF && !force_unplug) {
-      // No device connected (USB_EN=0, MUX_OE_N=1) -> safe immediate dry switch of K6!
+      // No device connected (USB_EN=0, MUX_OE_N=1) -> dry switch of K6 + 25ms SETTLE_HOST guard!
       current_host_ = host;
-      usb_phase_ = UsbPhase::IDLE;
-    } else if (force_unplug || kac_enabled_ || current_host_ != host) {
-      // Bleed KAC_BUS to 0.0V (250ms) AND/OR let K6 settle completely dry while USB_EN=0!
+      usb_phase_ = UsbPhase::SETTLE_HOST;
+      phase_start_ms_ = now_ms;
+    } else if (force_unplug || kac_enabled_) {
+      // Idle device on KAC_5V (or forced unplug): K1..K3 already OFF -> dry switch K6 + 250ms 0.0V bleed!
       current_host_ = host;
+      bleed_wait_relay_release_ = false;
       usb_phase_ = UsbPhase::BLEED_VBUS;
+      phase_start_ms_ = now_ms;
+    } else if (current_host_ != host) {
+      // KAC already OFF (0.0V) and host changing: dry switch K6 + wait 25ms SETTLE_HOST before closing K_dev!
+      current_host_ = host;
+      usb_phase_ = UsbPhase::SETTLE_HOST;
       phase_start_ms_ = now_ms;
     } else {
       // Already at 0.0V (kac_enabled_ == false) and host unchanged: energize VBUS then D+/D-
@@ -232,6 +266,15 @@ class MuxController {
     apply_outputs(now_ms);
   }
 
+  // Safe serial RESET: disables ACC, restores KAC default, and transitions USB->OFF / HOST->CMU
+  // through full break-before-make (zero K6 hot-switching!).
+  void safe_reset(ControlSource src, uint32_t now_ms) {
+    kac_enabled_ = true;
+    acc_on_ = false;
+    acc_cycle_active_ = false;
+    set_usb_and_host(UsbChannel::OFF, UsbHost::CMU, src, now_ms, false);
+  }
+
   void tick(uint32_t now_ms, bool btn_usb_raw, bool btn_acc_raw, bool btn_host_raw = true) {
     // 1. Manual override pushbuttons (yield seamlessly to serial commands and vice versa)
     if (btn_usb_.update(btn_usb_raw, now_ms)) {
@@ -246,7 +289,7 @@ class MuxController {
       set_acc(!acc_on_, ControlSource::BUTTON, now_ms);
     }
 
-    // 2. Non-blocking break-before-make USB sequence
+    // 2. Non-blocking break-before-make USB & Host sequence
     uint32_t elapsed = (uint32_t)(now_ms - phase_start_ms_);
     switch (usb_phase_) {
       case UsbPhase::IDLE:
@@ -254,13 +297,30 @@ class MuxController {
       case UsbPhase::DISCONNECT_DATA:
         if (elapsed >= DATA_DISCONNECT_MS) {
           current_usb_ = UsbChannel::OFF;
-          current_host_ = target_host_;  // Safe dry switch of K6 as USB_EN drops to 0!
+          // Hold current_host_ for RELAY_RELEASE_MS (20ms) while K1..K3 mechanically opens!
+          bleed_wait_relay_release_ = true;
           usb_phase_ = UsbPhase::BLEED_VBUS;
           phase_start_ms_ = now_ms;
         }
         break;
       case UsbPhase::BLEED_VBUS:
+        if (bleed_wait_relay_release_ && elapsed >= RELAY_RELEASE_MS) {
+          bleed_wait_relay_release_ = false;
+          current_host_ = target_host_;  // K1..K3 100% open -> dry K6 flip with 230ms settle left!
+        }
         if (elapsed >= VBUS_BLEED_MS) {
+          current_host_ = target_host_;
+          bleed_wait_relay_release_ = false;
+          if (target_usb_ != UsbChannel::OFF) {
+            usb_phase_ = UsbPhase::SETTLE_VBUS;
+            phase_start_ms_ = now_ms;
+          } else {
+            usb_phase_ = UsbPhase::IDLE;
+          }
+        }
+        break;
+      case UsbPhase::SETTLE_HOST:
+        if (elapsed >= HOST_SETTLE_MS) {
           if (target_usb_ != UsbChannel::OFF) {
             usb_phase_ = UsbPhase::SETTLE_VBUS;
             phase_start_ms_ = now_ms;
@@ -320,7 +380,7 @@ class MuxController {
       return;
     }
     if (strcmp(cmd, "RESET") == 0) {
-      reset(now_ms);
+      safe_reset(ControlSource::HOST_SERIAL, now_ms);
       format_status(now_ms, out, out_cap, true, nullptr);
       return;
     }
@@ -502,11 +562,6 @@ class MuxController {
 
  private:
   void apply_outputs(uint32_t now_ms) {
-    // Hardware-safe output mapping (Rev 2.0):
-    // - DISCONNECT_DATA: keep previous VBUS relay & host on briefly while MUX_OE_N=1 (D+/D- Hi-Z)
-    // - BLEED_VBUS: USB_EN=0, MUX_OE_N=1, KAC_BLEED=1 (forces KAC_BUS -> 100R -> 0.0V & K6 dry switch!)
-    // - SETTLE_VBUS: SEL=target, USB_EN=1, MUX_OE_N=1, KAC_BLEED=1 held until K_target settles on ACTIVE_HOST_5V
-    // - IDLE: SEL=current, USB_EN=(current!=OFF), MUX_OE_N=(current==OFF), KAC_BLEED=!kac_enabled_
     UsbChannel sel_ch = UsbChannel::OFF;
     bool usb_en = false;
     bool mux_oe_n = true;
@@ -525,9 +580,14 @@ class MuxController {
         break;
       case UsbPhase::BLEED_VBUS:
         sel_ch = UsbChannel::OFF;
-        usb_en = false;   // VBUS relay released to KAC_BUS; K6 settles dry!
+        usb_en = false;   // K1..K3 released; K6 waits >=20ms before dry flip!
         mux_oe_n = true;
         bleed = true;     // Force 100R bleed to 0.0V regardless of kac_enabled_!
+        break;
+      case UsbPhase::SETTLE_HOST:
+        sel_ch = UsbChannel::OFF;
+        usb_en = false;   // Keep K1..K3 OPEN while K6 completes 25ms dry mechanical settle!
+        mux_oe_n = true;
         break;
       case UsbPhase::SETTLE_VBUS:
         sel_ch = target_usb_;
@@ -556,6 +616,7 @@ class MuxController {
   UsbHost target_host_ = UsbHost::CMU;
   UsbPhase usb_phase_ = UsbPhase::IDLE;
   uint32_t phase_start_ms_ = 0;
+  bool bleed_wait_relay_release_ = false;
   bool kac_enabled_ = true;
   bool acc_on_ = false;
   bool acc_cycle_active_ = false;

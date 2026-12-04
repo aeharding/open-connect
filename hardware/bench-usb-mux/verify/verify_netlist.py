@@ -9,9 +9,10 @@ independently proves over ALL 2^7 = 128 Nano GPIO states + Power-On Hi-Z state:
   2. Zero rail shorts: CMU_5V and MINI_5V NEVER touch each other, KAC_5V, KAC_BUS, or GND;
      KAC_5V NEVER touches R9 (100R bleed) or GND.
   3. Exact 1:1 Data <-> VBUS channel AND upstream-host lockstep across:
+       - 5x 330R cross-domain series protection resistors (R23..R27) + 3x 5V->3.3V dividers (R28..R33) + B5819W (D11)
        - CD74HC238M96 (U2) + TBD62003AFWG (U3) + 6x Hongfa HF3FF/005-1ZTF (K1..K6)
-       - 2-stage passive USB 2.0 HS matrix: WCH CH442E (U4, CMU<->MINI) +
-         TI SN74CB3Q3253PWR (U5, 3.3V-powered 5V-tolerant dual 4:1 -> DEV0/1/2)
+       - 3-stage passive USB 2.0 HS matrix: 4x TI TS3USB3000RSER (U4 Host, U5 Group, U6 DEV0, U13 DEV1/2)
+         powered by Basic 3.3V LDO U12 (XC6206P332MR-G)
      with zero D+/D- polarity swaps for BOTH hosts.
   4. 100% galvanic isolation of 12V ACC relay contacts (ACC_COM/NO/NC vs all 5V/GND nets).
   5. Safe power-on Hi-Z reset state (HOST=CMU, USB=OFF/Hi-Z, ACC=OFF, idle phones on KAC_5V).
@@ -121,9 +122,28 @@ def main() -> int:
     assert N("J11", "12") == "NANO_5V"
     assert N("U2", "8") == "GND" and N("U2", "16") == "BOARD_5V"
     assert N("U3", "8") == "GND" and N("U3", "9") == "BOARD_5V"
-    assert N("U4", "5") == "GND" and N("U4", "10") == "BOARD_5V"
-    assert N("U5", "8") == "GND" and N("U5", "16") == "3V3"
+    for ts3 in ("U4", "U5", "U6", "U13"):
+        assert N(ts3, "5") == "GND" and N(ts3, "10") == "3V3", f"{ts3} power/GND mismatch"
+        assert N(ts3, "6") == "MUX_OE_N_3V3", f"{ts3} ~OE net mismatch"
     assert N("U12", "1") == "GND" and N("U12", "2") == "3V3" and N("U12", "3") == "BOARD_5V"
+
+    # Verify 5x 330R cross-domain series protection resistors (R23..R27), 3x 5V->3.3V dividers (R28..R33), and D11 B5819W
+    for rref, a, b in [
+        ("R23", "USB_SEL0_NANO", "USB_SEL0"),
+        ("R24", "USB_SEL1_NANO", "USB_SEL1"),
+        ("R25", "USB_EN_NANO", "USB_EN"),
+        ("R26", "MUX_OE_N_NANO", "MUX_OE_N_DRV"),
+        ("R27", "HOST_SEL_NANO", "HOST_SEL"),
+        ("R28", "USB_SEL0", "USB_SEL0_3V3"),
+        ("R29", "USB_SEL0_3V3", "GND"),
+        ("R30", "USB_SEL1", "USB_SEL1_3V3"),
+        ("R31", "USB_SEL1_3V3", "GND"),
+        ("R32", "HOST_SEL", "HOST_SEL_3V3"),
+        ("R33", "HOST_SEL_3V3", "GND"),
+    ]:
+        assert {N(rref, "1"), N(rref, "2")} == {a, b}, f"{rref} expected ({a}, {b}), got ({N(rref, '1')}, {N(rref, '2')})"
+    assert N("D11", "1") == "MUX_OE_N_DRV" and N("D11", "2") == "MUX_OE_N_3V3", "D11 B5819W blocking polarity error"
+    assert {N("R6", "1"), N("R6", "2")} == {"3V3", "MUX_OE_N_3V3"}, "R6 3.3V pull-up error"
 
     # Verify all 3x USB-C ports (J1 CMU, J9 MINI, J5 KAC) have independent 5.1k CC1/CC2 pull-downs
     for jref, r_cc1, r_cc2, vbus in [
@@ -187,8 +207,8 @@ def main() -> int:
         assert {N(r_ref, "1"), N(r_ref, "2")} == {hi, mid}, f"{r_ref}/{d_ref} anode chain mismatch"
         assert N(d_ref, "1") == lo, f"{d_ref} cathode polarity mismatch"
     print(
-        "[PASS] Nano sockets (J10/J11), U2/U3/U4/U5/U12, 3x USB-C CC 5.1k, 5x USBLC6 ESD, "
-        "F1/D1/D2/C10/R9, J7/C9/J8/SW1-3, and 8x LED polarities verified."
+        "[PASS] Nano sockets (J10/J11), U2/U3/U4/U5/U6/U13/U12, R23..R33+D11 protection/level-shift, "
+        "3x USB-C CC 5.1k, 5x USBLC6 ESD, F1/D1/D2/C10/R9, J7/C9/J8/SW1-3, and 8x LED polarities verified."
     )
 
     # 2. Verify 100% galvanic isolation of 12V ACC contacts (ACC_COM, ACC_NO, ACC_NC)
@@ -199,26 +219,35 @@ def main() -> int:
         assert refs == {"K5", "J6"}, f"Galvanic isolation breach! {anet} touches {refs}"
     print("[PASS] 12V ACC galvanic isolation verified (ACC_COM/NO/NC touch ONLY K5 contacts & J6).")
 
-    # 3. Verify fail-safe pull resistors for Hi-Z Nano reset state (7 controlled GPIOs)
+    # 3. Verify fail-safe pull resistors for Hi-Z Nano reset state (7 controlled GPIOs through R23..R27/D11)
+    series_map = {
+        "USB_SEL0_NANO": "USB_SEL0",
+        "USB_SEL1_NANO": "USB_SEL1",
+        "USB_EN_NANO": "USB_EN",
+        "MUX_OE_N_NANO": "MUX_OE_N_3V3",
+        "HOST_SEL_NANO": "HOST_SEL",
+    }
+
     def pull_default(net: str) -> int:
+        board_net = series_map.get(net, net)
         for rref in ("R3", "R4", "R5", "R6", "R7", "R8", "R17"):
             pins = {N(rref, "1"), N(rref, "2")}
-            if net in pins:
-                other = (pins - {net}).pop()
+            if board_net in pins:
+                other = (pins - {board_net}).pop()
                 if other == "GND":
                     return 0
-                if other == "BOARD_5V":
+                if other in ("BOARD_5V", "3V3"):
                     return 1
-        raise AssertionError(f"No fail-safe pull resistor found for {net}")
+        raise AssertionError(f"No fail-safe pull resistor found for {net} (board net {board_net})")
 
     hiz_state = {
-        N("J10", "5"): pull_default(N("J10", "5")),   # D2  = USB_SEL0
-        N("J10", "6"): pull_default(N("J10", "6")),   # D3  = USB_SEL1
-        N("J10", "7"): pull_default(N("J10", "7")),   # D4  = USB_EN
-        N("J10", "8"): pull_default(N("J10", "8")),   # D5  = MUX_OE_N
-        N("J10", "9"): pull_default(N("J10", "9")),   # D6  = KAC_BLEED
-        N("J10", "10"): pull_default(N("J10", "10")), # D7  = ACC_CTL
-        N("J10", "13"): pull_default(N("J10", "13")), # D10 = HOST_SEL
+        "USB_SEL0": pull_default(N("J10", "5")),   # D2  -> R23 -> USB_SEL0
+        "USB_SEL1": pull_default(N("J10", "6")),   # D3  -> R24 -> USB_SEL1
+        "USB_EN": pull_default(N("J10", "7")),     # D4  -> R25 -> USB_EN
+        "MUX_OE_N": pull_default(N("J10", "8")),   # D5  -> R26 -> D11 -> MUX_OE_N_3V3 (pulled up to 3V3!)
+        "KAC_BLEED": pull_default(N("J10", "9")),  # D6  = KAC_BLEED
+        "ACC_CTL": pull_default(N("J10", "10")),   # D7  = ACC_CTL
+        "HOST_SEL": pull_default(N("J10", "13")),  # D10 -> R27 -> HOST_SEL
     }
     assert hiz_state == {
         "USB_SEL0": 0,
@@ -235,6 +264,13 @@ def main() -> int:
     def evaluate_state(gpio: dict[str, int]) -> dict[str, object]:
         logic: dict[str, int] = {"GND": 0, "BOARD_5V": 1, "3V3": 1}
         logic.update(gpio)
+        # Propagate through 5V->3.3V resistive dividers (R28/R29, R30/R31, R32/R33) & D11 B5819W blocking diode
+        logic["USB_SEL0_3V3"] = logic["USB_SEL0"]
+        logic["USB_SEL1_3V3"] = logic["USB_SEL1"]
+        logic["HOST_SEL_3V3"] = logic["HOST_SEL"]
+        logic["MUX_OE_N_DRV"] = logic["MUX_OE_N"]
+        # D11 cathode=MUX_OE_N_DRV, anode=MUX_OE_N_3V3 pulled up to 3V3 by R6: LOW pulls ~0.3V (<0.6V VIL), HIGH/Hi-Z -> 3.3V
+        logic["MUX_OE_N_3V3"] = 0 if logic["MUX_OE_N_DRV"] == 0 else 1
 
         # CD74HC238M96 (U2): active-high 3-to-8 decoder
         a0 = logic[N("U2", "1")]
@@ -270,29 +306,18 @@ def main() -> int:
             target_net = N(kref, "14") if energized else N(kref, "12")
             uf.union(com_net, target_net)
 
-        # Stage 1: WCH CH442E (U4) Dual 2:1 Host Mux (1=IN, 2=S1B, 3=S2B, 4=DB, 6=DC, 7=S2C, 8=S1C, 9=~EN)
-        if logic[N("U4", "9")] == 0:
-            if logic[N("U4", "1")] == 0:
-                uf.union(N("U4", "4"), N("U4", "2"))
-                uf.union(N("U4", "6"), N("U4", "8"))
-            else:
-                uf.union(N("U4", "4"), N("U4", "3"))
-                uf.union(N("U4", "6"), N("U4", "7"))
-
-        # Stage 2: TI SN74CB3Q3253PWR (U5) Dual 4:1 Device Mux (verified vs TI SCDS145D Table 1)
-        # 1=~1OE, 15=~2OE, 14=S0, 2=S1, 7=1A, 6=1B1(00), 5=1B2(01), 4=1B3(10), 3=1B4(11)
-        #                               9=2A, 10=2B1(00), 11=2B2(01), 12=2B3(10), 13=2B4(11)
-        s_idx = logic[N("U5", "14")] | (logic[N("U5", "2")] << 1)
-        b1_pins = ["6", "5", "4", "3"]
-        b2_pins = ["10", "11", "12", "13"]
-        if logic[N("U5", "1")] == 0:
-            tgt = N("U5", b1_pins[s_idx])
-            if not tgt.startswith("unconnected-"):
-                uf.union(N("U5", "7"), tgt)
-        if logic[N("U5", "15")] == 0:
-            tgt = N("U5", b2_pins[s_idx])
-            if not tgt.startswith("unconnected-"):
-                uf.union(N("U5", "9"), tgt)
+        # 3-Stage Passive Matrix: 4x TI TS3USB3000RSER (TI SCDS337F p. 4 & 11)
+        #   Pin 6=~OE (0=enabled, 1=Hi-Z), Pin 9=SEL (0: 8<->1 & 7<->2; 1: 8<->3 & 7<->4)
+        for ts3 in ("U4", "U5", "U6", "U13"):
+            if logic[N(ts3, "6")] == 0:
+                if logic[N(ts3, "9")] == 0:
+                    p8_t, p7_t = N(ts3, "1"), N(ts3, "2")
+                else:
+                    p8_t, p7_t = N(ts3, "3"), N(ts3, "4")
+                if not p8_t.startswith("unconnected-"):
+                    uf.union(N(ts3, "8"), p8_t)
+                if not p7_t.startswith("unconnected-"):
+                    uf.union(N(ts3, "7"), p7_t)
 
         # --- SAFETY INVARIANTS ---
         # A. At most 1 of K1, K2, K3 energized

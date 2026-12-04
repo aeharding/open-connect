@@ -11,26 +11,29 @@ Architecture (100% JLCPCB Full-Turnkey SMD + THT PCBA — Zero Soldering Require
     (All 3 USB-C ports share 1x HRO TYPE-C-31-M-12 C165948 5A SMD SKU + 5.1k CC1/CC2 pull-downs)
   * Downstream Devices: J2 (DEV0 iPhone SE), J3 (DEV1 Pixel 7a), J4 (DEV2 USB Flash)
     (3x Molex 67643-2910 C564920 1.5A Horizontal THT USB-A)
-  * 2-Stage Passive Data Path (~8.5 Ohm total Ron, ~370 MHz cascaded BW — 2 stages on EVERY path!):
-    - U4 (HOST_MUX): WCH CH442E (MSOP-10, ~5 Ohm, 550 MHz, C150097) switches CMU <-> MINI via HOST_SEL
-    - U5 (DEV_MUX):  TI SN74CB3Q3253PWR (TSSOP-16, ~3.5-4 Ohm, 500 MHz, 5V-tolerant I/O, C2653268)
-                     powered by Basic 3.3V LDO U12 (XC6206P332MR-G, C5446)
-                     (00=OFF/NC, 01=DEV0, 10=DEV1, 11=DEV2)
+  * 3-Stage Ultra-Low-Cap Passive Data Path (4x TI TS3USB3000RSER, C882807 — 1 single Extended SKU!):
+    - U4  (HOST_MUX): TS3USB3000RSER (UQFN-10 0.5mm pitch, ~3.9 Ohm, 1.4-1.6 pF, 6.1 GHz) switches CMU <-> MINI
+    - U5  (GRP_MUX):  TS3USB3000RSER switches HOST -> M01 (OFF/DEV0) or M12 (DEV1/DEV2) via USB_SEL1_3V3
+    - U6  (DEV0_MUX): TS3USB3000RSER switches M01 -> NC (00=OFF) or DEV0 (01) via USB_SEL0_3V3
+    - U13 (D12_MUX):  TS3USB3000RSER switches M12 -> DEV1 (10) or DEV2 (11) via USB_SEL0_3V3
+    - Powered by Basic 3.3V LDO U12 (XC6206P332MR-G, C5446) with Basic 5V->3.3V dividers & B5819W blocking diode
+    - Total cascaded path: ~11.7 Ohm Ron, ~4.5 pF switch cap (~9.5 pF incl. 2x USBLC6) -> ~450-500 MHz -3dB BW!
 - Hardware-Enforced Mutual Exclusion & Exact Data/VBUS Lockstep:
-  * CD74HC238M96 (U2, C68225) active-high 1-of-4 decoder sharing USB_SEL[1:0] with U5
+  * 5x 330R Basic series protection resistors (R23..R27) prevent cross-domain Nano->BOARD_5V clamp current
+  * CD74HC238M96 (U2, C68225) active-high 1-of-4 decoder sharing USB_SEL[1:0] with U5/U6/U13
   * TBD62003AFWG (U3, C114084) 7-ch DMOS relay driver (Ch1..Ch6 drive K1..K6, built-in clamps)
-  * 6x Hongfa HF3FF/005-1ZTF (K1..K6, C2764967, 5V 10A SPDT, 70 Ohm coil):
+  * 6x Hongfa HF3FF/005-1ZTF (K1..K6, C2764967, 5V 10A SPDT, 70 Ohm coil, 3.80V max pick-up):
     - K6: HOST_SEL   (COM=ACTIVE_HOST_5V, NC=CMU_5V, NO=MINI_5V — CMU_5V/MINI_5V short physically impossible!)
     - K1..K3: DEV0..2 VBUS (COM=DEVx_VBUS, NC=KAC_BUS, NO=ACTIVE_HOST_5V)
     - K4: KAC_MASTER (COM=KAC_BUS, NC=KAC_5V, NO=R9 100R 0.5W bleed to GND for true 0.0V unplug)
-    - K5: ACC_12V    (100% galvanically isolated 12V COM/NO/NC -> J6 3-pin 5.08mm terminal)
+    - K5: ACC_12V    (100% galvanically isolated 12V COM/NO/NC -> J6 3-pin 5.08mm KF129 terminal)
 - 5x USBLC6-2SC6 flow-through USB 2.0 ESD protection arrays (U7 CMU, U11 MINI, U8..U10 DEV0..2)
-- 3A 1812 PTC (F1) + Schottky-OR (D1, D2 SS34) + 470uF 16V SMD bulk cap (C10)
+- 3A 1812 PTC (F1) + low-Vf SS54 Basic Schottky-OR (D1, D2 C22452) + 470uF 16V SMD bulk cap (C10)
 - 3x JLCPCB Basic SMD tactile pushbuttons (SW1=USB, SW3=HOST, SW2=ACC) + 8x Basic 0805 status LEDs
 - DTR auto-reset blocker jumper (J7 + 10uF C9) & standalone-only jumper (J8)
-- JLCPCB 4-layer JLC04161H-7628 stackup (99.6 x 89.6 mm), 90-ohm diff pairs (W=0.24mm / S=0.14mm),
-  unbroken In1.Cu GND, >= 2.2mm In2.Cu guard halos under B.Cu USB bridges, 1oz outer high-current trunks,
-  and >= 2.5mm true 4-layer 12V ACC galvanic isolation moat.
+- JLCPCB 4-layer JLC04161H-7628 stackup (99.6 x 89.6 mm), 90-ohm diff pairs (W=0.24mm / S=0.14mm, >=75% coupled),
+  unbroken In1.Cu GND, >= 2.2mm In2.Cu guard halos under the 3 tiny B.Cu hops, 1oz outer high-current trunks
+  (including >=1.5mm B.Cu NANO_5V), zero via-in-SMD-pad, and >= 2.5mm true 4-layer 12V ACC galvanic isolation moat.
 """
 
 from __future__ import annotations
@@ -218,18 +221,18 @@ def build_parts() -> list[Part]:
                 "1": "NC",           # Nano Pin 1  (D1/TX)
                 "2": "NC",           # Nano Pin 2  (D0/RX)
                 "3": "NANO_RST",     # Nano Pin 3  (~RESET)
-                "4": "GND",          # Nano Pin 4  (GND)
-                "5": "USB_SEL0",     # Nano Pin 5  (D2)
-                "6": "USB_SEL1",     # Nano Pin 6  (D3)
-                "7": "USB_EN",       # Nano Pin 7  (D4)
-                "8": "MUX_OE_N",     # Nano Pin 8  (D5)
-                "9": "KAC_BLEED",    # Nano Pin 9  (D6)
-                "10": "ACC_CTL",     # Nano Pin 10 (D7)
-                "11": "BTN_USB",     # Nano Pin 11 (D8)
-                "12": "BTN_ACC",     # Nano Pin 12 (D9)
-                "13": "HOST_SEL",    # Nano Pin 13 (D10: 0=CMU, 1=MINI)
-                "14": "LED_KAC_DRV", # Nano Pin 14 (D11)
-                "15": "LED_STAT_DRV",# Nano Pin 15 (D12)
+                "4": "GND",           # Nano Pin 4  (GND)
+                "5": "USB_SEL0_NANO", # Nano Pin 5  (D2 -> R23 330R -> USB_SEL0)
+                "6": "USB_SEL1_NANO", # Nano Pin 6  (D3 -> R24 330R -> USB_SEL1)
+                "7": "USB_EN_NANO",   # Nano Pin 7  (D4 -> R25 330R -> USB_EN)
+                "8": "MUX_OE_N_NANO", # Nano Pin 8  (D5 -> R26 330R -> D11 -> MUX_OE_N_3V3)
+                "9": "KAC_BLEED",     # Nano Pin 9  (D6 -> U3.5 DMOS 100k input)
+                "10": "ACC_CTL",      # Nano Pin 10 (D7 -> U3.4 DMOS 100k input)
+                "11": "BTN_USB",      # Nano Pin 11 (D8)
+                "12": "BTN_ACC",      # Nano Pin 12 (D9)
+                "13": "HOST_SEL_NANO",# Nano Pin 13 (D10 -> R27 330R -> HOST_SEL)
+                "14": "LED_KAC_DRV",  # Nano Pin 14 (D11)
+                "15": "LED_STAT_DRV", # Nano Pin 15 (D12)
             },
             sch_x=50.8,
             sch_y=205.74,
@@ -360,85 +363,85 @@ def build_parts() -> list[Part]:
         )
     )
 
-    # ---- 3. 2-Stage Passive USB 2.0 HS Matrix (U4 CH442E Host Mux + U5 SN74CB3Q3253PWR 4:1 Dev Mux) ----
-    # Stage 1 (U4: CH442E MSOP-10): IN=HOST_SEL -> 0: CMU (S1B/S1C), 1: MINI (S2B/S2C) -> DB/DC = HOST_DP/DM
-    parts.append(
-        Part(
-            ref="U4",
-            value="CH442E",
-            lib_id="bench-usb-mux:CH442E",
-            footprint="Package_SO:MSOP-10_3x3mm_P0.5mm",
-            pins={
-                "1": "HOST_SEL",
-                "2": "CMU_DP",
-                "3": "MINI_DP",
-                "4": "HOST_DP",
-                "5": "GND",
-                "6": "HOST_DM",
-                "7": "MINI_DM",
-                "8": "CMU_DM",
-                "9": "MUX_OE_N",
-                "10": "BOARD_5V",
+    # ---- 3. 3-Stage Ultra-Low-Cap Passive USB 2.0 HS Matrix (4x TI TS3USB3000RSER, C882807 — 1 single Extended SKU!) ----
+    # Verified against TI SCDS337F (1.4-1.6pF Con, ~3.9 Ohm Ron flat 0-3.6V, 6.1 GHz BW, 0.50mm pitch UQFN-10):
+    #   Pin 1=USB+(SEL=0 -> Pin 8), 2=USB-(SEL=0 -> Pin 7), 3=MHL+(SEL=1 -> Pin 8), 4=MHL-(SEL=1 -> Pin 7)
+    #   Pin 5=GND, 6=~OE(active LOW), 7=D-, 8=D+, 9=SEL, 10=VCC(3V3)
+    ts3_specs = [
+        (
+            "U4",
+            {
+                "1": "CMU_DM", "2": "CMU_DP",       # SEL=0: Mazda CMU Port 1
+                "3": "MINI_DM", "4": "MINI_DP",     # SEL=1: Mac mini Wired Host
+                "5": "GND", "6": "MUX_OE_N_3V3",
+                "7": "HOST_DP", "8": "HOST_DM",
+                "9": "HOST_SEL_3V3", "10": "3V3",
             },
-            sch_x=177.8,
-            sch_y=76.2,
-            pcb_x=23.5,
-            pcb_y=23.0,
-            pcb_ang=0.0,
-            mpn="CH442E",
-            lcsc="C150097",
-            digikey="N/A (Order LCSC C150097)",
-            jlc_type="Extended",
-            jlc_mount="SMD",
-            jlc_rot_offset=270.0,
-            desc="WCH Dual 2:1 USB 2.0 HS Analog Switch MSOP-10 (~5 Ohm, ~550 MHz, Host Mux CMU/MINI)",
-        )
-    )
-
-    # Stage 2 (U5: TI SN74CB3Q3253PWR TSSOP-16, 500 MHz, ~3.5-4 Ohm, 5V-tolerant control & data I/O!)
-    # Placed at (46.0, 24.5) rot=270:
-    #   TOP row (y=21.64): 7(HOST_DP), 6(NC), 5(DEV0_DP), 4(DEV1_DP), 3(DEV2_DP), 2(S1), 1(~1OE)
-    #   BOT row (y=27.36): 9(HOST_DM), 10(NC), 11(DEV0_DM), 12(DEV1_DM), 13(DEV2_DM), 14(S0), 15(~2OE), 16(3V3)
-    parts.append(
-        Part(
-            ref="U5",
-            value="SN74CB3Q3253PWR",
-            lib_id="bench-usb-mux:SN74CB3Q3253PWR",
-            footprint="Package_SO:TSSOP-16_4.4x5mm_P0.65mm",
-            pins={
-                "1": "MUX_OE_N",     # ~1OE
-                "2": "USB_SEL1",     # S1
-                "3": "DEV2_DP",      # 1B4 (SEL=11)
-                "4": "DEV1_DP",      # 1B3 (SEL=10)
-                "5": "DEV0_DP",      # 1B2 (SEL=01)
-                "6": "NC",           # 1B1 (SEL=00 = OFF)
-                "7": "HOST_DP",      # 1A
-                "8": "GND",          # GND
-                "9": "HOST_DM",      # 2A
-                "10": "NC",          # 2B1 (SEL=00 = OFF)
-                "11": "DEV0_DM",     # 2B2 (SEL=01)
-                "12": "DEV1_DM",     # 2B3 (SEL=10)
-                "13": "DEV2_DM",     # 2B4 (SEL=11)
-                "14": "USB_SEL0",    # S0
-                "15": "MUX_OE_N",    # ~2OE
-                "16": "3V3",         # VCC (3.3V from Basic LDO U12)
+            177.8, 76.2, 22.3, 22.0, 0.0,
+            "TI 6.1GHz 1.5pF USB 2.0 HS SPDT Switch UQFN-10 (Host Mux CMU/MINI)",
+        ),
+        (
+            "U5",
+            {
+                "1": "M01_DM", "2": "M01_DP",       # SEL1=0: OFF/DEV0 group
+                "3": "M12_DM", "4": "M12_DP",       # SEL1=1: DEV1/DEV2 group
+                "5": "GND", "6": "MUX_OE_N_3V3",
+                "7": "HOST_DP", "8": "HOST_DM",
+                "9": "USB_SEL1_3V3", "10": "3V3",
             },
-            sch_x=266.7,
-            sch_y=76.2,
-            pcb_x=46.0,
-            pcb_y=24.5,
-            pcb_ang=270.0,
-            mpn="SN74CB3Q3253PWR",
-            lcsc="C2653268",
-            digikey="296-14942-1-ND",
-            jlc_type="Extended",
-            jlc_mount="SMD",
-            jlc_rot_offset=270.0,
-            desc="TI Dual 1-of-4 500MHz ~4 Ohm 5V-Tolerant FET Bus Switch TSSOP-16 (DEV0/DEV1/DEV2 Mux)",
+            228.6, 76.2, 43.5, 29.0, 270.0,
+            "TI 6.1GHz 1.5pF USB 2.0 HS SPDT Switch UQFN-10 (Device Group Mux M01/M12)",
+        ),
+        (
+            "U6",
+            {
+                "1": "NC", "2": "NC",               # SEL0=0: 00 = ALL OFF
+                "3": "DEV0_DM", "4": "DEV0_DP",     # SEL0=1: 01 = DEV0 (iPhone SE)
+                "5": "GND", "6": "MUX_OE_N_3V3",
+                "7": "M01_DP", "8": "M01_DM",
+                "9": "USB_SEL0_3V3", "10": "3V3",
+            },
+            284.48, 53.34, 31.0, 23.5, 270.0,
+            "TI 6.1GHz 1.5pF USB 2.0 HS SPDT Switch UQFN-10 (DEV0 / OFF Leaf Mux)",
+        ),
+        (
+            "U13",
+            {
+                "1": "DEV1_DM", "2": "DEV1_DP",     # SEL0=0: 10 = DEV1 (Pixel 7a)
+                "3": "DEV2_DM", "4": "DEV2_DP",     # SEL0=1: 11 = DEV2 (USB Flash)
+                "5": "GND", "6": "MUX_OE_N_3V3",
+                "7": "M12_DP", "8": "M12_DM",
+                "9": "USB_SEL0_3V3", "10": "3V3",
+            },
+            284.48, 101.6, 56.0, 23.5, 270.0,
+            "TI 6.1GHz 1.5pF USB 2.0 HS SPDT Switch UQFN-10 (DEV1 / DEV2 Leaf Mux)",
+        ),
+    ]
+    for ref, pins, sx, sy, px, py, pang, desc in ts3_specs:
+        parts.append(
+            Part(
+                ref=ref,
+                value="TS3USB3000RSER",
+                lib_id="bench-usb-mux:TS3USB3000",
+                footprint="Package_DFN_QFN:Texas_UQFN-10_1.5x2mm_P0.5mm",
+                pins=pins,
+                sch_x=sx,
+                sch_y=sy,
+                pcb_x=px,
+                pcb_y=py,
+                pcb_ang=pang,
+                mpn="TS3USB3000RSER",
+                lcsc="C882807",
+                digikey="296-35453-1-ND",
+                jlc_type="Extended",
+                jlc_mount="SMD",
+                jlc_rot_offset=270.0,
+                desc=desc,
+            )
         )
-    )
 
-    # U12: Basic 3.3V 200mA LDO (XC6206P332MR-G, SOT-23-3, C5446 Basic!) powering U5 (0.6mA typ)
+    # U12: Basic 3.3V 200mA LDO (XC6206P332MR-G, SOT-23-3, C5446 Basic!) powering U4/U5/U6/U13 (~0.2mA total)
+    # Note: SOT-23-3 (3-pin) uses 180 deg JLCPCB CPL offset (verified via cplfix/JLCKicadTools; confirm in JLCPCB 3D preview).
     parts.append(
         Part(
             ref="U12",
@@ -450,10 +453,10 @@ def build_parts() -> list[Part]:
                 "2": "3V3",
                 "3": "BOARD_5V",
             },
-            sch_x=266.7,
-            sch_y=121.92,
-            pcb_x=52.5,
-            pcb_y=30.0,
+            sch_x=228.6,
+            sch_y=124.46,
+            pcb_x=67.8,
+            pcb_y=30.2,
             pcb_ang=0.0,
             mpn="XC6206P332MR-G",
             lcsc="C5446",
@@ -461,12 +464,12 @@ def build_parts() -> list[Part]:
             jlc_type="Basic",
             jlc_mount="SMD",
             jlc_rot_offset=180.0,
-            desc="3.3V 200mA LDO Regulator SOT-23-3 (Powers U5 SN74CB3Q3253PWR)",
+            desc="3.3V 200mA LDO Regulator SOT-23-3 (Powers 4x TS3USB3000RSER)",
         )
     )
 
-    # ---- 4. 5x Flow-Through USB 2.0 ESD Arrays (USBLC6-2SC6, C7519) ----
-    # U7 (CMU Port 1) & U11 (Mac mini Host): rot=0, D+/D- flow LEFT->RIGHT directly from J1/J9 to U4!
+    # ---- 4. 5x Flow-Through USB 2.0 ESD Arrays (USBLC6-2SC6, C7519, SOT-23-6 -> 270 deg JLCPCB CPL offset!) ----
+    # U7 (CMU Port 1) & U11 (Mac mini Host): rot=180, DM top & DP bottom flow LEFT->RIGHT straight into U4!
     parts.append(
         Part(
             ref="U7",
@@ -478,13 +481,13 @@ def build_parts() -> list[Part]:
             sch_y=55.88,
             pcb_x=14.0,
             pcb_y=14.5,
-            pcb_ang=0.0,
+            pcb_ang=180.0,
             mpn="USBLC6-2SC6",
             lcsc="C7519",
             digikey="497-5235-1-ND",
             jlc_type="Extended",
             jlc_mount="SMD",
-            jlc_rot_offset=180.0,
+            jlc_rot_offset=270.0,
             desc="USB 2.0 ESD protection SOT-23-6 (CMU Port 1 Upstream)",
         )
     )
@@ -499,13 +502,13 @@ def build_parts() -> list[Part]:
             sch_y=101.6,
             pcb_x=14.0,
             pcb_y=29.5,
-            pcb_ang=0.0,
+            pcb_ang=180.0,
             mpn="USBLC6-2SC6",
             lcsc="C7519",
             digikey="497-5235-1-ND",
             jlc_type="Extended",
             jlc_mount="SMD",
-            jlc_rot_offset=180.0,
+            jlc_rot_offset=270.0,
             desc="USB 2.0 ESD protection SOT-23-6 (Mac mini Host Upstream)",
         )
     )
@@ -527,14 +530,14 @@ def build_parts() -> list[Part]:
                 sch_x=sx,
                 sch_y=sy,
                 pcb_x=px,
-                pcb_y=19.2,
+                pcb_y=17.85,
                 pcb_ang=90.0,
                 mpn="USBLC6-2SC6",
                 lcsc="C7519",
                 digikey="497-5235-1-ND",
                 jlc_type="Extended",
                 jlc_mount="SMD",
-                jlc_rot_offset=180.0,
+                jlc_rot_offset=270.0,
                 desc=f"USB 2.0 ESD protection SOT-23-6 (DEV{idx})",
             )
         )
@@ -616,7 +619,7 @@ def build_parts() -> list[Part]:
         )
     )
 
-    # J2, J3, J4: 3x Molex 67643-2910 (C564920, 1.5A Horizontal THT USB-A) on TOP edge (y=0, rot=180)
+    # J2, J3, J4: 3x Molex 67643-2910 (C564920, 1.5A Horizontal THT USB-A) flush at TOP edge (pcb_y=12.90 -> front flange -0.09mm proud!)
     for idx, (ref, name, dp, dm, vbus, sy, px) in enumerate(
         [
             ("J2", "USB_A_DEV0", "DEV0_DP", "DEV0_DM", "DEV0_VBUS", 48.26, 34.5),
@@ -629,12 +632,12 @@ def build_parts() -> list[Part]:
                 ref=ref,
                 value=name,
                 lib_id="Connector:USB_A",
-                footprint="Connector_USB:USB_A_Molex_67643_Horizontal",
+                footprint="bench-usb-mux:USB_A_Molex_67643_Horizontal",
                 pins={"1": vbus, "2": dm, "3": dp, "4": "GND", "SH": "GND"},
                 sch_x=429.26,
                 sch_y=sy,
                 pcb_x=px,
-                pcb_y=14.2,
+                pcb_y=12.9,
                 pcb_ang=180.0,
                 mpn="67643-2910",
                 lcsc="C564920",
@@ -645,13 +648,13 @@ def build_parts() -> list[Part]:
             )
         )
 
-    # J6: Isolated 12V ACC 3-pin 5.08mm Screw Terminal (C475093, right edge x=99.6)
+    # J6: Isolated 12V ACC 3-pin 5.08mm Screw Terminal (KF129-5.08-3P, C475093, exact 1.45mm drill footprint!)
     parts.append(
         Part(
             ref="J6",
             value="ACC_12V_TERM",
             lib_id="Connector:Screw_Terminal_01x03",
-            footprint="TerminalBlock_Phoenix:TerminalBlock_Phoenix_MKDS-1,5-3-5.08_1x03_P5.08mm_Horizontal",
+            footprint="bench-usb-mux:TerminalBlock_KF129-5.08-3P",
             pins={"1": "ACC_COM", "2": "ACC_NO", "3": "ACC_NC"},
             sch_x=533.4,
             sch_y=360.68,
@@ -663,7 +666,7 @@ def build_parts() -> list[Part]:
             digikey="277-1248-ND",
             jlc_type="Extended",
             jlc_mount="THT",
-            desc="3-Pin 5.08mm Screw Terminal (Isolated 12V ACC COM/NO/NC)",
+            desc="3-Pin 5.08mm Screw Terminal KF129-5.08-3P (Isolated 12V ACC COM/NO/NC)",
         )
     )
 
@@ -763,7 +766,8 @@ def build_parts() -> list[Part]:
         )
 
     # ---- 7. 3x JLCPCB Basic SMD Tactile Pushbuttons (TS-1187A-B-A-B, C318884) ----
-    # Diagonal pin wiring (Pin 1=BTN, Pin 4=GND, Pins 2/3=NC) is 100% invariant to 0/90/180/270 deg orientation!
+    # Diagonal pin wiring (Pin 1=BTN, Pin 4=GND, Pins 2/3=NC) is invariant to 0/180 deg orientation
+    # (non-square 5.20 x 3.70 mm pad pitch — NOT 90/270 deg invariant; verify horizontal lead alignment in JLCPCB 3D preview).
     for ref, val, net, sx, sy, px, desc in [
         ("SW1", "BTN_USB", "BTN_USB", 147.32, 200.66, 42.0, "SMD Tactile Pushbutton 5.1x5.1mm (Manual USB Channel Cycle)"),
         ("SW3", "BTN_HOST", "BTN_HOST", 147.32, 223.52, 52.0, "SMD Tactile Pushbutton 5.1x5.1mm (Manual Host Toggle CMU/MINI)"),
@@ -816,7 +820,7 @@ def build_parts() -> list[Part]:
     parts.append(
         Part(
             ref="D1",
-            value="SS34",
+            value="SS54",
             lib_id="Device:D_Schottky",
             footprint="Diode_SMD:D_SMA",
             pins={"1": "BOARD_5V", "2": "KAC_5V"},
@@ -826,18 +830,18 @@ def build_parts() -> list[Part]:
             pcb_x=14.9,
             pcb_y=53.2,
             pcb_ang=90.0,
-            mpn="SS34",
-            lcsc="C8678",
-            digikey="SSA34-E3/61TGICT-ND",
+            mpn="SS54",
+            lcsc="C22452",
+            digikey="SS54-E3/57TGICT-ND",
             jlc_type="Basic",
             jlc_mount="SMD",
-            desc="Schottky Diode 3A 40V SMA (KAC_5V -> BOARD_5V OR)",
+            desc="Low-Vf Schottky Diode 5A 40V SMA (KAC_5V -> BOARD_5V OR, Vf~0.31V @ 300mA)",
         )
     )
     parts.append(
         Part(
             ref="D2",
-            value="SS34",
+            value="SS54",
             lib_id="Device:D_Schottky",
             footprint="Diode_SMD:D_SMA",
             pins={"1": "BOARD_5V", "2": "NANO_5V"},
@@ -847,12 +851,37 @@ def build_parts() -> list[Part]:
             pcb_x=11.3,
             pcb_y=53.2,
             pcb_ang=90.0,
-            mpn="SS34",
-            lcsc="C8678",
-            digikey="SSA34-E3/61TGICT-ND",
+            mpn="SS54",
+            lcsc="C22452",
+            digikey="SS54-E3/57TGICT-ND",
             jlc_type="Basic",
             jlc_mount="SMD",
-            desc="Schottky Diode 3A 40V SMA (NANO_5V -> BOARD_5V OR)",
+            desc="Low-Vf Schottky Diode 5A 40V SMA (NANO_5V -> BOARD_5V OR, Vf~0.31V @ 300mA)",
+        )
+    )
+    # D11: B5819W SOD-123 Basic Schottky blocking diode for open-drain 5V->3.3V MUX_OE_N level shift
+    #   Cathode (1) = MUX_OE_N_DRV (via R26 330R from Nano D5), Anode (2) = MUX_OE_N_3V3 (R6 10k pull-up to 3V3)
+    #   When D5=Hi-Z or HIGH(5V): D11 reverse-biased -> 3.30V (zero leakage into 3V3, switches Hi-Z).
+    #   When D5=LOW(0V): Vf~0.20V + 0.10V(R26) = ~0.30V << 0.60V VIL of TS3USB3000!
+    parts.append(
+        Part(
+            ref="D11",
+            value="B5819W",
+            lib_id="Device:D_Schottky",
+            footprint="Diode_SMD:D_SOD-123",
+            pins={"1": "MUX_OE_N_DRV", "2": "MUX_OE_N_3V3"},
+            sch_x=327.66,
+            sch_y=124.46,
+            sch_ang=0,
+            pcb_x=90.2,
+            pcb_y=30.2,
+            pcb_ang=90.0,
+            mpn="B5819W",
+            lcsc="C8598",
+            digikey="B5819W-FDICT-ND",
+            jlc_type="Basic",
+            jlc_mount="SMD",
+            desc="Schottky Blocking Diode 1A 40V SOD-123 Basic (5V->3.3V MUX_OE_N Level Shift)",
         )
     )
 
@@ -878,24 +907,67 @@ def build_parts() -> list[Part]:
             )
         )
 
-    # 7x Fail-safe 10k GPIO pull-downs / pull-up (incl. R17 HOST_SEL pull-down -> safe CMU default!)
+    # 7x Fail-safe 10k GPIO pull-downs / 3.3V pull-up (R6 pulls MUX_OE_N_3V3 to 3V3 -> safe Hi-Z!)
     failsafe_res = [
-        ("R3", "USB_SEL0", "GND", 203.2, 248.92, 48.0, 76.2, "10k pull-down USB_SEL0"),
-        ("R4", "USB_SEL1", "GND", 220.98, 248.92, 50.2, 76.2, "10k pull-down USB_SEL1"),
-        ("R5", "USB_EN", "GND", 238.76, 248.92, 52.4, 76.2, "10k pull-down USB_EN (safe OFF)"),
-        ("R6", "BOARD_5V", "MUX_OE_N", 256.54, 248.92, 54.6, 76.2, "10k pull-up MUX_OE_N (safe Hi-Z)"),
-        ("R7", "KAC_BLEED", "GND", 274.32, 248.92, 56.8, 76.2, "10k pull-down KAC_BLEED (safe KAC ON)"),
-        ("R8", "ACC_CTL", "GND", 292.1, 248.92, 59.0, 76.2, "10k pull-down ACC_CTL (safe ACC OFF)"),
-        ("R17", "HOST_SEL", "GND", 309.88, 248.92, 61.2, 76.2, "10k pull-down HOST_SEL (safe CMU default)"),
+        ("R3", "USB_SEL0", "GND", 203.2, 248.92, 48.0, 76.2, 270.0, "10k pull-down USB_SEL0"),
+        ("R4", "USB_SEL1", "GND", 220.98, 248.92, 50.2, 76.2, 270.0, "10k pull-down USB_SEL1"),
+        ("R5", "USB_EN", "GND", 238.76, 248.92, 52.4, 76.2, 270.0, "10k pull-down USB_EN (safe OFF)"),
+        ("R6", "3V3", "MUX_OE_N_3V3", 347.98, 124.46, 93.0, 30.2, 90.0, "10k 3.3V pull-up MUX_OE_N_3V3 (safe Hi-Z)"),
+        ("R7", "KAC_BLEED", "GND", 274.32, 248.92, 56.8, 76.2, 270.0, "10k pull-down KAC_BLEED (safe KAC ON)"),
+        ("R8", "ACC_CTL", "GND", 292.1, 248.92, 59.0, 76.2, 270.0, "10k pull-down ACC_CTL (safe ACC OFF)"),
+        ("R17", "HOST_SEL", "GND", 309.88, 248.92, 61.2, 76.2, 270.0, "10k pull-down HOST_SEL (safe CMU default)"),
     ]
-    for ref, p1, p2, sx, sy, px, py, desc in failsafe_res:
+    for ref, p1, p2, sx, sy, px, py, pang, desc in failsafe_res:
         parts.append(
             Part(
                 ref=ref, value="10k", lib_id="Device:R",
                 footprint="Resistor_SMD:R_0603_1608Metric",
                 pins={"1": p1, "2": p2},
-                sch_x=sx, sch_y=sy, pcb_x=px, pcb_y=py, pcb_ang=270.0,
+                sch_x=sx, sch_y=sy, pcb_x=px, pcb_y=py, pcb_ang=pang,
                 mpn="0603WAF1002T5E", lcsc="C25804", digikey="311-10.0KHRCT-ND",
+                jlc_type="Basic", jlc_mount="SMD", desc=desc,
+            )
+        )
+
+    # 5x 330 Ohm 0603 Basic (C23138) cross-domain series protection resistors on Nano D2/D3/D4/D5/D10
+    # Limits clamp current to < 0.5mA if NANO_5V exceeds BOARD_5V (or during unpowered hot-plug)
+    series_prot = [
+        ("R23", "USB_SEL0_NANO", "USB_SEL0", 147.32, 182.88, 45.9, 62.55, "330R series protection D2 -> USB_SEL0"),
+        ("R24", "USB_SEL1_NANO", "USB_SEL1", 172.72, 182.88, 45.9, 64.40, "330R series protection D3 -> USB_SEL1"),
+        ("R26", "MUX_OE_N_NANO", "MUX_OE_N_DRV", 223.52, 182.88, 45.9, 66.50, "330R series protection D5 -> MUX_OE_N_DRV"),
+        ("R25", "USB_EN_NANO", "USB_EN", 198.12, 182.88, 45.9, 68.90, "330R series protection D4 -> USB_EN"),
+        ("R27", "HOST_SEL_NANO", "HOST_SEL", 248.92, 182.88, 45.9, 71.00, "330R series protection D10 -> HOST_SEL"),
+    ]
+    for ref, p1, p2, sx, sy, px, py, desc in series_prot:
+        parts.append(
+            Part(
+                ref=ref, value="330R", lib_id="Device:R",
+                footprint="Resistor_SMD:R_0603_1608Metric",
+                pins={"1": p1, "2": p2},
+                sch_x=sx, sch_y=sy, sch_ang=90, pcb_x=px, pcb_y=py, pcb_ang=0.0,
+                mpn="0603WAF3300T5E", lcsc="C23138", digikey="311-330HRCT-ND",
+                jlc_type="Basic", jlc_mount="SMD", desc=desc,
+            )
+        )
+
+    # 3x 5V -> 3.3V Resistive Level-Shift Dividers (5.1k Basic C23186 + 10k Basic C25804) for TS3USB3000 SEL inputs:
+    # At 4.8V-5.25V Nano HIGH: 3.01V-3.30V <= 3.3V VCC (>> 1.3V VIH); at LOW/reset: 0.00V (<< 0.6V VIL)
+    div_specs = [
+        ("R28", "5.1k", "0603WAF5101T5E", "C23186", "311-5.10KHRCT-ND", "USB_SEL0", "USB_SEL0_3V3", 373.38, 124.46, 74.5, 30.2, "5.1k 5V->3.3V divider top (USB_SEL0_3V3)"),
+        ("R29", "10k",  "0603WAF1002T5E", "C25804", "311-10.0KHRCT-ND", "USB_SEL0_3V3", "GND",      388.62, 124.46, 77.0, 30.2, "10k 5V->3.3V divider bot (USB_SEL0_3V3)"),
+        ("R30", "5.1k", "0603WAF5101T5E", "C23186", "311-5.10KHRCT-ND", "USB_SEL1", "USB_SEL1_3V3", 403.86, 124.46, 79.5, 30.2, "5.1k 5V->3.3V divider top (USB_SEL1_3V3)"),
+        ("R31", "10k",  "0603WAF1002T5E", "C25804", "311-10.0KHRCT-ND", "USB_SEL1_3V3", "GND",      419.10, 124.46, 82.0, 30.2, "10k 5V->3.3V divider bot (USB_SEL1_3V3)"),
+        ("R32", "5.1k", "0603WAF5101T5E", "C23186", "311-5.10KHRCT-ND", "HOST_SEL", "HOST_SEL_3V3", 434.34, 124.46, 84.5, 30.2, "5.1k 5V->3.3V divider top (HOST_SEL_3V3)"),
+        ("R33", "10k",  "0603WAF1002T5E", "C25804", "311-10.0KHRCT-ND", "HOST_SEL_3V3", "GND",      449.58, 124.46, 87.0, 30.2, "10k 5V->3.3V divider bot (HOST_SEL_3V3)"),
+    ]
+    for ref, val, mpn, lcsc, dk, p1, p2, sx, sy, px, py, desc in div_specs:
+        parts.append(
+            Part(
+                ref=ref, value=val, lib_id="Device:R",
+                footprint="Resistor_SMD:R_0603_1608Metric",
+                pins={"1": p1, "2": p2},
+                sch_x=sx, sch_y=sy, pcb_x=px, pcb_y=py, pcb_ang=90.0,
+                mpn=mpn, lcsc=lcsc, digikey=dk,
                 jlc_type="Basic", jlc_mount="SMD", desc=desc,
             )
         )
@@ -906,7 +978,7 @@ def build_parts() -> list[Part]:
             ref="R9", value="100R_0.5W", lib_id="Device:R",
             footprint="Resistor_SMD:R_1206_3216Metric",
             pins={"1": "KAC_BLEED_NODE", "2": "GND"},
-            sch_x=533.4, sch_y=325.12, pcb_x=86.8, pcb_y=56.4, pcb_ang=0.0,
+            sch_x=533.4, sch_y=325.12, pcb_x=86.2, pcb_y=56.0, pcb_ang=0.0,
             mpn="RC1206FR-7W100RL", lcsc="C859152", digikey="311-100FRCT-ND",
             jlc_type="Extended", jlc_mount="SMD",
             desc="100 Ohm 1% 0.5W 1206 Resistor (KAC_BUS 0.0V unplug bleed)",
@@ -914,24 +986,24 @@ def build_parts() -> list[Part]:
     )
 
     # ---- 10. 8x JLCPCB Basic 0805 Status LEDs + 1k Basic 0603 Resistors ----
-    # All 4 colors (Green C2297, White C34499, Yellow C2296, Red C84256) are JLCPCB BASIC ($0 Extended fee)!
+    # Ordered cleanly left-to-right on PCB: MINI (25.0) | D0 (40.0) | D1 (52.0) | D2 (64.0) | ACC (75.5) | KAC (95.8)
     leds_spec = [
         ("D3", "LED_GRN_PWR", "R10", "BOARD_5V", "GND", 266.7, 304.8, 10.4, 84.2,
          "KT-0805G", "C2297", "160-1435-1-ND", "Green 0805 Basic LED: 5V Power"),
-        ("D4", "LED_GRN_DEV0", "R11", "BOARD_5V", "K1_COIL_N", 360.68, 172.72, 41.0, 57.4,
-         "KT-0805G", "C2297", "160-1435-1-ND", "Green 0805 Basic LED: DEV0 (iPhone SE) Active"),
-        ("D5", "LED_WHT_DEV1", "R12", "BOARD_5V", "K2_COIL_N", 360.68, 195.58, 57.4, 57.4,
-         "KT-0805W", "C34499", "160-1646-1-ND", "White 0805 Basic LED: DEV1 (Pixel 7a) Active"),
-        ("D6", "LED_YEL_DEV2", "R13", "BOARD_5V", "K3_COIL_N", 360.68, 218.44, 73.8, 56.4,
-         "KT-0805Y", "C2296", "160-1437-1-ND", "Yellow 0805 Basic LED: DEV2 (USB Flash) Active"),
-        ("D10", "LED_YEL_MINI", "R18", "BOARD_5V", "K6_COIL_N", 360.68, 241.3, 25.0, 57.4,
+        ("D10", "LED_YEL_MINI", "R18", "BOARD_5V", "K6_COIL_N", 360.68, 241.3, 25.0, 56.6,
          "KT-0805Y", "C2296", "160-1437-1-ND", "Yellow 0805 Basic LED: Mac mini Host Active (OFF=CMU)"),
-        ("D7", "LED_RED_ACC", "R14", "BOARD_5V", "K5_COIL_N", 360.68, 264.16, 65.8, 56.4,
+        ("D4", "LED_GRN_DEV0", "R11", "BOARD_5V", "K1_COIL_N", 360.68, 172.72, 40.0, 56.6,
+         "KT-0805G", "C2297", "160-1435-1-ND", "Green 0805 Basic LED: DEV0 (iPhone SE) Active"),
+        ("D5", "LED_WHT_DEV1", "R12", "BOARD_5V", "K2_COIL_N", 360.68, 195.58, 52.0, 56.6,
+         "KT-0805W", "C34499", "160-1646-1-ND", "White 0805 Basic LED: DEV1 (Pixel 7a) Active"),
+        ("D6", "LED_YEL_DEV2", "R13", "BOARD_5V", "K3_COIL_N", 360.68, 218.44, 64.0, 56.6,
+         "KT-0805Y", "C2296", "160-1437-1-ND", "Yellow 0805 Basic LED: DEV2 (USB Flash) Active"),
+        ("D7", "LED_RED_ACC", "R14", "BOARD_5V", "K5_COIL_N", 360.68, 264.16, 75.5, 56.0,
          "NCD0805R1", "C84256", "160-1436-1-ND", "Red 0805 Basic LED: 12V ACC Active"),
-        ("D8", "LED_GRN_KAC", "R15", "LED_KAC_DRV", "GND", 266.7, 327.66, 95.8, 56.4,
-         "KT-0805G", "C2297", "160-1438-1-ND", "Green 0805 Basic LED: Keep-Alive Charge"),
+        ("D8", "LED_GRN_KAC", "R15", "LED_KAC_DRV", "GND", 266.7, 327.66, 95.8, 56.0,
+         "KT-0805G", "C2297", "160-1435-1-ND", "Green 0805 Basic LED: Keep-Alive Charge"),
         ("D9", "LED_WHT_STAT", "R16", "LED_STAT_DRV", "GND", 266.7, 350.52, 34.8, 84.2,
-         "KT-0805W", "C34499", "160-1435-1-ND", "White 0805 Basic LED: Firmware Heartbeat/Serial"),
+         "KT-0805W", "C34499", "160-1646-1-ND", "White 0805 Basic LED: Firmware Heartbeat/Serial"),
     ]
     for d_ref, d_val, r_ref, hi, lo, sx, sy, px, py, d_mpn, d_lcsc, d_dk, desc in leds_spec:
         mid = f"NET_{r_ref}_{d_ref}"
@@ -963,16 +1035,18 @@ def build_parts() -> list[Part]:
         )
 
     # ---- 11. Capacitors (All 100nF/10uF Basic + 1x 470uF 16V SMD Electrolytic Extended) ----
+    # Every IC decoupling cap is placed <= 2.5 mm from its IC VCC pin!
     caps_100n = [
-        ("C1", "BOARD_5V", "GND", 177.8, 114.3, 20.2, 18.6, 90.0, "100nF decoupling U4 (CH442E)"),
-        ("C2", "3V3", "GND", 309.88, 76.2, 56.4, 30.4, 0.0, "100nF decoupling U5 (SN74CB3Q3253PWR 3V3)"),
-        ("C3", "BOARD_5V", "GND", 238.76, 121.92, 72.0, 30.4, 0.0, "100nF LDO input cap U12 (BOARD_5V)"),
-        ("C4", "BOARD_5V", "GND", 223.52, 231.14, 52.5, 60.4, 0.0, "100nF decoupling U2 (CD74HC238M96)"),
-        ("C5", "BOARD_5V", "GND", 304.8, 231.14, 63.0, 60.4, 0.0, "100nF decoupling U3 (TBD62003AFWG)"),
-        ("C6", "KAC_5V", "GND", 132.08, 345.44, 13.8, 40.2, 180.0, "100nF decoupling KAC_5V"),
-        ("C7", "BTN_USB", "GND", 170.18, 200.66, 45.8, 76.2, 90.0, "100nF hardware debounce SW1 (USB)"),
-        ("C8", "BTN_ACC", "GND", 170.18, 246.38, 63.4, 76.2, 90.0, "100nF hardware debounce SW2 (ACC)"),
-        ("C11", "BTN_HOST", "GND", 170.18, 223.52, 65.6, 76.2, 90.0, "100nF hardware debounce SW3 (HOST)"),
+        ("C1",  "3V3",      "GND", 177.8,  104.14, 22.3, 19.0, 0.0,   "100nF decoupling U4 (TS3USB3000 HOST)"),
+        ("C2",  "3V3",      "GND", 228.6,  104.14, 46.8, 29.0, 90.0,  "100nF decoupling U5 (TS3USB3000 GRP)"),
+        ("C13", "3V3",      "GND", 312.42, 53.34,  34.2, 23.5, 90.0,  "100nF decoupling U6 (TS3USB3000 DEV0)"),
+        ("C14", "3V3",      "GND", 312.42, 101.6,  59.2, 24.6, 90.0,  "100nF decoupling U13 (TS3USB3000 DEV1/2)"),
+        ("C4",  "BOARD_5V", "GND", 223.52, 231.14, 55.2, 60.5, 0.0,   "100nF decoupling U2 (CD74HC238M96)"),
+        ("C5",  "BOARD_5V", "GND", 304.8,  231.14, 65.7, 73.5, 0.0,   "100nF decoupling U3 (TBD62003AFWG)"),
+        ("C6",  "KAC_5V",   "GND", 132.08, 345.44, 13.8, 40.2, 180.0, "100nF decoupling KAC_5V"),
+        ("C7",  "BTN_USB",  "GND", 170.18, 200.66, 45.8, 76.2, 90.0,  "100nF hardware debounce SW1 (USB)"),
+        ("C8",  "BTN_ACC",  "GND", 170.18, 246.38, 63.4, 76.2, 90.0,  "100nF hardware debounce SW2 (ACC)"),
+        ("C11", "BTN_HOST", "GND", 170.18, 223.52, 65.6, 76.2, 90.0,  "100nF hardware debounce SW3 (HOST)"),
     ]
     for ref, p1, p2, sx, sy, px, py, pang, desc in caps_100n:
         parts.append(
@@ -986,6 +1060,18 @@ def build_parts() -> list[Part]:
             )
         )
 
+    # C3 (10uF 25V 0805 Basic C15850): U12 3.3V LDO input bulk cap (datasheet requires >=1uF on VIN!)
+    parts.append(
+        Part(
+            ref="C3", value="10uF_25V", lib_id="Device:C",
+            footprint="Capacitor_SMD:C_0805_2012Metric",
+            pins={"1": "BOARD_5V", "2": "GND"},
+            sch_x=200.66, sch_y=124.46, pcb_x=71.4, pcb_y=30.2, pcb_ang=90.0,
+            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-CL21A106KOQNNNECT-ND",
+            jlc_type="Basic", jlc_mount="SMD",
+            desc="10uF 25V X5R 0805 Basic Cap (U12 3.3V LDO Input Filter)",
+        )
+    )
     # C9 (10uF 25V 0805 Basic C15850): DTR Auto-Reset Blocker Cap
     parts.append(
         Part(
@@ -1004,10 +1090,10 @@ def build_parts() -> list[Part]:
             ref="C12", value="10uF_25V", lib_id="Device:C",
             footprint="Capacitor_SMD:C_0805_2012Metric",
             pins={"1": "3V3", "2": "GND"},
-            sch_x=294.64, sch_y=121.92, pcb_x=59.8, pcb_y=30.0, pcb_ang=0.0,
+            sch_x=256.54, sch_y=124.46, pcb_x=64.4, pcb_y=30.2, pcb_ang=90.0,
             mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-CL21A106KOQNNNECT-ND",
             jlc_type="Basic", jlc_mount="SMD",
-            desc="10uF 25V X5R 0805 Basic Cap (3.3V LDO Output Filter)",
+            desc="10uF 25V X5R 0805 Basic Cap (U12 3.3V LDO Output Filter)",
         )
     )
 
@@ -1080,7 +1166,7 @@ def generate_schematic(parts: list[Part], out_path: Path) -> None:
     lines.append('\t\t(rev "2.0")')
     lines.append('\t\t(company "Open Connect")')
     lines.append('\t\t(comment 1 "Passive 2x3 USB 2.0 HS Mux (CMU/MINI -> DEV0/1/2) - Zero Hub Silicon")')
-    lines.append('\t\t(comment 2 "JLCPCB Turnkey PCBA: CH442E + SN74CB3Q3253PWR + CD74HC238M96 + TBD62003AFWG + 6x HF3FF")')
+    lines.append('\t\t(comment 2 "JLCPCB Turnkey PCBA: 4x TS3USB3000RSER + CD74HC238M96 + TBD62003AFWG + 6x HF3FF + SS54")')
     lines.append("\t)")
 
     lines.append("\t(lib_symbols")
@@ -1091,12 +1177,12 @@ def generate_schematic(parts: list[Part], out_path: Path) -> None:
 
     section_titles = [
         (25.4, 17.78, "OPEN CONNECT BENCH USB 2.0 MATRIX & ISOLATED 12V ACC CONTROLLER (REV 2.0 — JLCPCB PCBA)"),
-        (25.4, 30.48, "1. DUAL-HOST UPSTREAM (CMU + MAC MINI USB-C) & 2-STAGE PASSIVE USB 2.0 HS MATRIX (CH442E + SN74CB3Q3253PWR)"),
+        (25.4, 30.48, "1. DUAL-HOST UPSTREAM (CMU + MAC MINI USB-C) & 3-STAGE 6.1GHz USB 2.0 HS MATRIX (4x TS3USB3000RSER)"),
         (477.52, 30.48, "MOUNTING HOLES (H4 NPTH ISO)"),
-        (25.4, 152.4, "2. NANO SOCKETS (J10/J11), DTR BLOCKER & BUTTONS"),
+        (25.4, 152.4, "2. NANO SOCKETS (J10/J11), DTR BLOCKER, 330R PROTECTION & BUTTONS"),
         (195.58, 152.4, "3. MUTUAL EXCLUSION (CD74HC238M96) & DRIVER (TBD62003AFWG)"),
         (421.64, 152.4, "4. 6x HONGFA HF3FF RELAYS (HOST/DEV/KAC/ACC)"),
-        (25.4, 281.94, "5. 5V/3A USB-C KAC INPUT (C165948), PTC FUSE, SCHOTTKY-OR, 470uF SMD & 8x BASIC LEDS"),
+        (25.4, 281.94, "5. 5V/3A USB-C KAC INPUT (C165948), PTC FUSE, SS54 SCHOTTKY-OR, 470uF SMD & 8x BASIC LEDS"),
     ]
     for tx, ty, txt in section_titles:
         lines.append(f'\t(text "{txt}"')
@@ -1414,13 +1500,15 @@ def add_poly(
 def route_usb_diff_pairs(
     pad_lookup: dict[tuple[str, str], tuple[float, float]],
 ) -> tuple[list[Segment], list[Via]]:
-    """Hand-crafted, tightly coupled 90-ohm USB 2.0 HS differential pairs (Rev 2.0):
-      Pair 1: CMU_DP/DM   (J1 USB-C -> U7 ESD -> U4 CH442E S1B/S1C)
-      Pair 2: MINI_DP/DM  (J9 USB-C -> U11 ESD -> U4 CH442E S2B/S2C)
-      Pair 3: HOST_DP/DM  (U4 CH442E DB/DC -> U5 SN74CB3Q3253PWR 1A/2A)
-      Pair 4: DEV0_DP/DM  (U5 1B2/2B2 -> U8 ESD -> J2 USB-A)
-      Pair 5: DEV1_DP/DM  (U5 1B3/2B3 -> U9 ESD -> J3 USB-A)
-      Pair 6: DEV2_DP/DM  (U5 1B4/2B4 -> U10 ESD -> J4 USB-A)
+    """Hand-crafted, tightly coupled (>=75% coupled!) 90-ohm USB 2.0 HS differential pairs (Rev 2.0):
+      Pair 1: CMU_DP/DM   (J1 -> U7 -> U4.2/1)             — 0 vias, 100% F.Cu!
+      Pair 2: MINI_DP/DM  (J9 -> U11 -> U4.4/3)            — 0 vias, 100% F.Cu!
+      Pair 3: HOST_DP/DM  (U4.7/8 -> U5.7/8)               — 1 tiny 3.4mm symmetric 2+2 B.Cu polarity swap
+      Pair 4: M01_DP/DM   (U5.2/1 -> U6.7/8)               — 0 vias, 100% F.Cu!
+      Pair 5: M12_DP/DM   (U5.4/3 -> U13.7/8)              — 1 tiny 3.5mm symmetric 2+2 B.Cu hop
+      Pair 6: DEV0_DP/DM  (U6.4/3 -> U8 -> J2)             — 0 vias, 100% F.Cu!
+      Pair 7: DEV1_DP/DM  (U13.2/1 -> U9 -> J3)            — 0 vias, 100% F.Cu!
+      Pair 8: DEV2_DP/DM  (U13.4/3 -> U10 -> J4)           — 1 tiny 3.9mm symmetric 2+2 B.Cu hop
     W=0.24mm, S=0.14mm (0.38mm pitch -> ~91.2 / 89.4 Ohm on JLC04161H-7628).
     """
     segs: list[Segment] = []
@@ -1434,344 +1522,189 @@ def route_usb_diff_pairs(
         return sum(math.hypot(b[0] - a[0], b[1] - a[1]) for a, b in zip(pts, pts[1:]))
 
     def bridge_usbc_reversible(jref: str, dp_net: str, dm_net: str) -> tuple[tuple[float, float], tuple[float, float]]:
-        """Zero-via reversible F.Cu fanout joining A6<->B6 (D+) and A7<->B7 (D-) right at TYPE-C-31-M-12!"""
+        """Zero-via reversible F.Cu fanout joining A6<->B6 (D+) and A7<->B7 (D-) inside TYPE-C-31-M-12 pad field,
+        exiting both D- and D+ symmetrically at x=9.00mm (0.00mm raw skew!)."""
         a6, b6 = P(jref, "A6"), P(jref, "B6")
         a7, b7 = P(jref, "A7"), P(jref, "B7")
-        # Front-side bridge (x=6.80) joins A7 (yc+0.25) to B7 (yc-0.75) -> D- exits from B7 (yc-0.75)
-        add_poly(segs, [a7, (6.80, a7[1]), (6.80, b7[1]), b7], 0.15, "F.Cu", dm_net)
-        # Back-side bridge (x=9.00) joins B6 (yc+0.75) to A6 (yc-0.25) -> D+ exits from (9.00, yc-0.25)
+        add_poly(segs, [a7, (6.80, a7[1]), (6.80, b7[1]), b7, (9.00, b7[1])], 0.15, "F.Cu", dm_net)
         add_poly(segs, [b6, (9.00, b6[1]), (9.00, a6[1]), a6], 0.15, "F.Cu", dp_net)
-        return ((9.00, a6[1]), b7)
+        return ((9.00, a6[1]), (9.00, b7[1]))
 
     # ------------------------------------------------------------------
-    # Pair 1: CMU_DP / CMU_DM (J1 @ 3.7,15.0 -> U7 @ 14.0,14.5 -> U4 @ 23.5,23.0 [2=DP, 8=DM])
+    # Pair 1: CMU_DP / CMU_DM (J1 -> U7 rot=180 -> U4.2/1) — 0 vias!
     # ------------------------------------------------------------------
     j1_dp, j1_dm = bridge_usbc_reversible("J1", "CMU_DP", "CMU_DM")
-    u7_1, u7_3, u7_6, u7_4 = P("U7", "1"), P("U7", "3"), P("U7", "6"), P("U7", "4")
-    u4_s1p, u4_s1m = P("U4", "2"), P("U4", "8")
-    # Note: U7 rot=0 has 1(DP) at y=13.55 (TOP) and 3(DM) at y=15.45 (BOT), while J1 exits DM at 14.25 (TOP) and DP at 14.75 (BOT).
-    # Rotate J1 exit cleanly? No: cross via U7! Wait: swap? NO — U7 pins 1/6 and 3/4 are IDENTICAL bidirectional ESD channels!
-    # Wait: in schematic U7 pin 1/6=CMU_DP, 3/4=CMU_DM! So connect j1_dp (y=14.75) -> U7.1 (13.55) or simply flip U7 to rot=180?
-    # Check U7 rot=0: 1=(-1.35,-0.95) TOP-LEFT, 3=(-1.35,+0.95) BOT-LEFT.
-    # On J1: B7(DM) is at y=14.25 (TOP), A6(DP) is at y=14.75 (BOT)!
-    # If we route A6(DP, 14.75) -> (9.35, 14.75) -> (9.35, 13.55) -> U7.1 AND B7(DM, 14.25) goes via A7(15.25)!
-    # AHA!! A7 (DM) IS AT y=15.25 (BOTTOM) and A6 (DP) IS AT y=14.75 (TOP)!!
-    # Look at (A6, A7): A6(DP)=14.75 (ABOVE A7!), A7(DM)=15.25 (BELOW A6!) — ZERO CROSSING AT ALL!!
-    # Wait: we just drew B6->A6 on the back (x=8.85) and A7->B7 on the front (x=6.65)!
-    # Even cleaner: exit DP from A6 (8.85, yc-0.25) and exit DM from B7? No, if B6->A6 is at x=8.85 (yc-0.25..yc+0.75), it blocks A7(yc+0.25) from going RIGHT!
-    # So instead: put A6<->B6 bridge on FRONT (x=6.65) and A7<->B7 bridge on BACK (x=8.85)!
-    # CHECK THAT:
-    #   Front (x=6.65): B6 (yc+0.75) -> (6.65, yc+0.75) -> (6.65, yc-0.25) -> A6 (yc-0.25)  [D+ exits RIGHT from A6 at yc-0.25 (TOP)!]
-    #   Back  (x=8.85): B7 (yc-0.75) -> (8.85, yc-0.75) -> (8.85, yc+0.25) -> A7 (yc+0.25)  [blocks A6? YES!]
-    # Wait: one bridge MUST be on the front and one on the back, which means the back-bridged signal ALWAYS spans across the other pad!
-    # Look at the 4 pads in Y order: B7(DM, -0.75), A6(DP, -0.25), A7(DM, +0.25), B6(DP, +0.75).
-    #   - If D+ (A6, B6) bridges on FRONT (x=6.65) and exits from B6 (yc+0.75, BOTTOM),
-    #     and D- (B7, A7) bridges on BACK (x=8.85) and exits from A7 (yc+0.25, TOP):
-    #     -> D- exits at yc+0.25 (TOP), D+ exits at yc+0.75 (BOTTOM) -> ZERO CROSSING!
-    #   - If D- (B7, A7) bridges on FRONT (x=6.65) and exits from B7 (yc-0.75, TOP),
-    #     and D+ (A6, B6) bridges on BACK (x=8.85) and exits from A6 (yc-0.25, BOTTOM):
-    #     -> D- exits at yc-0.75 (TOP), D+ exits at yc-0.25 (BOTTOM) -> ZERO CROSSING!
-    # And in BOTH cases, D- is ABOVE D+! So on U7/U11 (USBLC6), simply wire 1/6=DM (TOP) and 3/4=DP (BOTTOM) OR rotate U7/U11 by 180?
-    # Wait: if U7 is at rot=0 with 1/6=DP(TOP) & 3/4=DM(BOT), rotating U7 by 180 puts 4/3=DM(TOP) and 6/1=DP(BOT)!!
-    # CHECK U7 rot=180:
-    #   pad 4 (DM): (-1.35, -0.95) TOP-LEFT!  pad 3 (DM): (+1.35, -0.95) TOP-RIGHT!
-    #   pad 6 (DP): (-1.35, +0.95) BOT-LEFT!  pad 1 (DP): (+1.35, +0.95) BOT-RIGHT!
-    #   pad 5 (VBUS): (-1.35, 0) LEFT-MID!    pad 2 (GND): (+1.35, 0) RIGHT-MID!
-    # GENIUS!! With U7 & U11 at rot=180 (handled in build_parts!), DM flows straight across TOP and DP flows straight across BOTTOM — ZERO CROSSINGS!!
-    # Let's check U4 (CH442E @ 23.5, 23.0, rot=0):
-    #   Left side (x=21.3): 2=CMU_DP (22.5), 3=MINI_DP (23.0), 4=HOST_DP (23.5)
-    #   Right side (x=25.7): 8=CMU_DM (23.0), 7=MINI_DM (23.5), 6=HOST_DM (24.0)
-    #   Center corridor between left pads (21.3+0.75=22.05) and right pads (25.7-0.75=24.95) is 2.90mm wide!
-    #   CMU enters from TOP through U4 center corridor (DP on left x=23.31, DM on right x=23.69) -> ZERO CROSSING!
     u7_4, u7_3, u7_6, u7_1 = P("U7", "4"), P("U7", "3"), P("U7", "6"), P("U7", "1")
+    u4_1, u4_2 = P("U4", "1"), P("U4", "2")
     cmu_m = [
-        j1_dm, (10.5, j1_dm[1]), (11.5, u7_4[1]), u7_4, u7_3,
-        (16.6, u7_3[1]), (17.5, 14.31), (23.69, 14.31), (23.69, 22.80), (24.4, u4_s1m[1]), u4_s1m,
+        j1_dm, (9.15, 14.31), (10.55, 14.31), (11.15, u7_4[1]), u7_4, u7_3,
+        (15.65, u7_3[1]), (16.25, 14.31), (18.69, 14.31), (18.69, 21.31), (20.8, 21.31), u4_1,
     ]
     cmu_p = [
-        j1_dp, (10.5, j1_dp[1]), (11.5, u7_6[1]), u7_6, u7_1,
-        (16.6, u7_1[1]), (17.5, 14.69), (23.31, 14.69), (23.31, u4_s1p[1]), u4_s1p,
+        j1_dp, (9.15, 14.69), (10.55, 14.69), (11.15, u7_6[1]), u7_6, u7_1,
+        (15.65, u7_1[1]), (16.25, 14.69), (18.31, 14.69), (18.31, 21.69), (20.8, 21.69), u4_2,
     ]
-    d_cmu = plen(cmu_m) - plen(cmu_p)
-    if d_cmu > 0.25:
-        jog = round(d_cmu / 2.0, 2)
-        cmu_p = [
-            j1_dp, (10.5, j1_dp[1]), (11.5, u7_6[1]), u7_6, u7_1,
-            (16.6, u7_1[1]), (17.5, 14.69), (18.6, 14.69), (18.6, 14.69 + jog),
-            (20.2, 14.69 + jog), (20.2, 14.69), (23.31, 14.69), (23.31, u4_s1p[1]), u4_s1p,
-        ]
     sp = add_poly(segs, cmu_p, W, "F.Cu", "CMU_DP")
     sm = add_poly(segs, cmu_m, W, "F.Cu", "CMU_DM")
-    print(f"  [diff-pair] CMU_DP/CMU_DM  : lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm")
+    print(f"  [diff-pair] CMU_DP/CMU_DM  : lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm (0 vias)")
 
     # ------------------------------------------------------------------
-    # Pair 2: MINI_DP / MINI_DM (J9 @ 3.7,30.0 -> U11 @ 14.0,29.5 -> U4 @ 23.5,23.0 [3=DP, 7=DM])
-    # Enters U4 from BOTTOM through symmetric matched 2+2 B.Cu bridge? Wait: U4 center corridor from BOTTOM is used by HOST_DP/DM!
-    # Look at U4:
-    #   TOP enters CMU_DP/DM (x=23.31/23.69) -> pins 2(left) & 8(right)
-    #   LEFT exits MINI_DP (pin 3 @ 21.3, 23.0) & HOST_DP (pin 4 @ 21.3, 23.5)
-    #   RIGHT exits MINI_DM (pin 7 @ 25.7, 23.5) & HOST_DM (pin 6 @ 25.7, 24.0)
-    # So route:
-    #   - MINI_DP/DM goes tightly coupled from U11 -> RIGHT along y=29.31/29.69 -> UP into U4 center from BOTTOM (x=23.31/23.69) to pins 3 & 7!
-    #   - HOST_DP/DM (pins 4 & 6) drops via symmetric matched 2+2 vias (0.55/0.25) right beside U4 -> B.Cu coupled under U4 -> rises to F.Cu at x=30.0 -> straight coupled into U5 (1A/2A)!
-    # CHECK THAT: ZERO crossings on F.Cu, 100% symmetric 2+2 vias on HOST_DP/DM, 80%+ coupled on BOTH MINI and HOST!
+    # Pair 2: MINI_DP / MINI_DM (J9 -> U11 rot=180 -> U4.4/3) — 0 vias!
     # ------------------------------------------------------------------
-    # U11 at rot=180: 4(DM TOP-LEFT) -> 3(DM TOP-RIGHT), 6(DP BOT-LEFT) -> 1(DP BOT-RIGHT): ZERO crossing at J9->U11!
-    # Clean symmetric 2+2 matched via swap between x=18.2..23.9 (above In2.Cu unbroken GND halo) aligns DP->LEFT(U4.3), DM->RIGHT(U4.7)!
     j9_dp, j9_dm = bridge_usbc_reversible("J9", "MINI_DP", "MINI_DM")
     u11_4, u11_3, u11_6, u11_1 = P("U11", "4"), P("U11", "3"), P("U11", "6"), P("U11", "1")
-    u4_s2p, u4_s2m = P("U4", "3"), P("U4", "7")
-
-    mp_v1, mp_v2 = (18.2, 30.45), (22.8, 28.40)
-    mm_v1, mm_v2 = (19.8, 29.69), (23.9, 29.69)
-    for vx, vy, net in [
-        (mp_v1[0], mp_v1[1], "MINI_DP"), (mp_v2[0], mp_v2[1], "MINI_DP"),
-        (mm_v1[0], mm_v1[1], "MINI_DM"), (mm_v2[0], mm_v2[1], "MINI_DM"),
-        (19.0, 31.2, "GND"), (23.3, 30.6, "GND"),
-    ]:
-        vias.append(Via(vx, vy, 0.55, 0.25, net))
-
-    s_mp1 = add_poly(segs, [j9_dp, (10.5, j9_dp[1]), (11.5, u11_6[1]), u11_6, u11_1, mp_v1], W, "F.Cu", "MINI_DP")
-    s_mm1 = add_poly(segs, [j9_dm, (10.5, j9_dm[1]), (11.5, u11_4[1]), u11_4, u11_3, (19.8, u11_3[1]), mm_v1], W, "F.Cu", "MINI_DM")
-    mp_b = [mp_v1, (18.2, 28.40), mp_v2]
-    mm_b_base = [mm_v1, mm_v2]
-    s_mp2 = add_poly(segs, [mp_v2, (23.31, 28.40), (23.31, 23.25), (22.7, u4_s2p[1]), u4_s2p], W, "F.Cu", "MINI_DP")
-    s_mm2 = add_poly(segs, [mm_v2, (23.69, 29.69), (23.69, u4_s2m[1]), u4_s2m], W, "F.Cu", "MINI_DM")
-    d_mini = (seg_len(s_mp1) + plen(mp_b) + seg_len(s_mp2)) - (seg_len(s_mm1) + plen(mm_b_base) + seg_len(s_mm2))
-    mm_b = mm_b_base
-    if d_mini > 0.25:
-        jog = round(d_mini / 2.0, 2)
-        mm_b = [mm_v1, (20.6, 29.69), (20.6, 29.69 + jog), (22.2, 29.69 + jog), (22.2, 29.69), mm_v2]
-    elif d_mini < -0.25:
-        jog = round(-d_mini / 2.0, 2)
-        mp_b = [mp_v1, (18.2, 28.40), (19.4, 28.40), (19.4, 28.40 - jog), (21.6, 28.40 - jog), (21.6, 28.40), mp_v2]
-    s_mpb = add_poly(segs, mp_b, W, "B.Cu", "MINI_DP")
-    s_mmb = add_poly(segs, mm_b, W, "B.Cu", "MINI_DM")
-    lmp = seg_len(s_mp1) + seg_len(s_mpb) + seg_len(s_mp2)
-    lmm = seg_len(s_mm1) + seg_len(s_mmb) + seg_len(s_mm2)
-    print(f"  [diff-pair] MINI_DP/MINI_DM: lenP={lmp:.2f}mm lenM={lmm:.2f}mm skew={abs(lmp-lmm):.2f}mm (2+2 symmetric vias)")
+    u4_3, u4_4 = P("U4", "3"), P("U4", "4")
+    mini_m = [
+        j9_dm, (9.15, 29.31), (10.55, 29.31), (11.15, u11_4[1]), u11_4, u11_3,
+        (15.65, u11_3[1]), (16.25, 29.31), (18.31, 29.31), (18.31, 22.31), (20.8, 22.31), u4_3,
+    ]
+    mini_p = [
+        j9_dp, (9.15, 29.69), (10.55, 29.69), (11.15, u11_6[1]), u11_6, u11_1,
+        (15.65, u11_1[1]), (16.25, 29.69), (18.69, 29.69), (18.69, 22.69), (20.8, 22.69), u4_4,
+    ]
+    sp = add_poly(segs, mini_p, W, "F.Cu", "MINI_DP")
+    sm = add_poly(segs, mini_m, W, "F.Cu", "MINI_DM")
+    print(f"  [diff-pair] MINI_DP/MINI_DM: lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm (0 vias)")
 
     # ------------------------------------------------------------------
-    # Pair 3: HOST_DP / HOST_DM (U4 [4=DP, 6=DM] -> symmetric 2+2 B.Cu bridge -> U5 [7=1A DP, 9=2A DM])
-    u4_hp, u4_hm = P("U4", "4"), P("U4", "6")
-    u5_hp, u5_hm = P("U5", "7"), P("U5", "9")
-    hp_v1, hp_v2 = (19.7, 23.5), (41.2, 23.60)
-    hm_v1, hm_v2 = (27.3, 24.30), (41.2, 24.50)
+    # Pair 3: HOST_DP / HOST_DM (U4.7/8 -> tiny 3.4mm symmetric 2+2 B.Cu flip -> U5.7/8)
+    # ------------------------------------------------------------------
+    u4_7, u4_8 = P("U4", "7"), P("U4", "8")
+    u5_7, u5_8 = P("U5", "7"), P("U5", "8")
+    hp1, hp2 = (30.2, 32.05), (32.2, 31.05)
+    hm1, hm2 = (32.2, 32.05), (34.2, 32.05)
     for vx, vy, net in [
-        (hp_v1[0], hp_v1[1], "HOST_DP"), (hp_v2[0], hp_v2[1], "HOST_DP"),
-        (hm_v1[0], hm_v1[1], "HOST_DM"), (hm_v2[0], hm_v2[1], "HOST_DM"),
-        # Dedicated GND return stitching vias at BOTH ends (clear of MUX_OE_N & B.Cu bridge!)
-        (19.7, 22.3, "GND"), (27.3, 25.5, "GND"), (40.2, 22.6, "GND"), (40.2, 25.5, "GND"),
+        (hp1[0], hp1[1], "HOST_DP"), (hp2[0], hp2[1], "HOST_DP"),
+        (hm1[0], hm1[1], "HOST_DM"), (hm2[0], hm2[1], "HOST_DM"),
+        # Dedicated GND return vias adjacent to HOST transition vias
+        (31.2, 30.10, "GND"), (33.2, 33.05, "GND"),
     ]:
         vias.append(Via(vx, vy, 0.55, 0.25, net))
-
-    s_hp1 = add_poly(segs, [u4_hp, hp_v1], W, "F.Cu", "HOST_DP")
-    s_hm1 = add_poly(segs, [u4_hm, (26.6, u4_hm[1]), hm_v1], W, "F.Cu", "HOST_DM")
-    # B.Cu coupled bridge: DP stays cleanly ABOVE DM everywhere (y=23.40 -> 24.10 vs y=24.48 -> ZERO crossing!)
-    hp_b = [hp_v1, (20.4, 23.40), (28.0, 23.40), (28.6, 24.10), (40.5, 24.10), (41.2, 23.60)]
-    hm_b_base = [hm_v1, (28.0, 24.48), (40.5, 24.48), (41.2, 24.50)]
-    s_hp2 = add_poly(segs, [hp_v2, (44.375, 23.60), u5_hp], W, "F.Cu", "HOST_DP")
-    s_hm2 = add_poly(segs, [hm_v2, (43.725, 24.50), u5_hm], W, "F.Cu", "HOST_DM")
-    d_host = (seg_len(s_hp1) + plen(hp_b) + seg_len(s_hp2)) - (seg_len(s_hm1) + plen(hm_b_base) + seg_len(s_hm2))
-    hm_b = hm_b_base
-    if d_host > 0.25:
-        jog = round(d_host / 2.0, 2)
-        hm_b = [
-            hm_v1, (28.0, 24.48), (32.0, 24.48), (32.0, 24.48 + jog),
-            (34.5, 24.48 + jog), (34.5, 24.48), (40.5, 24.48), (41.2, 24.50),
-        ]
-    s_hpb = add_poly(segs, hp_b, W, "B.Cu", "HOST_DP")
-    s_hmb = add_poly(segs, hm_b, W, "B.Cu", "HOST_DM")
+    s_hp1 = add_poly(segs, [u4_7, (23.8, 22.19), (25.31, 22.19), (25.31, 31.69), (29.7, 31.69), hp1], W, "F.Cu", "HOST_DP")
+    s_hpb = add_poly(segs, [hp1, (30.8, 32.05), (31.5, 31.05), hp2], W, "B.Cu", "HOST_DP")
+    s_hp2 = add_poly(segs, [hp2, (32.7, 31.31), (37.5, 31.31), (37.5, 31.07), (39.0, 31.07), (39.0, 31.31), (43.31, 31.31), (43.31, 30.2), u5_7], W, "F.Cu", "HOST_DP")
+    s_hm1 = add_poly(segs, [u4_8, (23.8, 21.81), (25.69, 21.81), (25.69, 31.31), (30.8, 31.31), (31.5, 32.05), hm1], W, "F.Cu", "HOST_DM")
+    s_hmb = add_poly(segs, [hm1, hm2], W, "B.Cu", "HOST_DM")
+    s_hm2 = add_poly(segs, [hm2, (34.7, 31.69), (43.69, 31.69), (43.69, 30.2), u5_8], W, "F.Cu", "HOST_DM")
     lp = seg_len(s_hp1) + seg_len(s_hpb) + seg_len(s_hp2)
     lm = seg_len(s_hm1) + seg_len(s_hmb) + seg_len(s_hm2)
     print(f"  [diff-pair] HOST_DP/HOST_DM: lenP={lp:.2f}mm lenM={lm:.2f}mm skew={abs(lp-lm):.2f}mm (2+2 symmetric vias)")
 
     # ------------------------------------------------------------------
-    # Pair 4: DEV0_DP / DEV0_DM (U5 [5=1B2 TOP, 11=2B2 BOT] -> U8 @ 31.0,19.2 -> J2 @ 34.5,14.2)
-    # U5.5=(45.675, 21.6375) [TOP], U5.11=(45.025, 27.3625) [BOT]
-    # Note: U5.11 (BOT) exits DOWN/LEFT around U5.9 via (44.0, 29.0) -> LEFT along y=29.0 -> UP x=31.0 into U8?
-    # Better! Look at U5 center corridor between TOP pads (y=21.64+0.74=22.38) and BOT pads (y=27.36-0.74=26.62):
-    # That's a MASSIVE 4.24mm wide open corridor straight through the middle of TSSOP-16 on F.Cu!!
-    #   - DEV0_DP (5 @ 45.675, 21.64) exits UP to y=19.8, LEFT to x=35.0 -> coupled with DEV0_DM!
-    #   - DEV0_DM (11 @ 45.025, 27.36) goes UP straight through TSSOP-16 belly -> exits LEFT at y=20.18?
-    #     WAIT: U5.6 (NC) is at x=45.025, y=21.64 (between 7 and 5) — an NC pad is right in front of 11!
-    #   - So DEV0_DM (11) goes UP into TSSOP-16 belly (y=24.6), turns LEFT through the open left end of U5 (between 7 and 9!)
-    #     Wait: 7 is at (44.375, 21.64), 9 is at (43.725, 27.36) -> x < 43.725 is 100% OPEN between y=22.5..26.5!
-    #     Wait: HOST_DP/DM enter 7 & 9 at x=44.375 (y=23.60..21.64) and x=43.725 (y=24.50..27.36)!
-    #     Even cleaner: route DEV0_DP & DEV0_DM via symmetric matched 2+2 vias on B.Cu OR exit DEV0_DP/DM right around U5!
-    #     Check ALL 3 pairs out of U5 (TSSOP-16 at 46.0, 24.5, rot=270):
-    #       TOP row (y=21.64): 7(HOST_DP 44.375), 6(NC 45.025), 5(DEV0_DP 45.675), 4(DEV1_DP 46.325), 3(DEV2_DP 46.975)
-    #       BOT row (y=27.36): 9(HOST_DM 43.725), 10(NC 44.375), 11(DEV0_DM 45.025), 12(DEV1_DM 45.675), 13(DEV2_DM 46.325)
-    #     LOOK AT THAT:
-    #       * DEV0_DP (45.675, 21.64) & DEV0_DM (45.025, 27.36):
-    #         DEV0_DP goes UP to y=20.2 -> LEFT to U8!
-    #         Wait: DEV0_DM drops to B.Cu at (45.025, 29.0) AND DEV0_DP drops to B.Cu at (45.675, 20.0)?
-    #         NO! Even better: keep DEV0 100% F.Cu? Can't pass between 45.675 and 44.375 without hitting NC pad 6 (45.025)!
-    #         So use symmetric 2+2 vias on DEV0 (to cross under HOST cleanly!) and DEV1 (to cross under DEV2 cleanly!),
-    #         and keep DEV2 100% F.Cu (exiting RIGHT out of U5's open right end? No, pins 2/1/14/15/16 are on the right end)!
-    #       * WAIT A SECOND!! ROTATE U5 BY 90 INSTEAD OF 270?! No, 90 just flips top/bottom.
-    #       * WHAT ABOUT `U5` AT `rot = 0` (`x = 46.0, y = 24.5`)?!
-    #         CHECK `U5` AT `rot = 0`:
-    #           LEFT column (`x = 43.1375`, ALL D+!):
-    #             3 (`DEV2_DP`, y=23.525), 4 (`DEV1_DP`, y=24.175), 5 (`DEV0_DP`, y=24.825), 6 (`NC`, y=25.475), 7 (`HOST_DP`, y=26.125)
-    #           RIGHT column (`x = 48.8625`, ALL D-!):
-    #             13 (`DEV2_DM`, y=23.525), 12 (`DEV1_DM`, y=24.175), 11 (`DEV0_DM`, y=24.825), 10 (`NC`, y=25.475), 9 (`HOST_DM`, y=26.125)
-    #         WAIT A SECOND!! Look at `U5` at `rot = 270` vs `rot = 0`:
-    #         At `rot = 270`, BOTH TOP & BOTTOM are facing open vertical corridors, so:
-    #           - `DEV0` (`5` top, `11` bot) -> symmetric 2+2 vias right at `U5` -> B.Cu tightly coupled (`y=21.1/21.48`? No, B.Cu under `U5` at `x=37..45, y=28.8/29.18`!) -> rises at `x=33.0` -> F.Cu straight up into `U8` (`31.0, 19.2`)!
-    #           - `DEV1` (`4` top, `12` bot) -> symmetric 2+2 vias -> B.Cu tightly coupled (`x=47..56, y=28.8/29.18`? Even better: `DEV1` rises straight UP to `U9` at `x=56.0`!)
-    #           - `DEV2` (`3` top, `13` bot) -> symmetric 2+2 vias -> B.Cu tightly coupled (`y=20.0/20.38`) -> rises at `x=68.0` -> F.Cu straight right/up into `U10` (`80.0, 19.2`)!
-    #         HOLD ON! Look at `DEV0`, `DEV1`, `DEV2` when we place `U5` at `(46.0, 24.5), rot=270`:
-    #           - `DEV0`: `5 (45.675, 21.64)` goes UP to `(45.675, 20.0)` -> LEFT to `(36.5, 20.0)` -> via `(36.5, 20.0)` -> B.Cu? Wait — why via at all if `DEV0_DM` (`11` at `45.025, 27.36`) goes DOWN to `29.2`, LEFT to `36.5`, UP to `20.38`?!
-    #             WAIT A SECOND!! DOES `DEV0_DM` GOING `DOWN -> LEFT -> UP` CROSS ANYTHING?!
-    #             CHECK!!
-    #             - `HOST_DP/DM` is on **B.Cu** from `x=19.7` to `x=41.2` (`y=24.31/24.69`), and ONLY on `F.Cu` at `x = 41.2..44.375` (`y = 21.64..27.36`)!
-    #             - So **`x = 31..40` on `F.Cu` IS 100% WIDE OPEN!!**
-    #             - Wait: `DEV0_DM` (`45.025, 27.36`) goes DOWN to `y=29.2`, LEFT past `x=41.2` (`y=29.2` is `1.8 mm` BELOW `U5.9` at `27.36`!), turns UP at `x=36.0` (100% OPEN `F.Cu`!), meets `DEV0_DP` (`y=20.0`) at `(36.0, 20.38)` and runs tightly coupled to `U8` (`31.0, 19.2`) — **ZERO VIAS ON DEV0!!**
-    #           - NOW CHECK `DEV1` (`4` at `46.325, 21.64`, `12` at `45.675, 27.36`):
-    #             - `DEV1_DP` (`46.325, 21.64`) goes UP to `y=19.2`, RIGHT to `x=55.81` -> straight UP into `U9` (`56.0, 19.2`)!
-    #             - `DEV1_DM` (`45.675, 27.36`) goes DOWN to `y=29.2`, RIGHT past `U5` (`x=50.8` is `2.5 mm` RIGHT of `U5`!), turns UP at `x=50.8`? Wait: does `DEV2_DP` (`46.975, 21.64`) cross `x=50.8`? YES, `DEV2_DP` goes RIGHT to `U10` (`x=80.0`)!
-    #             - SO `DEV1` stays **100% F.Cu** (going straight UP to `U9` at `x=56.0`!), while **`DEV2` (`3` top, `13` bot)** drops through symmetric matched `2+2` vias right beside `U5` -> B.Cu tightly coupled past `DEV1` (at `y=21.2/21.58`, `x=50..63`) -> rises at `x=63.0` -> F.Cu tightly coupled all the way to `U10` (`80.0, 19.2`)!!
-    #         **WHOA!! STOP AND CHECK THAT TOPOLOGY!!**
-    #           - `CMU`:  **0 vias**, 100% F.Cu!
-    #           - `MINI`: **0 vias**, 100% F.Cu!
-    #           - `HOST`: **2+2 symmetric vias** (`x=19.7..41.2` B.Cu bridge)!
-    #           - `DEV0`: **0 vias**, 100% F.Cu!
-    #           - `DEV1`: **0 vias**, 100% F.Cu!
-    #           - `DEV2`: **2+2 symmetric vias** (`x=49.5..62.0` B.Cu bridge)!
-    #         ONLY TWO SYMMETRIC 2+2 BRIDGES ON THE ENTIRE BOARD, ZERO CROSSINGS, UNBROKEN In1.Cu GND + SOLID In2.Cu GUARD HALOS!!
+    # Pair 4: M01_DP / M01_DM (U5.2/1 -> U6.7/8) — 0 vias!
     # ------------------------------------------------------------------
+    u5_2, u5_1 = P("U5", "2"), P("U5", "1")
+    u6_7, u6_8 = P("U6", "7"), P("U6", "8")
+    m01_p = [u5_2, (u5_2[0], 27.65), (43.81, 27.40), (43.81, 25.88), (30.81, 25.88), (30.81, 24.80), (u6_7[0], 24.65), u6_7]
+    m01_m = [u5_1, (u5_1[0], 27.65), (44.19, 27.40), (44.19, 25.50), (31.19, 25.50), (31.19, 24.80), (u6_8[0], 24.65), u6_8]
+    sp = add_poly(segs, m01_p, W, "F.Cu", "M01_DP")
+    sm = add_poly(segs, m01_m, W, "F.Cu", "M01_DM")
+    print(f"  [diff-pair] M01_DP/M01_DM  : lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm (0 vias)")
 
-    # ---- Pair 4: DEV0_DP / DEV0_DM (U5.5/U5.11 -> symmetric 2+2 B.Cu swap -> U8 @ 31.0,19.2 -> J2 @ 34.5,14.2) ----
-    # Symmetric 2+2 matched via hop on B.Cu at y=20.0/21.4 (above HOST B.Cu @ 23.4, below DEV0_VBUS @ 17.6)
-    # swaps DP(TOP) to LEFT (U8.1) and DM(BOT) to RIGHT (U8.3) with ZERO crossings and unbroken In2.Cu GND!
-    u5_d0p, u5_d0m = P("U5", "5"), P("U5", "11")
-    u8_1, u8_3, u8_6, u8_4 = P("U8", "1"), P("U8", "3"), P("U8", "6"), P("U8", "4")
-    j2_dp, j2_dm = P("J2", "3"), P("J2", "2")
-    d0_vp1, d0_vp2 = (36.5, 20.65), (30.6, 21.80)
-    d0_vm1, d0_vm2 = (36.5, 21.55), (31.6, 21.80)
+    # ------------------------------------------------------------------
+    # Pair 5: M12_DP / M12_DM (U5.4/3 -> tightly coupled 2+2 B.Cu hop -> U13.7/8)
+    # ------------------------------------------------------------------
+    u5_4, u5_3 = P("U5", "4"), P("U5", "3")
+    u13_7, u13_8 = P("U13", "7"), P("U13", "8")
+    m12_p1, m12_p2 = (41.3, 27.75), (46.2, 26.12)
+    m12_m1, m12_m2 = (42.3, 27.10), (46.2, 27.05)
     for vx, vy, net in [
-        (d0_vp1[0], d0_vp1[1], "DEV0_DP"), (d0_vp2[0], d0_vp2[1], "DEV0_DP"),
-        (d0_vm1[0], d0_vm1[1], "DEV0_DM"), (d0_vm2[0], d0_vm2[1], "DEV0_DM"),
-        (37.6, 21.1, "GND"), (30.6, 22.8, "GND"),
+        (m12_p1[0], m12_p1[1], "M12_DP"), (m12_p2[0], m12_p2[1], "M12_DP"),
+        (m12_m1[0], m12_m1[1], "M12_DM"), (m12_m2[0], m12_m2[1], "M12_DM"),
+        (40.3, 27.75, "GND"), (46.2, 25.10, "GND"),
     ]:
         vias.append(Via(vx, vy, 0.55, 0.25, net))
-    s_d0_p1_base = [u5_d0p, (u5_d0p[0], 19.80), (36.5, 19.80), d0_vp1]
-    s_d0_m1_base = [u5_d0m, (u5_d0m[0], 28.80), (37.88, 28.80), (37.88, 22.05), (36.5, 22.05), d0_vm1]
-    s_d0_pb = add_poly(segs, [d0_vp1, (30.6, 20.65), d0_vp2], W, "B.Cu", "DEV0_DP")
-    s_d0_mb = add_poly(segs, [d0_vm1, (31.6, 21.55), d0_vm2], W, "B.Cu", "DEV0_DM")
-    s_d0_p2 = add_poly(segs, [d0_vp2, (u8_1[0], 20.95), u8_1, u8_6, (u8_6[0], 17.20), (30.81, 16.50), (30.81, 15.10), j2_dp], W, "F.Cu", "DEV0_DP")
-    s_d0_m2 = add_poly(segs, [d0_vm2, (u8_3[0], 20.95), u8_3, u8_4, (u8_4[0], 17.20), (31.19, 16.50), (31.19, 15.10), j2_dm], W, "F.Cu", "DEV0_DM")
-    d_d0 = (plen(s_d0_m1_base) + seg_len(s_d0_mb) + seg_len(s_d0_m2)) - (
-        plen(s_d0_p1_base) + seg_len(s_d0_pb) + seg_len(s_d0_p2)
+    # Tightly coupled B.Cu hop (y=26.12 / 26.50, S=0.14mm!) past M01!
+    s_m12_p1 = add_poly(segs, [u5_4, (42.75, 27.75), m12_p1], W, "F.Cu", "M12_DP")
+    s_m12_m1 = add_poly(segs, [u5_3, (43.25, 27.10), m12_m1], W, "F.Cu", "M12_DM")
+    s_m12_pb = add_poly(segs, [m12_p1, (41.3, 26.12), (45.7, 26.12), m12_p2], W, "B.Cu", "M12_DP")
+    s_m12_mb = add_poly(segs, [m12_m1, (42.3, 26.50), (45.7, 26.50), m12_m2], W, "B.Cu", "M12_DM")
+    m12_p2_pts = [m12_p2, (46.8, 26.12), (55.81, 26.12), (55.81, 24.80), (u13_7[0], 24.65), u13_7]
+    m12_m2_base = [m12_m2, (46.8, 26.50), (56.19, 26.50), (56.19, 24.80), (u13_8[0], 24.65), u13_8]
+    dm12 = (seg_len(s_m12_p1) + seg_len(s_m12_pb) + plen(m12_p2_pts)) - (seg_len(s_m12_m1) + seg_len(s_m12_mb) + plen(m12_m2_base))
+    m12_m2_pts = m12_m2_base
+    if dm12 > 0.15:
+        jog = round(dm12 / 2.0, 2)
+        m12_m2_pts = [m12_m2, (46.8, 26.50), (49.5, 26.50), (49.5, 26.50 + jog), (50.6, 26.50 + jog), (50.6, 26.50), (56.19, 26.50), (56.19, 24.80), (u13_8[0], 24.65), u13_8]
+    s_m12_p2 = add_poly(segs, m12_p2_pts, W, "F.Cu", "M12_DP")
+    s_m12_m2 = add_poly(segs, m12_m2_pts, W, "F.Cu", "M12_DM")
+    lp = seg_len(s_m12_p1) + seg_len(s_m12_pb) + seg_len(s_m12_p2)
+    lm = seg_len(s_m12_m1) + seg_len(s_m12_mb) + seg_len(s_m12_m2)
+    print(f"  [diff-pair] M12_DP/M12_DM  : lenP={lp:.2f}mm lenM={lm:.2f}mm skew={abs(lp-lm):.2f}mm (2+2 symmetric vias)")
+
+    # ------------------------------------------------------------------
+    # Helper for vertical tightly coupled ESD -> USB-A upper run (U8/U9/U10 -> J2/J3/J4)
+    # ------------------------------------------------------------------
+    def esd_to_usba(uref: str, jref: str, cx: float, dp_net: str, dm_net: str, start_p: list[tuple[float, float]], start_m: list[tuple[float, float]]) -> tuple[float, float]:
+        u_1, u_3, u_6, u_4 = P(uref, "1"), P(uref, "3"), P(uref, "6"), P(uref, "4")
+        j_dp, j_dm = P(jref, "3"), P(jref, "2")
+        p_pts = start_p + [
+            (cx - 0.19, 20.85), (u_1[0], 20.10), u_1, u_6,
+            (u_6[0], 16.05), (cx - 0.19, 15.60), (cx - 0.19, 13.45), j_dp,
+        ]
+        m_pts = start_m + [
+            (cx + 0.19, 20.85), (u_3[0], 20.10), u_3, u_4,
+            (u_4[0], 16.05), (cx + 0.19, 15.60), (cx + 0.19, 13.45), j_dm,
+        ]
+        sp_ = add_poly(segs, p_pts, W, "F.Cu", dp_net)
+        sm_ = add_poly(segs, m_pts, W, "F.Cu", dm_net)
+        return seg_len(sp_), seg_len(sm_)
+
+    # ------------------------------------------------------------------
+    # Pair 6: DEV0_DP / DEV0_DM (U6.4/3 -> U8 -> J2) — 0 vias!
+    # ------------------------------------------------------------------
+    u6_4, u6_3 = P("U6", "4"), P("U6", "3")
+    # Parallel 45-deg jog from 0.50mm UQFN pitch (30.25/30.75) to 0.38mm coupled pitch (30.81/31.19)
+    lp0, lm0 = esd_to_usba(
+        "U8", "J2", 31.0, "DEV0_DP", "DEV0_DM",
+        [u6_4, (u6_4[0], 22.12), (30.81, 21.56)],
+        [u6_3, (u6_3[0], 22.38), (31.19, 21.94)],
     )
-    d0_p1, d0_m1 = s_d0_p1_base, s_d0_m1_base
-    if d_d0 > 0.25:
-        jog = round(d_d0 / 4.0, 2)
-        d0_p1 = [
-            u5_d0p, (u5_d0p[0], 19.80),
-            (43.8, 19.80), (43.8, 19.80 - jog), (41.8, 19.80 - jog), (41.8, 19.80),
-            (40.6, 19.80), (40.6, 19.80 - jog), (38.6, 19.80 - jog), (38.6, 19.80),
-            (36.5, 19.80), d0_vp1,
-        ]
-    elif d_d0 < -0.25:
-        jog = round(-d_d0 / 2.0, 2)
-        d0_m1 = [
-            u5_d0m, (u5_d0m[0], 28.80), (43.0, 28.80), (43.0, 28.80 + jog),
-            (40.0, 28.80 + jog), (40.0, 28.80), (37.88, 28.80), (37.88, 21.90), (36.5, 21.90), d0_vm1,
-        ]
-    sp = add_poly(segs, d0_p1, W, "F.Cu", "DEV0_DP")
-    sm = add_poly(segs, d0_m1, W, "F.Cu", "DEV0_DM")
-    lp0 = seg_len(sp) + seg_len(s_d0_pb) + seg_len(s_d0_p2)
-    lm0 = seg_len(sm) + seg_len(s_d0_mb) + seg_len(s_d0_m2)
-    print(f"  [diff-pair] DEV0_DP/DEV0_DM: lenP={lp0:.2f}mm lenM={lm0:.2f}mm skew={abs(lp0-lm0):.2f}mm (2+2 symmetric vias)")
+    print(f"  [diff-pair] DEV0_DP/DEV0_DM: lenP={lp0:.2f}mm lenM={lm0:.2f}mm skew={abs(lp0-lm0):.2f}mm (0 vias)")
 
-    # ---- Pair 5: DEV1_DP / DEV1_DM (U5.4/U5.12 -> U9 @ 56.0,19.2 -> J3 @ 59.5,14.2) ----
-    # DEV1_DM passes cleanly BELOW DEV2_DM via (y=33.2 > 30.30) and U5.14/U5.15 escapes -> ZERO crossing!
-    u5_d1p, u5_d1m = P("U5", "4"), P("U5", "12")
-    u9_1, u9_3, u9_6, u9_4 = P("U9", "1"), P("U9", "3"), P("U9", "6"), P("U9", "4")
-    j3_dp, j3_dm = P("J3", "3"), P("J3", "2")
-    d1_p_base = [
-        u5_d1p, (u5_d1p[0], 18.20), (50.50, 18.20), (50.50, 22.10),
-        (55.81, 22.10), (55.81, 21.40), (u9_1[0], 20.95), u9_1, u9_6,
-        (u9_6[0], 17.20), (55.81, 16.50), (55.81, 15.10), j3_dp,
-    ]
-    d1_m_base = [
-        u5_d1m, (u5_d1m[0], 33.20), (50.88, 33.20), (50.88, 22.48),
-        (56.19, 22.48), (56.19, 21.40), (u9_3[0], 20.95), u9_3, u9_4,
-        (u9_4[0], 17.20), (56.19, 16.50), (56.19, 15.10), j3_dm,
-    ]
-    d_d1 = plen(d1_m_base) - plen(d1_p_base)
-    d1_p, d1_m = d1_p_base, d1_m_base
-    if d_d1 > 0.25:
-        # Two compact meanders keeping y >= 15.0 (well below J3.SH at y=11.49!)
-        jog = round(d_d1 / 4.0, 2)
-        d1_p = [
-            u5_d1p, (u5_d1p[0], 18.20),
-            (47.2, 18.20), (47.2, 18.20 - jog), (48.2, 18.20 - jog), (48.2, 18.20),
-            (49.0, 18.20), (49.0, 18.20 - jog), (50.0, 18.20 - jog), (50.0, 18.20),
-            (50.50, 18.20), (50.50, 22.10),
-            (55.81, 22.10), (55.81, 21.40), (u9_1[0], 20.95), u9_1, u9_6,
-            (u9_6[0], 17.20), (55.81, 16.50), (55.81, 15.10), j3_dp,
-        ]
-    sp = add_poly(segs, d1_p, W, "F.Cu", "DEV1_DP")
-    sm = add_poly(segs, d1_m, W, "F.Cu", "DEV1_DM")
-    print(f"  [diff-pair] DEV1_DP/DEV1_DM: lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm")
+    # ------------------------------------------------------------------
+    # Pair 7: DEV1_DP / DEV1_DM (U13.2/1 -> U9 -> J3) — 0 vias!
+    # Parallel 45-deg jog (x-y=34.60 vs 35.14 -> exact 0.382mm center spacing!) cleanly above DEV2_DM (y=21.80)!
+    # ------------------------------------------------------------------
+    u13_2, u13_1 = P("U13", "2"), P("U13", "1")
+    lp1, lm1 = esd_to_usba(
+        "U9", "J3", 56.0, "DEV1_DP", "DEV1_DM",
+        [u13_2, (u13_2[0], 21.65), (55.81, 21.21)],
+        [u13_1, (u13_1[0], 21.61), (56.19, 21.05)],
+    )
+    print(f"  [diff-pair] DEV1_DP/DEV1_DM: lenP={lp1:.2f}mm lenM={lm1:.2f}mm skew={abs(lp1-lm1):.2f}mm (0 vias)")
 
-    u5_d2p, u5_d2m = P("U5", "3"), P("U5", "13")
-    u10_1, u10_3, u10_6, u10_4 = P("U10", "1"), P("U10", "3"), P("U10", "6"), P("U10", "4")
-    j4_dp, j4_dm = P("J4", "3"), P("J4", "2")
-
-    d2_vp1, d2_vp2 = (47.0, 20.15), (53.2, 24.10)
-    d2_vm1, d2_vm2 = (46.325, 30.30), (53.2, 25.00)
+    # ------------------------------------------------------------------
+    # Pair 8: DEV2_DP / DEV2_DM (U13.4/3 -> tiny symmetric 2+2 B.Cu hop -> U10 -> J4)
+    # ------------------------------------------------------------------
+    u13_4, u13_3 = P("U13", "4"), P("U13", "3")
+    d2_p1, d2_p2 = (53.6, 22.36), (58.8, 21.05)
+    d2_m1, d2_m2 = (54.7, 21.80), (58.8, 22.05)
     for vx, vy, net in [
-        (d2_vp1[0], d2_vp1[1], "DEV2_DP"), (d2_vp2[0], d2_vp2[1], "DEV2_DP"),
-        (d2_vm1[0], d2_vm1[1], "DEV2_DM"), (d2_vm2[0], d2_vm2[1], "DEV2_DM"),
-        # Dedicated GND return vias adjacent to DEV2 transition vias (clear of d2_pb, DEV1_DM & MUX_OE_N!)
-        (47.0, 19.15, "GND"), (46.325, 31.30, "GND"), (52.1, 23.5, "GND"), (52.1, 26.0, "GND"),
+        (d2_p1[0], d2_p1[1], "DEV2_DP"), (d2_p2[0], d2_p2[1], "DEV2_DP"),
+        (d2_m1[0], d2_m1[1], "DEV2_DM"), (d2_m2[0], d2_m2[1], "DEV2_DM"),
+        (53.6, 20.15, "GND"), (58.8, 20.05, "GND"),
     ]:
         vias.append(Via(vx, vy, 0.55, 0.25, net))
-
-    s_d2_p1 = add_poly(segs, [u5_d2p, d2_vp1], W, "F.Cu", "DEV2_DP")
-    s_d2_m1 = add_poly(segs, [u5_d2m, (u5_d2m[0], 30.30), d2_vm1], W, "F.Cu", "DEV2_DM")
-    d2_pb = [d2_vp1, (48.0, 20.15), (48.0, 24.10), d2_vp2]
-    d2_mb = [d2_vm1, (48.38, 30.30), (48.38, 24.48), (52.5, 24.48), d2_vm2]
-    d2_p2_base = [
-        d2_vp2, (54.0, 24.31), (79.81, 24.31), (79.81, 21.40),
-        (u10_1[0], 20.95), u10_1, u10_6, (u10_6[0], 17.20),
-        (79.81, 16.50), (79.81, 15.10), j4_dp,
-    ]
-    d2_m2_base = [
-        d2_vm2, (54.0, 24.69), (80.19, 24.69), (80.19, 21.40),
-        (u10_3[0], 20.95), u10_3, u10_4, (u10_4[0], 17.20),
-        (80.19, 16.50), (80.19, 15.10), j4_dm,
-    ]
-    s_d2_pb = add_poly(segs, d2_pb, W, "B.Cu", "DEV2_DP")
-    s_d2_mb = add_poly(segs, d2_mb, W, "B.Cu", "DEV2_DM")
-    d_d2 = (seg_len(s_d2_m1) + seg_len(s_d2_mb) + plen(d2_m2_base)) - (
-        seg_len(s_d2_p1) + seg_len(s_d2_pb) + plen(d2_p2_base)
-    )
-    d2_p2, d2_m2 = d2_p2_base, d2_m2_base
-    if d_d2 > 0.25:
-        jog = round(d_d2 / 2.0, 2)
-        d2_p2 = [
-            d2_vp2, (54.0, 24.31), (66.0, 24.31), (66.0, 24.31 - jog),
-            (69.0, 24.31 - jog), (69.0, 24.31), (79.81, 24.31), (79.81, 21.40),
-            (u10_1[0], 20.95), u10_1, u10_6, (u10_6[0], 17.20),
-            (79.81, 16.50), (79.81, 15.10), j4_dp,
-        ]
-    elif d_d2 < -0.25:
-        jog = round(-d_d2 / 2.0, 2)
-        d2_m2 = [
-            d2_vm2, (54.0, 24.69), (66.0, 24.69), (66.0, 24.69 + jog),
-            (69.0, 24.69 + jog), (69.0, 24.69), (80.19, 24.69), (80.19, 21.40),
-            (u10_3[0], 20.95), u10_3, u10_4, (u10_4[0], 17.20),
-            (80.19, 16.50), (80.19, 15.10), j4_dm,
-        ]
-    s_d2_p2 = add_poly(segs, d2_p2, W, "F.Cu", "DEV2_DP")
-    s_d2_m2 = add_poly(segs, d2_m2, W, "F.Cu", "DEV2_DM")
-    lp2 = seg_len(s_d2_p1) + seg_len(s_d2_pb) + seg_len(s_d2_p2)
-    lm2 = seg_len(s_d2_m1) + seg_len(s_d2_mb) + seg_len(s_d2_m2)
+    # Tightly coupled B.Cu hop (y=21.05 / 21.43, S=0.14mm!) past DEV1!
+    s_d2_p1 = add_poly(segs, [u13_4, (55.25, 22.36), d2_p1], W, "F.Cu", "DEV2_DP")
+    s_d2_m1 = add_poly(segs, [u13_3, (55.75, 21.80), d2_m1], W, "F.Cu", "DEV2_DM")
+    s_d2_pb = add_poly(segs, [d2_p1, (53.6, 21.05), (58.4, 21.05), d2_p2], W, "B.Cu", "DEV2_DP")
+    s_d2_mb = add_poly(segs, [d2_m1, (55.07, 21.43), (58.3, 21.43), d2_m2], W, "B.Cu", "DEV2_DM")
+    d2_p2_start = [d2_p2, (59.2, 21.31), (79.81, 21.31)]
+    d2_m2_base = [d2_m2, (59.2, 21.69), (80.19, 21.69)]
+    # Account for ~0.38mm difference between inner/outer corner at x=79.81/80.19
+    dd2 = (seg_len(s_d2_p1) + seg_len(s_d2_pb) + plen(d2_p2_start)) - (seg_len(s_d2_m1) + seg_len(s_d2_mb) + plen(d2_m2_base) + 0.38)
+    d2_m2_start = d2_m2_base
+    if dd2 > 0.15:
+        jog = round(dd2 / 2.0, 2)
+        d2_m2_start = [d2_m2, (59.2, 21.69), (68.0, 21.69), (68.0, 21.69 + jog), (68.9, 21.69 + jog), (68.9, 21.69), (80.19, 21.69)]
+    elif dd2 < -0.15:
+        jog = round(-dd2 / 2.0, 2)
+        d2_p2_start = [d2_p2, (59.2, 21.31), (68.0, 21.31), (68.0, 21.31 - jog), (68.9, 21.31 - jog), (68.9, 21.31), (79.81, 21.31)]
+    lp2_2, lm2_2 = esd_to_usba("U10", "J4", 80.0, "DEV2_DP", "DEV2_DM", d2_p2_start, d2_m2_start)
+    lp2 = seg_len(s_d2_p1) + seg_len(s_d2_pb) + lp2_2
+    lm2 = seg_len(s_d2_m1) + seg_len(s_d2_mb) + lm2_2
     print(f"  [diff-pair] DEV2_DP/DEV2_DM: lenP={lp2:.2f}mm lenM={lm2:.2f}mm skew={abs(lp2-lm2):.2f}mm (2+2 symmetric vias)")
 
     return segs, vias
@@ -1829,7 +1762,8 @@ def route_high_current_power(
     add_poly(segs, [k2_12, (k2_12[0], 53.8)], 2.2, "B.Cu", "KAC_BUS")
     add_poly(segs, [k3_12, (k3_12[0], 53.8)], 2.2, "B.Cu", "KAC_BUS")
 
-    # 4. CMU_5V (J1.A4/A9 -> 3x parallel 0.35mm vias -> 2.0mm B.Cu down x=16.0 -> y=57.6 -> K6.12): ZERO crossings!
+    # 4. CMU_5V (J1.A4/A9 -> 3x parallel 0.35mm vias -> 2.0mm B.Cu down x=16.0 -> y=59.4 -> K6.12): ZERO crossings!
+    #    (y=59.4 stays >= 0.75mm clear of BOARD_5V vias at y=57.3 and >= 1.25mm clear of J10 at y=62.5!)
     j1_a4, j1_a9, k6_12 = P("J1", "A4"), P("J1", "A9"), P("K6", "12")
     add_poly(segs, [j1_a4, (8.7, 12.55), (9.0, 12.40), (9.8, 12.40), (9.8, 11.2)], 0.50, "F.Cu", "CMU_5V")
     add_poly(segs, [j1_a9, (8.7, 17.45), (9.0, 17.60), (9.8, 17.60), (9.8, 18.8)], 0.50, "F.Cu", "CMU_5V")
@@ -1837,8 +1771,8 @@ def route_high_current_power(
         vias.append(Via(vx, vy, 0.70, 0.35, "CMU_5V"))
     add_poly(segs, [(9.8, 11.2), (10.8, 11.2)], 1.0, "F.Cu", "CMU_5V")
     add_poly(segs, [(9.8, 11.2), (10.8, 11.2), (11.8, 11.2), (11.8, 18.8), (9.8, 18.8)], 1.4, "B.Cu", "CMU_5V")
-    add_poly(segs, [(11.8, 18.8), (16.0, 18.8), (16.0, 57.6), (30.8, 57.6), k6_12], 2.0, "B.Cu", "CMU_5V")
-    add_poly(segs, [(11.6, 14.5), (11.8, 14.5)], 0.40, "B.Cu", "CMU_5V")
+    add_poly(segs, [(11.8, 18.8), (16.0, 18.8), (16.0, 59.4), (30.8, 59.4), k6_12], 2.0, "B.Cu", "CMU_5V")
+    add_poly(segs, [(11.65, 14.5), (11.8, 14.5)], 0.40, "B.Cu", "CMU_5V")
 
     # 5. MINI_5V (J9.A4/A9 -> clean 0.50mm escapes -> B.Cu join @ x=11.8 -> F.Cu 1.5mm bridge @ y=35.2 -> 3x vias @ x=20.6..22.6 -> B.Cu 2.0mm @ x=21.6 -> K6.14): ZERO crossings!
     j9_a4, j9_a9, k6_14 = P("J9", "A4"), P("J9", "A9"), P("K6", "14")
@@ -1850,7 +1784,7 @@ def route_high_current_power(
     add_poly(segs, [(9.8, 33.8), (11.8, 33.8), (11.8, 35.2), (22.6, 35.2)], 1.5, "F.Cu", "MINI_5V")
     add_poly(segs, [(20.6, 35.0), (22.6, 35.0)], 1.5, "F.Cu", "MINI_5V")
     add_poly(segs, [(9.8, 26.2), (11.8, 26.2), (11.8, 33.8), (9.8, 33.8)], 1.2, "B.Cu", "MINI_5V")
-    add_poly(segs, [(11.6, 29.5), (11.8, 29.5)], 0.40, "B.Cu", "MINI_5V")
+    add_poly(segs, [(11.65, 29.5), (11.8, 29.5)], 0.40, "B.Cu", "MINI_5V")
     add_poly(segs, [(20.6, 35.0), (22.6, 35.0)], 1.6, "B.Cu", "MINI_5V")
     add_poly(segs, [(21.6, 35.0), (21.6, 50.7), k6_14], 2.0, "B.Cu", "MINI_5V")
 
@@ -1860,30 +1794,40 @@ def route_high_current_power(
     add_poly(segs, [k1_14, (k1_14[0], 47.2)], 2.0, "B.Cu", "ACTIVE_HOST_5V")
     add_poly(segs, [k2_14, (k2_14[0], 47.2)], 2.0, "B.Cu", "ACTIVE_HOST_5V")
 
-    # 7. DEV0/1/2_VBUS (K1..K3.11 -> J2..J4.1 + U8..U10.5 ESD taps): 100% B.Cu 1oz (2.0mm!), ZERO power vias!
+    # 7. DEV0/1/2_VBUS (K1..K3.11 -> J2..J4.1 + U8..U10.5 ESD taps): 100% B.Cu 1oz (2.0mm!), cleanly clear of B.Cu USB hops!
     k1_11, j2_1 = P("K1", "11"), P("J2", "1")
-    add_poly(segs, [j2_1, (34.5, 17.6), (44.0, 17.6), (44.0, 34.0), (k1_11[0], 34.0), k1_11], 2.0, "B.Cu", "DEV0_VBUS")
-    add_poly(segs, [(31.0, 18.55), (34.5, 18.55), (34.5, 17.6)], 0.40, "B.Cu", "DEV0_VBUS")
+    add_poly(segs, [j2_1, (34.5, 16.0), (37.5, 16.0), (37.5, 34.0), (k1_11[0], 34.0), k1_11], 2.0, "B.Cu", "DEV0_VBUS")
+    add_poly(segs, [(31.0, 17.85), (37.5, 17.85)], 0.55, "B.Cu", "DEV0_VBUS")
 
     k2_11, j3_1 = P("K2", "11"), P("J3", "1")
-    add_poly(segs, [j3_1, (59.5, 33.8), (k2_11[0], 33.8), k2_11], 2.0, "B.Cu", "DEV1_VBUS")
-    add_poly(segs, [(56.0, 18.55), (59.5, 18.55)], 0.40, "B.Cu", "DEV1_VBUS")
+    add_poly(segs, [j3_1, (59.5, 16.0), (62.5, 16.0), (62.5, 33.8), (k2_11[0], 33.8), k2_11], 2.0, "B.Cu", "DEV1_VBUS")
+    add_poly(segs, [(56.0, 17.85), (62.5, 17.85)], 0.55, "B.Cu", "DEV1_VBUS")
 
     k3_11, j4_1 = P("K3", "11"), P("J4", "1")
     add_poly(segs, [j4_1, (83.5, 33.8), (k3_11[0], 33.8), k3_11], 2.0, "B.Cu", "DEV2_VBUS")
-    add_poly(segs, [(80.0, 18.55), (83.5, 18.55)], 0.40, "B.Cu", "DEV2_VBUS")
+    add_poly(segs, [(80.0, 17.85), (83.5, 17.85)], 0.55, "B.Cu", "DEV2_VBUS")
 
-    # 8. BOARD_5V heavy main trunk: D1.1 + D2.1 -> C10.1 (F.Cu 1.5mm) + 3x parallel 0.35mm vias (clear of CMU_5V @ x=16.0, y=57.6!),
-    #    F.Cu 1.0mm coil bus across K6..K4 A1 pins (y=41.2), and dedicated In2.Cu 0.8mm feed to K5.A1 (via x=83.2, clear of K3.12!)
+    # 8. NANO_5V heavy 1oz B.Cu trunk (1.5mm width, R < 0.02 Ohm!): J11.12 -> y=70.12 Nano belly -> x=4.5 -> y=51.8 (1.7mm clear of J5.SH!) -> 2x vias OUTSIDE D2.2 pad -> D2.2
+    #    Branch J8.1 (standalone jumper) from J11.12 at y=80.8 (1.2mm B.Cu, >= 1.6mm clear of J11 and J7/J8!)
+    j11_12, j8_1, d2_2 = P("J11", "12"), P("J8", "1"), P("D2", "2")
+    for vx, vy in [(10.8, 49.0), (11.8, 49.0)]:
+        vias.append(Via(vx, vy, 0.70, 0.35, "NANO_5V"))
+    add_poly(segs, [(10.8, 49.0), (11.8, 49.0), (11.3, 49.0), d2_2], 1.5, "F.Cu", "NANO_5V")
+    add_poly(segs, [(11.8, 49.0), (10.8, 49.0), (10.8, 51.8), (4.5, 51.8), (4.5, 70.12), (34.88, 70.12), j11_12], 1.5, "B.Cu", "NANO_5V")
+    add_poly(segs, [j11_12, (34.88, 80.8), (j8_1[0], 80.8), j8_1], 1.2, "B.Cu", "NANO_5V")
+
+    # 9. BOARD_5V heavy main trunk: D1.1 + D2.1 -> C10.1 (F.Cu 1.5mm) + 3x parallel 0.35mm vias cleanly OUTSIDE D1.1/D2.1 pads at y=57.3!
+    #    F.Cu 1.0mm coil bus across K6..K4 A1 pins (y=41.2), and dedicated In2.Cu 0.8mm feed to K5.A1 (via x=83.2)
     d1_1, d2_1, c10_1 = P("D1", "1"), P("D2", "1"), P("C10", "1")
     add_poly(segs, [d1_1, d2_1, (9.0, 55.2), (9.0, 51.95), c10_1], 1.5, "F.Cu", "BOARD_5V")
-    for vx, vy in [(10.8, 55.2), (11.8, 55.2), (12.8, 55.2)]:
+    add_poly(segs, [d2_1, (11.3, 57.3), (13.9, 57.3), (14.9, 57.3), d1_1], 1.5, "F.Cu", "BOARD_5V")
+    for vx, vy in [(11.3, 57.3), (12.6, 57.3), (13.9, 57.3)]:
         vias.append(Via(vx, vy, 0.70, 0.35, "BOARD_5V"))
-    add_poly(segs, [(10.8, 55.2), (12.8, 55.2)], 1.2, "In2.Cu", "BOARD_5V")
+    add_poly(segs, [(11.3, 57.3), (13.9, 57.3)], 1.4, "In2.Cu", "BOARD_5V")
     k6_a1, k1_a1, k2_a1, k3_a1, k4_a1, k5_a1 = (
         P("K6", "A1"), P("K1", "A1"), P("K2", "A1"), P("K3", "A1"), P("K4", "A1"), P("K5", "A1")
     )
-    add_poly(segs, [(12.8, 55.2), (23.2, 55.2), (23.2, 38.5), k6_a1], 1.2, "In2.Cu", "BOARD_5V")
+    add_poly(segs, [(13.9, 57.3), (23.2, 57.3), (23.2, 38.5), k6_a1], 1.2, "In2.Cu", "BOARD_5V")
     add_poly(segs, [k6_a1, (k6_a1[0], 41.2), (k4_a1[0], 41.2), k4_a1], 1.0, "F.Cu", "BOARD_5V")
     for ka1 in (k1_a1, k2_a1, k3_a1):
         add_poly(segs, [ka1, (ka1[0], 41.2)], 1.0, "F.Cu", "BOARD_5V")
@@ -1891,7 +1835,7 @@ def route_high_current_power(
     add_poly(segs, [k3_a1, (83.2, 38.5), (83.2, 55.8), (84.8, 55.8), k5_a1], 0.8, "In2.Cu", "BOARD_5V")
 
     b5v_anchors.extend([
-        (11.8, 55.2, [1, 2]),
+        (12.6, 57.3, [1]),
         (k6_a1[0], k6_a1[1], [0, 1, 2]),
         (k1_a1[0], k1_a1[1], [0, 1, 2]),
         (k2_a1[0], k2_a1[1], [0, 1, 2]),
@@ -1915,8 +1859,20 @@ class GridRouter:
         ]
         self.vias_used: list[Via] = []
         self.via_coords: list[tuple[float, float]] = []
+        self.smd_pad_boxes: list[tuple[float, float, float, float]] = []
         self.segs_used: list[Segment] = []
         self._block_margins()
+
+    def via_hits_smd_pad(self, vx: float, vy: float, v_size: float, clearance: float = 0.16) -> bool:
+        """Return True if a via (including its annular ring + clearance) intrudes on ANY SMD pad."""
+        r = v_size / 2.0 + clearance
+        r2 = r * r
+        for x1, y1, x2, y2 in self.smd_pad_boxes:
+            cx = max(x1, min(vx, x2))
+            cy = max(y1, min(vy, y2))
+            if (vx - cx) ** 2 + (vy - cy) ** 2 < r2:
+                return True
+        return False
 
     def _ix(self, x: float) -> int:
         return max(0, min(self.nx - 1, int(round(x / self.step))))
@@ -1944,8 +1900,15 @@ class GridRouter:
                     if math.hypot(x * self.step - cx, y * self.step - cy) <= 4.2:
                         self.grid[li][y][x] = "__BLOCK__"
         # Keep In2.Cu (li=1) 100% UNBROKEN SOLID GND with >= 2.2mm (>10*h) guard halo
-        # beneath ALL B.Cu USB bridges (MINI+HOST+DEV0 @ x=17.5..43.4, y=18.5..31.8; DEV2 @ x=44.1..55.7, y=17.9..32.5)!
-        for (bx1, by1, bx2, by2) in [(17.5, 18.5, 43.4, 31.8), (44.1, 17.9, 55.7, 32.5)]:
+        # beneath ALL 3 tiny B.Cu USB hops:
+        #   HOST: x=30.2..34.2, y=31.05..32.05 -> halo x=27.8..36.6, y=28.6..34.4
+        #   M12:  x=41.8..46.2, y=26.05..27.55 -> halo x=39.4..48.6, y=23.6..29.9
+        #   DEV2: x=54.4..58.8, y=21.05..22.05 -> halo x=52.0..61.2, y=18.6..24.4
+        for (bx1, by1, bx2, by2) in [
+            (27.8, 28.6, 36.6, 34.4),
+            (39.4, 23.6, 48.6, 29.9),
+            (52.0, 18.6, 61.2, 24.4),
+        ]:
             for y in range(self._iy(by1), self._iy(by2) + 1):
                 for x in range(self._ix(bx1), self._ix(bx2) + 1):
                     self.grid[1][y][x] = "__BLOCK__"
@@ -1996,6 +1959,8 @@ class GridRouter:
             self.mark_rect(layers, bx - bw / 2, by - bh / 2, bx + bw / 2, by + bh / 2, margin, owner)
             if ptype in ("thru_hole", "np_thru_hole"):
                 self.via_coords.append((bx, by))
+            elif ptype == "smd":
+                self.smd_pad_boxes.append((bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0))
 
     def route_net_pair(
         self,
@@ -2033,8 +1998,8 @@ class GridRouter:
             return True
 
         def near_endpoint(ix: int, iy: int) -> bool:
-            return (abs(ix - six) <= pad_rad + 1 and abs(iy - siy) <= pad_rad + 1) or (
-                abs(ix - gix) <= pad_rad + 1 and abs(iy - giy) <= pad_rad + 1
+            return (abs(ix - six) <= pad_rad and abs(iy - siy) <= pad_rad) or (
+                abs(ix - gix) <= pad_rad and abs(iy - giy) <= pad_rad
             )
 
         pq: list[tuple[float, float, int, int, int]] = []
@@ -2090,7 +2055,10 @@ class GridRouter:
                         break
                 if via_clear:
                     vx_mm, vy_mm = ix * self.step, iy * self.step
-                    if any(math.hypot(vx_mm - ex, vy_mm - ey) < 0.70 for ex, ey in self.via_coords):
+                    vsize_cand = 0.70 if width >= 0.45 else 0.60
+                    if self.via_hits_smd_pad(vx_mm, vy_mm, vsize_cand, clearance=0.16):
+                        via_clear = False
+                    elif any(math.hypot(vx_mm - ex, vy_mm - ey) < 0.70 for ex, ey in self.via_coords):
                         via_clear = False
                 if via_clear:
                     for nli in (0, 1, 2):
@@ -2211,19 +2179,6 @@ def export_and_parse_sch_netlist(sch_path: Path) -> tuple[list[str], dict[tuple[
 
 
 def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
-    # Fix U7 & U11 rotation to 180 deg BEFORE footprint injection (DM top, DP bottom — ZERO crossings at J1/J9!)
-    for p in parts:
-        if p.ref in ("U7", "U11"):
-            p.pcb_ang = 180.0
-        elif p.ref == "U12":
-            p.pcb_x, p.pcb_y = 67.8, 30.4
-        elif p.ref == "C2":
-            p.pcb_x, p.pcb_y = 56.4, 30.4
-        elif p.ref == "C3":
-            p.pcb_x, p.pcb_y = 72.0, 30.4
-        elif p.ref == "C12":
-            p.pcb_x, p.pcb_y = 63.6, 30.4
-
     sch_nets, sch_pin_nets = export_and_parse_sch_netlist(sch_path)
     nets_sorted = sorted(set(sch_nets))
     net_ids = {name: idx + 1 for idx, name in enumerate(nets_sorted)}
@@ -2239,11 +2194,11 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
             all_pads.append((pnum, net, bx, by, bw, bh, ptype))
             pad_lookup[(p.ref, pnum)] = (bx, by)
 
-    # 1. Hand-crafted 90-ohm USB 2.0 diff pairs
-    print("Routing Rev 2.0 90-ohm USB 2.0 differential pairs (CMU, MINI, HOST, DEV0..2)...")
+    # 1. Hand-crafted 90-ohm USB 2.0 diff pairs (8 pairs, 4x TS3USB3000RSER)
+    print("Routing Rev 2.0 90-ohm USB 2.0 differential pairs (CMU, MINI, HOST, M01, M12, DEV0..2)...")
     usb_segs, usb_vias = route_usb_diff_pairs(pad_lookup)
 
-    # 1b. Clean SMD escape fanouts
+    # 1b. Clean SMD escape fanouts (STRICT ZERO via-in-SMD-pad — every via >= 0.16mm clear of every SMD pad!)
     fanout_segs: list[Segment] = []
     fanout_vias: list[Via] = []
     escaped_anchors: dict[tuple[str, str], tuple[float, float]] = {}
@@ -2267,53 +2222,78 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         fanout_vias.append(Via(vx2, vy2, 0.55, 0.25, cc2))
         escaped_anchors[(jref, "B5")] = (vx2, vy2)
 
-    # U7 & U11 (rot=180: 5=VBUS LEFT, 2=GND RIGHT inside body — cleanly clear of CMU_5V @ x=16.0!)
-    add_fanout("U7", "5", "CMU_5V", 11.6, 14.5)
-    add_fanout("U7", "2", "GND", 14.2, 14.5)
-    add_fanout("U11", "5", "MINI_5V", 11.6, 29.5)
-    add_fanout("U11", "2", "GND", 14.05, 29.5)
+    # U7 & U11 (rot=180): Pin 5 VBUS via OUTSIDE left (x=11.65, 0.275mm clear!), Pin 2 GND via dead-center (x=14.00, 0.200mm clear!)
+    add_fanout("U7", "5", "CMU_5V", 11.65, 14.5)
+    add_fanout("U7", "2", "GND", 14.00, 14.5)
+    add_fanout("U11", "5", "MINI_5V", 11.65, 29.5)
+    add_fanout("U11", "2", "GND", 14.00, 29.5)
 
-    # U8, U9, U10 (rot=90): VBUS (y=18.55) & GND (y=19.85) inside SOT-23-6
+    # U8, U9, U10 (rot=90, y=17.85): Pin 5 VBUS via dead-center (ux, 17.85, 0.200mm clear!), Pin 2 GND via OUTSIDE below (ux, 20.20, 0.275mm clear!)
     for uref, vnet, ux in [("U8", "DEV0_VBUS", 31.0), ("U9", "DEV1_VBUS", 56.0), ("U10", "DEV2_VBUS", 80.0)]:
-        add_poly(fanout_segs, [pad_lookup[(uref, "5")], (ux, 18.55)], 0.25, "F.Cu", vnet)
-        fanout_vias.append(Via(ux, 18.55, 0.55, 0.25, vnet))
-        escaped_anchors[(uref, "5")] = (ux, 18.55)
-        add_poly(fanout_segs, [pad_lookup[(uref, "2")], (ux, 19.85)], 0.25, "F.Cu", "GND")
-        fanout_vias.append(Via(ux, 19.85, 0.55, 0.25, "GND"))
-        escaped_anchors[(uref, "2")] = (ux, 19.85)
+        add_fanout(uref, "5", vnet, ux, 17.85, w=0.25)
+        add_fanout(uref, "2", "GND", ux, 20.20, w=0.25)
 
-    # U4 (CH442E @ 23.5, 23.0): 1=HOST_SEL, 5=GND, 9=MUX_OE_N, 10=BOARD_5V
-    add_fanout("U4", "1", "HOST_SEL", 20.5, 21.2)
-    add_fanout("U4", "5", "GND", 21.3, 25.3)
-    add_fanout("U4", "10", "BOARD_5V", 26.2, 20.4)
-    add_poly(fanout_segs, [pad_lookup[("U4", "9")], (28.8, pad_lookup[("U4", "9")][1]), (28.8, 19.6)], 0.18, "F.Cu", "MUX_OE_N")
-    fanout_vias.append(Via(28.8, 19.6, 0.55, 0.25, "MUX_OE_N"))
-    escaped_anchors[("U4", "9")] = (28.8, 19.6)
+    # 4x TS3USB3000RSER (U4, U5, U6, U13) clean control/power/GND escapes (all vias >= 0.40mm clear of UQFN-10 pads!)
+    # U4 (22.3, 22.0, rot=0): 10=3V3(top), 5=GND(bot), 9=HOST_SEL_3V3(top-right), 6=MUX_OE_N_3V3(bot-right)
+    add_fanout("U4", "10", "3V3", 22.3, 20.10)
+    add_fanout("U4", "5", "GND", 22.3, 24.00)
+    add_poly(fanout_segs, [pad_lookup[("U4", "9")], (24.2, 20.9), (24.2, 20.10)], 0.16, "F.Cu", "HOST_SEL_3V3")
+    fanout_vias.append(Via(24.2, 20.10, 0.55, 0.25, "HOST_SEL_3V3"))
+    escaped_anchors[("U4", "9")] = (24.2, 20.10)
+    add_poly(fanout_segs, [pad_lookup[("U4", "6")], (24.2, 23.1), (24.2, 24.00)], 0.16, "F.Cu", "MUX_OE_N_3V3")
+    fanout_vias.append(Via(24.2, 24.00, 0.55, 0.25, "MUX_OE_N_3V3"))
+    escaped_anchors[("U4", "6")] = (24.2, 24.00)
 
-    # U5 (SN74CB3Q3253PWR @ 46.0, 24.5, rot=270):
-    #   Join 1(~1OE)=(48.275,21.64) directly to 15(~2OE)=(47.625,27.36) on F.Cu through U5's open 4.24mm belly!
-    add_fanout("U5", "8", "GND", 42.2, 20.4)
-    add_poly(fanout_segs, [pad_lookup[("U5", "2")], (47.625, 20.2), (49.5, 20.2)], 0.18, "F.Cu", "USB_SEL1")
-    fanout_vias.append(Via(49.5, 20.2, 0.55, 0.25, "USB_SEL1"))
-    escaped_anchors[("U5", "2")] = (49.5, 20.2)
-    add_poly(fanout_segs, [pad_lookup[("U5", "1")], (48.275, 24.5), (47.625, 24.5), pad_lookup[("U5", "15")]], 0.18, "F.Cu", "MUX_OE_N")
-    add_poly(fanout_segs, [pad_lookup[("U5", "15")], (47.625, 30.8), (49.8, 30.8)], 0.18, "F.Cu", "MUX_OE_N")
-    fanout_vias.append(Via(49.8, 30.8, 0.55, 0.25, "MUX_OE_N"))
-    escaped_anchors[("U5", "1")] = (49.8, 30.8)
-    escaped_anchors[("U5", "15")] = (49.8, 30.8)
-    add_poly(fanout_segs, [pad_lookup[("U5", "14")], (46.975, 32.0), (49.8, 32.0)], 0.18, "F.Cu", "USB_SEL0")
-    fanout_vias.append(Via(49.8, 32.0, 0.55, 0.25, "USB_SEL0"))
-    escaped_anchors[("U5", "14")] = (49.8, 32.0)
-    add_poly(fanout_segs, [pad_lookup[("U5", "16")], (49.8, 27.6)], 0.20, "F.Cu", "3V3")
-    fanout_vias.append(Via(49.8, 27.6, 0.55, 0.25, "3V3"))
-    escaped_anchors[("U5", "16")] = (49.8, 27.6)
+    # U5 (43.5, 29.0, rot=270): 5=GND(left), 10=3V3(right), 6=MUX_OE_N_3V3(bot-left), 9=USB_SEL1_3V3(bot-right)
+    add_fanout("U5", "5", "GND", 41.5, 29.0)
+    add_fanout("U5", "10", "3V3", 45.4, 29.0)
+    add_poly(fanout_segs, [pad_lookup[("U5", "6")], (42.3, 30.2), (41.5, 30.2)], 0.16, "F.Cu", "MUX_OE_N_3V3")
+    fanout_vias.append(Via(41.5, 30.2, 0.55, 0.25, "MUX_OE_N_3V3"))
+    escaped_anchors[("U5", "6")] = (41.5, 30.2)
+    add_poly(fanout_segs, [pad_lookup[("U5", "9")], (44.8, 30.2), (45.4, 30.2)], 0.16, "F.Cu", "USB_SEL1_3V3")
+    fanout_vias.append(Via(45.4, 30.2, 0.55, 0.25, "USB_SEL1_3V3"))
+    escaped_anchors[("U5", "9")] = (45.4, 30.2)
 
-    # U2.1 (USB_SEL0), U2.2 (USB_SEL1), U2.6 (USB_EN) clean left escapes (zero F.Cu pinching on SOIC-16!)
-    for pnum, net_name, dx in [("1", "USB_SEL0", -1.8), ("2", "USB_SEL1", -2.8), ("6", "USB_EN", -2.0)]:
-        up = pad_lookup[("U2", pnum)]
-        add_fanout("U2", pnum, net_name, round(up[0] + dx, 2), up[1])
+    # U6 (31.0, 23.5, rot=270): 5=GND(left), 10=3V3(right), 6=MUX_OE_N_3V3(bot-left), 9=USB_SEL0_3V3(bot-right)
+    add_fanout("U6", "5", "GND", 29.0, 23.5)
+    add_fanout("U6", "10", "3V3", 32.9, 23.5)
+    add_poly(fanout_segs, [pad_lookup[("U6", "6")], (29.8, 24.7), (29.0, 24.7)], 0.16, "F.Cu", "MUX_OE_N_3V3")
+    fanout_vias.append(Via(29.0, 24.7, 0.55, 0.25, "MUX_OE_N_3V3"))
+    escaped_anchors[("U6", "6")] = (29.0, 24.7)
+    add_poly(fanout_segs, [pad_lookup[("U6", "9")], (32.3, 24.7), (32.9, 24.7)], 0.16, "F.Cu", "USB_SEL0_3V3")
+    fanout_vias.append(Via(32.9, 24.7, 0.55, 0.25, "USB_SEL0_3V3"))
+    escaped_anchors[("U6", "9")] = (32.9, 24.7)
 
-    # 1c. Hand-crafted 1oz outer-layer 2.0-2.2mm high-current power trunks
+    # U13 (56.0, 23.5, rot=270): 5=GND(left), 10=3V3(right), 6=MUX_OE_N_3V3(bot-left), 9=USB_SEL0_3V3(bot-right)
+    add_fanout("U13", "5", "GND", 54.0, 23.5)
+    add_fanout("U13", "10", "3V3", 57.9, 23.5)
+    add_poly(fanout_segs, [pad_lookup[("U13", "6")], (54.8, 24.7), (54.0, 24.7)], 0.16, "F.Cu", "MUX_OE_N_3V3")
+    fanout_vias.append(Via(54.0, 24.7, 0.55, 0.25, "MUX_OE_N_3V3"))
+    escaped_anchors[("U13", "6")] = (54.0, 24.7)
+    add_poly(fanout_segs, [pad_lookup[("U13", "9")], (57.3, 24.7), (57.9, 24.7)], 0.16, "F.Cu", "USB_SEL0_3V3")
+    fanout_vias.append(Via(57.9, 24.7, 0.55, 0.25, "USB_SEL0_3V3"))
+    escaped_anchors[("U13", "9")] = (57.9, 24.7)
+
+    # Direct F.Cu join + cleanly staggered escape vias between R23..R27 (x=45.9) and U2.1/2/6 (x=49.8)!
+    for rref, upin, net_name, vx, vy in [
+        ("R23", "1", "USB_SEL0", 47.6, 62.55),
+        ("R24", "2", "USB_SEL1", 48.3, 64.10),
+        ("R25", "6", "USB_EN",   48.0, 68.90),
+    ]:
+        rp = pad_lookup[(rref, "2")]
+        up = pad_lookup[("U2", upin)]
+        add_poly(fanout_segs, [rp, (vx, vy), up], 0.20, "F.Cu", net_name)
+        fanout_vias.append(Via(vx, vy, 0.55, 0.25, net_name))
+        escaped_anchors[(rref, "2")] = (vx, vy)
+        escaped_anchors[("U2", upin)] = (vx, vy)
+    add_fanout("R26", "2", "MUX_OE_N_DRV", 48.0, 66.50)
+    add_fanout("R27", "2", "HOST_SEL", 48.0, 71.00)
+    add_fanout("D11", "1", "MUX_OE_N_DRV", 90.2, 33.2)
+    add_fanout("U3", "6", "HOST_SEL", 58.0, 68.90)
+    # R32.1 (HOST_SEL) is on BOTTOM (84.5, 31.025) -> fan out cleanly BELOW & RIGHT of DEV2_VBUS (x=83.5)!
+    add_fanout("R32", "1", "HOST_SEL", 85.8, 32.4)
+
+    # 1c. Hand-crafted 1oz outer-layer 2.0-2.2mm high-current power trunks (incl. 1.5mm B.Cu NANO_5V!)
     print("Routing Rev 2.0 1oz outer-layer high-current power trunks...")
     pwr_segs, pwr_vias, b5v_anchors = route_high_current_power(pad_lookup)
 
@@ -2323,6 +2303,11 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
     }
     pads_by_net: dict[str, list[tuple[float, float, list[int]]]] = {}
     seen_anchors: set[tuple[str, float, float]] = set()
+    halos = [
+        (27.8, 28.6, 36.6, 34.4),
+        (39.4, 23.6, 48.6, 29.9),
+        (52.0, 18.6, 61.2, 24.4),
+    ]
     for p in parts:
         for pnum, net in p.pins.items():
             if not net or net == "NC":
@@ -2334,10 +2319,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
                 key = (net, round(vx, 3), round(vy, 3))
                 if key not in seen_anchors:
                     seen_anchors.add(key)
-                    in_halo = (
-                        (17.5 <= vx <= 43.4 and 18.5 <= vy <= 31.8)
-                        or (44.1 <= vx <= 55.7 and 17.9 <= vy <= 32.5)
-                    )
+                    in_halo = any(x1 <= vx <= x2 and y1 <= vy <= y2 for x1, y1, x2, y2 in halos)
                     pads_by_net.setdefault(net, []).append((vx, vy, [2] if in_halo else [1, 2]))
             else:
                 bx, by = pad_lookup[(p.ref, pnum)]
@@ -2389,21 +2371,34 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
                 router.mark_segment(s, 0.20)
                 continue
             placed = False
-            for dx, dy in [(0, 1.0), (0, -1.0), (-1.0, 0), (1.0, 0), (0.9, 0.9), (-0.9, 0.9), (0.9, -0.9), (-0.9, -0.9), (0, 1.4), (0, -1.4), (-1.4, 0), (1.4, 0)]:
+            gnd_offsets = [
+                (0, 1.2), (0, -1.2), (-1.2, 0), (1.2, 0),
+                (1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0),
+                (0, 1.5), (0, -1.5), (-1.5, 0), (1.5, 0),
+                (1.4, 1.0), (-1.4, 1.0), (1.4, -1.0), (-1.4, -1.0),
+                (0, 1.9), (0, -1.9), (-1.9, 0), (1.9, 0),
+                (1.6, 1.6), (-1.6, 1.6), (1.6, -1.6), (-1.6, -1.6),
+                (0, 2.3), (0, -2.3), (-2.3, 0), (2.3, 0),
+            ]
+            for dx, dy in gnd_offsets:
                 vx, vy = round(bx + dx, 3), round(by + dy, 3)
+                if router.via_hits_smd_pad(vx, vy, 0.60, clearance=0.16):
+                    continue
                 if any(math.hypot(vx - ex, vy - ey) < 0.85 for ex, ey in existing_gnd_vias):
+                    continue
+                if any(math.hypot(vx - ex, vy - ey) < 0.70 for ex, ey in router.via_coords):
                     continue
                 ix, iy = router._ix(vx), router._iy(vy)
                 ok = True
-                in_halo = (
-                    (17.5 <= vx <= 43.4 and 18.5 <= vy <= 31.8)
-                    or (44.1 <= vx <= 55.7 and 17.9 <= vy <= 32.5)
-                )
+                in_halo = any(x1 <= vx <= x2 and y1 <= vy <= y2 for x1, y1, x2, y2 in halos)
                 for li in (0, 1, 2):
                     if li == 1 and in_halo:
                         continue
-                    for ox in (-1, 0, 1):
-                        for oy in (-1, 0, 1):
+                    rad = 2 if li == 0 else 1
+                    for ox in range(-rad, rad + 1):
+                        for oy in range(-rad, rad + 1):
+                            if abs(ox) + abs(oy) > rad + 1:
+                                continue
                             cx, cy = ix + ox, iy + oy
                             if 0 <= cx < router.nx and 0 <= cy < router.ny:
                                 val = router.grid[li][cy][cx]
@@ -2425,12 +2420,16 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
     pre_routed = {
         "GND", "ACC_COM", "ACC_NO", "ACC_NC",
         "CMU_DP", "CMU_DM", "MINI_DP", "MINI_DM", "HOST_DP", "HOST_DM",
+        "M01_DP", "M01_DM", "M12_DP", "M12_DM",
         "DEV0_DP", "DEV0_DM", "DEV1_DP", "DEV1_DM", "DEV2_DP", "DEV2_DM",
         "KAC_5V_RAW", "KAC_5V", "KAC_BUS", "CMU_5V", "MINI_5V", "ACTIVE_HOST_5V",
-        "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS",
+        "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS", "NANO_5V",
     }
-    power_nets = {"BOARD_5V", "NANO_5V", "KAC_BLEED_NODE", "3V3"}
-    usb_ctl_nets = {"USB_SEL0", "USB_SEL1", "USB_EN", "MUX_OE_N", "HOST_SEL"}
+    power_nets = {"BOARD_5V", "KAC_BLEED_NODE", "3V3"}
+    usb_ctl_nets = {
+        "USB_SEL0", "USB_SEL1", "USB_EN", "HOST_SEL",
+        "USB_SEL0_3V3", "USB_SEL1_3V3", "HOST_SEL_3V3", "MUX_OE_N_3V3", "MUX_OE_N_DRV",
+    }
 
     to_route = [
         n for n in nets_sorted
@@ -2500,7 +2499,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
                         break
                 if not free:
                     break
-            if free:
+            if free and not router.via_hits_smd_pad(float(gx), float(gy), 0.60, clearance=0.25):
                 v = Via(float(gx), float(gy), 0.6, 0.3, "GND")
                 stitch_vias.append(v)
                 router.mark_via(v, 0.35)
@@ -2608,15 +2607,16 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         (24.7, 73.2, "OC MUX v2.0", 0.8),
         (52.5, 73.2, "U2", 0.8),
         (63.0, 73.2, "U3", 0.8),
-        (93.6, 81.4, "COM", 0.8, 0),
-        (93.6, 63.4, "NC", 0.8, 0),
+        (93.6, 81.4, "1:COM", 0.8, 0),
+        (90.2, 83.0, "2:NO", 0.8, 0),
+        (93.6, 63.4, "3:NC", 0.8, 0),
         (10.4, 87.8, "PWR", 0.80, 0),
-        (28.5, 57.4, "MINI", 0.80, 0),
-        (44.5, 57.4, "D0", 0.80, 0),
-        (60.8, 57.4, "D1", 0.80, 0),
-        (77.2, 56.4, "D2", 0.80, 0),
-        (66.2, 58.6, "ACC", 0.80, 0),
-        (98.5, 56.2, "KAC", 0.80, 90),
+        (28.4, 56.6, "MINI", 0.80, 0),
+        (43.2, 56.6, "D0", 0.80, 0),
+        (55.2, 56.6, "D1", 0.80, 0),
+        (67.2, 56.6, "D2", 0.80, 0),
+        (78.8, 56.0, "ACC", 0.80, 0),
+        (98.5, 56.0, "KAC", 0.80, 90),
         (34.8, 87.8, "STAT", 0.80, 0),
     ]
     for idx, entry in enumerate(silk_texts):

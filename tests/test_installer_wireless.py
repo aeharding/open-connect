@@ -2034,7 +2034,7 @@ class InstallerWireless(unittest.TestCase):
     def test_composed_start_wifi_elp_timeout_tail_behavior(self):
         """Execute the exact kTail from oc-compose.c under /bin/sh across all debugfs/poll scenarios."""
         compose_src = (ROOT / "cmu/installer/core/oc-compose.c").read_text()
-        marker = 'static const char kTail[]=\n'
+        marker = "static const char kTail[]=\n"
         start = compose_src.index(marker) + len(marker)
         end = compose_src.index(";\n            ok=oc_write_all", start)
         raw_lines = []
@@ -2098,18 +2098,18 @@ class InstallerWireless(unittest.TestCase):
             if create_on_mount:
                 target = dbg_dir / create_on_mount
                 on_mount = (
-                    f'mkdir -p {shlex.quote(str(target.parent))} && '
-                    f': > {shlex.quote(str(target))}\n'
+                    f"mkdir -p {shlex.quote(str(target.parent))} && "
+                    f": > {shlex.quote(str(target))}\n"
                 )
             on_usleep = ""
             if create_on_usleep is not None:
                 after_n, rel = create_on_usleep
                 target = dbg_dir / rel
                 on_usleep = (
-                    f'c=0; test -f {shlex.quote(str(usleep_cnt))} && c=$(cat {shlex.quote(str(usleep_cnt))})\n'
+                    f"c=0; test -f {shlex.quote(str(usleep_cnt))} && c=$(cat {shlex.quote(str(usleep_cnt))})\n"
                     f'c=$((c + 1)); printf "%s\\n" "$c" > {shlex.quote(str(usleep_cnt))}\n'
                     f'if test "$c" -eq {after_n}; then '
-                    f'mkdir -p {shlex.quote(str(target.parent))} && : > {shlex.quote(str(target))}; fi\n'
+                    f"mkdir -p {shlex.quote(str(target.parent))} && : > {shlex.quote(str(target))}; fi\n"
                 )
             grep_bin = shutil.which("grep") or "/usr/bin/grep"
             bb_stub.write_text(
@@ -2118,20 +2118,20 @@ class InstallerWireless(unittest.TestCase):
                 f'printf "%s %s\\n" "$cmd" "$*" >> {shlex.quote(str(bb_log))}\n'
                 'case "$cmd" in\n'
                 f'  grep) exec {shlex.quote(grep_bin)} "$@" ;;\n'
-                '  mount)\n'
-                f'    if test {mount_rc} -ne 0; then exit {mount_rc}; fi\n'
-                f'    {on_mount}'
-                '    exit 0 ;;\n'
-                '  umount)\n'
+                "  mount)\n"
+                f"    if test {mount_rc} -ne 0; then exit {mount_rc}; fi\n"
+                f"    {on_mount}"
+                "    exit 0 ;;\n"
+                "  umount)\n"
                 '    case " $* " in\n'
                 f'      *" -l "*) exit {umount_lazy_rc} ;;\n'
-                f'      *) exit {umount_rc} ;;\n'
-                '    esac ;;\n'
-                '  usleep)\n'
-                f'    {on_usleep}'
-                '    exit 0 ;;\n'
-                '  *) exit 1 ;;\n'
-                'esac\n'
+                f"      *) exit {umount_rc} ;;\n"
+                "    esac ;;\n"
+                "  usleep)\n"
+                f"    {on_usleep}"
+                "    exit 0 ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n"
             )
             bb_stub.chmod(0o700)
 
@@ -2202,7 +2202,9 @@ class InstallerWireless(unittest.TestCase):
         self.assertFalse(any(line.startswith("umount ") for line in log_lines))
 
         reset_case()
-        write_bb_stub(mount_rc=0)  # never creates elp_timeout -> bounded 20-try poll then clean umount
+        write_bb_stub(
+            mount_rc=0
+        )  # never creates elp_timeout -> bounded 20-try poll then clean umount
         r = subprocess.run([*self.shell, str(run_path)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stderr, "")

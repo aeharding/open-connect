@@ -255,7 +255,7 @@ def _build_region_env(td: Path, reg: dict, *, include_preset: str | None = None)
         b"        oc_elp_ok=0\n"
         b"        for oc_elp in /sys/kernel/debug/ieee80211/phy*/wl12xx/elp_timeout; do\n"
         b'            if test -w "$oc_elp"; then\n'
-        b'                { printf \'1000\\n\' > "$oc_elp"; } 2>/dev/null && oc_elp_ok=1 || :\n'
+        b"                { printf '1000\\n' > \"$oc_elp\"; } 2>/dev/null && oc_elp_ok=1 || :\n"
         b"            fi\n"
         b"        done\n"
         b'        if test "$oc_elp_ok" = 1; then\n'

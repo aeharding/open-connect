@@ -3959,6 +3959,11 @@ const char *udev_device_get_sysattr_value(void *dev, const char *attr) {
 }
 const char *udev_device_get_devnode(void *dev) { (void)dev; return NULL; }
 
+int udev_monitor_get_fd(void *mon) {
+    (void)mon;
+    return -1;
+}
+
 void *udev_monitor_receive_device(void *mon) {
     (void)mon;
     ++g_recv_calls;
@@ -4604,7 +4609,7 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
     int recvs = 0, syspaths = 0;
     udev_stats(&recvs, &syspaths);
     CHECK(recvs == 1 && syspaths == 1);
-    printf("  [ARMv7 aa.so + usbmgr.so] RTLD_NOW (all 61+23 symbols) + fail-open forward OK\n");
+    printf("  [ARMv7 aa.so + usbmgr.so] RTLD_NOW (all 61+28 symbols) + fail-open forward OK\n");
 }
 
 static void test_aa_tcp_preload(void) {

@@ -307,6 +307,7 @@ extern void dbus_message_iter_get_fixed_array(oc_dbus_iter_t *iter, void *val, i
 #define OC_BT_ADD_REAPPLY_COOLDOWN_MS  2000u
 #define OC_CARPLAY_YIELD_MS            45000u
 #define OC_CARPLAY_ACTIVE_GRACE_MS     5000u
+#define OC_WIRED_DETACH_REARM_MS       1500u
 #define OC_DBUS_QUEUE_CAP              64u
 #define OC_AP_PREWARM_RETRY_MS         1000u
 #define OC_AP_PREWARM_WAIT_HANDLE_MS   500u
@@ -506,6 +507,7 @@ static void *g_dm_tbl_copy[3];
 
 static int g_wired_active;
 static int g_wired_seen_clear_manual;
+static int g_wired_detached_rearm;
 static uint32_t g_pending_wifi_deauth_gen;
 static void *g_wired_handles[OC_MAX_WIRED_HANDLES];
 static uint32_t g_wired_count;
@@ -2768,6 +2770,8 @@ static void deauth_cached_aa_peer(oc_sup_state_t *st, int stop_fd) {
 static void drain_wired_side_effects(oc_sup_state_t *st, int stop_fd) {
     if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
         st->manual_disconnect_active = 0;
+        st->connect_tries = 0;
+        st->has_last_spp = 0;
     }
     uint32_t pgen = __atomic_exchange_n(&g_pending_wifi_deauth_gen, 0u, __ATOMIC_ACQ_REL);
     if (pgen != 0u) {
@@ -3624,6 +3628,59 @@ static int wdiag_counters_differ(const oc_wdiag_snap_t *a, const oc_wdiag_snap_t
            a->deauth != b->deauth || a->add_match_fail != b->add_match_fail;
 }
 
+/* A17: when the last wired AA phone detaches while a paired HFP peer is still
+ * connected (and neither manual-disconnect hold nor CarPlay is active), arm
+ * outbound WPP RFCOMM after a 1.5 s USB-teardown settle delay. Runs once per
+ * supervisor iteration after D-Bus/wake/prewarm/timer processing so it never
+ * calls synchronous D-Bus RPCs on stale state or leaves libdbus undrained. */
+static void maybe_rearm_after_wired_detach(oc_sup_state_t *st, void **conn_io,
+                                           int *dbus_fd_io, int stop_fd) {
+    if (!__atomic_exchange_n(&g_wired_detached_rearm, 0, __ATOMIC_ACQ_REL)) return;
+    if (wstop_requested(stop_fd)) return;
+
+    st->has_last_spp = 0;
+    expire_timers(st, now_ms());
+
+    pthread_mutex_lock(&g_wlock);
+    int busy = g_wired_active || g_wifi_active;
+    pthread_mutex_unlock(&g_wlock);
+    if (busy || st->manual_disconnect_active || st->carplay_add_locked ||
+        sup_any_yield_active(st) || dbus_queue_has_pending_yield(st, 0) ||
+        st->pty_fd >= 0 || !st->has_peer || (st->peer_profiles & 1u) == 0u ||
+        !st->peer_str[0]) {
+        return;
+    }
+
+    int cp_live = sup_carplay_live_active(*conn_io);
+    if (wstop_requested(stop_fd)) return;
+
+    /* Drain any BDS/CarPlay signals buffered in libdbus during the synchronous
+     * GetConnectDeviceInfo RPC before deciding or re-entering poll(). */
+    drain_dbus_signals(st, conn_io, dbus_fd_io, stop_fd, 0);
+    if (wstop_requested(stop_fd)) return;
+    sync_a2dp_and_drain(st, conn_io, dbus_fd_io, stop_fd);
+    if (wstop_requested(stop_fd)) return;
+    flush_pending_wired(st);
+    if (wstop_requested(stop_fd)) return;
+    drain_wired_side_effects(st, stop_fd);
+    if (wstop_requested(stop_fd)) return;
+
+    if (cp_live) return;
+
+    pthread_mutex_lock(&g_wlock);
+    busy = g_wired_active || g_wifi_active;
+    pthread_mutex_unlock(&g_wlock);
+    if (busy || st->manual_disconnect_active || st->carplay_add_locked ||
+        sup_any_yield_active(st) || dbus_queue_has_pending_yield(st, 0) ||
+        st->pty_fd >= 0 || !st->has_peer || (st->peer_profiles & 1u) == 0u ||
+        !st->peer_str[0]) {
+        return;
+    }
+
+    st->connect_tries = 2;
+    st->connect_at_ms = now_ms() + OC_WIRED_DETACH_REARM_MS;
+}
+
 static void *wireless_supervisor_main(void *arg) {
     const oc_sup_args_t *sa = (const oc_sup_args_t *)arg;
     int stop_fd = sa ? sa->stop_fd : -1;
@@ -3634,6 +3691,7 @@ static void *wireless_supervisor_main(void *arg) {
     oc_aa_zero(&st, sizeof(st));
     st.pty_fd = -1;
     __atomic_store_n(&g_wired_seen_clear_manual, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_wired_detached_rearm, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&g_pending_wifi_deauth_gen, 0u, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_wlock);
     st.bt_add_need_unlock = g_bt_add_unlock_pending;
@@ -3694,6 +3752,8 @@ static void *wireless_supervisor_main(void *arg) {
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
         }
+        if (wstop_requested(stop_fd)) break;
+        maybe_rearm_after_wired_detach(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         maybe_send_outbound_connect(&st, conn);
 
@@ -4130,6 +4190,7 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
     en_cb = g_dm_enabled_cb;
     dis_cb = g_dm_disabled_cb;
     if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
+        __atomic_store_n(&g_wired_detached_rearm, 0, __ATOMIC_RELEASE);
         wired_add_locked(real_h);
         had_wifi = g_wifi_active;
         if (had_wifi && g_wifi_session_id != 0u) {
@@ -4194,6 +4255,7 @@ static void oc_dm_disabled_wrap(void *dm_handle, const void *dev_info,
         wired_remove_locked(real_h);
         canceled_pending = wired_pending_cancel_locked(real_h);
         if (was_wired && !g_wired_active) {
+            __atomic_store_n(&g_wired_detached_rearm, 1, __ATOMIC_RELEASE);
             wake_supervisor_locked();
         }
     }

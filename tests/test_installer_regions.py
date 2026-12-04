@@ -241,9 +241,6 @@ def _build_region_env(td: Path, reg: dict, *, include_preset: str | None = None)
     start_wifi_exp = (
         b"#!/bin/sh\n"
         b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
-        b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
-        b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
-        b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
         b"touch /var/run/start_wifi_ready\n"
     )
     bds_xml_bytes = (

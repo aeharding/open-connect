@@ -72,7 +72,6 @@ class CarPlayTouchInterposer(unittest.TestCase):
                 "SocketReadData",
                 "SocketTransportRead",
                 "NetSocket_ReadInternal",
-                "NetSocket_Wait",
                 "ScreenStreamProcessData",
             },
         )

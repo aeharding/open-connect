@@ -196,13 +196,19 @@ class NativeInstall(unittest.TestCase):
             b"ifconfig wlan0 up\n"
             b"touch /var/run/start_wifi_ready\n"
         )
-        start_wifi_exp = (
+        start_wifi_legacy_dscp = (
             b"#!/bin/sh\n"
             b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
             b"ifconfig wlan0 up\n"
             b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
             b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
             b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
+            b"touch /var/run/start_wifi_ready\n"
+        )
+        start_wifi_exp = (
+            b"#!/bin/sh\n"
+            b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+            b"ifconfig wlan0 up\n"
             b"touch /var/run/start_wifi_ready\n"
         )
         bds_xml_bytes = (
@@ -323,7 +329,10 @@ class NativeInstall(unittest.TestCase):
         pin_lines.append(f"composed/blmjcicarplay.so={sha(bytes(cp_so_exp))}\n")
         pin_lines.append(f"composed/wl128x-fw-4-sr.bin={sha(bytes(wl_fw_exp))}\n")
         pin_lines.append(f"composed/ap_profiles.xml={sha(ap_xml_exp)}\n")
+        self._start_wifi_legacy_dscp = start_wifi_legacy_dscp
+        self._start_wifi_exp = start_wifi_exp
         pin_lines.append(f"composed/start_wifi.sh={sha(start_wifi_exp)}\n")
+        pin_lines.append(f"composed/start_wifi.sh.legacy={sha(start_wifi_legacy_dscp)}\n")
         pin_lines.append(f"composed/BdsConfiguration.xml={sha(bds_xml_exp)}\n")
         pin_lines.append(f"composed/jci-fw.sh={sha(jci_fw_exp)}\n")
         pins_file = root / "pins.txt"
@@ -2236,6 +2245,56 @@ class NativeInstall(unittest.TestCase):
                 self.assertEqual(
                     (data / "composed" / pkg9 / wname).stat().st_mode & 0o777, want_mode
                 )
+
+            # 9a-legacy) Legacy pre-#324 tmpfs start_wifi.sh still containing the old blanket DSCP EF
+            #     mangle lines MUST upgrade cleanly via already_composed==2 and strip all 3 lines!
+            usb_leg_dscp = ram / "sessions/session-usb167dscp"
+            shutil.copytree(
+                usb_leg, usb_leg_dscp, symlinks=False, ignore=shutil.ignore_patterns("admitted")
+            )
+            usb_leg_dscp.chmod(0o700)
+            (usb_leg_dscp / "VERSION").write_text("0.3.0-dev.99-legacy-dscp\n")
+            (usb_leg_dscp / "files.sha256").unlink()
+            (usb_leg_dscp / "token").unlink()
+            (usb_leg_dscp / "files.sha256").write_text(
+                "".join(
+                    f"{sha(p.read_bytes())}  {p.name}\n" for p in sorted(usb_leg_dscp.iterdir())
+                )
+            )
+            (usb_leg_dscp / "files.sha256").chmod(0o600)
+            (usb_leg_dscp / "token").write_text(TOKEN + "\n")
+            (usb_leg_dscp / "token").chmod(0o600)
+            (ram / "usb-runtime").unlink()
+            (ram / "usb-runtime").symlink_to(usb_leg_dscp)
+            old_sw_ino_dscp = (data / "composed" / pkg9 / "start_wifi.sh").stat().st_ino
+            (data / "composed" / pkg9 / "start_wifi.sh").chmod(0o600)
+            sw_p = root / "jci/scripts/start_wifi.sh"
+            sw_orig_b = sw_p.read_bytes()
+            sw_p.write_bytes(self._start_wifi_legacy_dscp)
+            mounts_p.write_text(
+                orig_mounts + "tmpfs /jci/scripts/start_wifi.sh tmpfs rw,relatime 0 0\n"
+            )
+            p9d, r9d = self._call_api(
+                usb_leg_dscp / "api",
+                usb_leg_dscp,
+                snap9,
+                "install",
+                env={**env, "OC_TOUCH_WRONG_FS": "1"},
+            )
+            mounts_p.write_text(orig_mounts)
+            sw_p.write_bytes(sw_orig_b)
+            self.assertEqual(p9d.returncode, 0, (r9d, p9d.stderr))
+            rec9d = (data / "record").read_text().strip().split("|")
+            pkg9, snap9 = rec9d[3], rec9d[5]
+            self.assertNotEqual(
+                (data / "composed" / pkg9 / "start_wifi.sh").stat().st_ino, old_sw_ino_dscp
+            )
+            self.assertEqual(
+                (data / "composed" / pkg9 / "start_wifi.sh").read_bytes(), self._start_wifi_exp
+            )
+            self.assertEqual(
+                (data / "composed" / pkg9 / "start_wifi.sh").stat().st_mode & 0o777, 0o700
+            )
 
             # 9b) Digest mismatch on an old composed wireless config (simulating an upgrade whose
             #     previous package had an older ap_profiles.xml transform digest, anchored in its

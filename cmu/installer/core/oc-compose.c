@@ -564,10 +564,13 @@ static const char *const oc_wcfg_out_keys[4]={
 };
 static const char *const oc_wcfg_out_digests[4]={
     "6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b",
-    "b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9",
+    "5e528e49b92d4092aa2bcb7c173081511757986be1345168f5d0c932fce3b601",
     "17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04",
     "b2c097a37a9fcab775bba6cac33bba8081c3f64bf43e3a0e27f7da0d2ed1e448"
 };
+/* Legacy pre-#324 composed start_wifi.sh (with blanket DSCP EF mangle rule). */
+static const char oc_legacy_start_wifi_dscp_digest[]=
+    "b5d538446b6baa8bd7330ebfe3f7dd98a4bc15e5f75e3350baffffef6f6d4df9";
 
 static const char *oc_wcfg_out_pin(unsigned idx) {
     return oc_pin_digest(oc_wcfg_out_keys[idx],oc_wcfg_out_digests[idx]);
@@ -620,9 +623,17 @@ static int oc_open_verified_wireless_cfg(int root, unsigned idx, int *dir_out, i
     if (!orig_present && fdir>=0 && has_rm && oc_hash_file_at((int)fdir,leaf,dig,&om) &&
         om.size<=262144 && om.device!=rm.device &&
         om.uid==(unsigned)oc_owner() && om.gid==(unsigned)oc_group() &&
-        oc_mount_top_is_tmpfs(root,pin->path) && oc_equal(dig,oc_wcfg_out_pin(idx))) {
-        *dir_out=(int)fdir; *already_out=1;
-        return 1;
+        oc_mount_top_is_tmpfs(root,pin->path)) {
+        const char *out_pin=oc_wcfg_out_pin(idx);
+        if (oc_equal(dig,out_pin)) {
+            *dir_out=(int)fdir; *already_out=1;
+            return 1;
+        }
+        if (idx==1 && oc_equal(dig,oc_pin_digest("composed/start_wifi.sh.legacy",
+                                                 oc_legacy_start_wifi_dscp_digest))) {
+            *dir_out=(int)fdir; *already_out=2;
+            return 1;
+        }
     }
     if (fdir>=0) (void)oc_close((int)fdir);
     oc_diag_set("compose",pin->path,"wireless_inputs_changed",0,0);
@@ -638,13 +649,22 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
     long ofd=sfd>=0 ? oc_openat(work_fd,leaf,OC_WRITE|OC_CREATE|OC_EXCLUSIVE,mode) : -1;
     int ok=sfd>=0 && ofd>=0 && oc_stat((int)sfd,&sm)>=0 && (sm.mode&OC_TYPE)==OC_REGULAR &&
         sm.size<=262144;
-    if (ok && already_composed) {
+    if (ok && already_composed==1) {
         ok=oc_copy_exact_bytes((int)sfd,(int)ofd,(unsigned)sm.size);
     } else if (ok) {
         OcRStream st; st.hash=0; st.fd=(int)sfd; st.at=st.filled=st.total=0; st.limit=262144;
         int had_nl=0, r=0;
         while (ok && (r=oc_rstream_line(&st,cm.line,sizeof cm.line,&had_nl))==1) {
-            if (idx==0) {
+            if (idx==1 && already_composed==2) {
+                if (oc_equal(cm.line,"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :") ||
+                    oc_equal(cm.line,"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :") ||
+                    oc_equal(cm.line,"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :")) {
+                    continue;
+                }
+                unsigned ll=oc_length(cm.line);
+                ok=oc_write_all((int)ofd,cm.line,ll) &&
+                    (!had_nl || oc_write_all((int)ofd,"\n",1));
+            } else if (idx==0) {
                 static const struct { const char *o, *n; } reps[5]={
                     {"<beacon_int>100<","<beacon_int>40<"},
                     {"<ht_capab>[SMPS-STATIC][GF][SHORT-GI-20][RX-STBC1]<","<ht_capab>[SHORT-GI-20][RX-STBC1]<"},
@@ -730,11 +750,8 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
             }
         }
         if (ok && r!=0) ok=0;
-        if (ok && idx==1) {
+        if (ok && idx==1 && already_composed==0) {
             static const char kTail[]=
-                "insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
-                "insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
-                "/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
                 "touch /var/run/start_wifi_ready\n";
             ok=oc_write_all((int)ofd,kTail,sizeof kTail-1);
         }

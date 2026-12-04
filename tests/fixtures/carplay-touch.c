@@ -20,7 +20,6 @@ typedef void (*ap_set_delegate_fn)(void *, const void *);
 typedef int (*socket_read_data_fn)(int, void *, size_t, size_t *);
 typedef int (*socket_transport_read_fn)(void *, size_t, size_t *, void *);
 typedef int (*netsocket_read_internal_fn)(void *, size_t, size_t, void *, size_t *, int, int32_t);
-typedef int (*netsocket_wait_fn)(void *, int, int, int32_t);
 typedef int (*screen_stream_process_data_fn)(void *, const void *, size_t, uint64_t, void *, void *, void *);
 typedef size_t (*format_max_fn)(char buf[768]);
 
@@ -57,20 +56,21 @@ static ap_set_delegate_fn g_sym_set_del;
 static socket_read_data_fn g_sym_socket_read_data;
 static socket_transport_read_fn g_sym_socket_transport_read;
 static netsocket_read_internal_fn g_sym_netsocket_read_internal;
-static netsocket_wait_fn g_sym_netsocket_wait;
 static screen_stream_process_data_fn g_sym_screen_process;
 static format_max_fn g_sym_format_max;
 
 static int g_quickack_rc;
 static int g_quickack_calls;
+static int g_quickack_one_calls;
+static int g_quickack_zero_calls;
 static int g_quickack_last_fd = -999;
+static int g_quickack_last_val = -999;
 static int g_srd_rc;
 static size_t g_srd_delta;
 static int g_str_rc;
 static size_t g_str_out;
 static int g_nsr_rc;
 static size_t g_nsr_out;
-static int g_nsw_rc;
 static int g_ns_native_fd = -1;
 static int g_fake_clock_enabled;
 static uint32_t g_fake_clock_ms;
@@ -94,11 +94,14 @@ uint32_t oc_test_now_ms(void) {
     return (uint32_t)((uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u);
 }
 
-int oc_test_set_quickack(int fd) {
+int oc_test_set_quickack(int fd, int val) {
     pthread_mutex_lock(&g_m);
     int rc = g_quickack_rc;
     g_quickack_calls++;
+    if (val == 1) g_quickack_one_calls++;
+    else if (val == 0) g_quickack_zero_calls++;
     g_quickack_last_fd = fd;
+    g_quickack_last_val = val;
     pthread_mutex_unlock(&g_m);
     return rc;
 }
@@ -140,14 +143,6 @@ static int mock_netsocket_get_native(void *sock) {
     int fd = g_ns_native_fd;
     pthread_mutex_unlock(&g_m);
     return fd;
-}
-
-static int mock_netsocket_wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
-    (void)sock; (void)fd; (void)wait_type; (void)timeout_secs;
-    pthread_mutex_lock(&g_m);
-    int rc = g_nsw_rc;
-    pthread_mutex_unlock(&g_m);
-    return rc;
 }
 
 static int mock_screen_stream_process_data(void *me, const void *data, size_t len,
@@ -316,7 +311,6 @@ void *cp_lookup(void *handle, const char *name) {
     if (strcmp(name, "SocketReadData") == 0) return (void *)mock_socket_read_data;
     if (strcmp(name, "SocketTransportRead") == 0) return (void *)mock_socket_transport_read;
     if (strcmp(name, "NetSocket_ReadInternal") == 0) return (void *)mock_netsocket_read_internal;
-    if (strcmp(name, "NetSocket_Wait") == 0) return (void *)mock_netsocket_wait;
     if (strcmp(name, "NetSocket_GetNative") == 0) return (void *)mock_netsocket_get_native;
     if (strcmp(name, "ScreenStreamProcessData") == 0) return (void *)mock_screen_stream_process_data;
     return NULL;
@@ -1067,11 +1061,9 @@ static void *quickack_reader_thread(void *arg) {
         } else if (a->kind == 1) {
             size_t out = 0;
             assert(g_sym_socket_transport_read(local_buf, sizeof(local_buf), &out, (void *)(intptr_t)23) == 0);
-        } else if (a->kind == 2) {
+        } else {
             size_t out = 0;
             assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(local_buf), local_buf, &out, 0, 5) == 0);
-        } else {
-            assert(g_sym_netsocket_wait(fake_sock, 29, 0, 5) == 0);
         }
     }
     return NULL;
@@ -1087,11 +1079,14 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
 
     assert_diag_max_len_fits();
 
-    /* Phase 1: Pre-init non-TCP read (g_sync_state == 0, g_flusher_started == 0) must be safe. */
+    /* Phase 1: Pre-init non-TCP read (val=1 fails -> val=0 skipped) must be safe. */
     pthread_mutex_lock(&g_m);
     g_quickack_rc = -1;
     g_quickack_calls = 0;
+    g_quickack_one_calls = 0;
+    g_quickack_zero_calls = 0;
     g_quickack_last_fd = -999;
+    g_quickack_last_val = -999;
     g_srd_rc = 11; /* stock libCoreUtils.so SocketReadData returns EAGAIN (11) on partial read */
     g_srd_delta = 8;
     pthread_mutex_unlock(&g_m);
@@ -1100,7 +1095,8 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     assert(g_sym_socket_read_data(11, io_buf, sizeof(io_buf), &off) == 11);
     assert(errno == ENOENT);
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 1 && g_quickack_last_fd == 11);
+    assert(g_quickack_calls == 1 && g_quickack_one_calls == 1 && g_quickack_zero_calls == 0 &&
+           g_quickack_last_fd == 11 && g_quickack_last_val == 1);
     pthread_mutex_unlock(&g_m);
 
     /* Register device so flusher_main starts and publishes initial touch-cp.diag with qa=0. */
@@ -1108,7 +1104,7 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     register_st_device(st_dev);
     wait_diag_kv(diag_path, diag_tmp, "qa", 0u, 1000, buf, sizeof(buf));
 
-    /* Phase 2: Post-init n == 1u wakeup via partial SocketReadData (EAGAIN = 11) publishes qa=1. */
+    /* Phase 2: Post-init n == 1u wakeup via partial SocketReadData (EAGAIN = 11) flushes (1 then 0). */
     pthread_mutex_lock(&g_m);
     g_quickack_rc = 0;
     g_srd_rc = 11;
@@ -1121,11 +1117,12 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     assert(off == 20);
     wait_diag_kv(diag_path, diag_tmp, "qa", 1u, 1000, buf, sizeof(buf));
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 2 && g_quickack_last_fd == 17);
+    assert(g_quickack_calls == 3 && g_quickack_one_calls == 2 && g_quickack_zero_calls == 1 &&
+           g_quickack_last_fd == 17 && g_quickack_last_val == 0);
     pthread_mutex_unlock(&g_m);
 
-    /* Phase 3: Positive reads across SocketTransportRead, NetSocket_ReadInternal (full, partial-err,
-     * and out_len == NULL), and read-side NetSocket_Wait (wait_type == 0). */
+    /* Phase 3: Positive reads across SocketTransportRead and NetSocket_ReadInternal (full, partial-err,
+     * and out_len == NULL) each issue one-shot (1 then 0). */
     pthread_mutex_lock(&g_m);
     g_str_rc = 0;
     g_str_out = 24;
@@ -1134,7 +1131,8 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     assert(g_sym_socket_transport_read(io_buf, sizeof(io_buf), &out_len, (void *)(intptr_t)23) == 0);
     assert(out_len == 24);
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 3 && g_quickack_last_fd == 23);
+    assert(g_quickack_calls == 5 && g_quickack_one_calls == 3 && g_quickack_zero_calls == 2 &&
+           g_quickack_last_fd == 23 && g_quickack_last_val == 0);
     pthread_mutex_unlock(&g_m);
 
     pthread_mutex_lock(&g_m);
@@ -1146,10 +1144,11 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
     assert(out_len == 32);
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 4 && g_quickack_last_fd == 31);
+    assert(g_quickack_calls == 7 && g_quickack_one_calls == 4 && g_quickack_zero_calls == 3 &&
+           g_quickack_last_fd == 31 && g_quickack_last_val == 0);
     pthread_mutex_unlock(&g_m);
 
-    /* Partial read before EOF/error (rc != 0, out_len != NULL, *out_len > 0) still arms quickack. */
+    /* Partial read before EOF/error (rc != 0, out_len != NULL, *out_len > 0) still flushes quickack. */
     pthread_mutex_lock(&g_m);
     g_nsr_rc = -6700;
     g_nsr_out = 10;
@@ -1159,29 +1158,22 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     assert(g_sym_netsocket_read_internal(fake_sock, 16, sizeof(io_buf), io_buf, &out_len, 0, 5) == -6700);
     assert(out_len == 10);
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 5 && g_quickack_last_fd == 33);
+    assert(g_quickack_calls == 9 && g_quickack_one_calls == 5 && g_quickack_zero_calls == 4 &&
+           g_quickack_last_fd == 33 && g_quickack_last_val == 0);
     pthread_mutex_unlock(&g_m);
 
-    /* NetSocket_ReadInternal with out_len == NULL, rc == 0, min_len > 0 still arms quickack. */
+    /* NetSocket_ReadInternal with out_len == NULL, rc == 0, min_len > 0 still flushes quickack. */
     pthread_mutex_lock(&g_m);
     g_nsr_rc = 0;
     g_ns_native_fd = 37;
     pthread_mutex_unlock(&g_m);
     assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, NULL, 0, 5) == 0);
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 6 && g_quickack_last_fd == 37);
+    assert(g_quickack_calls == 11 && g_quickack_one_calls == 6 && g_quickack_zero_calls == 5 &&
+           g_quickack_last_fd == 37 && g_quickack_last_val == 0);
     pthread_mutex_unlock(&g_m);
 
-    /* Mid-frame NetSocket_Wait read wait (wait_type == 0) arms quickack before sleeping. */
-    pthread_mutex_lock(&g_m);
-    g_nsw_rc = 0;
-    pthread_mutex_unlock(&g_m);
-    assert(g_sym_netsocket_wait(fake_sock, 39, 0, 5) == 0);
-    pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 7 && g_quickack_last_fd == 39);
-    pthread_mutex_unlock(&g_m);
-
-    /* Phase 4: Zero-byte, error, NULL, non-read wait, and negative-fd calls must NOT arm quickack. */
+    /* Phase 4: Zero-byte, error, NULL, and negative-fd calls must NOT flush quickack. */
     pthread_mutex_lock(&g_m);
     g_srd_rc = 11;
     g_srd_delta = 0;
@@ -1234,17 +1226,11 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     pthread_mutex_unlock(&g_m);
     assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
 
-    /* NetSocket_Wait write/connect (wait_type != 0), NULL sock, and negative fd must NOT arm quickack. */
-    assert(g_sym_netsocket_wait(fake_sock, 39, 1, 5) == 0);
-    assert(g_sym_netsocket_wait(fake_sock, 39, 2, 5) == 0);
-    assert(g_sym_netsocket_wait(NULL, 39, 0, 5) == 0);
-    assert(g_sym_netsocket_wait(fake_sock, -1, 0, 5) == 0);
-
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 7);
+    assert(g_quickack_calls == 11 && g_quickack_one_calls == 6 && g_quickack_zero_calls == 5);
     pthread_mutex_unlock(&g_m);
 
-    /* Phase 5: Non-TCP socket failure (setsockopt returns -1) must not increment qa or alter rc/errno. */
+    /* Phase 5: Non-TCP socket failure (setsockopt(1) returns -1) must skip setsockopt(0) and not increment qa. */
     pthread_mutex_lock(&g_m);
     g_quickack_rc = -1;
     g_srd_rc = 0;
@@ -1255,11 +1241,12 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     assert(g_sym_socket_read_data(41, io_buf, sizeof(io_buf), &off) == 0);
     assert(errno == ENOENT);
     pthread_mutex_lock(&g_m);
-    assert(g_quickack_calls == 8 && g_quickack_last_fd == 41);
+    assert(g_quickack_calls == 12 && g_quickack_one_calls == 7 && g_quickack_zero_calls == 5 &&
+           g_quickack_last_fd == 41 && g_quickack_last_val == 1);
     pthread_mutex_unlock(&g_m);
 
-    /* Phase 6: Concurrent reader threads racing all 4 entry points with touch posts + periodic
-     * (n & 1023) == 0 diag wakeup (6 existing + 4 * 254 + 2 = 1024). */
+    /* Phase 6: Concurrent reader threads racing all 3 entry points with touch posts + periodic
+     * (n & 1023) == 0 diag wakeup (5 existing + 3 * 339 + 2 = 1024). */
     pthread_mutex_lock(&g_m);
     g_quickack_rc = 0;
     g_srd_rc = 0;
@@ -1269,14 +1256,13 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     g_nsr_rc = 0;
     g_nsr_out = 1;
     g_ns_native_fd = 31;
-    g_nsw_rc = 0;
     pthread_mutex_unlock(&g_m);
 
-    pthread_t threads[4];
-    struct QuickAckThreadArg args[4] = {
-        { 0, 254 }, { 1, 254 }, { 2, 254 }, { 3, 254 }
+    pthread_t threads[3];
+    struct QuickAckThreadArg args[3] = {
+        { 0, 339 }, { 1, 339 }, { 2, 339 }
     };
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 3; ++i) {
         assert(pthread_create(&threads[i], NULL, quickack_reader_thread, &args[i]) == 0);
     }
     /* Interleave live touch traffic concurrently under TSan while readers hammer arm_tcp_quickack. */
@@ -1285,16 +1271,20 @@ static void run_tcp_quickack(const char *diag_path, const char *diag_tmp) {
     uint8_t up[5] = { 0, 10, 0, 20, 0 };
     assert(g_sym_post(st_dev, down, 5) == 0);
     assert(g_sym_post(st_dev, up, 5) == 0);
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 3; ++i) {
         assert(pthread_join(threads[i], NULL) == 0);
     }
-    /* Cross n == 1024 deterministically after join (6 + 1016 + 2 = 1024) so qa=1024 captures calls=2. */
+    /* Cross n == 1024 deterministically after join (5 + 1017 + 2 = 1024) so qa=1024 captures calls=2. */
     off = 0;
     assert(g_sym_socket_read_data(17, io_buf, sizeof(io_buf), &off) == 0);
-    assert(g_sym_netsocket_wait(fake_sock, 39, 0, 5) == 0);
+    out_len = 0;
+    assert(g_sym_netsocket_read_internal(fake_sock, 4, sizeof(io_buf), io_buf, &out_len, 0, 5) == 0);
     wait_diag_kv(diag_path, diag_tmp, "qa", 1024u, 1000, buf, sizeof(buf));
     assert(must_diag_u32(buf, "calls") == 2u);
     assert(must_diag_u32(buf, "in") == 0u);
+    pthread_mutex_lock(&g_m);
+    assert(g_quickack_one_calls == 1026 && g_quickack_zero_calls == 1024);
+    pthread_mutex_unlock(&g_m);
 
     printf("tcp_quickack passed\n");
 }
@@ -1501,12 +1491,11 @@ int main(int argc, char **argv) {
     g_sym_socket_read_data = (socket_read_data_fn)dlsym(so, "SocketReadData");
     g_sym_socket_transport_read = (socket_transport_read_fn)dlsym(so, "SocketTransportRead");
     g_sym_netsocket_read_internal = (netsocket_read_internal_fn)dlsym(so, "NetSocket_ReadInternal");
-    g_sym_netsocket_wait = (netsocket_wait_fn)dlsym(so, "NetSocket_Wait");
     g_sym_screen_process = (screen_stream_process_data_fn)dlsym(so, "ScreenStreamProcessData");
     g_sym_format_max = (format_max_fn)dlsym(so, "oc_test_carplay_touch_format_max");
     assert(g_sym_set_prop && g_sym_dereg && g_sym_post && g_sym_send_cmd && g_sym_set_del &&
            g_sym_socket_read_data && g_sym_socket_transport_read &&
-           g_sym_netsocket_read_internal && g_sym_netsocket_wait &&
+           g_sym_netsocket_read_internal &&
            g_sym_screen_process && g_sym_format_max);
 
     if (argc == 5 && strcmp(argv[4], "all") != 0) {

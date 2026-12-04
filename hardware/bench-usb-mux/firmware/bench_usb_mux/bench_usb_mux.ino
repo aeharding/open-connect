@@ -25,8 +25,8 @@ static void write_hardware_outputs(const GpioOutputs& o) {
       (!g_hw_initialized) || (o.usb_sel0 != g_hw_sel0) || (o.usb_sel1 != g_hw_sel1) ||
       (o.host_sel != g_hw_host_sel);
 
-  // Always blank data muxes (U4/U5) and decoder enable (U2) BEFORE mutating address bits
-  // SEL0/SEL1 or HOST_SEL, eliminating any transient CD74HC238 / CH442E / SN74CB3Q3253 glitch!
+  // Always blank data muxes (U4/U5/U6/U13) and decoder enable (U2) BEFORE mutating address bits
+  // SEL0/SEL1 or HOST_SEL, eliminating any transient CD74HC238 / TS3USB3000RSER glitch!
   if (o.mux_oe_n || addr_changing) {
     digitalWrite(PIN_MUX_OE_N, HIGH);
   }
@@ -41,7 +41,7 @@ static void write_hardware_outputs(const GpioOutputs& o) {
     g_hw_sel1 = o.usb_sel1;
     g_hw_host_sel = o.host_sel;
     g_hw_initialized = true;
-    delayMicroseconds(20);  // Settling time for CD74HC238, CH442E & SN74CB3Q3253 address inputs
+    delayMicroseconds(20);  // Settling time for CD74HC238 & 4x TS3USB3000RSER address inputs
   }
   digitalWrite(PIN_KAC_BLEED, o.kac_bleed ? HIGH : LOW);
   digitalWrite(PIN_ACC_CTL, o.acc_ctl ? HIGH : LOW);

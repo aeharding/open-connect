@@ -432,7 +432,7 @@ def build_parts() -> list[Part]:
                 pcb_ang=pang,
                 mpn="TS3USB3000RSER",
                 lcsc="C882807",
-                digikey="296-35453-1-ND",
+                digikey="296-39511-1-ND",
                 jlc_type="Extended",
                 jlc_mount="SMD",
                 jlc_rot_offset=270.0,
@@ -712,7 +712,7 @@ def build_parts() -> list[Part]:
         )
     )
 
-    # ---- 6. 6x Hongfa HF3FF/005-1ZTF 5V 10A SPDT Relays (C2764967, 70 Ohm coil, 19x15.2mm) ----
+    # ---- 6. 6x Hongfa HF3FF/005-1ZTF 5V 10A SPDT Relays (C2764967, 70 Ohm coil, 19x15.5mm) ----
     # KiCad official Relay:JQC-3FF-005-1Z + Relay_SPDT_Hongfa_JQC-3FF_0XX-1Z:
     #   Pin 11=COM, 12=NC, 14=NO, A1=COIL+(BOARD_5V), A2=COIL-(driver sink)
     # At rot=270: A1=(x0, y0), A2=(x0-12, y0), 11=(x0-6, y0-2), 12=(x0, y0+12.2), 14=(x0-12, y0+12.2)
@@ -741,7 +741,7 @@ def build_parts() -> list[Part]:
         ),
         (
             "K5", "ACC_COM", "ACC_NO", "ACC_NC", "K5_COIL_N",
-            447.04, 363.22, 84.8, 64.8, "Hongfa 5V 10A SPDT Relay (Galvanically Isolated 12V ACC)",
+            447.04, 363.22, 84.3, 64.8, "Hongfa 5V 10A SPDT Relay (Galvanically Isolated 12V ACC)",
         ),
     ]:
         parts.append(
@@ -827,12 +827,12 @@ def build_parts() -> list[Part]:
             sch_x=154.94,
             sch_y=325.12,
             sch_ang=180,
-            pcb_x=14.9,
+            pcb_x=14.6,
             pcb_y=53.2,
             pcb_ang=90.0,
             mpn="SS54",
             lcsc="C22452",
-            digikey="SS54-E3/57TGICT-ND",
+            digikey="SS54A-TPMSCT-ND",
             jlc_type="Basic",
             jlc_mount="SMD",
             desc="Low-Vf Schottky Diode 5A 40V SMA (KAC_5V -> BOARD_5V OR, Vf~0.31V @ 300mA)",
@@ -848,12 +848,12 @@ def build_parts() -> list[Part]:
             sch_x=154.94,
             sch_y=302.26,
             sch_ang=180,
-            pcb_x=11.3,
+            pcb_x=11.0,
             pcb_y=53.2,
             pcb_ang=90.0,
             mpn="SS54",
             lcsc="C22452",
-            digikey="SS54-E3/57TGICT-ND",
+            digikey="SS54A-TPMSCT-ND",
             jlc_type="Basic",
             jlc_mount="SMD",
             desc="Low-Vf Schottky Diode 5A 40V SMA (NANO_5V -> BOARD_5V OR, Vf~0.31V @ 300mA)",
@@ -1067,7 +1067,7 @@ def build_parts() -> list[Part]:
             footprint="Capacitor_SMD:C_0805_2012Metric",
             pins={"1": "BOARD_5V", "2": "GND"},
             sch_x=200.66, sch_y=124.46, pcb_x=71.4, pcb_y=30.2, pcb_ang=90.0,
-            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-CL21A106KOQNNNECT-ND",
+            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-2876-1-ND",
             jlc_type="Basic", jlc_mount="SMD",
             desc="10uF 25V X5R 0805 Basic Cap (U12 3.3V LDO Input Filter)",
         )
@@ -1079,7 +1079,7 @@ def build_parts() -> list[Part]:
             footprint="Capacitor_SMD:C_0805_2012Metric",
             pins={"1": "DTR_CAP_NODE", "2": "GND"},
             sch_x=170.18, sch_y=167.64, pcb_x=21.2, pcb_y=84.2, pcb_ang=90.0,
-            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-CL21A106KOQNNNECT-ND",
+            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-2876-1-ND",
             jlc_type="Basic", jlc_mount="SMD",
             desc="10uF 25V X5R 0805 Basic Cap (DTR Auto-Reset Blocker)",
         )
@@ -1091,7 +1091,7 @@ def build_parts() -> list[Part]:
             footprint="Capacitor_SMD:C_0805_2012Metric",
             pins={"1": "3V3", "2": "GND"},
             sch_x=256.54, sch_y=124.46, pcb_x=64.4, pcb_y=30.2, pcb_ang=90.0,
-            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-CL21A106KOQNNNECT-ND",
+            mpn="CL21A106KAYNNNE", lcsc="C15850", digikey="1276-2876-1-ND",
             jlc_type="Basic", jlc_mount="SMD",
             desc="10uF 25V X5R 0805 Basic Cap (U12 3.3V LDO Output Filter)",
         )
@@ -1103,7 +1103,7 @@ def build_parts() -> list[Part]:
             ref="C10", value="470uF_16V", lib_id="Device:C_Polarized",
             footprint="Capacitor_SMD:CP_Elec_8x10",
             pins={"1": "BOARD_5V", "2": "GND"},
-            sch_x=218.44, sch_y=325.12, pcb_x=4.9, pcb_y=55.2, pcb_ang=270.0,
+            sch_x=218.44, sch_y=325.12, pcb_x=4.6, pcb_y=55.2, pcb_ang=270.0,
             mpn="MVK 16V470 8*10", lcsc="C165531", digikey="PCE4058CT-ND",
             jlc_type="Extended", jlc_mount="SMD", jlc_rot_offset=180.0,
             desc="470uF 16V SMD Electrolytic D8x10mm (BOARD_5V Bulk Reservoir)",
@@ -1753,7 +1753,7 @@ def route_high_current_power(
     # 2. KAC_5V (F1.2 -> D1.2, C6.1, K4.12): 100% F.Cu 1oz (2.2mm bus along relay belly y=44.5!), ZERO vias!
     d1_2, c6_1, k4_12 = P("D1", "2"), P("C6", "1"), P("K4", "12")
     add_poly(segs, [f1_2, (16.8, 44.5), (97.2, 44.5), k4_12], 2.2, "F.Cu", "KAC_5V")
-    add_poly(segs, [f1_2, (14.9, 44.0), d1_2], 1.2, "F.Cu", "KAC_5V")
+    add_poly(segs, [f1_2, (14.6, 44.0), d1_2], 1.2, "F.Cu", "KAC_5V")
     add_poly(segs, [f1_2, (15.14, 41.8), (c6_1[0], 41.8), c6_1], 0.5, "F.Cu", "KAC_5V")
 
     # 3. KAC_BUS (K1.12 -> K2.12 -> K3.12 -> K4.11): 100% B.Cu 1oz (2.2mm bus at y=53.8 + x=91.2!), ZERO vias!
@@ -1810,32 +1810,32 @@ def route_high_current_power(
     # 8. NANO_5V heavy 1oz B.Cu trunk (1.5mm width, R < 0.02 Ohm!): J11.12 -> y=70.12 Nano belly -> x=4.5 -> y=51.8 (1.7mm clear of J5.SH!) -> 2x vias OUTSIDE D2.2 pad -> D2.2
     #    Branch J8.1 (standalone jumper) from J11.12 at y=80.8 (1.2mm B.Cu, >= 1.6mm clear of J11 and J7/J8!)
     j11_12, j8_1, d2_2 = P("J11", "12"), P("J8", "1"), P("D2", "2")
-    for vx, vy in [(10.8, 49.0), (11.8, 49.0)]:
+    for vx, vy in [(10.5, 49.0), (11.5, 49.0)]:
         vias.append(Via(vx, vy, 0.70, 0.35, "NANO_5V"))
-    add_poly(segs, [(10.8, 49.0), (11.8, 49.0), (11.3, 49.0), d2_2], 1.5, "F.Cu", "NANO_5V")
-    add_poly(segs, [(11.8, 49.0), (10.8, 49.0), (10.8, 51.8), (4.5, 51.8), (4.5, 70.12), (34.88, 70.12), j11_12], 1.5, "B.Cu", "NANO_5V")
+    add_poly(segs, [(10.5, 49.0), (11.5, 49.0), (11.0, 49.0), d2_2], 1.5, "F.Cu", "NANO_5V")
+    add_poly(segs, [(11.5, 49.0), (10.5, 49.0), (10.5, 51.8), (4.5, 51.8), (4.5, 70.12), (34.88, 70.12), j11_12], 1.5, "B.Cu", "NANO_5V")
     add_poly(segs, [j11_12, (34.88, 80.8), (j8_1[0], 80.8), j8_1], 1.2, "B.Cu", "NANO_5V")
 
     # 9. BOARD_5V heavy main trunk: D1.1 + D2.1 -> C10.1 (F.Cu 1.5mm) + 3x parallel 0.35mm vias cleanly OUTSIDE D1.1/D2.1 pads at y=57.3!
     #    F.Cu 1.0mm coil bus across K6..K4 A1 pins (y=41.2), and dedicated In2.Cu 0.8mm feed to K5.A1 (via x=83.2)
     d1_1, d2_1, c10_1 = P("D1", "1"), P("D2", "1"), P("C10", "1")
     add_poly(segs, [d1_1, d2_1, (9.0, 55.2), (9.0, 51.95), c10_1], 1.5, "F.Cu", "BOARD_5V")
-    add_poly(segs, [d2_1, (11.3, 57.3), (13.9, 57.3), (14.9, 57.3), d1_1], 1.5, "F.Cu", "BOARD_5V")
-    for vx, vy in [(11.3, 57.3), (12.6, 57.3), (13.9, 57.3)]:
+    add_poly(segs, [d2_1, (11.0, 57.3), (13.6, 57.3), (14.6, 57.3), d1_1], 1.5, "F.Cu", "BOARD_5V")
+    for vx, vy in [(11.0, 57.3), (12.3, 57.3), (13.6, 57.3)]:
         vias.append(Via(vx, vy, 0.70, 0.35, "BOARD_5V"))
-    add_poly(segs, [(11.3, 57.3), (13.9, 57.3)], 1.4, "In2.Cu", "BOARD_5V")
+    add_poly(segs, [(11.0, 57.3), (13.6, 57.3)], 1.4, "In2.Cu", "BOARD_5V")
     k6_a1, k1_a1, k2_a1, k3_a1, k4_a1, k5_a1 = (
         P("K6", "A1"), P("K1", "A1"), P("K2", "A1"), P("K3", "A1"), P("K4", "A1"), P("K5", "A1")
     )
-    add_poly(segs, [(13.9, 57.3), (23.2, 57.3), (23.2, 38.5), k6_a1], 1.2, "In2.Cu", "BOARD_5V")
+    add_poly(segs, [(13.6, 57.3), (23.2, 57.3), (23.2, 38.5), k6_a1], 1.2, "In2.Cu", "BOARD_5V")
     add_poly(segs, [k6_a1, (k6_a1[0], 41.2), (k4_a1[0], 41.2), k4_a1], 1.0, "F.Cu", "BOARD_5V")
     for ka1 in (k1_a1, k2_a1, k3_a1):
         add_poly(segs, [ka1, (ka1[0], 41.2)], 1.0, "F.Cu", "BOARD_5V")
-    # Dedicated In2.Cu 0.8mm feed to K5.A1 (84.8, 64.8) going DOWN at x=83.2 (dead center between K3.12=80.6 & K4.14=85.2!)
-    add_poly(segs, [k3_a1, (83.2, 38.5), (83.2, 55.8), (84.8, 55.8), k5_a1], 0.8, "In2.Cu", "BOARD_5V")
+    # Dedicated In2.Cu 0.8mm feed to K5.A1 (84.3, 64.8) going DOWN at x=83.2 (dead center between K3.12=80.6 & K4.14=85.2!)
+    add_poly(segs, [k3_a1, (83.2, 38.5), (83.2, 55.8), (k5_a1[0], 55.8), k5_a1], 0.8, "In2.Cu", "BOARD_5V")
 
     b5v_anchors.extend([
-        (12.6, 57.3, [1]),
+        (12.3, 57.3, [1]),
         (k6_a1[0], k6_a1[1], [0, 1, 2]),
         (k1_a1[0], k1_a1[1], [0, 1, 2]),
         (k2_a1[0], k2_a1[1], [0, 1, 2]),
@@ -1860,6 +1860,7 @@ class GridRouter:
         self.vias_used: list[Via] = []
         self.via_coords: list[tuple[float, float]] = []
         self.smd_pad_boxes: list[tuple[float, float, float, float]] = []
+        self.tht_pad_boxes: list[tuple[float, float, float, float]] = []
         self.segs_used: list[Segment] = []
         self._block_margins()
 
@@ -1868,6 +1869,17 @@ class GridRouter:
         r = v_size / 2.0 + clearance
         r2 = r * r
         for x1, y1, x2, y2 in self.smd_pad_boxes:
+            cx = max(x1, min(vx, x2))
+            cy = max(y1, min(vy, y2))
+            if (vx - cx) ** 2 + (vy - cy) ** 2 < r2:
+                return True
+        return False
+
+    def via_hits_tht_drill(self, vx: float, vy: float, v_size: float, clearance: float = 0.35) -> bool:
+        """Return True if a via intrudes within clearance of ANY THT/NPTH pad or plated slot (regardless of net)."""
+        r = v_size / 2.0 + clearance
+        r2 = r * r
+        for x1, y1, x2, y2 in self.tht_pad_boxes:
             cx = max(x1, min(vx, x2))
             cy = max(y1, min(vy, y2))
             if (vx - cx) ** 2 + (vy - cy) ** 2 < r2:
@@ -1894,7 +1906,7 @@ class GridRouter:
             for y in range(self._iy(58.2), self.ny):
                 for x in range(self._ix(86.2), self.nx):
                     self.grid[li][y][x] = "__BLOCK__"
-            cx, cy = 78.8, 62.8  # K5.11 COM
+            cx, cy = 78.3, 62.8  # K5.11 COM
             for y in range(self._iy(cy - 4.2), self._iy(cy + 4.2) + 1):
                 for x in range(self._ix(cx - 4.2), self._ix(cx + 4.2) + 1):
                     if math.hypot(x * self.step - cx, y * self.step - cy) <= 4.2:
@@ -1959,6 +1971,7 @@ class GridRouter:
             self.mark_rect(layers, bx - bw / 2, by - bh / 2, bx + bw / 2, by + bh / 2, margin, owner)
             if ptype in ("thru_hole", "np_thru_hole"):
                 self.via_coords.append((bx, by))
+                self.tht_pad_boxes.append((bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0))
             elif ptype == "smd":
                 self.smd_pad_boxes.append((bx - bw / 2.0, by - bh / 2.0, bx + bw / 2.0, by + bh / 2.0))
 
@@ -2057,6 +2070,8 @@ class GridRouter:
                     vx_mm, vy_mm = ix * self.step, iy * self.step
                     vsize_cand = 0.70 if width >= 0.45 else 0.60
                     if self.via_hits_smd_pad(vx_mm, vy_mm, vsize_cand, clearance=0.16):
+                        via_clear = False
+                    elif self.via_hits_tht_drill(vx_mm, vy_mm, vsize_cand, clearance=0.35):
                         via_clear = False
                     elif any(math.hypot(vx_mm - ex, vy_mm - ey) < 0.70 for ex, ey in self.via_coords):
                         via_clear = False
@@ -2209,7 +2224,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         fanout_vias.append(Via(vx, vy, 0.55, 0.25, net))
         escaped_anchors[(ref, pin)] = (vx, vy)
 
-    # USB-C CC1 (A5) & CC2 (B5) straight horizontal escapes cleanly clear of A8, DP/DM, and A4/A9 VBUS tracks!
+    # USB-C CC1 (A5), CC2 (B5), and direct F.Cu A1/B12 & A12/B1 -> rear plated SH GND bonds (ZERO vias near SH slots!)
     for jref, cc1, cc2, yc in [("J1", "CMU_CC1", "CMU_CC2", 15.0), ("J9", "MINI_CC1", "MINI_CC2", 30.0), ("J5", "KAC_CC1", "KAC_CC2", 44.0)]:
         a5 = pad_lookup[(jref, "A5")]
         vx1, vy1 = 9.55, round(yc - 1.45, 2)
@@ -2221,6 +2236,15 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         add_poly(fanout_segs, [b5, (vx2, vy2)], 0.15, "F.Cu", cc2)
         fanout_vias.append(Via(vx2, vy2, 0.55, 0.25, cc2))
         escaped_anchors[(jref, "B5")] = (vx2, vy2)
+        # Bond A1/B12 (top GND) & A12/B1 (bot GND) directly on F.Cu to the adjacent rear plated SH GND pad (0.9mm away!)
+        a1 = pad_lookup[(jref, "A1")]
+        a12 = pad_lookup[(jref, "A12")]
+        add_poly(fanout_segs, [a1, (a1[0], round(yc - 4.32, 3)), (6.98, round(yc - 4.32, 3))], 0.40, "F.Cu", "GND")
+        add_poly(fanout_segs, [a12, (a12[0], round(yc + 4.32, 3)), (6.98, round(yc + 4.32, 3))], 0.40, "F.Cu", "GND")
+        for gpin in ("A1", "B12"):
+            escaped_anchors[(jref, gpin)] = (6.98, round(yc - 4.32, 3))
+        for gpin in ("A12", "B1"):
+            escaped_anchors[(jref, gpin)] = (6.98, round(yc + 4.32, 3))
 
     # U7 & U11 (rot=180): Pin 5 VBUS via OUTSIDE left (x=11.65, 0.275mm clear!), Pin 2 GND via dead-center (x=14.00, 0.200mm clear!)
     add_fanout("U7", "5", "CMU_5V", 11.65, 14.5)
@@ -2384,6 +2408,8 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
                 vx, vy = round(bx + dx, 3), round(by + dy, 3)
                 if router.via_hits_smd_pad(vx, vy, 0.60, clearance=0.16):
                     continue
+                if router.via_hits_tht_drill(vx, vy, 0.60, clearance=0.35):
+                    continue
                 if any(math.hypot(vx - ex, vy - ey) < 0.85 for ex, ey in existing_gnd_vias):
                     continue
                 if any(math.hypot(vx - ex, vy - ey) < 0.70 for ex, ey in router.via_coords):
@@ -2499,7 +2525,11 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
                         break
                 if not free:
                     break
-            if free and not router.via_hits_smd_pad(float(gx), float(gy), 0.60, clearance=0.25):
+            if (
+                free
+                and not router.via_hits_smd_pad(float(gx), float(gy), 0.60, clearance=0.25)
+                and not router.via_hits_tht_drill(float(gx), float(gy), 0.60, clearance=0.35)
+            ):
                 v = Via(float(gx), float(gy), 0.6, 0.3, "GND")
                 stitch_vias.append(v)
                 router.mark_via(v, 0.35)
@@ -2608,7 +2638,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         (52.5, 73.2, "U2", 0.8),
         (63.0, 73.2, "U3", 0.8),
         (93.6, 81.4, "1:COM", 0.8, 0),
-        (90.2, 83.0, "2:NO", 0.8, 0),
+        (87.10, 72.42, "2:NO", 0.8, 90),
         (93.6, 63.4, "3:NC", 0.8, 0),
         (10.4, 87.8, "PWR", 0.80, 0),
         (28.4, 56.6, "MINI", 0.80, 0),

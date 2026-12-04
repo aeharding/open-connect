@@ -4532,7 +4532,7 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
 }
 
 static void test_aa_tcp_preload(void) {
-    /* Verify LD_PRELOAD=aa-tcp.so interposes recv() and flips TCP_QUICKACK 0 -> 1 via svc #0. */
+    /* Verify LD_PRELOAD=aa-tcp.so interposes recv() and performs one-shot TCP_QUICKACK (1 -> 0) via svc #0. */
     CHECK(must_shim_sym(RTLD_DEFAULT, "aa-tcp.so", "recv") != NULL);
 
     int cli = -1, srv = -1;
@@ -4545,16 +4545,16 @@ static void test_aa_tcp_preload(void) {
     pfd.revents = 0;
     CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN) != 0);
 
-    set_tcp_quickack(cli, 0);
-    CHECK(get_tcp_quickack(cli) == 0);
+    set_tcp_quickack(cli, 1);
+    CHECK(get_tcp_quickack(cli) == 1);
     char buf[16] = {0};
     ssize_t n = recv(cli, buf, sizeof(msg) - 1u, 0);
     CHECK(n == (ssize_t)(sizeof(msg) - 1u));
     CHECK(memcmp(buf, msg, sizeof(msg) - 1u) == 0);
-    CHECK(get_tcp_quickack(cli) == 1);
+    CHECK(get_tcp_quickack(cli) == 0);
     close(cli);
     close(srv);
-    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 TCP_QUICKACK (0->1) OK\n");
+    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 one-shot TCP_QUICKACK (1->0) OK\n");
 }
 
 int main(int argc, char **argv) {

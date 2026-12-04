@@ -218,10 +218,13 @@ $(OUT)/carplay-limited-ui.o: cmu/features/carplay/limited-ui.c | $(OUT)
 $(OUT)/carplay-iap-idle.o: cmu/features/carplay/iap-idle.c | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
-$(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/carplay-hud.o $(OUT)/carplay-limited-ui.o $(OUT)/carplay-iap-idle.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/blmjcicarplay.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libCarPlayClient.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
+$(OUT)/carplay-wcp-pair.o: cmu/features/carplay/wcp-pair.c | $(OUT)
+	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
+
+$(OUT)/carplay-dialog.so: $(OUT)/carplay-dialog.o $(OUT)/carplay-hud.o $(OUT)/carplay-limited-ui.o $(OUT)/carplay-iap-idle.o $(OUT)/carplay-wcp-pair.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/blmjcicarplay.so $(OUT)/touch-stubs/libjcidbus.so $(OUT)/touch-stubs/libdevmgr_interface.so $(OUT)/touch-stubs/libCarPlayClient.so $(OUT)/touch-stubs/libdbus-1.so.3 $(OUT)/touch-stubs/librt.so.1 $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0 $(OUT)/touch-stubs/libc.so.6
 	set -eu; trap 'rm -f "$@.tmp"' EXIT; \
 	$(LLD) -shared --build-id=none --strip-all -z max-page-size=4096 -z now -z norelro --no-rosegment \
-	    --disable-new-dtags -rpath /tmp/open-connect/feature:/jci/carplay:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/carplay-dialog.o" "$(OUT)/carplay-hud.o" "$(OUT)/carplay-limited-ui.o" "$(OUT)/carplay-iap-idle.o" \
+	    --disable-new-dtags -rpath /tmp/open-connect/feature:/jci/carplay:/jci/lib:/usr/lib -o "$@.tmp" "$(OUT)/carplay-dialog.o" "$(OUT)/carplay-hud.o" "$(OUT)/carplay-limited-ui.o" "$(OUT)/carplay-iap-idle.o" "$(OUT)/carplay-wcp-pair.o" \
 	    --start-lib "$(OUT)/aeabi-mem.o" --end-lib \
 	    --no-as-needed "$(OUT)/touch-stubs/blmjcicarplay.so" "$(OUT)/touch-stubs/libjcidbus.so" \
 	    "$(OUT)/touch-stubs/libdevmgr_interface.so" "$(OUT)/touch-stubs/libCarPlayClient.so" "$(OUT)/touch-stubs/libdbus-1.so.3" "$(OUT)/touch-stubs/librt.so.1" \

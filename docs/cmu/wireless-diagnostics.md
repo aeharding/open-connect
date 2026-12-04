@@ -1,9 +1,11 @@
 # Wireless CarPlay & Android Auto: RE & Diagnostics Notes
 
 This page is the living reverse-engineering and measurement ledger for wireless
-projection performance and stability on **Mazda Connect 74.00.324A (NA/EU) /
-74.00.333A (ADR)** — dual-core **i.MX6** (`Linux 3.0.35`) with a **TI WL128x**
-2.4 GHz Wi-Fi/BT combo radio (`wl12xx` `ol_R5.SP8.01`, FW `Rev 7.3.10.0.142`).
+projection performance and stability on **Mazda Connect 74.00.324A (NA/EU)**
+(TI WL128x FW `Rev 7.3.10.0.142`) and **74.00.333A (ADR)** (TI WL128x FW
+`Rev 7.3.10.0.143`) — dual-core **i.MX6** (`Linux 3.0.35`, `wl12xx`
+`ol_R5.SP8.01`). All live `cmu-bench` measurements below were captured on
+**74.00.324A NA (`cmu150_NA`)**.
 
 For implementation architecture, see [Wireless CarPlay](wireless-carplay.md) and
 [Wireless Android Auto](wireless-android-auto.md). This page focuses on **why
@@ -15,14 +17,15 @@ worked or failed.**
 
 ## Layer ownership map
 
-Every stutter we have captured on the wire traces to one of four distinct layers:
+Every stutter captured on the wire traces to one of four software/hardware
+layers (plus one cross-layer interaction):
 
 | Layer | Concrete constraints & bugs observed | Status |
 | --- | --- | --- |
-| **Open Connect** | Blanket `wlan0` `DSCP EF` (`AC_VO`) starved AirPlay `AC_VI` video A-MPDUs; persistent `TCP_QUICKACK=1` + `NetSocket_Wait` flooded 2.4 GHz with 1:1 unaggregated ACKs (`v0.3.0-dev.38`–`dev.40`). | **Fixed in Wave 2 (PR #411)** |
-| **Open Connect × `wl12xx`** | Composed `ap_profiles.xml` sets `beacon_int=40`, exposing a TI `wl12xx` driver bug where `wl1271_op_add_interface` resets `wlvif->beacon_int=100` on AP restart/phone swap without `mac80211` raising `BSS_CHANGED_BEACON_INT`. | **Root-caused; Wave 3 candidate** |
-| **Linux 3.0.35 / TI `wl12xx`** | Zero TX Block-Ack (`BA_TX=0` on all TIDs in AP mode); `elp_timeout=20 ms` puts the radio into ELP sleep during idle gaps; 2.4 GHz only (`Band 2` has 0 NVS channels, `enable_11a=0`). | **`elp_timeout=1000` A/B proven; Wave 3 candidate** |
-| **Mazda v74 userspace** | `Opera` 154 Hz timer loop pinned to `CPU1` alongside `carplayd`; 17–40 MiB default `tcp_rmem`; `lowFidelity="TRUE"` touch; `L_NMS_svc` caches `ap_profiles.xml` in RAM at boot; `libjciuiacarplay.so` (`lastVideo=1`) forces `CarPlayUI` directly even after Home-cancel. | **CPU1/IRQ/touch fixed (Wave 1); native Home-cancel in PR #412** |
+| **Open Connect** | Blanket `wlan0` `DSCP EF` (`AC_VO`) ([PR #277](https://github.com/aeharding/open-connect/pull/277), `v0.3.0-dev.30`–`dev.40`) starved AirPlay `AC_VI` video A-MPDUs; persistent `TCP_QUICKACK=1` + `NetSocket_Wait` ([PR #384](https://github.com/aeharding/open-connect/pull/384), `v0.3.0-dev.36`–`dev.40`) flooded 2.4 GHz with 1:1 unaggregated ACKs. | **Fixed in [PR #411](https://github.com/aeharding/open-connect/pull/411)** |
+| **Open Connect × `wl12xx`** | Composed `ap_profiles.xml` sets `beacon_int=40`, exposing a TI `wl12xx` driver bug where `wl1271_op_add_interface` resets `wlvif->beacon_int=100` on AP restart/phone swap without `mac80211` raising `BSS_CHANGED_BEACON_INT`. | **Root-caused; follow-up candidate** |
+| **Linux 3.0.35 / TI `wl12xx`** | Zero TX Block-Ack (`BA_TX=0` on all TIDs in AP mode); `elp_timeout=20 ms` puts the radio into ELP sleep during idle gaps; 2.4 GHz only (`Band 2` has 0 NVS channels, `enable_11a=0`). | **`elp_timeout=1000` A/B proven; follow-up candidate** |
+| **Mazda v74 userspace** | `Opera` 154 Hz timer loop pinned to `CPU1` alongside `carplayd`; 17–40 MiB default `tcp_rmem`; `lowFidelity="TRUE"` touch; `L_NMS_svc` caches `ap_profiles.xml` in RAM at boot; `libjciuiacarplay.so` (`lastVideo=1`) forces `CarPlayUI` directly even after Home-cancel. | **Touch/IRQ/CPU1 fixed ([PR #278](https://github.com/aeharding/open-connect/pull/278), [PR #390](https://github.com/aeharding/open-connect/pull/390), [PR #410](https://github.com/aeharding/open-connect/pull/410)); native Home-cancel proposed in [PR #412](https://github.com/aeharding/open-connect/pull/412)** |
 | **Apple iOS / iPhone 17 (Apple N1)** | Aggressive 8–16 ms Tail Loss Probe (TLP) retransmits; periodic ~60–120 s off-channel 2.4 GHz background Wi-Fi/AWDL scans; Apple N1 reacts far more severely than older Broadcom iPhones to `beacon_int` `40 vs 100` beacon-interval mismatch (`160 ms` RF blackout loop). | **Measured & documented** |
 
 ---
@@ -37,43 +40,47 @@ flowchart LR
     Lcp --> Cpd["carplayd + carplay-touch.so (nice=-15, CPU1)"]
     Cpd -->|"Touch HTTP POST (AC_BE 0x02) + Screen TCP ACKs (AC_VI 0x80)"| Wl["wl12xx AP (2.4 GHz ch 6, TX BA=0, IRQ 55 -> CPU1)"]
     Wl <-->|"802.11n HT20 72.2 Mbps"| Phone["iPhone (AirPlay Video AC_VI 0x82 + BA_RX TID 0/4/5)"]
-    Wl -->|"H.264 video RX -> VPU IRQ 44 -> IPU IRQ 38 (CPU1)"| Disp["800x480 LVDS Display"]
+    Wl -->|"H.264 video RX"| Cpd
+    Cpd -->|"ScreenStreamProcessData -> VPU IRQ 44 -> IPU IRQ 38 (CPU1)"| Disp["800x480 LVDS Display"]
 ```
 
 ---
 
-## Finding 1: Blanket `DSCP EF` + persistent `TCP_QUICKACK` (Wave 2 / PR #411)
+## Finding 1: Blanket `DSCP EF` + persistent `TCP_QUICKACK` ([PR #411](https://github.com/aeharding/open-connect/pull/411))
 
 Microsecond `AF_PACKET` (`ETH_P_ALL`) TX+RX captures on `cmu-bench` during
 identical 13-second 60 Hz full-screen drags reproduced the exact real-car
-`v0.3.0-dev.40` stutter (`POP_SHARE` car log: `qa=10047`, `vf=1116`, `vf40=251`,
-`vf70=107`) and isolated two compounding regressions:
+`v0.3.0-dev.40` stutter (real-car diagnostic log: `qa=10047`, `vf=1116`,
+`vf40=251`, `vf70=107`) and isolated two compounding regressions:
 
-1. **Blanket `DSCP EF` (`AC_VO`) WMM starvation:** `start_wifi.sh` applied
+1. **Blanket `DSCP EF` (`AC_VO`) WMM starvation ([PR #277](https://github.com/aeharding/open-connect/pull/277)):**
+   `start_wifi.sh` applied
    `iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF`,
    overwriting AirPlay's native `SocketSetQoS` `IP_TOS` markings:
-   - Screen video: `0x80` (`DSCP 0x20`/CS4 → `AC_VI`; iOS also sets `ECT(0)` → `0x82`)
-   - TimeSync / audio: `0xc0` (`DSCP 0x30`/CS6 → `AC_VO`)
-   - Control / HID touch: `0x00` / `0x02` (`AC_BE`)
 
-   Forcing thousands of bulk Screen TCP ACKs into `wl12xx`'s small unaggregated
-   `AC_VO` queue (`AIFS=1, CWmin=3, burst=1.5`) starved the iPhone's `AC_VI`
-   video A-MPDUs mid-frame (`33–49 ms` stalls).
-2. **Persistent `TCP_QUICKACK=1` + mid-frame `NetSocket_Wait` ACK flooding:**
+    - Screen video: `0x80` (`DSCP 0x20`/CS4 → `AC_VI`; iOS also sets `ECT(0)` → `0x82`)
+    - TimeSync / audio: `0xc0` (`DSCP 0x30`/CS6 → `AC_VO`)
+    - Control / HID touch: `0x00` / `0x02` (`AC_BE`)
+
+    Forcing thousands of bulk Screen TCP ACKs into `wl12xx`'s small unaggregated
+    `AC_VO` queue (`AIFS=1, CWmin=3, burst=1.5`) starved the iPhone's `AC_VI`
+    video A-MPDUs mid-frame (`33–49 ms` stalls).
+
+2. **Persistent `TCP_QUICKACK=1` + mid-frame `NetSocket_Wait` ACK flooding ([PR #384](https://github.com/aeharding/open-connect/pull/384)):**
    Interposing `NetSocket_Wait` fired ~10,000 times per 13 s drag on every
    `EAGAIN` segment wait, keeping Linux 3.0.35 in `pingpong = 0` (`1:1`
    standalone unaggregated TX ACK per 1448 B RX segment, ~700–1,000 TX ACKs/s).
 
-**Fix (PR #411):** Removed the 3 `iptable_mangle`/`xt_DSCP`/`DSCP EF` lines from
-composed `start_wifi.sh`, removed the `NetSocket_Wait` interposer, and switched
-`carplay-touch.so` to a one-shot trailing `TCP_QUICKACK` flush (`setsockopt(1)`
-immediately followed by `setsockopt(0)` via direct ARMv7 EABI `svc #0` on
-completed reads only). In Linux 3.0.35 `do_tcp_setsockopt`, `val = 1` flushes
-any scheduled trailing ACK immediately (`tcp_cleanup_rbuf(sk, 1)`), and
-`val = 0` unconditionally restores `icsk_ack.pingpong = 1` so multi-segment
-video bursts use 1:2 ACK decimation.
+**Fix ([PR #411](https://github.com/aeharding/open-connect/pull/411)):** Removed
+the 3 `iptable_mangle`/`xt_DSCP`/`DSCP EF` lines from composed `start_wifi.sh`,
+removed the `NetSocket_Wait` interposer, and switched `carplay-touch.so` to a
+one-shot trailing `TCP_QUICKACK` flush (`setsockopt(1)` immediately followed by
+`setsockopt(0)` via direct ARMv7 EABI `svc #0` on completed reads only). In
+Linux 3.0.35 `do_tcp_setsockopt`, `val = 1` flushes any scheduled trailing ACK
+immediately (`tcp_cleanup_rbuf(sk, 1)`), and `val = 0` unconditionally restores
+`icsk_ack.pingpong = 1` so multi-segment video bursts use 1:2 ACK decimation.
 
-| Metric (13 s 60 Hz drag, `cmu-bench`) | `v0.3.0-dev.40` (before) | Wave 2 / PR #411 (after) | Change |
+| Metric (13 s 60 Hz drag, `cmu-bench`, bench iPhone SE) | `v0.3.0-dev.40` (before) | [PR #411](https://github.com/aeharding/open-connect/pull/411) (after) | Change |
 | --- | --- | --- | --- |
 | Screen TX ACK / RX segment ratio | `1.00` (`6,595 / 6,595`) | **`0.508`** (`5,513 / 10,861`) | **-49% TX ACKs/byte** |
 | Screen `PSH -> TX ACK` latency | `p50 0.02 ms` | **`p50 0.02 ms, p95 0.14 ms`** (`0 >= 5 ms`) | Instant TLP defense |
@@ -81,7 +88,7 @@ video bursts use 1:2 ACK decimation.
 | Screen iPhone TLP retransmits | `51` | **`14`** | **3.6× fewer** |
 | Video `40–70 ms` stutters (`vf40`) | `132 (31.7%)` | **`41 (9.6%)`** | **3.2× fewer** |
 | Touch HTTP RTT `p50` / `p95` | `13.02 / 51.19 ms` | **`7.27 / 26.33 ms`** | **-44% / -49%** |
-| Slow touches `>= 25 ms` | `148 / 426 (34.7%)` | **`31 / 531 (5.8%)`** | **6.0× fewer** |
+| Slow touches `>= 25 ms` | `148 / 426 (34.7%)` | **`31 / 531 (5.8%)`** | **6.0× lower rate (4.8× fewer)** |
 | Touch send gaps `>= 40 ms` | `55` | **`18`** | **3.1× fewer** |
 
 ### Negative A/B experiments (do not re-introduce)
@@ -98,10 +105,10 @@ video bursts use 1:2 ACK decimation.
 
 ### Live observation (Broadcom iPhone SE vs. iPhone 17 / Apple N1)
 
-During interactive bench testing, swapping from the bench iPhone SE
-(`58:e2:8f:45:90:a8`) to an **iPhone 17 (`66:a8:c1:4f:cd:8b`, Apple N1 Wi-Fi 7)**
-triggered severe stuttering even with Wave 2 active, `-27 dBm` RSSI, and
-`72.2 Mbps MCS 7`:
+During interactive bench testing, swapping from the bench iPhone SE to an
+**iPhone 17 (Apple N1 Wi-Fi 7)** triggered severe stuttering even with
+[PR #411](https://github.com/aeharding/open-connect/pull/411) active, `-27 dBm`
+RSSI, and `72.2 Mbps MCS 7`:
 
 - **Idle** 32-byte UDP TimeSync pings jumped from `2.0–6.3 ms` to
   **`102–307 ms`** (`137.6, 189.2, 102.3, 192.7, 307.3 ms`).
@@ -109,8 +116,10 @@ triggered severe stuttering even with Wave 2 active, `-27 dBm` RSSI, and
   **`~100–130 ms` on a clockwork `~160 ms` cycle** (`~40 ms` awake, `~120 ms`
   unreachable — `75` blackouts in 14 s; `wake_to_wake = 157.1, 161.7, 158.6, 159.7, 161.2 ms`).
 - **Touch HTTP decomposition** proved iOS itself was not slow:
-  - `TX POST -> RX TCP ACK` (RF delivery): `p95 = 176.0 ms`, `max = 278.2 ms` (`23/74 >= 50 ms`)
-  - `RX TCP ACK -> RX HTTP 200` (iOS processing): **`p50 = 0.9 ms`**
+
+    - `TX POST -> RX TCP ACK` (RF delivery): `p95 = 176.0 ms`, `max = 278.2 ms` (`23/74 >= 50 ms`)
+    - `RX TCP ACK -> RX HTTP 200` (iOS processing): **`p50 = 0.9 ms`**
+
 - `mac80211` `flags` never set `PS` and `wl12xx` `ap_ps_map = 0x0`, yet
   `tx_retry_failed` climbed (`25`) because the iPhone 17 was physically off
   Channel 6 during each ~120 ms dark window.
@@ -149,20 +158,26 @@ matching `hostapd`'s `40`):
 | RF blackouts `>= 45 ms` | `40` | **`0`** |
 | Manual swipes `b250` / `rtt_max` | `134` / `483 ms` | **`0` / `70 ms`** (`71% < 10 ms`) |
 
-**Wave 3 direction:** Either restore stock `beacon_int=100` in `ap_profiles.xml`
-(making `wl1271_op_add_interface`'s hardcoded `100` permanently match `hostapd`
-across every phone swap and firmware recovery) or force a beacon-interval change
-transition on AP bring-up.
+**Follow-up evaluation note:** Earlier measurements in
+[Wireless Android Auto](wireless-android-auto.md) and
+[Findings](../reverse-engineering.md) (captured at stock `elp_timeout=20 ms`)
+rejected `beacon_int=100` because it regressed Wireless Android Auto (`p95`
+`22.32 → 31.99 ms`) and iPhone SE CarPlay (`p95` `45.57 → 130.65 ms`,
+`>100 ms`: `0/160 → 8/60`). Any re-evaluation of restoring stock
+`beacon_int=100` (with `elp_timeout=1000` active) vs. forcing a `beacon_int`
+re-sync on AP bring-up must be A/B tested across **iPhone SE, iPhone 17, and
+Wireless Android Auto** since `ap_profiles.xml` is shared.
 
 ---
 
 ## Finding 3: `wl12xx` `elp_timeout = 20 ms` vs. `1000 ms` (60 fps Wireless CarPlay A/B)
 
-Even with matched `beacon_int` and Wave 2 active, live iPhone 17 traces showed
-that Wireless CarPlay runs at **full 60 fps (`p50 = 16.3 ms`)** during
-continuous scrolling/Maps (dynamically dropping to `30 fps` / `33.3 ms` or
-`1 fps` when static or pinned at a Home screen edge), but `wl12xx`'s default
-`elp_timeout = 20 ms` caused frequent ELP sleep/wake transitions during gaps.
+Even with matched `beacon_int` and [PR #411](https://github.com/aeharding/open-connect/pull/411)
+active, live iPhone 17 traces showed that Wireless CarPlay runs at **full 60 fps
+(`p50 = 16.3 ms`)** during continuous scrolling/Maps (dynamically dropping to
+`30 fps` / `33.3 ms` or `1 fps` when static or pinned at a Home screen edge),
+but `wl12xx`'s default `elp_timeout = 20 ms` caused frequent ELP sleep/wake
+transitions during gaps.
 
 Live A/B on `cmu-bench` writing `/sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout`
 (`20` vs `1000`, identical 7.3 s 60 Hz drags on iPhone 17):
@@ -177,7 +192,7 @@ Live A/B on `cmu-bench` writing `/sys/kernel/debug/ieee80211/phy0/wl12xx/elp_tim
 
 ---
 
-## Finding 4: `L_NMS_svc` & `libjciuiacarplay.so` runtime behaviors
+## Finding 4: `L_NMS_svc`, `libjciuiacarplay.so` & Wireless AA notes
 
 - **`L_NMS_svc` AP lifecycle:** `L_NMS_svc` parses `/jci/nms/ap_profiles.xml`
   once at boot and caches it in memory. Killing `hostapd` externally causes
@@ -190,13 +205,20 @@ Live A/B on `cmu-bench` writing `/sys/kernel/debug/ieee80211/phy0/wl12xx/elp_tim
   `CARPLAY_ScreenResourceReadySignal` handler directly injects
   `"Send event display CarPlayUI screen"` (with retry loop) regardless of
   whether `ocCarPlay` suppressed `SelectCarPlay`. Additionally, a pre-connect
-  `SendCPSessionState(state: false)` on boot (`liveDevice === ""`) must not
-  clear the user's Home-cancel suppression window (fixed in PR #412).
+  `SendCPSessionState(state: false)` on boot (`liveDevice === ""`) previously
+  cleared `skipConnectUntil`. Both the pre-connect `state: false` guard and a
+  bounded `Global.IntentHome` bounce-back in `ocCarPlay` (`carplay.js`, active
+  when **Show CarPlay on connection** is enabled) are proposed in open
+  [PR #412](https://github.com/aeharding/open-connect/pull/412).
 - **Wireless Android Auto coexistence:** See
   [Wireless Android Auto](wireless-android-auto.md) for the `BdsConfiguration.xml`
   SPP/role-switch, `jci-fw.sh` TCP `5277` firewall, `wl128x-fw-4-sr.bin` 9-byte
-  Soft Gemini Table 6 patch (`b1981c5f...` → `1cb87e0f...`), `aa-nms.so` AP-mode
-  suppression, and `aa-tcp.so` socket tuning.
+  Soft Gemini Table 6 patch (NA/EU `Rev 7.3.10.0.142`: `b1981c5f...` →
+  `1cb87e0f...`; ADR `Rev 7.3.10.0.143`: `58503133...` → `56830be3...`, +8 B
+  offset shift), `aa-nms.so` `InterfaceWiFiModeChanged(mode=2)` AP-teardown
+  signal suppression, and `aa-tcp.so` socket tuning (note: `cmu/features/aa/tcp.c`
+  still sets `TCP_QUICKACK=1` without the [PR #411](https://github.com/aeharding/open-connect/pull/411)
+  one-shot `0` reset used in `carplay-touch.so`).
 
 ---
 
@@ -222,7 +244,8 @@ cat /tmp/open-connect/touch-cp.diag
 # Wireless Android Auto transport + touch counters
 cat /tmp/open-connect/aa-wireless.diag /tmp/open-connect/touch-aa.diag
 
-# Confirm zero blanket mangle DSCP rules
+# Confirm zero blanket mangle DSCP rules (after PR #411, iptable_mangle is no
+# longer loaded, so "Table does not exist" also confirms no mangle rules exist)
 iptables -t mangle -L -n -v
 
 # Wi-Fi link rate, RSSI, and TCP ACK/DSACK/retransmit counters
@@ -237,7 +260,7 @@ cat "$STA/flags" "$STA/ht_capa" "$STA/agg_status" \
 # wl12xx AP state (note: fw-statistics rx_dropped/rx_fcs_err mirror
 # tx_packets_count/rx_counter due to a debugfs struct offset quirk;
 # use mac80211 station counters for packet loss/retries instead)
-grep -E 'beacon_int|ap_fw_ps_map|sg_enabled|noise|tx_blocks' \
+grep -E 'beacon_int|ap_ps_map|ap_fw_ps_map|sg_enabled|noise|tx_blocks' \
     /sys/kernel/debug/ieee80211/phy0/wl12xx/vifs_state \
     /sys/kernel/debug/ieee80211/phy0/wl12xx/driver_state
 ```
@@ -262,14 +285,22 @@ When isolating a new stutter, pair two freestanding static ARMv7 helpers on
 
 ---
 
-## Open Wave 3 leads
+## Open follow-up leads
 
-1. **Eliminate the `wl12xx` `beacon_int` mismatch:** Evaluate restoring stock
-   `beacon_int=100` in `ap_profiles.xml` (combined with `elp_timeout=1000`) on
-   both iPhone SE and iPhone 17 across phone swaps and recoveries.
-2. **Persist `elp_timeout=1000` for active wireless projection:** Evaluate safe
-   tuning via `wireless.sh` (without leaving `debugfs` unnecessarily exposed)
-   and confirm power/thermal behavior.
-3. **Input scheduling & HD mode:** Evaluate `L_devices` priority (`nice=0` →
-   `-15`) and revisit `carplay-hd` (`1024×608`, i.MX6 IPU 1024 px hardware limit)
-   once standard `800×480` wireless drag smoothness is locked in.
+1. **Eliminate the `wl12xx` `beacon_int` mismatch:** Re-evaluate restoring stock
+   `beacon_int=100` in `ap_profiles.xml` (combined with `elp_timeout=1000`) vs.
+   forcing a `beacon_int` transition on AP bring-up, A/B testing across **iPhone
+   SE, iPhone 17, and Wireless Android Auto** (to verify against the earlier
+   `elp_timeout=20 ms` `beacon_int=100` regression).
+2. **Persist `elp_timeout=1000` after `wl12xx.ko` loads:** Because
+   `wireless.sh` runs ahead of `start_wifi.sh` (`insmod wl12xx.ko`), persisting
+   `elp_timeout=1000` must happen post-probe (e.g., via composed `start_wifi.sh`
+   or a post-probe hook, unmounting or avoiding unnecessary `debugfs` exposure)
+   after verifying power/thermal behavior.
+3. **Physical touchscreen, `L_devices`, and VPU/IPU display path:** Investigate
+   wired USB + wireless hitching by measuring raw `/dev/input/event0` (LVDS
+   back-channel) vs. `/dev/input/event5` (`L_devices`, `nice=0` → `-15`) sample
+   rate/jitter and `carplayd`'s GStreamer pipeline (`appsrc → capsfilter →
+   vpudec → mfw_v4lsink`, `sync=0`, `low-latency=1`, `frame-plus=1`), plus
+   revisit `carplay-hd` (`1024×608`, i.MX6 IPU 1024 px hardware limit) once
+   standard `800×480` drag smoothness is finalized.

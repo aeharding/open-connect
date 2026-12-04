@@ -479,6 +479,7 @@ static void *g_dm_cb_copy[5];
 static void *g_dm_tbl_copy[3];
 
 static int g_wired_active;
+static int g_wired_seen_clear_manual;
 static void *g_wired_handles[OC_MAX_WIRED_HANDLES];
 static uint32_t g_wired_count;
 static int g_tcp_connected;
@@ -1883,7 +1884,6 @@ typedef struct {
     int carplay_usb_yield_active;
     uint32_t carplay_usb_yield_until_ms;
     int manual_disconnect_active;
-    uint32_t manual_disconnect_until_ms;
     int carplay_usb_attached;
     char carplay_usb_serial[64];
     char dbus_unique_name[64];
@@ -1962,9 +1962,8 @@ static void expire_timers(oc_sup_state_t *st, uint32_t now) {
         st->carplay_usb_yield_active = 0;
         cp_yield_cleared = 1;
     }
-    if (st->manual_disconnect_active && time_reached(now, st->manual_disconnect_until_ms)) {
-        st->manual_disconnect_active = 0;
-    }
+    /* Manual Disconnect holds idle until explicit OpenConnectCtl("connect"),
+     * physical wired USB AA plug-in, or ACC/boot cycle (never auto-expires). */
     if (cp_yield_cleared && !manual_was_active) {
         maybe_rearm_after_carplay_yield(st, now);
     }
@@ -2339,7 +2338,6 @@ static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn, int stop
         st->carplay_usb_yield_until_ms = until;
     } else if (kind == OC_YIELD_MANUAL_DISCONNECT) {
         st->manual_disconnect_active = 1;
-        st->manual_disconnect_until_ms = until;
     } else {
         st->carplay_yield_active = 1;
         st->carplay_yield_until_ms = until;
@@ -3160,6 +3158,9 @@ static void *wireless_supervisor_main(void *arg) {
 
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
+        if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
+            st.manual_disconnect_active = 0;
+        }
         sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
@@ -3168,6 +3169,9 @@ static void *wireless_supervisor_main(void *arg) {
         if (wstop_requested(stop_fd)) break;
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
+        if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
+            st.manual_disconnect_active = 0;
+        }
         sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
@@ -3273,12 +3277,6 @@ static void *wireless_supervisor_main(void *arg) {
         if (st.carplay_usb_yield_active) {
             uint32_t now = now_ms();
             int32_t diff = (int32_t)(st.carplay_usb_yield_until_ms - now);
-            if (diff <= 0) timeout_ms = 0;
-            else if (diff < timeout_ms) timeout_ms = (int)diff;
-        }
-        if (st.manual_disconnect_active) {
-            uint32_t now = now_ms();
-            int32_t diff = (int32_t)(st.manual_disconnect_until_ms - now);
             if (diff <= 0) timeout_ms = 0;
             else if (diff < timeout_ms) timeout_ms = (int)diff;
         }
@@ -3544,6 +3542,7 @@ static void wired_add_locked(void *h) {
         g_wired_handles[g_wired_count++] = h;
     }
     g_wired_active = 1;
+    __atomic_store_n(&g_wired_seen_clear_manual, 1, __ATOMIC_RELEASE);
 }
 
 static void wired_remove_locked(void *h) {

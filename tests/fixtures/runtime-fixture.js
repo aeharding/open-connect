@@ -123,8 +123,8 @@ module.exports=function fixture(folder,options={}){
  function pick(action){const d=controls.findLast(d=>!d.destroyed);assert.ok(d,'visible native dialog');d.props.defaultSelectCallback(d,action);advance(0);}
  function tap(){list.properties.selectCallback(list,'open-connect-settings');}
  function endAnimations(){for(const p of [...pages,host])if(!p.cleaned)p.divElt.emit('animationend');}
- function touch(type,target=parent){
-  const event={type,target,preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.stopped=true;}};
+ function touch(type,target=parent,extra){
+  const event=Object.assign({type,target,preventDefault(){this.defaultPrevented=true;},stopImmediatePropagation(){this.stopped=true;}},extra);
   for(const entry of [...listeners.get(type)||[]]){entry.fn(event);if(event.stopped)break;}
   if(!event.stopped)calls.push(['touch-target',type]);
   return event;

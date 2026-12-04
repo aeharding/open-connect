@@ -13,21 +13,56 @@ assert.equal(f.fw.common.handleControllerEvent,f.oldInput);assert.equal(f.fw.com
 ui.about(f.fw,f.version,()=>{});assert.match(f.dialog.props.text1,/Open Connect/);f.pick('done');
 ui.confirmUninstall(f.fw,false,()=>{});assert.deepEqual(Object.values(f.dialog.props.buttonConfig).map(b=>b.appData),['cancel','uninstall']);
 f.pick('cancel');assert.equal(f.fw.common._openConnectDialog,undefined);
-// Translucent connecting overlay: style14, fullScreen:false (DialogBG_Style01), top != 0px, Home untouched, goBack cancels.
-let connCancelled=0;
-const conn=ui.connecting(f.fw,'Connecting Pixel 7a',()=>{connCancelled+=1;});
-assert.ok(conn);
-assert.equal(f.dialog.props.contentStyle,'style14');
-assert.equal(f.dialog.props.fullScreen,false);
-assert.equal(f.dialog.props.text1,'Connecting Pixel 7a');
-assert.notEqual(f.dialog.divElt.style.top,'0px','connecting scrim must preserve 64px StatusBar');
-assert.equal(f.fw.common.handleControllerEvent('cw',false),undefined);
-assert.equal(conn.update('Connecting Pixel 8'),true);
-assert.equal(f.dialog.props.text1,'Connecting Pixel 8');
-f.fw.common.handleControllerEvent('goBack',false);
-assert.equal(connCancelled,1,'goBack must cancel translucent connecting overlay');
-assert.equal(f.dialog,undefined);
-assert.equal(f.fw.common.handleControllerEvent,f.oldInput);
+// Translucent connecting overlay: style14, fullScreen:false (DialogBG_Style01), top != 0px, Home untouched,
+// StatusBar touch passthrough (incl. drag across y=64 boundary), content touch blocked, goBack cancels.
+{
+ const home=f.armHome();
+ let connCancelled=0;
+ const conn=ui.connecting(f.fw,'Connecting Pixel 7a',()=>{connCancelled+=1;});
+ assert.ok(conn);
+ assert.equal(f.dialog.props.contentStyle,'style14');
+ assert.equal(f.dialog.props.fullScreen,false);
+ assert.equal(f.dialog.props.text1,'Connecting Pixel 7a');
+ assert.notEqual(f.dialog.divElt.style.top,'0px','connecting scrim must preserve 64px StatusBar');
+ assert.notEqual(home.button._holdTimeoutId,null,'connecting scrim must leave StatusBar Home hold intact');
+ for(const key of Object.keys(home.original))assert.equal(home.button.properties[key],home.original[key]);
+ // Touch in StatusBar (clientY < 64) passes through; drag below y=64 still lets matching mouseup through.
+ assert.equal(f.touch('mousedown',undefined,{clientY:30}).stopped,undefined);
+ assert.equal(f.touch('mouseup',undefined,{clientY:200}).stopped,undefined,'matching mouseup after StatusBar mousedown must pass through');
+ // Subsequent content-area touches (clientY >= 64) are blocked cleanly.
+ for(const type of ['mousedown','mouseup','click']){
+  const e=f.touch(type,undefined,{clientY:200});
+  assert.equal(e.stopped,true);assert.equal(e.defaultPrevented,true);
+ }
+ // Commander directional / select / goBackStart / goBackHold are swallowed; goBack cancels.
+ for(const key of ['cw','ccw','select','selectStart','selectHold','left','right','up','down','goBackStart','goBackHold']){
+  assert.equal(f.fw.common.handleControllerEvent(key,false),undefined);
+ }
+ assert.equal(connCancelled,0);
+ assert.equal(conn.update('Connecting Pixel 8'),true);
+ assert.equal(f.dialog.props.text1,'Connecting Pixel 8');
+ f.fw.common.handleControllerEvent('goBack',false);
+ assert.equal(connCancelled,1,'goBack must cancel translucent connecting overlay');
+ assert.equal(f.dialog,undefined);
+ assert.equal(f.fw.common.handleControllerEvent,f.oldInput);
+ assert.equal(f.touch('click',undefined,{clientY:200}).stopped,undefined);
+}
+// Global.StartHelp / Global.StartExamples cancel translucent connecting overlay and restore handlers.
+for(const event of ['Global.StartHelp','Global.StartExamples']){
+ const x=fixture(path.dirname(process.argv[2]));x.install();const helper=x.ctx.OpenConnectInstaller,home=x.armHome();
+ let cancelled=0;
+ const c=helper.connecting(x.fw,'Connecting Pixel 7a',()=>{cancelled+=1;});
+ assert.ok(c);
+ assert.equal(x.fw.common._messageTable[event](),'native voice');
+ assert.equal(cancelled,1);assert.equal(x.dialog,undefined);
+ assert.equal(x.fw.common.handleControllerEvent,x.oldInput);assert.equal(x.fw.common.getCommonTransitionData,x.oldTransition);
+ for(const key of Object.keys(home.messages))assert.equal(x.fw.common._messageTable[key],home.messages[key]);
+}
+// message(..., initialFocus): valid non-negative integers pass through; NaN / negative / float fall back to 0.
+for(const [arg,expected] of [[1,1],[0,0],[NaN,0],[-1,0],[1.5,0],[undefined,0]]){
+ const c=ui.message(f.fw,'Confirm','Body',{button1:{label:'Cancel',appData:'cancel'},button2:{label:'OK',appData:'ok'}},()=>{},arg);
+ assert.equal(typeof c,'function');assert.equal(f.dialog.props.initialFocus,expected);c();
+}
 console.log('Installed dialog helper: native input, progress, connecting scrim, About and uninstall lifecycle passed');
 for(const event of ['Global.StartHelp','Global.StartExamples']){
  const x=fixture(path.dirname(process.argv[2]));x.install();const helper=x.ctx.OpenConnectInstaller,home=x.armHome();

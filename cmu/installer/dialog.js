@@ -178,7 +178,12 @@ var OpenConnectInstaller = (function () {
           titleStyle: "titleStyle01",
           title: title,
           text1: text,
-          initialFocus: typeof initialFocus === "number" ? initialFocus : 0,
+          initialFocus:
+            typeof initialFocus === "number" &&
+            initialFocus >= 0 &&
+            Math.floor(initialFocus) === initialFocus
+              ? initialFocus
+              : 0,
           buttonConfig: buttons,
           defaultSelectCallback: function (control, action) {
             if (control !== dialog) {
@@ -213,13 +218,28 @@ var OpenConnectInstaller = (function () {
       if (progress) {
         dialog.divElt.style.top = "0px";
       }
+      var downInStatusBar = false;
       var capture = function (event) {
         if (!eligible()) {
           finish("cancel");
           return;
         }
-        if (connecting && event && typeof event.clientY === "number" && event.clientY < 64) {
-          return;
+        if (connecting && event) {
+          var y = typeof event.clientY === "number" ? event.clientY : null;
+          if (event.type === "mousedown") {
+            downInStatusBar = y !== null && y < 64;
+            if (downInStatusBar) {
+              return;
+            }
+          } else if (event.type === "mouseup") {
+            var wasDown = downInStatusBar;
+            downInStatusBar = false;
+            if (wasDown || (y !== null && y < 64)) {
+              return;
+            }
+          } else if (y !== null && y < 64) {
+            return;
+          }
         }
         event.preventDefault();
         event.stopImmediatePropagation();

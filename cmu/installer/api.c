@@ -248,7 +248,7 @@ static int run(int argc,char **argv) {
             return 0;
         }
         if(oc_equal(fields[3],"transport")) { aa_transport_reply(argv[1]); return 0; }
-        return oc_aa_ctl_handle(fields[3],fields[4])?0:1;
+        return oc_aa_ctl_handle(argv[1],fields[3],fields[4])?0:1;
     }
     int handled=oc_api_handle(argv[1],fields[1],op,fields[3],fields[4],fields[5]);
     if(handled!=OC_API_FALLBACK)return handled==OC_API_DONE?0:1;

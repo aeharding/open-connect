@@ -124,6 +124,15 @@ int oc_poll_in(int fd, int timeout_ms) {
         return (p.revents&(POLLIN|POLLHUP|POLLERR))?1:0;
     }
 }
+int oc_poll_hup(int fd) {
+    struct pollfd p; p.fd=fd; p.events=0; p.revents=0;
+    for (;;) {
+        int r=poll(&p,1,0);
+        if (r<0 && errno==EINTR) continue;
+        if (r<=0) return 0;
+        return (p.revents&(POLLHUP|POLLERR|POLLNVAL))?1:0;
+    }
+}
 long oc_dup2(int oldfd, int newfd) { return dup2(oldfd,newfd)<0?-errno:0; }
 static long oc_dup(int fd) { int r=dup(fd); return r<0?-errno:r; }
 long oc_execve(const char *path, char *const argv[], char *const envp[]) {
@@ -376,6 +385,16 @@ int oc_poll_in(int fd, int timeout_ms) {
         if (r==-4) continue;
         if (r<=0) return (int)r;
         return (p.revents&(1|16|8))?1:0;
+    }
+}
+int oc_poll_hup(int fd) {
+    struct { int fd; short events; short revents; } p;
+    p.fd=fd; p.events=0; p.revents=0;
+    for (;;) {
+        long r=oc_syscall4(168,(long)&p,1,0,0);
+        if (r==-4) continue;
+        if (r<=0) return 0;
+        return (p.revents&(16|8|32))?1:0;
     }
 }
 long oc_dup2(int oldfd, int newfd) { return oc_syscall4(63,oldfd,newfd,0,0); }

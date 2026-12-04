@@ -28,12 +28,26 @@ const fw = {getCurrentApp: () => "syssettings", getCurrCtxtId: () => "SystemTab"
     instantiateTemplate(app, container, type, props) {
         assert.equal(type, "List2Tmplt"); assert.ok(app === "syssettings" || app === "system"); assert.equal(container, offscreen);
         const ctrl = props.List2Ctrl;
-        ctrl.setDataList = d => { ctrl.dataList = d; };
+        ctrl.properties = ctrl;
+        ctrl.setDataListCount = 0;
+        ctrl.titleUpdates = [];
+        ctrl.showFocusCalls = [];
+        ctrl._hasFocus = false;
+        ctrl._getFocussedIndex = () => ctrl.focussedItem;
+        ctrl._showFocus = idx => { ctrl.showFocusCalls.push(idx); ctrl.focussedItem = idx; };
+        ctrl.setTitle = t => { ctrl.titleUpdates.push(t); ctrl.title = t; };
+        ctrl.setDataList = d => { ctrl.setDataListCount += 1; ctrl.dataList = d; };
         ctrl.updateItems = (first,last) => {
             assert.ok(first>=0&&last>=first&&last<ctrl.dataList.items.length);
         };
         pages.push({ctrl, list2Ctrl: ctrl, divElt: element(offscreen), events: [], cleanUps: 0,
-            cleanUp() { this.cleaned = true; this.cleanUps += 1; }, handleControllerEvent(e) { this.events.push(e); return "consumed"; }});
+            cleanUp() { this.cleaned = true; this.cleanUps += 1; }, handleControllerEvent(e) {
+                this.events.push(e);
+                if (e === "acceptFocusInit" && ctrl.dataList && ctrl.dataList.items.some(r => !r.disabled)) {
+                    ctrl._hasFocus = true;
+                }
+                return "consumed";
+            }});
         return pages.at(-1);
     }};
 let values = {touch: 1, warning: 0}, reply;
@@ -1184,6 +1198,122 @@ idle();
   assert.equal(appSelects.length, 1, "Active AA must launch directly from Applications in 1 tap");
   assert.equal(appSelects[0].appName, "androidauto");
   assert.equal(fw.common._openConnectPage, undefined);
+
+  // Additional PR #417 adversarial coverage:
+  // A) sameView aaRowsEqual no-op suppression, Device subpage setTitle, startDisconnect success +
+  //    focus move to row 0 + transient follow-up load(true) error NOT kicking user off subpage.
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Unavailable"}}}});
+  devCb = null;
+  fw.getCurrentApp = () => "syssettings";
+  fw.getCurrCtxtId = () => "DevicesTab";
+  fw._currTmpltInstance = devHost;
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  settle();
+  const cachedPage = pages.at(-1);
+  // Frame 0 cached state reflects StatusMenu(Unavailable) -> Show Android Auto disabled.
+  assert.equal(cachedPage.ctrl.dataList.items[0].disabled, true);
+  assert.ok(devCb);
+  const activePayload = {
+    ok: true,
+    aaActive: true,
+    carplayActive: false,
+    hfpDeviceId: 3,
+    devices: [{id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]
+  };
+  devCb(activePayload);
+  const setCallsAfterLoad = cachedPage.ctrl.setDataListCount;
+  // Identical refresh triggers ZERO setDataList redraws (aaRowsEqual no-op).
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+  devCb(activePayload);
+  assert.equal(cachedPage.ctrl.setDataListCount, setCallsAfterLoad, "Identical sameView refresh must not call setDataList");
+
+  // Open Device subpage: rename updates via setTitle, and startDisconnect success removes Disconnect,
+  // moves visual focus to row 0 (Connect), and survives a transient follow-up load(true) failure.
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:3");
+  settle();
+  const devSubPage = pages.at(-1);
+  assert.deepEqual(Array.from(devSubPage.ctrl.dataList.items, r => r.appData), ["connect", "disconnect", "stockToggle"]);
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+  devCb({
+    ok: true,
+    aaActive: true,
+    carplayActive: false,
+    hfpDeviceId: 3,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]
+  });
+  assert.equal(devSubPage.ctrl.titleUpdates.at(-1).text1, "Pixel 7a Pro", "Device rename must call List2Ctrl.setTitle");
+
+  const discCountBefore = discCalls.length;
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "disconnect");
+  assert.equal(discCalls.length, discCountBefore + 1);
+  assert.equal(modal.props.contentStyle, "style14");
+  devCb = null;
+  discCalls.at(-1)[1]({ok: true, id: 3});
+  assert.equal(modal, null);
+  assert.deepEqual(Array.from(devSubPage.ctrl.dataList.items, r => r.appData), ["connect", "stockToggle"]);
+  assert.equal(devSubPage.ctrl.focussedItem, 0, "Focus must move to Connect after Disconnect row disappears");
+  assert.equal(devSubPage.ctrl.showFocusCalls.at(-1), 0, "_showFocus must run on real List2Ctrl");
+  // Transient follow-up load(true) failure must keep user on Device subpage (NOT boot to Retry).
+  assert.ok(devCb);
+  devCb(null);
+  assert.equal(pages.at(-1), devSubPage, "Transient post-disconnect load failure must not kick user off Device subpage");
+  assert.deepEqual(Array.from(devSubPage.ctrl.dataList.items, r => r.appData), ["connect", "stockToggle"]);
+
+  // B) pollActivation: otherConnected suppresses false activeNow, multi-poll retries, and timeout shows Unable to connect.
+  const connBeforePoll = connCalls.length;
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
+  assert.equal(connCalls.length, connBeforePoll + 1);
+  // StatusMenu(Available) arriving while aaConnect is still in flight triggers immediate poll on aaConnect reply!
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+  devCb = null;
+  connCalls.at(-1)[1]({ok: true, id: 3, switched: false});
+  assert.ok(devCb, "StatusMenu(Available) during aaConnect must trigger immediate activation poll without 1.5 s wait");
+  // Poll 1: another phone is still connected -> must NOT treat as activeNow.
+  devCb({
+    ok: true,
+    aaActive: true,
+    carplayActive: false,
+    hfpDeviceId: 9,
+    devices: [
+      {id: 9, name: "Other", mac: "AA:BB:CC:DD:EE:FF", wcp: false, connected: true},
+      {id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}
+    ]
+  });
+  assert.ok(modal, "Other device connected must keep Connecting scrim open");
+  // Cancel via Global.GoBack during pollActivation cleans up timer and restores input mode.
+  fw.sendEventToMmui("common", "Global.GoBack");
+  assert.equal(modal, null, "Global.GoBack must dismiss Connecting scrim during pollActivation");
+  assert.equal(devSubPage.events.at(-1), "controllerActive", "Cancelling Connecting scrim must resync multicontroller mode");
+
+  // C) StatusMenu(carplay: Available) updates aaCachedState.carplayActive, and StatusMenu while busy
+  //    sets needReload so dismissing error triggers load() (not just render).
+  const connBeforeFail = connCalls.length;
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
+  assert.equal(connCalls.length, connBeforeFail + 1);
+  // StatusMenu(carplay: Available) arrives while busy -> marks needReload & updates cache.
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "carplay", appStatus: "Available"}}}});
+  connCalls.at(-1)[1]({ok: false, error: "connect_failed"});
+  assert.equal(modal.props.title, "Unable to connect");
+  devCb = null;
+  confirm("done");
+  assert.ok(devCb, "Deferred StatusMenu during busy must trigger load() on error dismiss");
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: true,
+    hfpDeviceId: 0,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+  });
+  // Confirm dialog re-checks findDev on apply: if device became connected while confirm was open, skip aaConnect.
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  assert.equal(modal.props.initialFocus, 1);
+  // Close AA menu cleanly before detach test.
+  confirm("cancel");
+  fw.sendEventToMmui("common", "Global.GoBack");
+  settle();
+  fw.sendEventToMmui("common", "Global.GoBack");
+  settle();
 
   // Detach restores exact stock disabled state for Applications -> Android Auto (Unavailable -> true).
   sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Unavailable"}}}});

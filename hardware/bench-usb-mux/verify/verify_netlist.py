@@ -16,26 +16,29 @@ independently proves over ALL 2^6 = 64 Nano GPIO states + Power-On Hi-Z state:
 from __future__ import annotations
 
 import itertools
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCH = ROOT / "bench-usb-mux.kicad_sch"
-KICAD_CLI = Path.home() / "Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"
+KICAD_CLI = Path(os.environ.get("KICAD_CLI", str(Path.home() / "Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli")))
 
 
 def export_netlist() -> tuple[dict[tuple[str, str], str], dict[str, set[tuple[str, str]]]]:
-    out_net = Path("/tmp/verify-bench-usb-mux.net")
-    subprocess.run(
-        [str(KICAD_CLI), "sch", "export", "netlist", "--format", "kicadsexpr", "-o", str(out_net), str(SCH)],
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    txt = out_net.read_text()
+    with tempfile.TemporaryDirectory() as td:
+        out_net = Path(td) / "verify-bench-usb-mux.net"
+        subprocess.run(
+            [str(KICAD_CLI), "sch", "export", "netlist", "--format", "kicadsexpr", "-o", str(out_net), str(SCH)],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        txt = out_net.read_text()
     pin_to_net: dict[tuple[str, str], str] = {}
     net_to_pins: dict[str, set[tuple[str, str]]] = defaultdict(set)
     idx = txt.find("(nets")
@@ -112,7 +115,37 @@ def main() -> int:
         assert N(esd, "1") == N(esd, "6") == N(conn, "3"), f"{esd} D+ flow-through mismatch"
         assert N(esd, "3") == N(esd, "4") == N(conn, "2"), f"{esd} D- flow-through mismatch"
         assert N(esd, "2") == "GND"
-    print("[PASS] IC power/GND, USB-C CC1/CC2 5.1k, and 4x USBLC6 flow-through ESD verified.")
+    # Verify power path (F1 PTC, D1/D2 Schottky polarity, C10 bulk polarity, R9 100R bleed)
+    assert {N("F1", "1"), N("F1", "2")} == {"KAC_5V_RAW", "KAC_5V"}
+    assert N("J5", "A9") == "KAC_5V_RAW" and N("J5", "B9") == "KAC_5V_RAW"
+    assert N("D1", "1") == "BOARD_5V" and N("D1", "2") == "KAC_5V", "D1 cathode(1)/anode(2) polarity error"
+    assert N("D2", "1") == "BOARD_5V" and N("D2", "2") == "NANO_5V", "D2 cathode(1)/anode(2) polarity error"
+    assert N("C10", "1") == "BOARD_5V" and N("C10", "2") == "GND", "C10 polarized cap polarity error"
+    assert {N("R9", "1"), N("R9", "2")} == {"KAC_BLEED_NODE", "GND"}, "R9 100R bleed resistor net error"
+    # Verify DTR auto-reset blocker (J7 + C9), standalone jumper (J8), and manual pushbuttons (SW1/SW2 + C7/C8)
+    assert {N("J7", "1"), N("J7", "2")} == {"NANO_RST", "DTR_CAP_NODE"}
+    assert {N("C9", "1"), N("C9", "2")} == {"DTR_CAP_NODE", "GND"}
+    assert N("U1", "3") == "NANO_RST" and N("U1", "28") == "NANO_RST"
+    assert {N("J8", "1"), N("J8", "2")} == {"NANO_5V", "BOARD_5V"}
+    assert {N("SW1", "1"), N("SW1", "2")} == {"BTN_USB", "GND"}
+    assert {N("SW2", "1"), N("SW2", "2")} == {"BTN_ACC", "GND"}
+    assert {N("C7", "1"), N("C7", "2")} == {"BTN_USB", "GND"}
+    assert {N("C8", "1"), N("C8", "2")} == {"BTN_ACC", "GND"}
+    # Verify all 7 status LEDs polarity (Anode=2 via 1k resistor to high net, Cathode=1 to low/coil-net)
+    expected_leds = [
+        ("D3", "R10", "BOARD_5V", "GND"),
+        ("D4", "R11", "BOARD_5V", "K1_COIL_N"),
+        ("D5", "R12", "BOARD_5V", "K2_COIL_N"),
+        ("D6", "R13", "BOARD_5V", "K3_COIL_N"),
+        ("D7", "R14", "BOARD_5V", "K5_COIL_N"),
+        ("D8", "R15", "LED_KAC_DRV", "GND"),
+        ("D9", "R16", "LED_STAT_DRV", "GND"),
+    ]
+    for d_ref, r_ref, hi, lo in expected_leds:
+        mid = N(d_ref, "2")
+        assert {N(r_ref, "1"), N(r_ref, "2")} == {hi, mid}, f"{r_ref}/{d_ref} anode chain mismatch"
+        assert N(d_ref, "1") == lo, f"{d_ref} cathode polarity mismatch"
+    print("[PASS] IC power/GND, USB-C CC 5.1k, 4x USBLC6 ESD, F1/D1/D2/C10/R9, J7/C9/J8/SW1-2, and 7x LED polarities verified.")
 
     # 2. Verify 100% galvanic isolation of 12V ACC contacts (ACC_COM, ACC_NO, ACC_NC)
     acc_nets = {N("K5", "1"), N("K5", "3"), N("K5", "4")}

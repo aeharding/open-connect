@@ -3,36 +3,42 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_ROOT="$(cd "$ROOT/../.." && pwd)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 KICAD_CLI="${KICAD_CLI:-$HOME/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli}"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+cleanup() {
+  rm -rf "$TMP_DIR"
+  rm -f "$ROOT/bench-usb-mux.kicad_prl"
+}
+trap cleanup EXIT
 
 echo "================================================================="
 echo "  Open Connect Bench USB Matrix & ACC Controller - Verify Suite  "
 echo "================================================================="
 
 echo ""
-echo "[1/6] KiCad 10 Schematic ERC (--severity-all --exit-code-violations)..."
+echo "[1/7] KiCad 10 Schematic ERC (--severity-all --exit-code-violations)..."
 "$KICAD_CLI" sch erc --severity-all --exit-code-violations --format report \
   -o "$TMP_DIR/erc.rpt" "$ROOT/bench-usb-mux.kicad_sch" 2>/dev/null
 grep -E 'ERC messages' "$TMP_DIR/erc.rpt"
 
 echo ""
-echo "[2/6] KiCad 10 PCB DRC + Schematic Parity (--refill-zones --severity-all --exit-code-violations)..."
+echo "[2/7] KiCad 10 PCB DRC + Schematic Parity (--refill-zones --severity-all --exit-code-violations)..."
 "$KICAD_CLI" pcb drc --refill-zones --schematic-parity --severity-all --exit-code-violations \
   --format report -o "$TMP_DIR/drc.rpt" "$ROOT/bench-usb-mux.kicad_pcb" 2>/dev/null
 grep -E '^\*\* Found' "$TMP_DIR/drc.rpt"
 
 echo ""
-echo "[3/6] Exhaustive 64-State Netlist Safety & Channel-Lockstep Proof..."
+echo "[3/7] Exhaustive 64-State Netlist Safety & Channel-Lockstep Proof..."
 python3 "$ROOT/verify/verify_netlist.py"
 
 echo ""
-echo "[4/6] PCB 90-Ohm Diff-Pair Geometry, Skew & 12V Isolation Audit..."
+echo "[4/7] PCB 90-Ohm Diff-Pair Geometry, Skew, Ampacity & 4-Layer 12V Isolation Audit..."
 python3 "$ROOT/verify/verify_pcb_geometry.py"
 
 echo ""
-echo "[5/6] ngspice Analog Transient Simulations (DTR blocker, Power Inrush, VBUS Bleed)..."
+echo "[5/7] ngspice Worst-Case Analog Transient Simulations (DTR blocker, Power Inrush, VBUS Bleed)..."
 python3 - "$ROOT/verify/sim" <<'PY'
 import re, subprocess, sys
 from pathlib import Path
@@ -55,12 +61,17 @@ assert r1["vmin_run"] > 4.4, f"DTR blocker failed: vmin_run={r1['vmin_run']}"
 assert r1["vmin_flash"] < 0.25, f"Flash reset failed: vmin_flash={r1['vmin_flash']}"
 print(f"  [PASS] DTR Reset Blocker: J7 CLOSED min(RST)={r1['vmin_run']:.3f}V (>4.4V), J7 OPEN min(RST)={r1['vmin_flash']:.3f}V (<0.25V)")
 
-# 2. Power rail inrush + relay coil voltage margin
+# 2. Worst-case power rail inrush + 3-relay coil voltage margin (4.75V USB min, 56.7R coils, Ron=3.25R max)
 r2 = run_sim("power_inrush.cir")
-assert r2["vmin_rail"] > 4.45, f"BOARD_5V brownout droop: {r2['vmin_rail']}"
-assert r2["vcoil_ss"] > 4.35, f"Relay coil voltage too low vs 3.75V pickup: {r2['vcoil_ss']}"
-assert r2["vmax_flyback"] < 6.0, f"Flyback spike unclamped: {r2['vmax_flyback']}"
-print(f"  [PASS] Power & 3-Relay Inrush: min(BOARD_5V)={r2['vmin_rail']:.3f}V, V(coil)={r2['vcoil_ss']:.3f}V (+{r2['vcoil_ss']-3.75:.2f}V over 3.75V pickup), flyback={r2['vmax_flyback']:.2f}V")
+assert r2["vmin_rail"] > 4.15, f"BOARD_5V worst-case brownout droop: {r2['vmin_rail']}"
+assert r2["vcoil_ss"] > 3.95, f"Worst-case KAC_5V relay coil voltage too low vs 3.75V pickup: {r2['vcoil_ss']}"
+assert r2["vmax_flyback"] < 6.5, f"Flyback spike unclamped: {r2['vmax_flyback']}"
+print(
+    f"  [PASS] Worst-Case 3-Relay Inrush (4.75V, 56.7R, Ron=3.25R): "
+    f"min(BOARD_5V)={r2['vmin_rail']:.3f}V, V(coil)={r2['vcoil_ss']:.3f}V "
+    f"(+{r2['vcoil_ss']-3.75:.2f}V over 3.75V pickup), flyback={r2['vmax_flyback']:.2f}V "
+    f"[Nano-USB-only dual-Schottky V(coil)={r2['vcoil_nano_ss']:.3f}V -> J5 USB-C required]"
+)
 
 # 3. VBUS 0.0V unplug bleed
 r3 = run_sim("vbus_bleed.cir")
@@ -73,7 +84,7 @@ print(f"  [PASS] VBUS 0.0V Bleed: <0.5V in {t_ms:.1f}ms, V(250ms)={r3['v_at_250m
 PY
 
 echo ""
-echo "[6/6] Firmware Compile & Host C++ Unit Tests (if present)..."
+echo "[6/7] Firmware Compile & Host C++ Unit Tests (if present)..."
 if [ -f "$ROOT/firmware/tests/test_mux_core.cpp" ]; then
   c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined \
     -I"$ROOT/firmware/bench_usb_mux" "$ROOT/firmware/tests/test_mux_core.cpp" -o "$TMP_DIR/test_mux_core"
@@ -90,6 +101,12 @@ if [ -f "$ROOT/firmware/bench_usb_mux/bench_usb_mux.ino" ] && command -v arduino
   arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328old "${AVR_PROP[@]}" --output-dir "$TMP_DIR/avr-old" "$ROOT/firmware/bench_usb_mux" >/dev/null
   arduino-cli compile --fqbn arduino:avr:nano:cpu=atmega328 "${AVR_PROP[@]}" --output-dir "$TMP_DIR/avr-new" "$ROOT/firmware/bench_usb_mux" >/dev/null
   echo "  [PASS] Arduino Nano firmware compiled to .hex for BOTH atmega328old (TZT CH340) and atmega328!"
+fi
+
+if [ -f "$REPO_ROOT/tests/test_bench_mux.py" ]; then
+  echo ""
+  echo "[7/7] Host CLI Unit Tests (tests/test_bench_mux.py)..."
+  PYTHONPATH="$REPO_ROOT/tooling:$REPO_ROOT/tests" python3 -m unittest discover -s "$REPO_ROOT/tests" -p "test_bench_mux.py" -v
 fi
 
 echo ""

@@ -45,7 +45,7 @@
 				(hide yes)
 			)
 		)
-		(property "Description" "WCH Dual 2:1 High-Speed USB 2.0 Analog Switch, 4.5 Ohm, 1 GHz, MSOP-10 (LCSC C150097)"
+		(property "Description" "WCH Dual 2:1 High-Speed USB 2.0 Analog Switch, ~5 Ohm Ron, ~550 MHz BW, MSOP-10 (LCSC C150097)"
 			(at 0 0 0)
 			(effects
 				(font

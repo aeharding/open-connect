@@ -3,6 +3,10 @@
 Communicates with the plug-in Arduino Nano 3.0 (CH340, 115200 8N1, newline-delimited
 JSON protocol) defined in hardware/bench-usb-mux/. Dry-run by default; pass --live to
 open the serial port and mutate bench hardware state.
+
+Coexistence note: both this board's Arduino Nano (CH340) and legacy LCUS-1 USB relays
+use VID:PID 1A86:7523. Set OC_BENCH_MUX_PORT (and OC_ACC_RELAY_PORT if a legacy LCUS-1
+is also attached) to bypass auto-probing.
 """
 
 from __future__ import annotations
@@ -20,14 +24,14 @@ CH340_PID = 0x7523
 EXPECTED_FW_PREFIX = "bench-usb-mux-"
 
 USB_TARGET_MAP = {
-    "off": "USB OFF",
-    "unplug": "USB UNPLUG",
-    "0": "USB 0",
-    "dev0": "USB 0",
-    "1": "USB 1",
-    "dev1": "USB 1",
-    "2": "USB 2",
-    "dev2": "USB 2",
+    "off": ("USB OFF", "off"),
+    "unplug": ("USB UNPLUG", "off"),
+    "0": ("USB 0", "dev0"),
+    "dev0": ("USB 0", "dev0"),
+    "1": ("USB 1", "dev1"),
+    "dev1": ("USB 1", "dev1"),
+    "2": ("USB 2", "dev2"),
+    "dev2": ("USB 2", "dev2"),
 }
 
 
@@ -40,7 +44,10 @@ def _utc_now() -> str:
 
 
 def _parse_json_reply(raw_line: bytes) -> dict[str, Any]:
-    text = raw_line.decode("ascii", errors="strict").strip()
+    try:
+        text = raw_line.decode("ascii", errors="strict").strip()
+    except UnicodeDecodeError as exc:
+        raise MuxError(f"non-ASCII serial noise from bench USB mux: {raw_line!r}") from exc
     if not text:
         raise MuxError("empty reply from bench USB mux controller")
     try:
@@ -66,12 +73,22 @@ def _open_serial(port: str, timeout: float = 1.5) -> Any:
     )
 
 
+def _write_line(ser: Any, line: str) -> None:
+    payload = (line.strip() + "\n").encode("ascii")
+    written = ser.write(payload)
+    if written != len(payload):
+        raise MuxError(f"short serial write ({written}/{len(payload)} bytes)")
+    if hasattr(ser, "flush"):
+        ser.flush()
+
+
 def send_mux_command(
     port: str,
     command: str,
     *,
     timeout: float = 1.5,
     wait_usb_idle: bool = False,
+    expected_usb: str | None = None,
     wait_timeout: float = 3.0,
     serial_factory: Any = None,
 ) -> dict[str, Any]:
@@ -80,28 +97,26 @@ def send_mux_command(
     with opener(port, timeout=timeout) as ser:
         if hasattr(ser, "reset_input_buffer"):
             ser.reset_input_buffer()
-        payload = (command.strip() + "\n").encode("ascii")
-        written = ser.write(payload)
-        if written != len(payload):
-            raise MuxError(f"short serial write ({written}/{len(payload)} bytes)")
-        if hasattr(ser, "flush"):
-            ser.flush()
+        _write_line(ser, command)
         reply = _parse_json_reply(ser.readline())
         if not reply.get("ok"):
             raise MuxError(f"controller rejected {command!r}: {reply.get('error', reply)}")
 
-        if wait_usb_idle and reply.get("usb_busy"):
+        if wait_usb_idle:
             deadline = time.monotonic() + wait_timeout
             while reply.get("usb_busy"):
                 if time.monotonic() >= deadline:
                     raise MuxError("timed out waiting for USB break-before-make transition")
                 time.sleep(0.05)
-                ser.write(b"STATUS\n")
-                if hasattr(ser, "flush"):
-                    ser.flush()
+                _write_line(ser, "STATUS")
                 reply = _parse_json_reply(ser.readline())
                 if not reply.get("ok"):
                     raise MuxError(f"controller STATUS error: {reply.get('error', reply)}")
+            if expected_usb is not None and reply.get("usb") != expected_usb:
+                raise MuxError(
+                    f"USB channel converged to {reply.get('usb')!r} instead of expected "
+                    f"{expected_usb!r} (interrupted by manual button or concurrent command)"
+                )
         return reply
 
 
@@ -131,7 +146,7 @@ def discover_mux_port(
     matched: list[str] = []
     for dev in candidates:
         try:
-            reply = send_mux_command(dev, "PING", timeout=0.6, serial_factory=serial_factory)
+            reply = send_mux_command(dev, "PING", timeout=1.0, serial_factory=serial_factory)
             fw = str(reply.get("fw", ""))
             if reply.get("pong") is True and fw.startswith(EXPECTED_FW_PREFIX):
                 matched.append(dev)
@@ -150,23 +165,24 @@ def discover_mux_port(
     )
 
 
-def _build_command(args: argparse.Namespace) -> tuple[str, bool]:
-    """Return (wire_command, wait_usb_idle) for parsed CLI args."""
+def _build_command(args: argparse.Namespace) -> tuple[str, bool, str | None]:
+    """Return (wire_command, wait_usb_idle, expected_usb) for parsed CLI args."""
     if args.subcmd == "status":
-        return ("STATUS", False)
+        return ("STATUS", False, None)
     if args.subcmd == "ping":
-        return ("PING", False)
+        return ("PING", False, None)
     if args.subcmd == "reset":
-        return ("RESET", False)
+        return ("RESET", False, None)
     if args.subcmd == "usb":
-        return (USB_TARGET_MAP[args.channel], bool(args.wait))
+        wire, expected = USB_TARGET_MAP[args.channel]
+        return (wire, bool(args.wait), expected)
     if args.subcmd == "kac":
-        return (f"KAC {args.state.upper()}", False)
+        return (f"KAC {args.state.upper()}", False, None)
     if args.subcmd == "acc":
         if args.state == "cycle":
             secs = int(round(args.off_seconds))
-            return (f"ACC CYCLE {secs}", False)
-        return (f"ACC {args.state.upper()}", False)
+            return (f"ACC CYCLE {secs}", False, None)
+        return (f"ACC {args.state.upper()}", False, None)
     raise ValueError(f"unsupported subcommand: {args.subcmd}")
 
 
@@ -176,26 +192,41 @@ def mux_main(
     ports_provider: Any = None,
     serial_factory: Any = None,
 ) -> int:
+    # Shared parent allows --port and --live either BEFORE or AFTER the subcommand!
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--port",
+        default=argparse.SUPPRESS,
+        help="serial device path (defaults to OC_BENCH_MUX_PORT or auto-probe via PING)",
+    )
+    common.add_argument(
+        "--live",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="open serial port and execute command",
+    )
+
     parser = argparse.ArgumentParser(
         prog="oc bench mux",
         description="Control the Open Connect Bench USB 2.0 Matrix & Isolated 12V ACC controller.",
+        parents=[common],
     )
-    parser.add_argument(
-        "--port",
-        default=os.environ.get("OC_BENCH_MUX_PORT") or None,
-        help="serial device path (defaults to OC_BENCH_MUX_PORT or auto-probe via PING)",
-    )
-    parser.add_argument("--live", action="store_true", help="open serial port and execute command")
 
     sub = parser.add_subparsers(dest="subcmd", required=True)
-    sub.add_parser("status", help="read current USB channel, KAC, and ACC state")
-    sub.add_parser("ping", help="verify controller responsiveness and firmware version")
+    sub.add_parser("status", parents=[common], help="read current USB channel, KAC, and ACC state")
     sub.add_parser(
-        "reset", help="reset controller to fail-safe defaults (USB OFF, KAC ON, ACC OFF)"
+        "ping", parents=[common], help="verify controller responsiveness and firmware version"
+    )
+    sub.add_parser(
+        "reset",
+        parents=[common],
+        help="reset controller to fail-safe defaults (USB OFF, KAC ON, ACC OFF)",
     )
 
     p_usb = sub.add_parser(
-        "usb", help="select CMU Port 1 USB device (break-before-make with 0.0V bleed)"
+        "usb",
+        parents=[common],
+        help="select CMU Port 1 USB device (break-before-make with 0.0V bleed)",
     )
     p_usb.add_argument("channel", choices=tuple(USB_TARGET_MAP))
     p_usb.add_argument(
@@ -204,10 +235,18 @@ def mux_main(
         help="wait until break-before-make 0.0V bleed and settle sequence completes",
     )
 
-    p_kac = sub.add_parser("kac", help="enable or disable Keep-Alive Charge (5V) for idle devices")
+    p_kac = sub.add_parser(
+        "kac",
+        parents=[common],
+        help="enable or disable Keep-Alive Charge (5V) for idle devices",
+    )
     p_kac.add_argument("state", choices=("on", "off"))
 
-    p_acc = sub.add_parser("acc", help="control the galvanically isolated 12V ACC ignition relay")
+    p_acc = sub.add_parser(
+        "acc",
+        parents=[common],
+        help="control the galvanically isolated 12V ACC ignition relay",
+    )
     p_acc.add_argument("state", choices=("on", "off", "cycle"))
     p_acc.add_argument(
         "--off-seconds",
@@ -222,6 +261,9 @@ def mux_main(
     )
 
     args = parser.parse_args(argv)
+    live = bool(getattr(args, "live", False))
+    port = getattr(args, "port", None) or os.environ.get("OC_BENCH_MUX_PORT") or None
+
     if args.subcmd == "acc" and args.state == "cycle":
         if not 1 <= args.off_seconds <= 300:
             parser.error("--off-seconds must be between 1 and 300 seconds")
@@ -230,23 +272,22 @@ def mux_main(
                 "--off-seconds < 15 may not allow full CMU shutdown; use >= 15 or pass --allow-short"
             )
 
-    wire_cmd, wait_idle = _build_command(args)
+    wire_cmd, wait_idle, expected_usb = _build_command(args)
 
-    if not args.live:
+    if not live:
         print(
             json.dumps(
                 {
                     "outcome": "dry_run_not_executed",
                     "command": wire_cmd,
                     "wait_usb_idle": wait_idle,
-                    "port": args.port or "auto (CH340 PING probe)",
+                    "port": port or "auto (CH340 PING probe)",
                     "opens_port": False,
                 }
             )
         )
         return 0
 
-    port = args.port
     try:
         port = port or discover_mux_port(
             ports_provider=ports_provider, serial_factory=serial_factory
@@ -255,6 +296,7 @@ def mux_main(
             port,
             wire_cmd,
             wait_usb_idle=wait_idle,
+            expected_usb=expected_usb,
             serial_factory=serial_factory,
         )
     except (Exception, KeyboardInterrupt) as exc:

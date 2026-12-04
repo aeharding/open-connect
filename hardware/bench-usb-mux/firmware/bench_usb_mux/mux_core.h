@@ -17,7 +17,7 @@ static constexpr uint8_t PIN_KAC_BLEED = 6;  // D6 -> U3.5 (I5 -> K4)       (10k
 static constexpr uint8_t PIN_ACC_CTL  = 7;   // D7 -> U3.4 (I4 -> K5)       (10k PD)
 static constexpr uint8_t PIN_BTN_USB  = 8;   // D8 -> SW1 (active-LOW, INPUT_PULLUP + 100nF)
 static constexpr uint8_t PIN_BTN_ACC  = 9;   // D9 -> SW2 (active-LOW, INPUT_PULLUP + 100nF)
-static constexpr uint8_t PIN_LED_KAC  = 10;  // D10 -> D8 (Amber KAC enabled LED)
+static constexpr uint8_t PIN_LED_KAC  = 10;  // D10 -> D8 (Yellow/Amber KAC enabled LED)
 static constexpr uint8_t PIN_LED_STAT = 11;  // D11 -> D9 (Green heartbeat / serial activity LED)
 
 // Break-before-make timing constants (verified by ngspice vbus_bleed.cir & power_inrush.cir)
@@ -25,6 +25,7 @@ static constexpr uint32_t DATA_DISCONNECT_MS = 20;   // Hi-Z D+/D- before openin
 static constexpr uint32_t VBUS_BLEED_MS      = 250;  // 100R bleed to 0.000V (<0.5V in 23ms)
 static constexpr uint32_t VBUS_SETTLE_MS     = 25;   // Relay bounce + VBUS rise before D+/D- connect
 static constexpr uint32_t BTN_DEBOUNCE_MS    = 35;   // Software debounce on top of 100nF HW cap
+static constexpr size_t   MAX_CMD_LINE_LEN   = 95;   // Matches bench_usb_mux.ino g_line_buf[96]
 
 enum class UsbChannel : uint8_t {
   OFF  = 0,  // SEL=00 (all relays OFF, CH442E Hi-Z)
@@ -35,9 +36,9 @@ enum class UsbChannel : uint8_t {
 
 enum class UsbPhase : uint8_t {
   IDLE = 0,
-  DISCONNECT_DATA,  // MUX_OE_N=1 for DATA_DISCONNECT_MS
+  DISCONNECT_DATA,  // MUX_OE_N=1 for DATA_DISCONNECT_MS before opening VBUS relay
   BLEED_VBUS,       // USB_EN=0, KAC_BLEED=1 for VBUS_BLEED_MS (true 0.0V unplug)
-  SETTLE_VBUS,      // USB_SEL=target, USB_EN=1 for VBUS_SETTLE_MS before MUX_OE_N=0
+  SETTLE_VBUS,      // USB_SEL=target, USB_EN=1, KAC_BLEED=1 held until relay settles on CMU_5V
 };
 
 enum class ControlSource : uint8_t {
@@ -90,27 +91,74 @@ class MuxController {
     kac_enabled_ = true;  // Keep-Alive Charge ON by default for idle phones
     acc_on_ = false;      // 12V ACC fail-safe OFF
     acc_cycle_active_ = false;
-    acc_cycle_end_ms_ = 0;
+    acc_cycle_start_ms_ = now_ms;
+    acc_cycle_dur_ms_ = 0;
     source_ = ControlSource::BOOT;
     last_activity_ms_ = now_ms;
     apply_outputs(now_ms);
   }
 
-  // Request a USB channel transition (break-before-make with 250ms 0.0V bleed)
+  // Request a strictly break-before-make USB channel transition with guaranteed 250ms 0.0V bleed.
+  // Safe to invoke at ANY phase (IDLE, DISCONNECT_DATA, BLEED_VBUS, or SETTLE_VBUS):
+  // - Never aborts an active BLEED_VBUS
+  // - Never hot-switches relays from SETTLE_VBUS while USB_EN=1
+  // - Bleeds idle phones from KAC_5V -> 0.0V before attaching to CMU_5V when kac_enabled_ is true
   void set_usb(UsbChannel ch, ControlSource src, uint32_t now_ms, bool force_unplug = false) {
     source_ = src;
     last_activity_ms_ = now_ms;
+
     if (!force_unplug && usb_phase_ == UsbPhase::IDLE && current_usb_ == ch) {
       apply_outputs(now_ms);
       return;
     }
+
+    if (usb_phase_ == UsbPhase::DISCONNECT_DATA) {
+      // Already dropping D+/D- before BLEED_VBUS; just update final destination.
+      target_usb_ = ch;
+      apply_outputs(now_ms);
+      return;
+    }
+
+    if (usb_phase_ == UsbPhase::BLEED_VBUS) {
+      // Never abort an in-progress 250ms 0.0V bleed; just update target (restart timer if force_unplug).
+      target_usb_ = ch;
+      if (force_unplug) {
+        phase_start_ms_ = now_ms;
+      }
+      apply_outputs(now_ms);
+      return;
+    }
+
+    if (usb_phase_ == UsbPhase::SETTLE_VBUS) {
+      // A VBUS relay (target_usb_) is ALREADY energized (USB_EN=1, MUX_OE_N=1)!
+      // If requested target is unchanged and not force_unplug, let settle finish.
+      if (!force_unplug && target_usb_ == ch) {
+        apply_outputs(now_ms);
+        return;
+      }
+      // Otherwise MUST release relay (USB_EN=0) and run full 250ms BLEED_VBUS first
+      // so two relays can NEVER overlap on CMU_5V!
+      current_usb_ = UsbChannel::OFF;
+      target_usb_ = ch;
+      usb_phase_ = UsbPhase::BLEED_VBUS;
+      phase_start_ms_ = now_ms;
+      apply_outputs(now_ms);
+      return;
+    }
+
+    // usb_phase_ == UsbPhase::IDLE
     target_usb_ = ch;
-    if (current_usb_ != UsbChannel::OFF || force_unplug) {
-      // Step 1: Drop D+/D- to Hi-Z immediately before opening VBUS relay
+    if (current_usb_ != UsbChannel::OFF) {
+      // Active device -> drop D+/D- first (20ms), then open VBUS + bleed 0.0V (250ms)
       usb_phase_ = UsbPhase::DISCONNECT_DATA;
       phase_start_ms_ = now_ms;
+    } else if (force_unplug || (target_usb_ != UsbChannel::OFF && kac_enabled_)) {
+      // Idle device sitting on KAC_5V (or forced unplug): bleed KAC_BUS to 0.0V (250ms)
+      // so the phone sees a real physical cable unplug before attaching to CMU_5V!
+      usb_phase_ = UsbPhase::BLEED_VBUS;
+      phase_start_ms_ = now_ms;
     } else if (target_usb_ != UsbChannel::OFF) {
-      // Already OFF -> energize VBUS first, then enable D+/D- after settle
+      // Already at 0.0V (kac_enabled_ == false): energize VBUS first, then D+/D- after settle
       usb_phase_ = UsbPhase::SETTLE_VBUS;
       phase_start_ms_ = now_ms;
     } else {
@@ -141,7 +189,6 @@ class MuxController {
     acc_cycle_active_ = true;
     acc_cycle_start_ms_ = now_ms;
     acc_cycle_dur_ms_ = off_ms;
-    acc_cycle_end_ms_ = now_ms + off_ms;
     source_ = src;
     last_activity_ms_ = now_ms;
     apply_outputs(now_ms);
@@ -198,13 +245,16 @@ class MuxController {
 
   // Parse a single newline-stripped ASCII command and write a single-line JSON reply into `out`.
   void handle_command(const char* line, uint32_t now_ms, char* out, size_t out_cap) {
-    // Strip leading/trailing whitespace and uppercase into tiny stack buffer (zero heap!)
-    char cmd[64];
+    char cmd[MAX_CMD_LINE_LEN + 1];
     size_t len = 0;
     while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n') ++line;
-    while (*line && len < sizeof(cmd) - 1) {
+    while (*line) {
       char c = *line++;
       if (c == '\r' || c == '\n') break;
+      if (len >= MAX_CMD_LINE_LEN) {
+        snprintf(out, out_cap, "{\"ok\":false,\"error\":\"line_too_long\"}");
+        return;
+      }
       if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
       cmd[len++] = c;
     }
@@ -324,9 +374,9 @@ class MuxController {
 
   static const char* source_name(ControlSource src) {
     switch (src) {
-      case ControlSource::BOOT:   return "boot";
+      case ControlSource::BOOT:        return "boot";
       case ControlSource::HOST_SERIAL: return "serial";
-      case ControlSource::BUTTON: return "button";
+      case ControlSource::BUTTON:      return "button";
     }
     return "boot";
   }
@@ -358,8 +408,9 @@ class MuxController {
     // Hardware-safe output mapping:
     // - DISCONNECT_DATA: keep previous VBUS relay on briefly while MUX_OE_N=1 (D+/D- Hi-Z)
     // - BLEED_VBUS: USB_EN=0, MUX_OE_N=1, KAC_BLEED=1 (forces KAC_BUS -> 100R -> 0.0V!)
-    // - SETTLE_VBUS: SEL=target, USB_EN=1, MUX_OE_N=1 (VBUS closes BEFORE D+/D-!)
-    // - IDLE: SEL=current, USB_EN=(current!=OFF), MUX_OE_N=(current==OFF)
+    // - SETTLE_VBUS: SEL=target, USB_EN=1, MUX_OE_N=1, AND KAC_BLEED=1 held until K_target
+    //                has settled on CMU_5V so K4 never glitches KAC_5V onto the target device!
+    // - IDLE: SEL=current, USB_EN=(current!=OFF), MUX_OE_N=(current==OFF), KAC_BLEED=!kac_enabled_
     UsbChannel sel_ch = UsbChannel::OFF;
     bool usb_en = false;
     bool mux_oe_n = true;
@@ -386,6 +437,7 @@ class MuxController {
         sel_ch = target_usb_;
         usb_en = (target_usb_ != UsbChannel::OFF);  // VBUS connects FIRST
         mux_oe_n = true;                            // Data still Hi-Z until settled
+        bleed = true;     // Hold K4 on bleed until K_target settles (zero K4-vs-K1..3 race!)
         break;
     }
 
@@ -397,7 +449,6 @@ class MuxController {
     out_.kac_bleed = bleed;
     out_.acc_ctl = acc_on_;
     out_.led_kac = kac_enabled_ && !bleed;
-    // Heartbeat LED: brief blink every 1s, or solid for 150ms after any command/button
     bool recent = (uint32_t)(now_ms - last_activity_ms_) < 150;
     out_.led_stat = recent || ((now_ms % 1000UL) < 80UL);
   }
@@ -411,7 +462,6 @@ class MuxController {
   bool acc_cycle_active_ = false;
   uint32_t acc_cycle_start_ms_ = 0;
   uint32_t acc_cycle_dur_ms_ = 0;
-  uint32_t acc_cycle_end_ms_ = 0;
   ControlSource source_ = ControlSource::BOOT;
   uint32_t last_activity_ms_ = 0;
   DebouncedButton btn_usb_{};

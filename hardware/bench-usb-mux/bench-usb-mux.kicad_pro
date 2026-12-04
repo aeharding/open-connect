@@ -5,7 +5,7 @@
         "apply_defaults_to_fp_fields": false,
         "apply_defaults_to_fp_shapes": false,
         "apply_defaults_to_fp_text": false,
-        "board_outline_line_width": 0.15,
+        "board_outline_line_width": 0.1,
         "copper_line_width": 0.2,
         "copper_text_italic": false,
         "copper_text_size_h": 1.5,
@@ -51,9 +51,9 @@
       },
       "diff_pair_dimensions": [
         {
-          "gap": 0.13,
+          "gap": 0.14,
           "via_gap": 0.25,
-          "width": 0.22
+          "width": 0.24
         }
       ],
       "drc_exclusions": [],
@@ -81,7 +81,7 @@
         "solder_mask_to_copper_clearance": 0.0,
         "use_height_for_length_calcs": true
       },
-      "track_widths": [0.19, 0.25, 0.4, 0.8, 1.2, 1.5],
+      "track_widths": [0.2, 0.24, 0.25, 0.4, 0.8, 1.5, 2.0, 2.8],
       "via_dimensions": [
         {
           "diameter": 0.6,
@@ -181,16 +181,16 @@
       {
         "bus_width": 12,
         "clearance": 0.13,
-        "diff_pair_gap": 0.13,
+        "diff_pair_gap": 0.14,
         "diff_pair_via_gap": 0.25,
-        "diff_pair_width": 0.22,
+        "diff_pair_width": 0.24,
         "line_style": 0,
         "microvia_diameter": 0.3,
         "microvia_drill": 0.1,
         "name": "USB_90",
         "pcb_color": "rgba(0, 0, 0, 0.000)",
         "schematic_color": "rgba(0, 0, 0, 0.000)",
-        "track_width": 0.22,
+        "track_width": 0.24,
         "via_diameter": 0.5,
         "via_drill": 0.25,
         "wire_width": 6
@@ -207,14 +207,14 @@
         "name": "POWER",
         "pcb_color": "rgba(0, 0, 0, 0.000)",
         "schematic_color": "rgba(0, 0, 0, 0.000)",
-        "track_width": 0.65,
+        "track_width": 2.0,
         "via_diameter": 0.7,
         "via_drill": 0.35,
         "wire_width": 6
       },
       {
         "bus_width": 12,
-        "clearance": 1.0,
+        "clearance": 1.5,
         "diff_pair_gap": 0.25,
         "diff_pair_via_gap": 0.25,
         "diff_pair_width": 0.5,
@@ -224,7 +224,7 @@
         "name": "ACC_12V",
         "pcb_color": "rgba(0, 0, 0, 0.000)",
         "schematic_color": "rgba(0, 0, 0, 0.000)",
-        "track_width": 1.5,
+        "track_width": 2.8,
         "via_diameter": 1.0,
         "via_drill": 0.5,
         "wire_width": 6

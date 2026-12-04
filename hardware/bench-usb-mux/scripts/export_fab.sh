@@ -19,14 +19,24 @@ echo "Exporting JLCPCB 4-layer Gerbers..."
   --use-drill-file-origin \
   "$ROOT/bench-usb-mux.kicad_pcb" 2>/dev/null
 
-echo "Exporting Excellon drill files (PTH + NPTH)..."
+echo "Exporting Excellon drill files (separate PTH + NPTH)..."
 "$KICAD_CLI" pcb export drill \
   --output "$GERBER_DIR/" \
   --format excellon \
   --drill-origin plot \
   --excellon-units mm \
+  --excellon-separate-th \
   --generate-map \
   --map-format gerberx2 \
+  "$ROOT/bench-usb-mux.kicad_pcb" 2>/dev/null
+
+echo "Exporting SMD-only centroid CPL (fab/cpl.csv)..."
+"$KICAD_CLI" pcb export pos \
+  --output "$FAB_DIR/cpl.csv" \
+  --format csv \
+  --units mm \
+  --side front \
+  --smd-only \
   "$ROOT/bench-usb-mux.kicad_pcb" 2>/dev/null
 
 echo "Packaging $FAB_DIR/jlcpcb-gerbers.zip..."

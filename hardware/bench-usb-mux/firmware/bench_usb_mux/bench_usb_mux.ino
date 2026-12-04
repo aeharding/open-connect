@@ -10,22 +10,34 @@
 using namespace bench_mux;
 
 static MuxController g_mux;
-static char g_line_buf[96];
+static char g_line_buf[MAX_CMD_LINE_LEN + 1];
 static size_t g_line_len = 0;
 static bool g_line_overflow = false;
 static char g_reply_buf[224];
 
+static bool g_hw_initialized = false;
+static bool g_hw_sel0 = false;
+static bool g_hw_sel1 = false;
+
 static void write_hardware_outputs(const GpioOutputs& o) {
-  // Always assert MUX_OE_N HIGH before changing address lines if disabling,
-  // and write address lines BEFORE enabling USB_EN / clearing MUX_OE_N.
-  if (o.mux_oe_n) {
+  const bool addr_changing = (!g_hw_initialized) || (o.usb_sel0 != g_hw_sel0) || (o.usb_sel1 != g_hw_sel1);
+
+  // Always blank data mux and decoder enable BEFORE mutating address bits SEL0/SEL1,
+  // eliminating any transient SN74HC238/CH442E address glitch!
+  if (o.mux_oe_n || addr_changing) {
     digitalWrite(PIN_MUX_OE_N, HIGH);
   }
-  if (!o.usb_en) {
+  if (!o.usb_en || addr_changing) {
     digitalWrite(PIN_USB_EN, LOW);
   }
-  digitalWrite(PIN_USB_SEL0, o.usb_sel0 ? HIGH : LOW);
-  digitalWrite(PIN_USB_SEL1, o.usb_sel1 ? HIGH : LOW);
+  if (addr_changing) {
+    digitalWrite(PIN_USB_SEL0, o.usb_sel0 ? HIGH : LOW);
+    digitalWrite(PIN_USB_SEL1, o.usb_sel1 ? HIGH : LOW);
+    g_hw_sel0 = o.usb_sel0;
+    g_hw_sel1 = o.usb_sel1;
+    g_hw_initialized = true;
+    delayMicroseconds(20);  // Settling time for 74HC238 & CH442E address inputs
+  }
   digitalWrite(PIN_KAC_BLEED, o.kac_bleed ? HIGH : LOW);
   digitalWrite(PIN_ACC_CTL, o.acc_ctl ? HIGH : LOW);
   if (o.usb_en) {
@@ -85,7 +97,7 @@ void loop() {
         Serial.println(g_reply_buf);
         g_line_len = 0;
       }
-    } else if (g_line_len < sizeof(g_line_buf) - 1) {
+    } else if (g_line_len < MAX_CMD_LINE_LEN) {
       g_line_buf[g_line_len++] = (char)ch;
     } else {
       g_line_overflow = true;

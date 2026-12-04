@@ -12,8 +12,9 @@ from open_connect import bench, mux
 
 
 class FakeSerial:
-    def __init__(self, responses: list[bytes]) -> None:
+    def __init__(self, responses: list[bytes], short_write: bool = False) -> None:
         self._responses = list(responses)
+        self._short_write = short_write
         self.writes: list[bytes] = []
 
     def __enter__(self) -> FakeSerial:
@@ -27,7 +28,7 @@ class FakeSerial:
 
     def write(self, data: bytes) -> int:
         self.writes.append(data)
-        return len(data)
+        return len(data) - 1 if self._short_write else len(data)
 
     def flush(self) -> None:
         return None
@@ -47,6 +48,20 @@ class BenchMuxTests(unittest.TestCase):
         self.assertEqual(out["command"], "USB 0")
         self.assertTrue(out["wait_usb_idle"])
         self.assertFalse(out["opens_port"])
+
+    def test_mux_post_subcommand_live_and_port_flags(self) -> None:
+        fake = FakeSerial([b'{"ok":true,"pong":true,"proto":1,"fw":"bench-usb-mux-1.0"}\n'])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mux.mux_main(
+                ["ping", "--port", "/dev/cu.usbserial-post", "--live"],
+                serial_factory=lambda _p, timeout=1.5: fake,
+            )
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["outcome"], "ok")
+        self.assertEqual(out["port"], "/dev/cu.usbserial-post")
+        self.assertEqual(fake.writes, [b"PING\n"])
 
     def test_mux_acc_cycle_guard_rejects_short_without_flag(self) -> None:
         err = io.StringIO()
@@ -71,13 +86,13 @@ class BenchMuxTests(unittest.TestCase):
 
         def factory(port: str, timeout: float = 1.5) -> FakeSerial:
             if port.endswith("lcus1"):
-                return FakeSerial([b""])  # LCUS-1 relay does not respond to PING
+                return FakeSerial([b"\xff\xfe\x00"])  # binary noise / LCUS-1
             return FakeSerial([b'{"ok":true,"pong":true,"proto":1,"fw":"bench-usb-mux-1.0"}\n'])
 
         found = mux.discover_mux_port(ports_provider=lambda: ports, serial_factory=factory)
         self.assertEqual(found, "/dev/cu.usbserial-nano")
 
-    def test_mux_live_usb_switch_and_wait(self) -> None:
+    def test_mux_live_usb_switch_and_wait_post_flags(self) -> None:
         fake = FakeSerial(
             [
                 b'{"ok":true,"proto":1,"usb":"off","usb_target":"dev1","usb_busy":true,"kac":true,"acc":false}\n',
@@ -87,7 +102,7 @@ class BenchMuxTests(unittest.TestCase):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = mux.mux_main(
-                ["--port", "/dev/cu.usbserial-test", "--live", "usb", "dev1", "--wait"],
+                ["usb", "dev1", "--wait", "--port", "/dev/cu.usbserial-test", "--live"],
                 serial_factory=lambda _p, timeout=1.5: fake,
             )
         self.assertEqual(rc, 0)
@@ -96,6 +111,37 @@ class BenchMuxTests(unittest.TestCase):
         self.assertEqual(out["outcome"], "ok")
         self.assertEqual(out["controller"]["usb"], "dev1")
         self.assertFalse(out["controller"]["usb_busy"])
+
+    def test_mux_wait_rejects_divergent_target_channel(self) -> None:
+        fake = FakeSerial(
+            [
+                b'{"ok":true,"proto":1,"usb":"off","usb_target":"dev1","usb_busy":true}\n',
+                b'{"ok":true,"proto":1,"usb":"dev2","usb_target":"dev2","usb_busy":false}\n',
+            ]
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mux.mux_main(
+                ["usb", "dev1", "--wait", "--port", "/dev/cu.usbserial-test", "--live"],
+                serial_factory=lambda _p, timeout=1.5: fake,
+            )
+        self.assertEqual(rc, 1)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["outcome"], "failed")
+        self.assertIn("instead of expected 'dev1'", out["error"])
+
+    def test_mux_non_ascii_reply_raises_mux_error(self) -> None:
+        fake = FakeSerial([b"\x80\xffgarbage\n"])
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = mux.mux_main(
+                ["status", "--port", "/dev/cu.usbserial-test", "--live"],
+                serial_factory=lambda _p, timeout=1.5: fake,
+            )
+        self.assertEqual(rc, 1)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["outcome"], "failed")
+        self.assertIn("MuxError: non-ASCII serial noise", out["error"])
 
     def test_mux_live_controller_error_returns_1(self) -> None:
         fake = FakeSerial([b'{"ok":false,"error":"unknown_command"}\n'])

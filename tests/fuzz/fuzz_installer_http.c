@@ -175,7 +175,8 @@ static int fuzz_http_oc_api_handle(const char *token_path, const char *rev, cons
     return OC_API_DONE;
 }
 
-static int fuzz_http_oc_aa_ctl_handle(const char *action, const char *id_str) {
+static int fuzz_http_oc_aa_ctl_handle(const char *token_path, const char *action, const char *id_str) {
+    (void)token_path;
     (void)action;
     (void)id_str;
     return 1;

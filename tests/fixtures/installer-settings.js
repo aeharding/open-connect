@@ -954,13 +954,25 @@ idle();
   assert.equal(modal, null, "Global.GoBack must dismiss translucent connecting scrim");
   assert.equal(pages.at(-1).ctrl.dataList.items[0].disabled, false);
 
-  // Connect backend error shows Unable to connect cleanly.
+  // Connect backend error shows Unable to connect and refreshes state on dismiss.
   pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "connect");
   confirm("apply");
   assert.equal(connCalls.length, 2);
+  devCb = null;
   connCalls[1][1](null);
   assert.equal(modal.props.title, "Unable to connect");
   confirm("done");
+  assert.ok(devCb, "Dismissing connect error must reload fresh device/CarPlay state");
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: true,
+    hfpDeviceId: 0,
+    devices: [
+      {id: 4, name: "Pixel 8", mac: "74:74:46:B0:ED:52", wcp: false, connected: false},
+      {id: 3, name: "Pixel 7a", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}
+    ]
+  });
 
   // 4) Connect keeps translucent Connecting scrim open until real AA activation is confirmed,
   //    then closes scrim and slides back to DeviceList with Android_Auto_Active.png already active!
@@ -1108,6 +1120,10 @@ idle();
     _messageTable: {}
   };
   sysAppMock._messageTable.StatusMenu = sysAppMock._StatusMenuMsgHandler.bind(sysAppMock);
+  const origCpWifiHandler = () => {};
+  const origCpWiredHandler = () => {};
+  sysAppMock._messageTable.StatusMenuCarPlayWifi = origCpWifiHandler;
+  sysAppMock._messageTable.StatusMenuVisibleCarPlay = origCpWiredHandler;
   fw.getCurrentApp = () => "system";
   fw.getCurrCtxtId = () => "Applications";
   fw._currTmpltInstance = appsHost;
@@ -1285,18 +1301,18 @@ idle();
   assert.equal(modal, null, "Global.GoBack must dismiss Connecting scrim during pollActivation");
   assert.equal(devSubPage.events.at(-1), "controllerActive", "Cancelling Connecting scrim must resync multicontroller mode");
 
-  // C) StatusMenu(carplay: Available) updates aaCachedState.carplayActive, and StatusMenu while busy
-  //    sets needReload so dismissing error triggers load() (not just render).
+  // C) StatusMenuCarPlayWifi & StatusMenuVisibleCarPlay update aaCachedState.carplayActive,
+  //    and any aaConnect failure sets stateFresh=false + needReload=true so dismissing error reloads.
   const connBeforeFail = connCalls.length;
   devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
   assert.equal(connCalls.length, connBeforeFail + 1);
-  // StatusMenu(carplay: Available) arrives while busy -> marks needReload & updates cache.
-  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "carplay", appStatus: "Available"}}}});
-  connCalls.at(-1)[1]({ok: false, error: "connect_failed"});
+  // Real Mazda CarPlay Wi-Fi status message arrives while busy -> marks stateFresh=false & needReload.
+  sysAppMock._messageTable.StatusMenuCarPlayWifi({params: {payload: {appName: "carplay", appStatus: "Available"}}});
+  connCalls.at(-1)[1](null);
   assert.equal(modal.props.title, "Unable to connect");
   devCb = null;
   confirm("done");
-  assert.ok(devCb, "Deferred StatusMenu during busy must trigger load() on error dismiss");
+  assert.ok(devCb, "aaConnect failure / deferred StatusMenuCarPlayWifi must trigger load() on error dismiss");
   devCb({
     ok: true,
     aaActive: false,
@@ -1305,20 +1321,128 @@ idle();
     devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
   });
   // Confirm dialog re-checks findDev on apply: if device became connected while confirm was open, skip aaConnect.
+  const connBeforeStaleApply = connCalls.length;
   devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
   assert.equal(modal.props.title, "Switch to Android Auto?");
   assert.equal(modal.props.initialFocus, 1);
-  // Close AA menu cleanly before detach test.
+  // Simulate device becoming connected before user taps Connect on confirm modal:
+  devSubPage.ctrl.dataList.items[0].disabled = false;
+  // Trigger a refresh via StatusMenuVisibleCarPlay + update cached state? No, confirm is open so onStatusChange defers;
+  // directly exercise apply when device is already connected via load completing while modal is open:
+  confirm("cancel");
+  // Now test real confirm("apply") skipping aaConnect when a concurrent load marks device connected!
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  // Start a fresh load? Even simpler: mutate active device state as if in-flight load() completed while confirm was open.
+  // Re-open after StatusMenuVisibleCarPlay to verify wired CarPlay status tracking too:
+  confirm("cancel");
+  sysAppMock._messageTable.StatusMenuCarPlayWifi({params: {payload: {appName: "carplay", appStatus: "Unavailable"}}});
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: false,
+    hfpDeviceId: 0,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+  });
+  sysAppMock._messageTable.StatusMenuVisibleCarPlay({params: {payload: {appName: "carplay", state: "Visible"}}});
+  assert.ok(devCb, "StatusMenuVisibleCarPlay(Visible) must trigger live reload");
+  // While load() is in flight (devCb pending), test confirm("apply") skipping aaConnect if devCb marks device connected!
+  const pendingLoadCb = devCb;
+  devCb = null;
+  // First resolve with carplayActive=true, connected=false, open confirm, then fire a second load marking connected=true:
+  pendingLoadCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: true,
+    hfpDeviceId: 0,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+  });
+  // Trigger StatusMenu(Available) BEFORE opening confirm so load() is in flight while confirm opens!
+  sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+  assert.ok(devCb);
+  const inflightCb = devCb;
+  devCb = null;
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
+  assert.equal(modal.props.title, "Switch to Android Auto?");
+  // In-flight load resolves showing device 3 is already connected while confirm is open:
+  inflightCb({
+    ok: true,
+    aaActive: true,
+    carplayActive: false,
+    hfpDeviceId: 3,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: true}]
+  });
+  confirm("apply");
+  assert.equal(connCalls.length, connBeforeStaleApply, "Confirm apply must re-check findDev and skip aaConnect if already connected");
+
+  // D) pollActivation timeout (10 polls / 15 s deadline) dismisses Connecting scrim and shows "Unable to connect".
+  sysAppMock._messageTable.StatusMenuVisibleCarPlay({params: {payload: {appName: "carplay", state: "Hidden"}}});
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: false,
+    hfpDeviceId: 0,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+  });
+  devSubPage.ctrl.selectCallback(devSubPage.ctrl, "connect");
+  connCalls.at(-1)[1]({ok: true, id: 3, switched: false});
+  for (let attempt = 1; attempt <= 10; attempt += 1) {
+    devCb = null;
+    // Trigger immediate poll via StatusMenu(Available) (or timer):
+    sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Available"}}}});
+    assert.ok(devCb, `pollActivation attempt ${attempt} must query aaDevices`);
+    devCb({
+      ok: true,
+      aaActive: false,
+      carplayActive: false,
+      hfpDeviceId: 0,
+      devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+    });
+  }
+  assert.equal(modal.props.title, "Unable to connect", "pollActivation timeout after 10 attempts must show Unable to connect");
+  confirm("done");
+  assert.equal(modal, null);
+  fw.sendEventToMmui("common", "Global.GoBack");
+  settle();
+  fw.sendEventToMmui("common", "Global.GoBack");
+  settle();
+
+  // E) !stateFresh cached frame-0 click: re-opening AA menu renders synchronously from cache,
+  //    tapping device -> Connect BEFORE initial load() completes queries fresh aaDevices and prompts
+  //    "Switch to Android Auto?" if CarPlay became active while closed!
+  devCb = null;
+  devListCtrl.properties.selectCallback(devListCtrl, "oc_aa_devices");
+  settle();
+  assert.ok(devCb, "Initial load() should be in flight");
+  // Do NOT resolve initial load() yet; open Pixel 7a Pro from cached frame-0 list and tap Connect!
+  pages.at(-1).ctrl.selectCallback(pages.at(-1).ctrl, "dev:3");
+  settle();
+  const cachedSubPage = pages.at(-1);
+  devCb = null;
+  cachedSubPage.ctrl.selectCallback(cachedSubPage.ctrl, "connect");
+  assert.ok(devCb, "Connect while !stateFresh must issue fresh aaDevices check before deciding prompt");
+  assert.equal(cachedSubPage.ctrl.dataList.items[0].disabled, true, "Connect row must disable visually while pre-connect check runs");
+  devCb({
+    ok: true,
+    aaActive: false,
+    carplayActive: true,
+    hfpDeviceId: 0,
+    devices: [{id: 3, name: "Pixel 7a Pro", mac: "74:74:46:B0:ED:51", wcp: false, connected: false}]
+  });
+  assert.equal(modal.props.title, "Switch to Android Auto?", "Fresh check discovering CarPlay active must prompt confirmation");
   confirm("cancel");
   fw.sendEventToMmui("common", "Global.GoBack");
   settle();
   fw.sendEventToMmui("common", "Global.GoBack");
   settle();
 
-  // Detach restores exact stock disabled state for Applications -> Android Auto (Unavailable -> true).
+  // Detach restores exact stock disabled state for Applications -> Android Auto (Unavailable -> true)
+  // and restores StatusMenuCarPlayWifi / StatusMenuVisibleCarPlay handlers cleanly.
   sysAppMock._messageTable.StatusMenu({params: {payload: {statusMenu: {appName: "androidauto", appStatus: "Unavailable"}}}});
   detachSys();
   assert.equal(appAaItem.disabled, true);
+  assert.equal(sysAppMock._messageTable.StatusMenuCarPlayWifi, origCpWifiHandler);
+  assert.equal(sysAppMock._messageTable.StatusMenuVisibleCarPlay, origCpWiredHandler);
 
   // Hidden androidauto (Services toggle off) must NOT be enabled by attachSystem.
   const hiddenAa = {appData: {appName: "androidauto"}, disabled: true};

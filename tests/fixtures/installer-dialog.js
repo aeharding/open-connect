@@ -58,8 +58,8 @@ for(const event of ['Global.StartHelp','Global.StartExamples']){
  assert.equal(x.fw.common.handleControllerEvent,x.oldInput);assert.equal(x.fw.common.getCommonTransitionData,x.oldTransition);
  for(const key of Object.keys(home.messages))assert.equal(x.fw.common._messageTable[key],home.messages[key]);
 }
-// message(..., initialFocus): valid non-negative integers pass through; NaN / negative / float fall back to 0.
-for(const [arg,expected] of [[1,1],[0,0],[NaN,0],[-1,0],[1.5,0],[undefined,0]]){
+// message(..., initialFocus): valid non-negative finite integers pass through; NaN / Infinity / negative / float fall back to 0.
+for(const [arg,expected] of [[1,1],[0,0],[NaN,0],[Infinity,0],[-1,0],[1.5,0],[undefined,0]]){
  const c=ui.message(f.fw,'Confirm','Body',{button1:{label:'Cancel',appData:'cancel'},button2:{label:'OK',appData:'ok'}},()=>{},arg);
  assert.equal(typeof c,'function');assert.equal(f.dialog.props.initialFocus,expected);c();
 }

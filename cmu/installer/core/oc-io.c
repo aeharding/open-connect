@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -125,12 +126,29 @@ int oc_poll_in(int fd, int timeout_ms) {
     }
 }
 int oc_poll_hup(int fd) {
-    struct pollfd p; p.fd=fd; p.events=0; p.revents=0;
+    struct pollfd p;
+    p.fd=fd;
+    p.events=POLLIN|POLLHUP|POLLERR;
+#ifdef POLLRDHUP
+    p.events|=POLLRDHUP;
+#endif
+    p.revents=0;
     for (;;) {
         int r=poll(&p,1,0);
         if (r<0 && errno==EINTR) continue;
         if (r<=0) return 0;
-        return (p.revents&(POLLHUP|POLLERR|POLLNVAL))?1:0;
+#ifdef POLLRDHUP
+        if (p.revents&(POLLRDHUP|POLLHUP|POLLERR|POLLNVAL)) return 1;
+#else
+        if (p.revents&(POLLHUP|POLLERR|POLLNVAL)) return 1;
+#endif
+        if (p.revents&POLLIN) {
+            char b=0;
+            ssize_t nr=recv(fd,&b,1,MSG_PEEK|MSG_DONTWAIT);
+            if (nr==0) return 1;
+            if (nr<0 && errno!=EAGAIN && errno!=EWOULDBLOCK && errno!=EINTR && errno!=ENOTSOCK) return 1;
+        }
+        return 0;
     }
 }
 long oc_dup2(int oldfd, int newfd) { return dup2(oldfd,newfd)<0?-errno:0; }
@@ -389,12 +407,14 @@ int oc_poll_in(int fd, int timeout_ms) {
 }
 int oc_poll_hup(int fd) {
     struct { int fd; short events; short revents; } p;
-    p.fd=fd; p.events=0; p.revents=0;
+    /* POLLRDHUP (0x2000) detects peer TCP FIN (TCP_CLOSE_WAIT) on Linux tcpsvd sockets;
+     * ignored on pipes while POLLHUP(16)|POLLERR(8)|POLLNVAL(32) still report hangup. */
+    p.fd=fd; p.events=0x2000; p.revents=0;
     for (;;) {
         long r=oc_syscall4(168,(long)&p,1,0,0);
         if (r==-4) continue;
         if (r<=0) return 0;
-        return (p.revents&(16|8|32))?1:0;
+        return (p.revents&(0x2000|16|8|32))?1:0;
     }
 }
 long oc_dup2(int oldfd, int newfd) { return oc_syscall4(63,oldfd,newfd,0,0); }

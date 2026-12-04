@@ -3127,6 +3127,7 @@ static void *wireless_supervisor_main(void *arg) {
     oc_sup_state_t st;
     oc_aa_zero(&st, sizeof(st));
     st.pty_fd = -1;
+    __atomic_store_n(&g_wired_seen_clear_manual, 0, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_wlock);
     st.bt_add_need_unlock = g_bt_add_unlock_pending;
     g_bt_add_held = st.bt_add_need_unlock ? 1 : 0;

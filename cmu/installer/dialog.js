@@ -180,6 +180,7 @@ var OpenConnectInstaller = (function () {
           text1: text,
           initialFocus:
             typeof initialFocus === "number" &&
+            isFinite(initialFocus) &&
             initialFocus >= 0 &&
             Math.floor(initialFocus) === initialFocus
               ? initialFocus

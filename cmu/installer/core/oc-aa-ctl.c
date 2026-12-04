@@ -429,7 +429,7 @@ static int aa_fetch_paired(OcAaDev *devs, unsigned max_devs) {
     return aa_parse_paired_resp(aa_mon_buf, devs, max_devs);
 }
 
-int oc_aa_ctl_handle(const char *session_dir, const char *action, const char *id_str) {
+int oc_aa_ctl_handle(const char *token_path, const char *action, const char *id_str) {
     if (oc_equal(action, "devices")) {
         OcAaDev devs[12];
         int count = aa_fetch_paired(devs, 12u);
@@ -473,7 +473,7 @@ int oc_aa_ctl_handle(const char *session_dir, const char *action, const char *id
     if (oc_equal(action, "disconnect")) {
         /* Single-flight lock prevents racing concurrent connect/disconnect calls. */
         int lock_fd = -1;
-        int lrc = aa_ctl_try_lock(session_dir, &lock_fd);
+        int lrc = aa_ctl_try_lock(token_path, &lock_fd);
         if (lrc <= 0) {
             return aa_write(lrc == 0 ? "{\"ok\":false,\"error\":\"busy\"}\n"
                                      : "{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
@@ -482,19 +482,19 @@ int oc_aa_ctl_handle(const char *session_dir, const char *action, const char *id
          * wireless.c closes TCP :5277 / 0xaa02 and latches manual-disconnect
          * hold WITHOUT calling jciBCA.DisconnectAll (which would drop active
          * Bluetooth HFP phone calls). Sleep-then-poll within 8 s XHR budget
-         * (4 x (<=150 ms sleep + 800 ms D-Bus timeout) <= 3.8 s). */
+         * (8 x (<=250 ms sleep + 500 ms D-Bus timeout) <= 6.0 s). */
         int sig_ok = aa_dbus_signal("disconnect", (unsigned)id, "");
         if (!sig_ok) {
             aa_ctl_unlock(lock_fd);
             return aa_write("{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
         }
         unsigned poll_ms = aa_poll_ms();
-        if (poll_ms > 150u) poll_ms = 150u;
+        if (poll_ms > 250u) poll_ms = 250u;
         int torn_down = 0;
         int saw_active = 0;
-        for (unsigned t = 0; t < 4u; ++t) {
+        for (unsigned t = 0; t < 8u; ++t) {
             oc_sleep_ms(poll_ms);
-            int act = aa_query_aa_active_to("--reply-timeout=800");
+            int act = aa_query_aa_active_to("--reply-timeout=500");
             if (act == 0) { torn_down = 1; break; }
             if (act == 1) saw_active = 1;
         }
@@ -508,7 +508,7 @@ int oc_aa_ctl_handle(const char *session_dir, const char *action, const char *id
 
     if (oc_equal(action, "connect")) {
         int lock_fd = -1;
-        int lrc = aa_ctl_try_lock(session_dir, &lock_fd);
+        int lrc = aa_ctl_try_lock(token_path, &lock_fd);
         if (lrc <= 0) {
             return aa_write(lrc == 0 ? "{\"ok\":false,\"error\":\"busy\"}\n"
                                      : "{\"ok\":false,\"error\":\"connect_failed\"}\n");

@@ -124,7 +124,7 @@ int oc_poll_hup(int fd);
 long oc_dup2(int oldfd, int newfd);
 long oc_execve(const char *path, char *const argv[], char *const envp[]);
 void oc_exit(int code);
-int oc_aa_ctl_handle(const char *session_dir, const char *action, const char *id_str);
+int oc_aa_ctl_handle(const char *token_path, const char *action, const char *id_str);
 int oc_split_parent_leaf(const char *path, char *parent, unsigned cap, const char **leaf_out);
 long oc_mkdir(int fd, const char *name, unsigned mode);
 long oc_unlink(int fd, const char *name);

@@ -1392,9 +1392,7 @@ esac
             #    GetStatusMenuInfo reports false (early break).
             calls_log.unlink(missing_ok=True)
             aa_disc.unlink(missing_ok=True)
-            hdr, data = post(
-                sess / "token", f"{tok}|-|aa|disconnect|3|-", {"OC_HOST_POLL_MS": "1"}
-            )
+            hdr, data = post(sess / "token", f"{tok}|-|aa|disconnect|3|-", {"OC_HOST_POLL_MS": "1"})
             self.assertEqual(data, {"ok": True, "id": 3})
             logged = calls_log.read_text()
             self.assertIn("com.jci.aapa.OpenConnectCtl string:disconnect uint32:3 string:", logged)
@@ -1411,7 +1409,7 @@ esac
                 {"OC_HOST_POLL_MS": "1", "MOCK_DISC_STICKY": "1"},
             )
             self.assertEqual(data, {"ok": False, "error": "disconnect_timeout"})
-            self.assertEqual(calls_log.read_text().count("com.jci.aapa.GetStatusMenuInfo"), 4)
+            self.assertEqual(calls_log.read_text().count("com.jci.aapa.GetStatusMenuInfo"), 8)
             hdr, data = post(
                 sess / "token",
                 f"{tok}|-|aa|disconnect|3|-",
@@ -1427,6 +1425,7 @@ esac
 
             # 3c. Single-flight aa-ctl.lock rejects concurrent connect/disconnect with busy.
             import fcntl
+            import socket
 
             lock_path = sess / "aa-ctl.lock"
             with open(lock_path, "wb") as lf:
@@ -1435,6 +1434,65 @@ esac
                 self.assertEqual(data, {"ok": False, "error": "busy"})
                 hdr, data = post(sess / "token", f"{tok}|-|aa|disconnect|3|-")
                 self.assertEqual(data, {"ok": False, "error": "busy"})
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 3d. Real loopback TCP client close (browser xhr.abort -> TCP FIN / CLOSE_WAIT)
+            #     is detected by oc_poll_hup(1), aborting aa|connect early without emitting
+            #     OpenConnectCtl("connect") and releasing aa-ctl.lock cleanly.
+            calls_log.unlink(missing_ok=True)
+            hfp_conn.unlink(missing_ok=True)
+            hfp_polls.unlink(missing_ok=True)
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            port = srv_sock.getsockname()[1]
+            cli_sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            acc_sock, _ = srv_sock.accept()
+            srv_sock.close()
+            try:
+                body = f"{tok}|-|aa|connect|3|-"
+                req = (
+                    f"POST /control HTTP/1.0\r\n"
+                    f"Content-Type: text/plain\r\n"
+                    f"Content-Length: {len(body)}\r\n\r\n{body}"
+                ).encode()
+                abort_env = {
+                    **env,
+                    "OC_HOST_POLL_MS": "50",
+                    "MOCK_AA_ACTIVE": "false",
+                    "MOCK_CP_ACTIVE": "false",
+                    "MOCK_HFP_STATE": "6",
+                    "MOCK_HFP_ID": "0",
+                    "MOCK_HFP_FAIL": "1",
+                }
+                proc = subprocess.Popen(
+                    [str(api), str(sess / "token")],
+                    stdin=acc_sock.fileno(),
+                    stdout=acc_sock.fileno(),
+                    stderr=subprocess.PIPE,
+                    env=abort_env,
+                )
+                acc_sock.close()
+                cli_sock.sendall(req)
+                # Read HTTP 200 header (matching Opera 12), then abort via TCP FIN close().
+                hdr_bytes = b""
+                cli_sock.settimeout(5)
+                while b"\r\n\r\n" not in hdr_bytes:
+                    chunk = cli_sock.recv(512)
+                    if not chunk:
+                        break
+                    hdr_bytes += chunk
+                self.assertIn(b"200 OK", hdr_bytes)
+                cli_sock.close()
+                proc.wait(timeout=5)
+                if proc.stderr:
+                    proc.stderr.close()
+            finally:
+                cli_sock.close()
+            self.assertNotIn("OpenConnectCtl string:connect", calls_log.read_text())
+            # Lock must be immediately free after aborted connect exits.
+            with open(lock_path, "wb") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
             # 4. Failure & security edge cases (B4, B5, I1, I2, I6):

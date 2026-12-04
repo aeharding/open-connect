@@ -1579,6 +1579,7 @@ var OpenConnectSettings = (function () {
         return;
       }
       if (busy || wait || dismiss || !current()) {
+        stateFresh = false;
         needReload = true;
         return;
       }
@@ -1861,16 +1862,28 @@ var OpenConnectSettings = (function () {
             liveCtrl.updateItems(0, rows.length - 1);
           }
           liveCtrl.focussedItem = focus;
-          if (!moving && isFn(liveCtrl._showFocus)) {
-            liveCtrl._showFocus(focus);
-          }
         }
-        if (!moving && isFn(page.handleControllerEvent)) {
-          if (!liveCtrl._hasFocus && rows.some(function (r) { return !r.disabled; })) {
-            page.handleControllerEvent("acceptFocusInit");
+        if (!moving) {
+          var mode =
+            fw.multicontroller && isFn(fw.multicontroller.getMode)
+              ? fw.multicontroller.getMode()
+              : null;
+          if (isFn(page.handleControllerEvent)) {
+            if (!liveCtrl._hasFocus && rows.some(function (r) { return !r.disabled; })) {
+              page.handleControllerEvent("acceptFocusInit");
+            }
+            if (mode) {
+              page.handleControllerEvent(mode);
+            }
           }
-          if (fw.multicontroller && isFn(fw.multicontroller.getMode)) {
-            page.handleControllerEvent(fw.multicontroller.getMode());
+          if (
+            !unchanged &&
+            rows[focus] &&
+            !rows[focus].disabled &&
+            mode === "controllerActive" &&
+            isFn(liveCtrl._showFocus)
+          ) {
+            liveCtrl._showFocus(focus);
           }
         }
         return true;
@@ -2061,6 +2074,7 @@ var OpenConnectSettings = (function () {
             var activeNow =
               targetConnected || (!wasAaActive && !!res2.aaActive && !otherConnected && hfpMatches);
             if (activeNow) {
+              gen += 1;
               busy = false;
               clearRefresh();
               endWait(handle);
@@ -2072,6 +2086,7 @@ var OpenConnectSettings = (function () {
             }
           }
           if (attempt >= 10 || (deadline > 0 && Date.now() >= deadline)) {
+            gen += 1;
             busy = false;
             clearRefresh();
             endWait(handle);
@@ -2121,13 +2136,8 @@ var OpenConnectSettings = (function () {
           busy = false;
           clearRefresh();
           endWait(handle);
-          if (res && res.error === "hfp_timeout" && state) {
-            state.carplayActive = false;
-            if (aaCachedState) {
-              aaCachedState.carplayActive = false;
-            }
-            needReload = true;
-          }
+          stateFresh = false;
+          needReload = true;
           render(false);
           showConnectError();
           return;
@@ -2313,6 +2323,7 @@ var OpenConnectSettings = (function () {
           clearRefresh();
           cancelReq();
           busy = true;
+          render(false);
           var doneF = false;
           var reqF = store.aaDevices(function (resF) {
             doneF = true;
@@ -2342,11 +2353,14 @@ var OpenConnectSettings = (function () {
             }
             render(false);
             if (selectedDevId !== devId) {
+              flushDeferred();
               return;
             }
             var latestF = findDev(devId);
             if (latestF && !latestF.connected) {
               promptOrConnect(latestF);
+            } else {
+              flushDeferred();
             }
           });
           if (!doneF) {
@@ -2881,6 +2895,19 @@ var OpenConnectSettings = (function () {
     }
 
     var inStatus = false;
+    var cpWifiAvail = false;
+    var cpWiredAvail = false;
+    var undoCpWifi = null;
+    var undoCpWired = null;
+    function notifyCarPlayStatus() {
+      var activeCp = cpWifiAvail || cpWiredAvail;
+      if (aaCachedState) {
+        aaCachedState.carplayActive = activeCp;
+      }
+      if (isFn(aaStatusListener)) {
+        aaStatusListener("carplay", activeCp);
+      }
+    }
     function wrapStatus(orig) {
       return function (msg) {
         if (inStatus) {
@@ -2902,18 +2929,12 @@ var OpenConnectSettings = (function () {
                 });
               }
             }
-          } else if (sm && sm.appName === "carplay" && aaCachedState) {
-            aaCachedState.carplayActive = sm.appStatus === "Available";
           }
           var r = orig.apply(this, arguments);
           if (sm && sm.appName === "androidauto") {
             applyAppsAaRow();
             if (isFn(aaStatusListener)) {
               aaStatusListener("androidauto", sm.appStatus === "Available");
-            }
-          } else if (sm && sm.appName === "carplay") {
-            if (isFn(aaStatusListener)) {
-              aaStatusListener("carplay", sm.appStatus === "Available");
             }
           }
           return r;
@@ -2928,6 +2949,30 @@ var OpenConnectSettings = (function () {
     }
     if (app._messageTable && isFn(app._messageTable.StatusMenu)) {
       undoMsgTable = replace(app._messageTable, "StatusMenu", wrapStatus(app._messageTable.StatusMenu));
+    }
+    if (app._messageTable && isFn(app._messageTable.StatusMenuCarPlayWifi)) {
+      var origCpWifi = app._messageTable.StatusMenuCarPlayWifi;
+      undoCpWifi = replace(app._messageTable, "StatusMenuCarPlayWifi", function (msg) {
+        var r = origCpWifi.apply(this, arguments);
+        var p = msg && msg.params && msg.params.payload;
+        if (p && p.appName === "carplay") {
+          cpWifiAvail = p.appStatus === "Available";
+          notifyCarPlayStatus();
+        }
+        return r;
+      });
+    }
+    if (app._messageTable && isFn(app._messageTable.StatusMenuVisibleCarPlay)) {
+      var origCpWired = app._messageTable.StatusMenuVisibleCarPlay;
+      undoCpWired = replace(app._messageTable, "StatusMenuVisibleCarPlay", function (msg) {
+        var r = origCpWired.apply(this, arguments);
+        var p = msg && msg.params && msg.params.payload;
+        if (p && p.appName === "carplay") {
+          cpWiredAvail = p.state === "Visible";
+          notifyCarPlayStatus();
+        }
+        return r;
+      });
     }
 
     applyAppsAaRow();
@@ -2951,6 +2996,14 @@ var OpenConnectSettings = (function () {
       if (undoMsgTable) {
         undoMsgTable();
         undoMsgTable = null;
+      }
+      if (undoCpWifi) {
+        undoCpWifi();
+        undoCpWifi = null;
+      }
+      if (undoCpWired) {
+        undoCpWired();
+        undoCpWired = null;
       }
       masterItem.disabled = stockDisabled;
       var tmplt = currentTemplate();

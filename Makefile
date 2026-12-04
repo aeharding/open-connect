@@ -194,7 +194,7 @@ $(OUT)/touch-disable.so: $(OUT)/touch-disable.o $(OUT)/aeabi-mem.o $(OUT)/touch-
 	    --no-as-needed "$(OUT)/touch-stubs/svc-com-jci-cpp-devices.so" "$(OUT)/touch-stubs/libdl.so.2"; \
 	mv "$@.tmp" "$@"
 
-$(OUT)/carplay-touch.o: cmu/features/carplay/touch.c | $(OUT)
+$(OUT)/carplay-touch.o: cmu/features/carplay/touch.c cmu/features/common/touch-resample.h | $(OUT)
 	$(CLANG) $(NATIVE_FLAGS) -fno-builtin -c "$<" -o "$@"
 
 $(OUT)/carplay-touch.so: $(OUT)/carplay-touch.o $(OUT)/aeabi-mem.o $(OUT)/touch-stubs/libCoreUtils.so $(OUT)/touch-stubs/libAirPlay.so $(OUT)/touch-stubs/libdl.so.2 $(OUT)/touch-stubs/libpthread.so.0

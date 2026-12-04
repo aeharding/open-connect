@@ -84,6 +84,7 @@ nav = [
       { "Firmware 74 integration" = "cmu/firmware74.md" },
       { "Wireless CarPlay" = "cmu/wireless-carplay.md" },
       { "Wireless Android Auto" = "cmu/wireless-android-auto.md" },
+      { "Wireless RE & diagnostics" = "cmu/wireless-diagnostics.md" },
       { "Factory Reset" = "cmu/factory-reset.md" }
     ] }
   ] }

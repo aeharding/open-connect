@@ -153,6 +153,8 @@ static screen_stream_process_data_fn real_screen_stream_process_data;
  *   1. g_post_lock  (serializes touch HIDDevicePostReport & HIDDeregisterDevice)
  *   2. libAirPlay httpQueue (entered inside real_ap_send_cmd)
  *   3. g_lock       (leaf mutex: state updates & condvar only; never calls AirPlay)
+ *   Independent leaf mutex:
+ *   - g_tos_lock    (guards g_tos_cache & AC_VO socket tagging; never nested with g_lock)
  */
 static oc_mutex_t g_post_lock;
 static oc_mutex_t g_lock;
@@ -243,7 +245,6 @@ typedef struct {
 typedef struct {
     int fd;
     uint16_t hits;
-    uint8_t verdict; /* 1 = tagged by us, 0 = ineligible */
 } oc_tos_cache_entry_t;
 
 static oc_touch_diag_t g_diag;
@@ -1120,9 +1121,12 @@ static void *resampler_main(void *arg) {
                     g_rs_emits++;
                     g_rs_missed = 0u;
                     g_rs_last_emit_us = emit_ts_us;
-                } else if (g_rs_active) {
-                    g_rs_missed = 1u;
-                    g_rs_idle_wait = 0u;
+                } else {
+                    for (int s = 0; s < 2; ++s) {
+                        g_rs_slots[s].dirty = 0u;
+                    }
+                    g_rs_missed = 0u;
+                    g_rs_idle_wait = 1u;
                 }
             }
             (void)pthread_mutex_unlock(&g_lock);
@@ -1182,6 +1186,19 @@ static void invalidate_tos_cache(void) {
     (void)__atomic_add_fetch(&g_tos_epoch, 1u, __ATOMIC_RELEASE);
 }
 
+static void evict_tos_cache_fd(int fd) {
+    if (fd < 0 || __atomic_load_n(&g_sync_state, __ATOMIC_ACQUIRE) != 2) return;
+    (void)pthread_mutex_lock(&g_tos_lock);
+    for (uint32_t i = 0u; i < g_tos_cache_count; ++i) {
+        if (g_tos_cache[i].fd == fd) {
+            g_tos_cache_count--;
+            g_tos_cache[i] = g_tos_cache[g_tos_cache_count];
+            break;
+        }
+    }
+    (void)pthread_mutex_unlock(&g_tos_lock);
+}
+
 static void maybe_tag_touch_ac_vo(int fd) {
     if (fd < 0 || __atomic_load_n(&g_touch_dev, __ATOMIC_ACQUIRE) == NULL) return;
     oc_carplay_touch_init();
@@ -1206,16 +1223,13 @@ static void maybe_tag_touch_ac_vo(int fd) {
     }
     int rc = touch_tag_ac_vo(fd);
     if (rc == 1 || rc == 0) {
-        uint8_t verdict = (rc == 1) ? 1u : 0u;
         if (slot >= 0) {
-            g_tos_cache[slot].verdict = verdict;
             g_tos_cache[slot].hits = 0u;
         } else {
             uint32_t idx = (g_tos_cache_count < OC_TOS_CACHE_CAP)
                 ? g_tos_cache_count++
                 : (OC_TOS_CACHE_CAP - 1u);
             g_tos_cache[idx].fd = fd;
-            g_tos_cache[idx].verdict = verdict;
             g_tos_cache[idx].hits = 0u;
         }
         if (rc == 1) {
@@ -1252,8 +1266,9 @@ int SocketWriteData(int fd, void *io_array, int *io_count) {
         maybe_tag_touch_ac_vo(fd);
     }
     int rc = fn(fd, io_array, io_count);
-    if (rc != 0 && fd >= 0) {
-        invalidate_tos_cache();
+    /* Ignore normal non-blocking EAGAIN (11) / CoreUtils kWouldBlockErr (-6722); evict only failed fd. */
+    if (rc != 0 && rc != 11 && rc != -6722 && fd >= 0) {
+        evict_tos_cache_fd(fd);
     }
     return rc;
 }
@@ -1646,14 +1661,6 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
 
     if (rs_live) {
         if (is_pure_move) {
-            if (g_in_move) {
-                int32_t diff = (int32_t)(enter_ms - g_last_in_ms);
-                if (diff > 0) {
-                    uint32_t gap = (uint32_t)diff;
-                    if (gap > g_diag.in_gap_max_ms) g_diag.in_gap_max_ms = gap;
-                    if (gap >= 50u) g_diag.in_gap_gt50++;
-                }
-            }
             int start_move = 0;
             int any_dirty = 0;
             uint16_t cand_x[2] = {0u, 0u};
@@ -1673,12 +1680,25 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
             copy_bytes(g_rs_template, buf, out_len);
             g_rs_len = (uint8_t)out_len;
             g_rs_tip_mask = tip_mask;
-            g_in_move = 1u;
-            g_last_in_ms = enter_ms;
+            if (start_move || any_dirty) {
+                if (g_in_move) {
+                    int32_t diff = (int32_t)(enter_ms - g_last_in_ms);
+                    if (diff > 0) {
+                        uint32_t gap = (uint32_t)diff;
+                        if (gap > g_diag.in_gap_max_ms) g_diag.in_gap_max_ms = gap;
+                        if (gap >= 50u) g_diag.in_gap_gt50++;
+                    }
+                }
+                g_in_move = 1u;
+            }
+            uint32_t lock_ms = touch_now_ms();
+            if (g_in_move) {
+                g_last_in_ms = lock_ms;
+            }
 
             if (start_move && g_inflight == 0u) {
                 uint32_t snap_gen = g_generation;
-                maybe_dirty_stall_diag_locked(enter_ms);
+                maybe_dirty_stall_diag_locked(lock_ms);
                 (void)pthread_mutex_unlock(&g_lock);
                 int rc_first = post_touch_report_serialized(post_fn, dev, buf, out_len, 1, 1);
                 (void)pthread_mutex_lock(&g_lock);
@@ -1698,10 +1718,12 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
                         g_rs_missed = 0u;
                         g_rs_idle_wait = 0u;
                         (void)pthread_cond_signal(&g_rs_cond);
-                    } else if (g_rs_active) {
-                        g_rs_missed = 1u;
-                        g_rs_idle_wait = 0u;
-                        (void)pthread_cond_signal(&g_rs_cond);
+                    } else {
+                        for (int s = 0; s < 2; ++s) {
+                            g_rs_slots[s].dirty = 0u;
+                        }
+                        g_rs_missed = 0u;
+                        g_rs_idle_wait = 1u;
                     }
                 }
                 (void)pthread_mutex_unlock(&g_lock);
@@ -1718,7 +1740,7 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
                                                            g_rs_phase_us);
                 (void)pthread_cond_signal(&g_rs_cond);
             }
-            maybe_dirty_stall_diag_locked(enter_ms);
+            maybe_dirty_stall_diag_locked(lock_ms);
             (void)pthread_mutex_unlock(&g_lock);
             (void)pthread_mutex_unlock(&g_post_lock);
             return 0;
@@ -1819,17 +1841,26 @@ int HIDDevicePostReport(void *dev, const void *report, size_t len) {
                     }
                 }
             }
+            int trans_need_tick = 0;
+            for (int s = 0; s < 2; ++s) {
+                if ((tip_mask & (1u << s)) && g_rs_slots[s].active &&
+                    (oc_rs_finger_is_streaming(&g_rs_slots[s], now_us) || g_rs_slots[s].dirty)) {
+                    trans_need_tick = 1;
+                }
+            }
             copy_bytes(g_rs_template, buf, out_len);
             g_rs_len = (uint8_t)out_len;
             g_rs_tip_mask = tip_mask;
             g_rs_missed = 0u;
-            g_rs_idle_wait = 0u;
+            g_rs_idle_wait = trans_need_tick ? 0u : 1u;
             g_rs_next_tick_us = oc_rs_pll_next_tick_us(&g_rs_pll, now_us + 6000ULL,
                                                        g_rs_phase_us);
             g_rs_active = 1u;
             rs_commit_trans = 1;
             rs_trans_gen = g_generation;
-            (void)pthread_cond_signal(&g_rs_cond);
+            if (!g_rs_idle_wait) {
+                (void)pthread_cond_signal(&g_rs_cond);
+            }
         } else {
             for (int s = 0; s < 2; ++s) {
                 if ((g_prev_tip_mask & (1u << s)) && g_rs_slots[s].active) {

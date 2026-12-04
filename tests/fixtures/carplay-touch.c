@@ -1740,24 +1740,24 @@ static void run_resample_live(const char *diag_path, const char *diag_tmp) {
     }
     assert(pthread_join(worker, NULL) == 0);
 
-    /* Phase 1: Register 800x480 MT device, lock 60 Hz PLL, and run 50 Hz -> 60 Hz 2-finger drag. */
+    /* Phase 1: Register 800x480 MT device, wait deterministically for SetDelegate gen=4,
+     * lock 60 Hz PLL, and run 50 Hz -> 60 Hz 2-finger drag. */
     void *mt_dev = (void *)0xA109;
     register_mt_device(mt_dev);
     g_sym_set_del(g_session_ptr, (const void *)0xD090);
     reset_counts();
     set_send_mode(0, 1); /* auto-complete */
     char buf[768];
-    /* Snapshot baseline up count after Phase B's concurrent SetDelegate stress. */
-    usleep(30000);
-    assert(read_diag_text(diag_path, diag_tmp, buf, sizeof(buf)));
+    /* Phase B invoked SetDelegate 3 times (i=12,25,38) + 1 here -> gen == 4u deterministically. */
+    wait_diag_kv(diag_path, diag_tmp, "gen", 4u, 1000, buf, sizeof(buf));
     uint32_t up_base = must_diag_u32(buf, "up");
 
-    /* Feed real-time ~16 ms video frames to reliably lock the 60 Hz PLL even under CI jitter. */
+    /* Feed real-time ~15 ms video frames (4 ms slack below 19 ms PLL gate) to lock the 60 Hz PLL. */
     uint8_t frame[16] = { 0x67 };
     for (int i = 0; i < 8; ++i) {
         assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), (uint64_t)(i + 1),
                                     NULL, NULL, NULL) == 0);
-        usleep(16000);
+        usleep(15000);
     }
 
     uint8_t f2_down[12] = { 0, 1, 100, 0, 100, 0, 1, 1, 200, 0, 200, 0 };
@@ -1866,6 +1866,26 @@ static void run_resample_live(const char *diag_path, const char *diag_tmp) {
     assert(must_diag_u32(buf, "rs_skif") >= 1u);
     assert(must_diag_u32(buf, "gap_max") >= 10u);
     assert(must_diag_u32(buf, "in") == 0u);
+
+    /* Phase 3b: Immediate send error (rc == -6700) must NOT busy-spin resampler_main! */
+    set_send_mode(-6700, 0);
+    reset_counts();
+    uint8_t err_dn[12] = { 0, 1, 100, 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+    uint8_t err_m1[12] = { 0, 1, 130, 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+    uint8_t err_m2[12] = { 0, 1, 160, 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+    assert(g_sym_post(mt_dev, err_dn, 12) == -6700);
+    usleep(18000);
+    assert(g_sym_post(mt_dev, err_m1, 12) == -6700); /* start_move fails -> must NOT spin */
+    usleep(18000);
+    assert(g_sym_post(mt_dev, err_m2, 12) == 0); /* streaming tick fails once -> parks cleanly */
+    usleep(60000);
+    /* Bounded calls: err_dn + err_m1 + at most 1-2 paced ticks (zero tight spin!). */
+    assert(get_nposted() <= 4);
+    set_send_mode(0, 1);
+    usleep(270000); /* clear OC_TOUCH_DIAG_UP_DEBOUNCE_MS (250 ms) */
+    uint8_t err_up[12] = { 0, 0, 160, 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+    assert(g_sym_post(mt_dev, err_up, 12) == 0);
+    wait_diag_kv(diag_path, diag_tmp, "up", up_base + 3u, 1000, buf, sizeof(buf));
     g_sym_set_resample(0, 10000, 12000u, 10000);
 
     printf("resample_live passed\n");
@@ -1933,15 +1953,30 @@ static void run_touch_ac_vo(const char *diag_path, const char *diag_tmp) {
     assert(g_tos_calls == 5 && g_tos_last_fd == 12);
     pthread_mutex_unlock(&g_m);
 
-    /* 6. SocketWriteData error invalidates cache -> next write to fd 11 re-tags (vo=2). */
+    /* 6. Normal non-blocking EAGAIN (11) / kWouldBlockErr (-6722) must NOT evict cache;
+     * real SocketWriteData error (-1) evicts ONLY the failed fd (leaving fd 10 cached!). */
     pthread_mutex_lock(&g_m);
-    g_swd_rc = -1;
+    g_swd_rc = 11; /* EAGAIN */
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 11);
+    pthread_mutex_lock(&g_m);
+    g_swd_rc = -6722; /* CoreUtils kWouldBlockErr */
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == -6722);
+    pthread_mutex_lock(&g_m);
+    g_swd_rc = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0); /* still cached! */
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 5);
+    g_swd_rc = -1; /* real error on fd 11 -> evicts ONLY fd 11 */
     pthread_mutex_unlock(&g_m);
     assert(g_sym_socket_write_data(11, iov, &ioc) == -1);
     pthread_mutex_lock(&g_m);
     g_swd_rc = 0;
     pthread_mutex_unlock(&g_m);
-    assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    assert(g_sym_socket_write_data(10, iov, &ioc) == 0); /* fd 10 MUST remain cached! */
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0); /* fd 11 evicted -> re-tags (vo=2) */
     pthread_mutex_lock(&g_m);
     assert(g_tos_calls == 6 && g_tos_last_fd == 11);
     pthread_mutex_unlock(&g_m);

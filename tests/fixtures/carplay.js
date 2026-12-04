@@ -970,87 +970,232 @@ f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:30});
 f.advance(3000);
 f.connect(true);assert.equal(f.count(),1,'focusStack-first reverse exit after SourceReconnect->ConnectingDevice does not suppress (R2-B2 #2)');
 
-// Startup Home cancel: pre-connect SendCPSessionState(false) when liveDevice==="" must NOT wipe skipConnectUntil.
-f=fixture();
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:31,params:{payload:{audioSource:'CarPlay'}}});
-f.focus('system');
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:32});
-f.focus('system');
+// P1 #2 (runs under both mock and stock BaseApp/GuiFramework): Stale cached Session 1 CarPlayUI
+// on _focusStackChange must NOT trigger spurious Global.IntentHome or collapse reclaimUntil.
+f=make(false);
+const homeCntStale=()=>f.calls.filter(v=>v[0]==='common'&&v[1]==='Global.IntentHome').length;
+f.connect(true);
+f.native('carplay','CarPlayUI');
 f.session(false);
-f.connect(true);
-assert.equal(f.count(),0,'pre-connect SendCPSessionState(false) does not wipe startup Home-cancel suppression');
-
-// Startup Home cancel: native libjciuiacarplay.so CarPlayUI takeover (lastVideo=1, _browserShown=false)
-// after Home during SourceReconnect(CarPlay) must bounce back via Global.IntentHome (throttled & bounded).
-f=fixture();
-const homeCount=()=>f.calls.filter(v=>v[0]==='common'&&v[1]==='Global.IntentHome').length;
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:33,params:{payload:{audioSource:'CarPlay'}}});
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:31});
 f.focus('system');
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:34});
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:32,params:{payload:{audioSource:'CarPlay'}}});
 f.focus('system');
-f.advance(2000);
-f.connect(true);
-assert.equal(f.count(),0,'ocCarPlay autoshow suppressed');
+f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:33});
+f.focus('system');
+// Stale focusStack([carplay]) arrives before a new ctxtChg, exposing cached Session 1 CarPlayUI.
+f.focus('carplay');
+assert.equal(homeCntStale(),0,'stale cached CarPlayUI on _focusStackChange does not trigger spurious reclaim (P1 #2)');
+// Real native CarPlayUI takeover >3 s later must still bounce back because reclaimUntil was not collapsed.
+f.advance(4000);
 f.fw._browserShown=false;
-f.native('carplay','CarPlayUI');
-assert.equal(homeCount(),1,'native CarPlayUI takeover bounces back via Global.IntentHome even with _browserShown=false');
-// Duplicate ctxtChg/focus within 1 s is throttled.
-f.advance(400);
-f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:35});
-assert.equal(homeCount(),1,'reclaim throttled within 1 s');
-// Retry after 1 s within 3 s post-reclaim window still bounces back.
-f.advance(1100);
-f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:36});
-assert.equal(homeCount(),2,'native retry within 3 s window bounces back');
-// After 3 s post-reclaim window expires, manual long-press Home into CarPlayUI is never fought.
-f.advance(3500);
-f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:37});
-assert.equal(homeCount(),2,'expired reclaim window does not fight later CarPlayUI entry');
-
-// Startup Home cancel: native CarPlayUI arriving BEFORE SendCPSessionState(true) also bounces back,
-// and SendCPSessionState(true) preserves the shrunk 3 s post-reclaim cap (does not re-extend to 6 s).
-f=fixture();
-const homeCount2=()=>f.calls.filter(v=>v[0]==='common'&&v[1]==='Global.IntentHome').length;
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:38,params:{payload:{audioSource:'CarPlay'}}});
-f.focus('system');
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:39});
-f.focus('system');
-f.advance(1000);
-f.fw._browserShown=false;
-f.native('carplay','CarPlayUI');
-assert.equal(homeCount2(),1,'pre-session native CarPlayUI bounces back');
-f.advance(200);
-f.connect(true);
-assert.equal(f.count(),0,'autoshow stays suppressed');
-f.advance(3000);
-f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:40});
-assert.equal(homeCount2(),1,'shrunk 3 s cap not re-extended by SendCPSessionState(true)');
-
-// Startup Home cancel: explicit user SelectCarPlay after pressing Home immediately clears reclaim/skip.
-f=fixture();
-const homeCount3=()=>f.calls.filter(v=>v[0]==='common'&&v[1]==='Global.IntentHome').length;
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:41,params:{payload:{audioSource:'CarPlay'}}});
-f.focus('system');
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:42});
-f.focus('system');
-f.fw.sendEventToMmui('system','SelectCarPlay');
-f.fw._browserShown=false;
-f.native('carplay','CarPlayUI');
-assert.equal(homeCount3(),0,'explicit SelectCarPlay cancels reclaim so manual entry is never bounced');
-
-// Startup Home cancel: never sends Global.IntentHome while reverse camera (backupparking) has focus.
-f=fixture();
-const homeCount4=()=>f.calls.filter(v=>v[0]==='common'&&v[1]==='Global.IntentHome').length;
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:43,params:{payload:{audioSource:'CarPlay'}}});
-f.focus('system');
-f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:44});
-f.focus('system');
-f.native('backupparking','TVMCameraDisplay');
-f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:45});
-assert.equal(homeCount4(),0,'background CarPlayUI during reverse camera never sends Global.IntentHome');
+f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:34});
+f.focus('carplay');
+assert.equal(homeCntStale(),1,'real CarPlayUI takeover after stale focusStack still bounces back (P1 #2)');
 
 }
 backgroundReplay();
+
+// PR #412 startup Home-cancel + native CarPlayUI reclaim regressions
+(function pr412Tests() {
+  const hc = (x) => x.calls.filter(v => v[0] === 'common' && v[1] === 'Global.IntentHome').length;
+
+  // P1 #5: Pre-connect SendCPSessionState(false) when liveDevice==="" while SourceReconnect is on screen
+  // must NOT clear connectingAlert, and after Home must NOT wipe skipConnectUntil.
+  let f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:31,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.session(false);
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:32});
+  f.focus('system');
+  f.session(false);
+  f.connect(true);
+  assert.equal(f.count(),0,'pre-connect SendCPSessionState(false) preserves both connectingAlert and skipConnectUntil (P1 #5)');
+
+  // Native CarPlayUI takeover at t=0 (no prior f.advance) bounces back immediately.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:33,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:34});
+  f.focus('system');
+  f.fw._browserShown = false;
+  f.native('carplay','CarPlayUI');
+  assert.equal(hc(f),1,'reclaim fires cleanly at t=0 without prior advance');
+
+  // Native CarPlayUI takeover with _browserShown=false: 1 s throttle, exact 3 s non-extension cap,
+  // and 3-attempt cap within 3 s window.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:35,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:36});
+  f.focus('system');
+  f.advance(2000);
+  f.connect(true);
+  assert.equal(f.count(),0,'ocCarPlay autoshow suppressed');
+  f.fw._browserShown = false;
+  f.native('carplay','CarPlayUI'); // t=2000 -> #1, reclaimUntil=5000
+  assert.equal(hc(f),1,'native CarPlayUI takeover bounces back via Global.IntentHome even with _browserShown=false');
+  f.advance(400); // t=2400 (<1 s throttle)
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:37});
+  assert.equal(hc(f),1,'reclaim throttled within 1 s');
+  f.advance(1100); // t=3500 -> #2 (reclaimUntil MUST stay 5000, not slide to 6500)
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:38});
+  assert.equal(hc(f),2,'native retry within 3 s window bounces back');
+  f.advance(1000); // t=4500 -> #3 (still < 5000, hits 3-attempt cap)
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:39});
+  assert.equal(hc(f),3,'3rd native retry within 3 s window bounces back');
+  // Test non-extension at t=5500 (between unextended 5000 and hypothetical extended 6500) on a 2-reclaim run.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:40,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:41});
+  f.focus('system');
+  f.advance(2000);
+  f.connect(true);
+  f.native('carplay','CarPlayUI'); // t=2000 -> #1, reclaimUntil=5000
+  f.advance(1500); // t=3500 -> #2 (reclaimUntil stays 5000)
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:42});
+  assert.equal(hc(f),2);
+  f.advance(2000); // t=5500 (> 5000, < 6500)
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:43});
+  assert.equal(hc(f),2,'3 s post-reclaim cap does not slide on retry (blocked at t=5500)');
+
+  // 4th attempt within 3 s is blocked by reclaimCount >= 3 cap.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:44,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:45});
+  f.focus('system');
+  f.advance(1000);
+  f.native('carplay','CarPlayUI'); // t=1000 -> #1, reclaimUntil=4000
+  f.advance(1000); // t=2000 -> #2
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:46});
+  f.advance(1000); // t=3000 -> #3
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:47});
+  assert.equal(hc(f),3,'3rd attempt fires');
+  f.advance(1000); // t=4000 -> expired/capped
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:48});
+  assert.equal(hc(f),3,'4th attempt blocked by cap/expiry');
+  // P1 #3: Delayed SendCPSessionState(true) MUST NOT resurrect exhausted/expired reclaimUntil!
+  f.advance(500); // t=4500 (still inside 60 s skipConnectUntil)
+  f.connect(true);
+  assert.equal(f.count(),0,'autoshow still suppressed');
+  f.advance(1100);
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:49});
+  assert.equal(hc(f),3,'SendCPSessionState(true) does not resurrect expired/exhausted reclaimUntil (P1 #3)');
+
+  // P1 #3b: Throw in fw.sendEventToMmui clears reclaim and delayed SendCPSessionState(true) does not resurrect it.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:50,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:51});
+  f.focus('system');
+  const origSend = f.fw.sendEventToMmui;
+  let threw = false;
+  f.fw.sendEventToMmui = () => { threw = true; throw Error('mmui down'); };
+  f.advance(1000);
+  f.native('carplay','CarPlayUI');
+  assert.equal(threw,true,'reclaim attempted and caught throw');
+  f.fw.sendEventToMmui = origSend;
+  f.advance(200);
+  f.connect(true);
+  f.advance(1200);
+  f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:52});
+  assert.equal(hc(f),0,'SendCPSessionState(true) does not resurrect reclaim cleared by throw (P1 #3)');
+
+  // P1 #4: Synthetic Global.IntentHome MUST NOT pollute inputCount via dialog.js wrapper and break cold-boot firstConnection autoshow.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:53,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:54});
+  f.focus('system');
+  f.advance(1000);
+  f.native('carplay','CarPlayUI'); // synthetic Global.IntentHome fires
+  assert.equal(hc(f),1);
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:55});
+  f.focus('system');
+  f.msg('TimedSbn_CarplaySessionFailure',{}); // startup attempt fails before SendCPSessionState(true)
+  f.advance(1000);
+  f.connect(true); // next real connection on cold boot (firstConnection still true)
+  assert.equal(f.count(),1,'synthetic reclaim Global.IntentHome does not pollute inputCount or break cold-boot autoshow (P1 #4)');
+
+  // Active disconnect (hadLive === true) clears reclaimUntil so subsequent connection is unaffected.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:56,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:57});
+  f.focus('system');
+  f.advance(1000);
+  f.connect(true);
+  f.session(false); // real disconnect (hadLive === true)
+  f.native('carplay','CarPlayUI');
+  assert.equal(hc(f),0,'real disconnect (hadLive===true) clears reclaimUntil');
+
+  // Explicit SelectCarPlay and non-Global carplay events clear reclaim; carplay Global.* does NOT.
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:58,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:59});
+  f.focus('system');
+  f.fw.sendEventToMmui('carplay','Global.GoBack'); // must NOT clear reclaim
+  f.advance(1000);
+  f.native('carplay','CarPlayUI');
+  assert.equal(hc(f),1,'carplay Global.* event does not clear reclaim');
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:60,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:61});
+  f.focus('system');
+  f.fw.sendEventToMmui('carplay','SelectDevice');
+  f.native('carplay','CarPlayUI');
+  assert.equal(hc(f),0,'explicit carplay non-Global event cancels reclaim');
+  f = fixture();
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:62,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:63});
+  f.focus('system');
+  f.fw.sendEventToMmui('system','SelectCarPlay');
+  f.native('carplay','CarPlayUI');
+  assert.equal(hc(f),0,'explicit SelectCarPlay cancels reclaim');
+
+  // P1 #1 & P2 #6: Mixed-state safety guards for backupparking, phone, and mobile911
+  // (including when fw.getCurrentApp()==='carplay' and focusList is null after _waitMsgArray flush).
+  for (const safeApp of ['backupparking','phone','mobile911']) {
+    // Case A: focusList[0].id === safeApp while fw.getCurrentApp() is still 'carplay'
+    f = fixture();
+    f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:64,params:{payload:{audioSource:'CarPlay'}}});
+    f.focus('system');
+    f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:65});
+    f.focus('system');
+    f.fw._currTmpltInstance = {contextInfo:{uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:66}};
+    f.focus(safeApp);
+    f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:67});
+    assert.equal(hc(f),0,'focusList[0]==='+safeApp+' blocks reclaim even when getCurrentApp()===carplay (P1 #1)');
+
+    // Case B: _waitMsgArray non-string flush clears focusList=null while fw._focusStack[0].id === safeApp
+    f = fixture();
+    f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:68,params:{payload:{audioSource:'CarPlay'}}});
+    f.focus('system');
+    f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:69});
+    f.focus('system');
+    f.fw._currTmpltInstance = {contextInfo:{uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:70}};
+    f.fw._focusStack = [{id: safeApp}];
+    f.fw.websockets._doRouteMmuiMsg(undefined); // non-string clears focusList=null
+    f.send({msgType:'ctxtChg',uiaId:'carplay',ctxtId:'CarPlayUI',contextSeq:71});
+    assert.equal(hc(f),0,'fw._focusStack[0]==='+safeApp+' blocks reclaim when focusList is null (P1 #1)');
+  }
+
+  // P2 #7: Backward wall-clock step while reclaimUntil is active clears reclaim instead of extending indefinitely.
+  f = fixture();
+  f.advance(100000);
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'SourceReconnect',contextSeq:72,params:{payload:{audioSource:'CarPlay'}}});
+  f.focus('system');
+  f.send({msgType:'ctxtChg',uiaId:'system',ctxtId:'HomeScreen',contextSeq:73});
+  f.focus('system');
+  f.advance(-90000); // clock steps backward by 90 s (reclaimUntil - now = 150000 > 60000)
+  f.native('carplay','CarPlayUI');
+  assert.equal(hc(f),0,'backward wall-clock step clears reclaim instead of extending window (P2 #7)');
+}());
 if(process.argv[3]) {
   const stock={guiConfig:{testMode:false},log:{addSrcFile(){},debug(){},info(){},warn(){},error(){},writeError(){}}};
   for(const name of ["BaseApp.js","GuiFramework.js"]) {

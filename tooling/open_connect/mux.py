@@ -1,7 +1,7 @@
 """Host-side CLI driver for the Open Connect Bench USB 2.0 Matrix & Isolated 12V ACC board.
 
 Communicates with the plug-in Arduino Nano 3.0 (CH340, 115200 8N1, newline-delimited
-JSON protocol) defined in hardware/bench-usb-mux/ (Rev 2.0 dual-host CMU/Mac mini +
+JSON protocol) defined in hardware/bench-usb-mux/ (Rev 2.0 dual-host CMU/PC +
 3x downstream USB devices + isolated 12V ACC). Dry-run by default; pass --live to
 open the serial port and mutate bench hardware state.
 
@@ -35,7 +35,7 @@ USB_TARGET_MAP = {
     "dev2": ("USB 2", "dev2"),
 }
 
-USB_HOSTS = ("cmu", "mini")
+USB_HOSTS = ("cmu", "pc")
 
 
 class MuxError(RuntimeError):
@@ -243,7 +243,7 @@ def mux_main(
     p_host = sub.add_parser(
         "host",
         parents=[common],
-        help="select active upstream USB host (cmu = Mazda CMU Port 1, mini = Mac mini wired USB)",
+        help="select active upstream USB host (cmu = Mazda CMU Port 1, pc = PC wired USB)",
     )
     p_host.add_argument("target", choices=USB_HOSTS)
     p_host.add_argument(
@@ -262,7 +262,7 @@ def mux_main(
         "--host",
         choices=USB_HOSTS,
         default=None,
-        help="optionally switch upstream host (cmu or mini) atomically with the device switch",
+        help="optionally switch upstream host (cmu or pc) atomically with the device switch",
     )
     p_usb.add_argument(
         "--wait",

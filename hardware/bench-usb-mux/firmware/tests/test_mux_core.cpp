@@ -61,12 +61,12 @@ static void test_host_switch_zero_overlap_and_settle_host_guard() {
   MuxController m;
   char reply[256];
 
-  // 1. While USB=OFF & KAC=OFF, HOST MINI enters SETTLE_HOST (usb_busy=true for 25ms)
+  // 1. While USB=OFF & KAC=OFF, HOST PC enters SETTLE_HOST (usb_busy=true for 25ms)
   //    so a back-to-back USB 1 CANNOT close K2 while K6 is mid-flight!
   m.handle_command("KAC OFF", 50, reply, sizeof(reply));
-  m.handle_command("HOST MINI", 100, reply, sizeof(reply));
+  m.handle_command("HOST PC", 100, reply, sizeof(reply));
   assert(strstr(reply, "\"ok\":true") != nullptr);
-  assert(strstr(reply, "\"host\":\"mini\"") != nullptr);
+  assert(strstr(reply, "\"host\":\"pc\"") != nullptr);
   assert(strstr(reply, "\"usb_busy\":true") != nullptr);
   assert(m.usb_phase() == UsbPhase::SETTLE_HOST);
   assert(m.outputs().host_sel == true);
@@ -83,11 +83,11 @@ static void test_host_switch_zero_overlap_and_settle_host_guard() {
   m.tick(150, true, true, true);
   assert(!m.usb_busy());
   assert(m.usb_current() == UsbChannel::DEV1);
-  assert(m.host_current() == UsbHost::MINI);
+  assert(m.host_current() == UsbHost::PC);
 
-  // 2. Switch host MINI -> CMU while DEV1 is active:
-  //    DISCONNECT_DATA (20ms, K6 stays MINI) -> BLEED_VBUS opens USB_EN=0,
-  //    AND K6 MUST STILL STAY MINI FOR >=20ms (RELAY_RELEASE_MS) so K2 is 100% open
+  // 2. Switch host PC -> CMU while DEV1 is active:
+  //    DISCONNECT_DATA (20ms, K6 stays PC) -> BLEED_VBUS opens USB_EN=0,
+  //    AND K6 MUST STILL STAY PC FOR >=20ms (RELAY_RELEASE_MS) so K2 is 100% open
   //    before K6 flips at 1040ms, leaving 230ms dry settle before SETTLE_VBUS at 1270ms!
   m.handle_command("HOST CMU", 1000, reply, sizeof(reply));
   assert(m.usb_phase() == UsbPhase::DISCONNECT_DATA);
@@ -96,7 +96,7 @@ static void test_host_switch_zero_overlap_and_settle_host_guard() {
   m.tick(1020, true, true, true);
   assert(m.usb_phase() == UsbPhase::BLEED_VBUS);
   assert(m.outputs().usb_en == false);
-  assert(m.outputs().host_sel == true);   // MUST hold MINI while K2 mechanically releases!
+  assert(m.outputs().host_sel == true);   // MUST hold PC while K2 mechanically releases!
 
   m.tick(1039, true, true, true);
   assert(m.outputs().host_sel == true);   // Still within 20ms release guard!
@@ -113,8 +113,8 @@ static void test_host_switch_zero_overlap_and_settle_host_guard() {
   assert(m.usb_current() == UsbChannel::DEV1);
   assert(m.host_current() == UsbHost::CMU);
 
-  // 3. Atomic USB + HOST command ("USB DEV2 MINI") obeys exact same 20ms release guard
-  m.handle_command("USB DEV2 MINI", 2000, reply, sizeof(reply));
+  // 3. Atomic USB + HOST command ("USB DEV2 PC") obeys exact same 20ms release guard
+  m.handle_command("USB DEV2 PC", 2000, reply, sizeof(reply));
   assert(m.usb_phase() == UsbPhase::DISCONNECT_DATA && !m.outputs().host_sel);
   m.tick(2020, true, true, true);
   assert(m.usb_phase() == UsbPhase::BLEED_VBUS && !m.outputs().usb_en && !m.outputs().host_sel);
@@ -123,9 +123,9 @@ static void test_host_switch_zero_overlap_and_settle_host_guard() {
   m.tick(2270, true, true, true);
   assert(m.usb_phase() == UsbPhase::SETTLE_VBUS);
   m.tick(2295, true, true, true);
-  assert(!m.usb_busy() && m.usb_current() == UsbChannel::DEV2 && m.host_current() == UsbHost::MINI);
+  assert(!m.usb_busy() && m.usb_current() == UsbChannel::DEV2 && m.host_current() == UsbHost::PC);
 
-  // 4. Safe RESET while DEV2 is active on MINI MUST break-before-make (zero K6 hot-switch!)
+  // 4. Safe RESET while DEV2 is active on PC MUST break-before-make (zero K6 hot-switch!)
   m.handle_command("RESET", 3000, reply, sizeof(reply));
   assert(m.usb_phase() == UsbPhase::DISCONNECT_DATA && m.outputs().host_sel == true);
   assert(!m.acc_on() && m.kac_enabled());
@@ -150,9 +150,9 @@ static void test_mid_transition_races_never_hot_switch_or_abort_bleed() {
   assert(m.usb_phase() == UsbPhase::SETTLE_VBUS);
   assert(m.outputs().usb_en == true);
 
-  // Mid-SETTLE_VBUS (10ms later): switch to DEV1 on MINI!
+  // Mid-SETTLE_VBUS (10ms later): switch to DEV1 on PC!
   // MUST drop USB_EN=0 AND hold K6=CMU for 20ms while K1 mechanically releases!
-  m.handle_command("USB 1 MINI", 210, reply, sizeof(reply));
+  m.handle_command("USB 1 PC", 210, reply, sizeof(reply));
   assert(m.usb_phase() == UsbPhase::BLEED_VBUS);
   assert(m.outputs().usb_en == false);
   assert(m.outputs().host_sel == false);  // Held for 20ms release!
@@ -205,10 +205,10 @@ static void test_manual_buttons_and_serial_override() {
   m.handle_command("ACC OFF", 300, reply, sizeof(reply));
   assert(!m.acc_on() && m.source() == ControlSource::HOST_SERIAL);
 
-  // SW3 (HOST toggle CMU -> MINI) enters SETTLE_HOST for 25ms
+  // SW3 (HOST toggle CMU -> PC) enters SETTLE_HOST for 25ms
   m.tick(350, true, true, false);
   m.tick(390, true, true, false);
-  assert(m.host_current() == UsbHost::MINI && m.usb_phase() == UsbPhase::SETTLE_HOST);
+  assert(m.host_current() == UsbHost::PC && m.usb_phase() == UsbPhase::SETTLE_HOST);
   m.tick(415, true, true, true);
   assert(!m.usb_busy());
   m.tick(460, true, true, true);

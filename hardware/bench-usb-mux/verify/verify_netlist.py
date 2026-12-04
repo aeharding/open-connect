@@ -5,8 +5,8 @@ Independent Exhaustive Netlist Safety & Truth-Table Proof for bench-usb-mux (Rev
 Exports the authoritative KiCad 10 netlist from bench-usb-mux.kicad_sch and
 independently proves over ALL 2^7 = 128 Nano GPIO states + Power-On Hi-Z state:
   1. Hardware mutual exclusion: at most ONE device (DEV0/1/2) EVER connects to ACTIVE_HOST_5V,
-     and K6 (SPDT) guarantees CMU_5V and MINI_5V can NEVER short to each other.
-  2. Zero rail shorts: CMU_5V and MINI_5V NEVER touch each other, KAC_5V, KAC_BUS, or GND;
+     and K6 (SPDT) guarantees CMU_5V and PC_5V can NEVER short to each other.
+  2. Zero rail shorts: CMU_5V and PC_5V NEVER touch each other, KAC_5V, KAC_BUS, or GND;
      KAC_5V NEVER touches R9 (100R bleed) or GND.
   3. Exact 1:1 Data <-> VBUS channel AND upstream-host lockstep across:
        - 5x 330R cross-domain series protection resistors (R23..R27) + 3x 5V->3.3V dividers (R28..R33) + B5819W (D11)
@@ -145,10 +145,10 @@ def main() -> int:
     assert N("D11", "1") == "MUX_OE_N_DRV" and N("D11", "2") == "MUX_OE_N_3V3", "D11 B5819W blocking polarity error"
     assert {N("R6", "1"), N("R6", "2")} == {"3V3", "MUX_OE_N_3V3"}, "R6 3.3V pull-up error"
 
-    # Verify all 3x USB-C ports (J1 CMU, J9 MINI, J5 KAC) have independent 5.1k CC1/CC2 pull-downs
+    # Verify all 3x USB-C ports (J1 CMU, J9 PC, J5 KAC) have independent 5.1k CC1/CC2 pull-downs
     for jref, r_cc1, r_cc2, vbus in [
         ("J1", "R1", "R2", "CMU_5V"),
-        ("J9", "R19", "R20", "MINI_5V"),
+        ("J9", "R19", "R20", "PC_5V"),
         ("J5", "R21", "R22", "KAC_5V_RAW"),
     ]:
         assert {N(r_cc1, "1"), N(r_cc1, "2")} == {N(jref, "A5"), "GND"}, f"{jref} CC1 pull-down error"
@@ -160,8 +160,8 @@ def main() -> int:
     # Verify reversible USB 2.0 bridging on J1 & J9
     assert N("J1", "A6") == N("J1", "B6") == "CMU_DP"
     assert N("J1", "A7") == N("J1", "B7") == "CMU_DM"
-    assert N("J9", "A6") == N("J9", "B6") == "MINI_DP"
-    assert N("J9", "A7") == N("J9", "B7") == "MINI_DM"
+    assert N("J9", "A6") == N("J9", "B6") == "PC_DP"
+    assert N("J9", "A7") == N("J9", "B7") == "PC_DM"
 
     # Verify all 5x USBLC6-2SC6 flow-through ESD clamping to local VBUS (zero sneaky BOARD_5V back-feed!)
     for esd, conn, dp_pin, dm_pin, vbus_pin in [
@@ -324,9 +324,9 @@ def main() -> int:
         active_usb_relays = [k for k in ("K1", "K2", "K3") if relays_on[k]]
         assert len(active_usb_relays) <= 1, f"MUTUAL EXCLUSION VIOLATION in {gpio}: {active_usb_relays}"
 
-        # B. CMU_5V and MINI_5V NEVER short to each other, KAC_5V, KAC_BUS, KAC_BLEED_NODE, or GND
-        assert not uf.same("CMU_5V", "MINI_5V"), f"DUAL-HOST SHORT CMU_5V <-> MINI_5V in {gpio}"
-        for host_vbus in ("CMU_5V", "MINI_5V"):
+        # B. CMU_5V and PC_5V NEVER short to each other, KAC_5V, KAC_BUS, KAC_BLEED_NODE, or GND
+        assert not uf.same("CMU_5V", "PC_5V"), f"DUAL-HOST SHORT CMU_5V <-> PC_5V in {gpio}"
+        for host_vbus in ("CMU_5V", "PC_5V"):
             for forbidden in ("KAC_5V", "KAC_BUS", "KAC_BLEED_NODE", "GND"):
                 assert not uf.same(host_vbus, forbidden), f"RAIL SHORT {host_vbus} <-> {forbidden} in {gpio}"
 
@@ -334,7 +334,7 @@ def main() -> int:
         assert not uf.same("KAC_5V", "KAC_BLEED_NODE"), f"BLEED SHORT KAC_5V <-> R9 in {gpio}"
         assert not uf.same("KAC_5V", "GND"), f"SHORT KAC_5V <-> GND in {gpio}"
 
-        # D. Host relay K6 lockstep: HOST_SEL=0 -> CMU_5V, HOST_SEL=1 -> MINI_5V
+        # D. Host relay K6 lockstep: HOST_SEL=0 -> CMU_5V, HOST_SEL=1 -> PC_5V
         active_host_j = "J9" if gpio["HOST_SEL"] == 1 else "J1"
         inactive_host_j = "J1" if gpio["HOST_SEL"] == 1 else "J9"
         assert uf.same("ACTIVE_HOST_5V", N(active_host_j, "A4"))
@@ -378,7 +378,7 @@ def main() -> int:
             assert uf.same("ACC_COM", "ACC_NC") and not uf.same("ACC_COM", "ACC_NO")
 
         return {
-            "host": "mini" if gpio["HOST_SEL"] == 1 else "cmu",
+            "host": "pc" if gpio["HOST_SEL"] == 1 else "cmu",
             "vbus": dev_vbus_on,
             "data": dev_dp_on,
             "bleed": gpio["KAC_BLEED"] == 1,
@@ -411,7 +411,7 @@ def main() -> int:
     assert observed_matrix == expected_matrix, f"Unexpected 2x3 matrix map: {observed_matrix}"
 
     print("[PASS] Exhaustive 128/128 GPIO states + Hi-Z reset proof PASSED:")
-    print("       HOST=CMU (0) & HOST=MINI (1) x SEL=00(OFF) / 01(DEV0) / 10(DEV1) / 11(DEV2)")
+    print("       HOST=CMU (0) & HOST=PC (1) x SEL=00(OFF) / 01(DEV0) / 10(DEV1) / 11(DEV2)")
     print("       Zero dual-host shorts, zero VBUS collisions, zero polarity swaps, 100% data/VBUS lockstep!")
     return 0
 

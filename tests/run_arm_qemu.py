@@ -3299,6 +3299,25 @@ int stub_blmjcicarplay_usleep(unsigned int usec) {
     g_stub_usleep_rc = rc;
     return rc;
 }
+
+static int g_stub_wcp_calls;
+char *SerialID_BufGetWCP(
+    char *buf,
+    char *serial_id, uint32_t *serial_len,
+    char *bt_mac, uint32_t *bt_mac_len,
+    char *wf_mac, uint32_t *wf_mac_len,
+    char *friendly_name, uint32_t *friendly_name_len,
+    uint32_t *connect_mode, uint32_t *last_video,
+    uint32_t *last_audio, uint32_t *connected_wcp) {
+    ++g_stub_wcp_calls;
+    (void)serial_id; (void)serial_len; (void)bt_mac; (void)bt_mac_len;
+    (void)wf_mac; (void)wf_mac_len; (void)friendly_name; (void)friendly_name_len;
+    (void)connect_mode; (void)last_video; (void)last_audio;
+    if (connected_wcp) *connected_wcp = 0u;
+    return buf ? (buf + 1) : NULL;
+}
+
+int stub_blm_wcp_calls(void) { return g_stub_wcp_calls; }
 """,
     "libCarPlayClient.so": r"""
 #include <stddef.h>
@@ -3315,6 +3334,22 @@ static void *g_start_ctx;
 static int g_limited_calls;
 static void *g_limited_handle;
 static int g_limited_val;
+
+static int g_create_calls;
+static void *g_create_out;
+static const void *g_create_cfg;
+static void *g_create_cbs[14];
+
+int CarPlayCreate(void **out, const void *config, const void *callbacks) {
+    ++g_create_calls;
+    g_create_out = out;
+    g_create_cfg = config;
+    if (callbacks) {
+        memcpy(g_create_cbs, callbacks, sizeof(g_create_cbs));
+    }
+    if (out) *out = (void *)0x4040;
+    return 0;
+}
 
 int CarPlayStart(void *handle, uint64_t dev_id, const void *start_info,
                  void *cb, void *ctx) {
@@ -3350,6 +3385,13 @@ void stub_cp_client_get_limited(int *calls, void **handle, int *limited_ui) {
     *calls = g_limited_calls;
     *handle = g_limited_handle;
     *limited_ui = g_limited_val;
+}
+
+void stub_cp_client_get_create(int *calls, void **out_ptr, const void **cfg, void *cbs_out[14]) {
+    *calls = g_create_calls;
+    *out_ptr = g_create_out;
+    *cfg = g_create_cfg;
+    memcpy(cbs_out, g_create_cbs, sizeof(g_create_cbs));
 }
 """,
     "libjcidbus.so": r"""
@@ -4285,8 +4327,41 @@ static void test_carplay_dialog(const char *rel_dir) {
     CHECK(devmgr_open((void *)0x1001, (void *)0x2002) == 1);
     CHECK(devmgr_open_calls() == 1);
 
+    /* 1h. wcp-pair.c exports & fail-open (wireless.on absent -> forwards CarPlayCreate & SerialID_BufGetWCP). */
+    typedef int (*cp_create_fn)(void **, const void *, const void *);
+    typedef void (*cp_get_create_fn)(int *, void **, const void **, void *[14]);
+    typedef char *(*wcp_bufget_fn)(
+        char *, char *, uint32_t *, char *, uint32_t *, char *, uint32_t *,
+        char *, uint32_t *, uint32_t *, uint32_t *, uint32_t *, uint32_t *);
+    typedef int (*blm_wcp_calls_fn)(void);
+    cp_create_fn cp_create =
+        (cp_create_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "CarPlayCreate");
+    cp_get_create_fn cp_get_create =
+        (cp_get_create_fn)(uintptr_t)must_sym(h, "stub_cp_client_get_create");
+    wcp_bufget_fn wcp_bufget =
+        (wcp_bufget_fn)(uintptr_t)must_shim_sym(h, "carplay-dialog.so", "SerialID_BufGetWCP");
+    blm_wcp_calls_fn blm_wcp_calls =
+        (blm_wcp_calls_fn)(uintptr_t)must_sym(h, "stub_blm_wcp_calls");
+
+    void *cp_out = NULL;
+    void *in_cbs[14] = {0};
+    in_cbs[1] = (void *)0x5050;
+    CHECK(cp_create(&cp_out, (void *)0x6060, in_cbs) == 0);
+    CHECK(cp_out == (void *)0x4040);
+    int cr_calls = 0;
+    void *cr_out = NULL;
+    const void *cr_cfg = NULL;
+    void *got_cbs[14] = {0};
+    cp_get_create(&cr_calls, &cr_out, &cr_cfg, got_cbs);
+    CHECK(cr_calls == 1 && cr_out == &cp_out && cr_cfg == (void *)0x6060 && got_cbs[1] == (void *)0x5050);
+
+    char wbuf[8] = {0};
+    uint32_t cw = 99u;
+    CHECK(wcp_bufget(wbuf, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, &cw) == wbuf + 1);
+    CHECK(cw == 0u && blm_wcp_calls() == 1);
+
     printf("  [ARMv7 carplay-dialog.so] iap-idle GOT patch + futex wait=%llums wake=%llums "
-           "(post-push=%llums) + dialog/limited-ui/hud fail-open OK\n",
+           "(post-push=%llums) + dialog/limited-ui/hud/wcp-pair fail-open OK\n",
            (unsigned long long)dt_idle,
            (unsigned long long)dt_wake_total,
            (unsigned long long)dt_wake_after_push);
@@ -4532,7 +4607,7 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
 }
 
 static void test_aa_tcp_preload(void) {
-    /* Verify LD_PRELOAD=aa-tcp.so interposes recv() and flips TCP_QUICKACK 0 -> 1 via svc #0. */
+    /* Verify LD_PRELOAD=aa-tcp.so interposes recv() and performs one-shot TCP_QUICKACK (1 -> 0) via svc #0. */
     CHECK(must_shim_sym(RTLD_DEFAULT, "aa-tcp.so", "recv") != NULL);
 
     int cli = -1, srv = -1;
@@ -4545,16 +4620,16 @@ static void test_aa_tcp_preload(void) {
     pfd.revents = 0;
     CHECK(poll(&pfd, 1, 2000) == 1 && (pfd.revents & POLLIN) != 0);
 
-    set_tcp_quickack(cli, 0);
-    CHECK(get_tcp_quickack(cli) == 0);
+    set_tcp_quickack(cli, 1);
+    CHECK(get_tcp_quickack(cli) == 1);
     char buf[16] = {0};
     ssize_t n = recv(cli, buf, sizeof(msg) - 1u, 0);
     CHECK(n == (ssize_t)(sizeof(msg) - 1u));
     CHECK(memcmp(buf, msg, sizeof(msg) - 1u) == 0);
-    CHECK(get_tcp_quickack(cli) == 1);
+    CHECK(get_tcp_quickack(cli) == 0);
     close(cli);
     close(srv);
-    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 TCP_QUICKACK (0->1) OK\n");
+    printf("  [ARMv7 aa-tcp.so LD_PRELOAD] interposed recv() + svc #0 one-shot TCP_QUICKACK (1->0) OK\n");
 }
 
 int main(int argc, char **argv) {
@@ -4583,6 +4658,7 @@ def part_d_armv7_so_shims(work: Path, release_dir: Path, qemu: Path) -> None:
     # Fail-open checks expect no stale Open Connect feature flag files on the host rootfs.
     for flag in (
         "warning.on",
+        "wireless.on",
         "cp-unlimited-ui.on",
         "hud-nav.on",
         "aa-touch.on",

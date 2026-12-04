@@ -20,10 +20,13 @@ struct ThreadPlan {
     ssize_t ret_val;
     int set_errno;
     int qa_rc;
+    int qa_rc2;
     uint8_t fill_byte;
     int recv_calls;
     int qa_calls;
     int qa_last_fd;
+    int qa_fds[4];
+    int qa_vals[4];
 };
 
 static _Thread_local struct ThreadPlan g_plan;
@@ -49,10 +52,15 @@ static void barrier_wait(void) {
     pthread_mutex_unlock(&g_barrier_mu);
 }
 
-int oc_test_aap_set_quickack(int fd) {
+int oc_test_aap_setsockopt_quickack(int fd, int val) {
+    int idx = g_plan.qa_calls;
+    if (idx < 4) {
+        g_plan.qa_fds[idx] = fd;
+        g_plan.qa_vals[idx] = val;
+    }
     g_plan.qa_calls++;
     g_plan.qa_last_fd = fd;
-    return g_plan.qa_rc;
+    return (idx == 0) ? g_plan.qa_rc : g_plan.qa_rc2;
 }
 
 static ssize_t mock_recv(int fd, void *buf, size_t len, int flags) {
@@ -103,7 +111,9 @@ static void run_basic(recv_fn sym_recv) {
     assert(n == 96);
     assert(errno == ENOENT);
     assert(g_plan.recv_calls == 1);
-    assert(g_plan.qa_calls == 1);
+    assert(g_plan.qa_calls == 2);
+    assert(g_plan.qa_vals[0] == 1 && g_plan.qa_vals[1] == 0);
+    assert(g_plan.qa_fds[0] == 17 && g_plan.qa_fds[1] == 17);
     assert(g_plan.qa_last_fd == 17);
     for (size_t i = 0; i < 96; ++i) assert(buf[i] == 0xA5);
     assert(buf[96] == 0);
@@ -123,7 +133,8 @@ static void run_basic(recv_fn sym_recv) {
     errno = EEXIST;
     assert(sym_recv(0, buf, 16, 0) == 4);
     assert(errno == EEXIST);
-    assert(g_plan.qa_calls == 1 && g_plan.qa_last_fd == 0);
+    assert(g_plan.qa_calls == 2 && g_plan.qa_vals[0] == 1 && g_plan.qa_vals[1] == 0 &&
+           g_plan.qa_last_fd == 0);
 
     /* 3. Non-TCP socket: quickack returning -1 (EOPNOTSUPP) leaves n and errno untouched. */
     g_plan = (struct ThreadPlan){
@@ -140,7 +151,26 @@ static void run_basic(recv_fn sym_recv) {
     errno = EPIPE;
     assert(sym_recv(23, buf, 128, 2) == 42);
     assert(errno == EPIPE);
-    assert(g_plan.qa_calls == 1 && g_plan.qa_last_fd == 23);
+    assert(g_plan.qa_calls == 1 && g_plan.qa_vals[0] == 1 && g_plan.qa_last_fd == 23);
+
+    /* 3b. First quickack(1) succeeds (0) while trailing quickack(0) fails (-1): preserves n & errno. */
+    g_plan = (struct ThreadPlan){
+        .expected_fd = 24,
+        .expected_buf = buf,
+        .expected_len = 64,
+        .expected_flags = 0,
+        .ret_val = 19,
+        .set_errno = 0,
+        .qa_rc = 0,
+        .qa_rc2 = -1,
+        .fill_byte = 0x77,
+        .qa_last_fd = -999,
+    };
+    errno = EAGAIN;
+    assert(sym_recv(24, buf, 64, 0) == 19);
+    assert(errno == EAGAIN);
+    assert(g_plan.qa_calls == 2 && g_plan.qa_vals[0] == 1 && g_plan.qa_vals[1] == 0 &&
+           g_plan.qa_fds[0] == 24 && g_plan.qa_fds[1] == 24);
 
     /* 4. EOF (n == 0) does NOT call quickack and preserves errno. */
     g_plan = (struct ThreadPlan){
@@ -242,7 +272,8 @@ static void run_basic(recv_fn sym_recv) {
             .qa_last_fd = -999,
         };
         assert(sym_recv(40 + (i % 4), buf, 16, 0) == 16);
-        assert(g_plan.qa_calls == 1 && g_plan.qa_last_fd == 40 + (i % 4));
+        assert(g_plan.qa_calls == 2 && g_plan.qa_vals[0] == 1 && g_plan.qa_vals[1] == 0 &&
+               g_plan.qa_last_fd == 40 + (i % 4));
     }
     assert(__atomic_load_n(&g_lookup_calls, __ATOMIC_RELAXED) == 1);
 
@@ -282,7 +313,8 @@ static void *worker_main(void *arg) {
             errno = ENOENT;
             assert(w->sym_recv(fd, buf, sizeof(buf), w->tid) == 64);
             assert(errno == ENOENT);
-            assert(g_plan.qa_calls == 1 && g_plan.qa_last_fd == fd);
+            assert(g_plan.qa_calls == 2 && g_plan.qa_vals[0] == 1 && g_plan.qa_vals[1] == 0 &&
+                   g_plan.qa_last_fd == fd);
             assert(buf[0] == (uint8_t)(0x20 + w->tid) && buf[63] == (uint8_t)(0x20 + w->tid));
         } else if (kind == 1) {
             /* Positive non-TCP read: quickack returns -1, n and errno untouched. */
@@ -300,7 +332,7 @@ static void *worker_main(void *arg) {
             errno = EPIPE;
             assert(w->sym_recv(fd, buf, sizeof(buf), w->tid) == 32);
             assert(errno == EPIPE);
-            assert(g_plan.qa_calls == 1 && g_plan.qa_last_fd == fd);
+            assert(g_plan.qa_calls == 1 && g_plan.qa_vals[0] == 1 && g_plan.qa_last_fd == fd);
         } else if (kind == 2) {
             /* EOF: no quickack. */
             g_plan = (struct ThreadPlan){

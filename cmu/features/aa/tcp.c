@@ -11,12 +11,16 @@
  *
  * Because aap_service imports pthread_cancel@GLIBC_2.4, recv() forwards to
  * real glibc/libpthread recv() via dlsym(RTLD_NEXT, "recv") (preserving
- * pthread cancellation points and errno), then re-arms TCP_QUICKACK via a
- * direct ARM EABI svc #0 setsockopt(294) syscall on positive reads without
- * clobbering errno or importing libc setsockopt(). Compiling with
- * -fno-unwind-tables (EXIDX_CANTUNWIND) matches stock
- * ales_osal_socket_recieve_without_retry's unwind behavior while keeping
- * .dynsym free of __aeabi_unwind_cpp_pr0 for system() children.
+ * pthread cancellation points and errno), then performs a one-shot Linux
+ * TCP_QUICKACK flush (setsockopt 1 then 0) via direct ARM EABI svc #0
+ * setsockopt(294) on positive reads without clobbering errno or importing
+ * libc setsockopt(): setting 1 immediately flushes any pending trailing
+ * delayed ACK, and setting 0 restores pingpong=1 so bulk multi-segment frames
+ * use 1:2 ACK decimation instead of flooding half-duplex 2.4 GHz Wi-Fi with
+ * 1:1 ACKs (matching carplay-touch.so). Compiling with -fno-unwind-tables
+ * (EXIDX_CANTUNWIND) matches stock ales_osal_socket_recieve_without_retry's
+ * unwind behavior while keeping .dynsym free of __aeabi_unwind_cpp_pr0 for
+ * system() children.
  *
  * ELF constraint for Mazda v74 glibc 2.13:
  *   Do NOT use __attribute__((constructor)) / .init_array or initialized
@@ -55,22 +59,30 @@ static long aap_sys5(long nr, long a0, long a1, long a2, long a3, long a4) {
     return r0;
 }
 
-static int aap_set_quickack(int fd) {
-    int one = 1;
+static int aap_set_quickack_val(int fd, int val) {
     /* ARM EABI __NR_setsockopt = 294, IPPROTO_TCP = 6, TCP_QUICKACK = 12 */
-    return aap_sys5(294L, (long)fd, 6L, 12L, (long)&one, (long)sizeof(one)) == 0 ? 0 : -1;
+    return aap_sys5(294L, (long)fd, 6L, 12L, (long)&val, (long)sizeof(val)) == 0 ? 0 : -1;
 }
 #else
-static int aap_set_quickack(int fd) {
+static int aap_set_quickack_val(int fd, int val) {
 #ifdef OC_AA_TCP_HOST_TEST
-    extern int oc_test_aap_set_quickack(int fd);
-    return oc_test_aap_set_quickack(fd);
+    extern int oc_test_aap_setsockopt_quickack(int fd, int val);
+    return oc_test_aap_setsockopt_quickack(fd, val);
 #else
     (void)fd;
+    (void)val;
     return -1;
 #endif
 }
 #endif
+
+static int aap_set_quickack(int fd) {
+    if (aap_set_quickack_val(fd, 1) != 0) {
+        return -1;
+    }
+    (void)aap_set_quickack_val(fd, 0);
+    return 0;
+}
 
 static oc_recv_fn resolve_recv(void) {
     oc_recv_fn fn = __atomic_load_n(&g_real_recv, __ATOMIC_ACQUIRE);

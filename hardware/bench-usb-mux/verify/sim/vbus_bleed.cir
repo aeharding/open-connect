@@ -1,0 +1,23 @@
+* Open Connect Bench USB Matrix - Analog Sim 3: True 0.0V Unplug VBUS Bleed Decay
+* Models K4 (KAC_MASTER) switching KAC_BUS (with worst-case 100uF combined device VBUS cap)
+* from KAC_5V (5.0V) to R9 (100 Ohm, 0.5W) during a 250ms unplug pulse.
+
+* Initial VBUS charged to 5.0V
+CDEV vbus 0 100u IC=5.0
+
+* K4 NO contact closes to R9 = 100 Ohm at t=1ms (contact resistance ~0.1 Ohm)
+.model SW_RELAY SW(VT=2.5 VH=0.1 RON=0.1 ROFF=100Meg)
+VK4 k4_ctl 0 PULSE(0 5 1m 10u 10u 250m 500m)
+SK4 vbus bleed_node k4_ctl 0 SW_RELAY
+R9 bleed_node 0 100
+
+.tran 100u 260m UIC
+.control
+  run
+  meas tran t_below_0v5 WHEN v(vbus)=0.5 FALL=1
+  meas tran v_at_250ms FIND v(vbus) AT=250m
+  meas tran v_bleed_peak MAX v(bleed_node) FROM=1m TO=250m
+  echo "RESULT t_below_0v5=$&t_below_0v5 v_at_250ms=$&v_at_250ms v_bleed_peak=$&v_bleed_peak"
+  quit
+.endc
+.end

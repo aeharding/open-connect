@@ -57,7 +57,7 @@
     touchscreen: "Select Touchscreen, then choose Factory behavior, Always enabled, Always disabled, or Always enabled (menus & nav). (This walkthrough video was recorded on dev.20, which called the row Touchscreen While Driving.)",
     disclaimer: "Select Startup disclaimer, then choose Skip or Show.",
     "wireless-carplay": "Turn on Wireless CarPlay and confirm Enable. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
-    "prefer-wireless": "Open Apple CarPlay or Android Auto and toggle Prefer wireless over USB. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
+    "prefer-wireless": "Open Apple CarPlay or Android Auto and select USB phone projection (Wired priority, Prefer wireless, or Wireless only). (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
     "carplay-on-connection": "Select Show CarPlay on connection, then choose Factory behavior or Automatically show. (This dev.20 video shows the older combined CarPlay & Android Auto submenu, now split into separate Apple CarPlay and Android Auto submenus.)",
     "enhanced-carplay": "Open Apple CarPlay and toggle Enhanced CarPlay. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",
     "high-resolution-carplay": "Open Apple CarPlay and toggle High-resolution CarPlay. (This dev.20 video predates the split Apple CarPlay and Android Auto submenus.)",

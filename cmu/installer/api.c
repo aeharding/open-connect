@@ -215,8 +215,9 @@ static int run(int argc,char **argv) {
             if(++n>32||((*p<'a'||*p>'z')&&!(n>1&&((*p>='0'&&*p<='9')||*p=='-'))))goto bad;
         }
         int touch=oc_equal(fields[3],"touch");
-        if(!n||!(touch?oc_touch_mode(fields[4]):oc_bit(fields[4]))||
-           !(touch?oc_touch_mode(fields[5]):oc_bit(fields[5])))goto bad;
+        int pw=oc_equal(fields[3],"prefer-wireless");
+        if(!n||!(touch?oc_touch_mode(fields[4]):pw?oc_usb_policy(fields[4]):oc_bit(fields[4]))||
+           !(touch?oc_touch_mode(fields[5]):pw?oc_usb_policy(fields[5]):oc_bit(fields[5])))goto bad;
     }else if(oc_equal(op,"aa")){
         if(!oc_equal(fields[1],"-"))goto bad;
         if(oc_equal(fields[3],"devices")||oc_equal(fields[3],"transport")){

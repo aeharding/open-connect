@@ -15,7 +15,7 @@ Each service setting now has its own page — start with [Settings](settings.md)
 Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Settings → System → Open Connect → Apple CarPlay</span>** for CarPlay options, or **Open Connect → Android Auto** for Android Auto:
 
 - [Wireless CarPlay](wireless-carplay.md)
-- [Prefer wireless over USB](prefer-wireless.md)
+- [USB phone projection](prefer-wireless.md)
 - [Show CarPlay on connection](carplay-on-connection.md)
 - [Enhanced CarPlay](enhanced-carplay.md)
 - [High-resolution CarPlay](high-resolution-carplay.md)
@@ -23,7 +23,7 @@ Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Sett
 
 ### Android Auto
 
-[Android Auto](android-auto.md) (default **On**) manages built-in Android Auto, Wireless Android Auto, Prefer wireless over USB, Touchscreen, and HUD navigation.
+[Android Auto](android-auto.md) (default **On**) manages built-in Android Auto, Wireless Android Auto, USB phone projection, Touchscreen, and HUD navigation.
 
 ## Audio sources
 

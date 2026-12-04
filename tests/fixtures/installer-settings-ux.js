@@ -3,7 +3,7 @@ function fixture() {
     const timers=new Map(),pages=[],calls=[],dialogs=[],inputs=[];
     let now=0,id=0,writes=[],reply,busy=false,restarts=0,refreshes=0,fresh;
     let values={touch:0,warning:1,restart:false,base:0,wireless:0,wirelessCurrent:0,
-        carplayAutoshow:0,carplayAutoshowCurrent:0,developer:true,uart:0,ssh:0,key:"-",services:[
+        carplayAutoshow:0,carplayAutoshowCurrent:0,preferWireless:0,preferWirelessCurrent:0,developer:true,uart:0,ssh:0,key:"-",services:[
             {id:"android-auto",label:"Android Auto",saved:1,current:1,enable:"Enable",disable:"Disable"},
             {id:"pandora",label:"Pandora",saved:1,current:1,enable:"Enable",disable:"Disable"}]};
     const offscreen={removeChild(n){assert.equal(n.parentNode,this);n.parentNode=null;},
@@ -57,7 +57,7 @@ let f=fixture();f.open();f.unchanged();
 assert.ok(f.page().divElt.classes.has(incoming));assert.ok(f.host.divElt.classes.has("Transitions_slideOutLeftTmpltWithStatusLeftBtn_0_400"));
 f.page().divElt.emit("animationend",{target:{}});assert.equal(f.host.divElt.style.display,"");
 f.end();assert.equal(f.host.divElt.style.display,"none");assert.equal(f.timers.size,0);
-for(const path of [["carplay",2],["androidAuto"],["sources"],["developer"],[0],[1]]) {
+for(const path of [["carplay",4],["carplay",2],["androidAuto",4],["sources"],["developer"],[0],[1]]) {
     for(const key of path){const old=f.page();f.pick(key);assert.ok(f.page().divElt.classes.has(incoming));
         assert.equal(old.cleaned,0);f.end();assert.equal(old.cleaned,1);f.unchanged();}
     for(const key of path){const old=f.page();f.back();assert.ok(f.page().divElt.classes.has(backwards));

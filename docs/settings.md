@@ -42,7 +42,7 @@ Open Connect sits just above **About** in Mazda’s System menu:
 3. [**Startup optimizations**](startup-optimizations.md) — <span class="oc-default oc-default--off">Off</span> by default; reduces background logging and stops unused services (Aha, Stitcher, TV, [DVD](dvd.md), and DAB on NA; DAB stays on for EU and ADR).
 4. **Apple CarPlay**:
     - [Wireless CarPlay](wireless-carplay.md) — <span class="oc-default oc-default--off">Off</span> (unless factory enabled).
-    - [Prefer wireless over USB](prefer-wireless.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Android Auto**); keeps USB charge-only for paired CarPlay iPhones and Android phones while allowing guest wired CarPlay and USB drives.
+    - [USB phone projection](prefer-wireless.md) — <span class="oc-default oc-default--off">Wired</span> (**Wired priority**, shared with **Android Auto**); choose **Prefer wireless** (**Wireless**) or **Wireless only** to keep USB charge-only for phones while allowing USB drives.
     - [Show CarPlay on connection](carplay-on-connection.md) — <span class="oc-default oc-default--off">Factory</span> (**Factory behavior**); choose **Automatically show** (**Auto**).
     - [Enhanced CarPlay](enhanced-carplay.md) — <span class="oc-default oc-default--on">On</span>; smooth drag, pinch-to-zoom, lower CPU use, and higher priority over wired and wireless CarPlay.
     - [High-resolution CarPlay](high-resolution-carplay.md) — <span class="oc-default oc-default--off">Off</span>; renders CarPlay at `1024×608`, hardware-scaled to `800×480`.
@@ -50,7 +50,7 @@ Open Connect sits just above **About** in Mazda’s System menu:
 5. **Android Auto** *(sub-options disabled while Android Auto is off)*:
     - [Android Auto](android-auto.md) — <span class="oc-default oc-default--on">On</span>.
     - [Wireless Android Auto](android-auto.md#wireless-android-auto) — <span class="oc-default oc-default--off">Off</span>; connects over Mazda’s built-in Bluetooth and Wi-Fi.
-    - [Prefer wireless over USB](prefer-wireless.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Apple CarPlay**).
+    - [USB phone projection](prefer-wireless.md) — <span class="oc-default oc-default--off">Wired</span> (**Wired priority**, shared with **Apple CarPlay**).
     - [Touchscreen](android-auto.md#android-auto-touchscreen) — <span class="oc-default oc-default--on">On</span>; enables multi-touch inside Android Auto.
     - [HUD navigation](hud-navigation.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Apple CarPlay**).
 6. **Audio sources**:

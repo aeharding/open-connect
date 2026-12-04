@@ -79,6 +79,7 @@ HOST_HARNESS = textwrap.dedent(
 
     static int g_flag_cp = 0;
     static int g_flag_aa = 0;
+    static int g_flag_all = 0;
     static const char *g_cmdline = NULL;
     static size_t g_cmdline_len = 0;
     static mock_aoa_step_t g_aoa_default = {1, 0, 0};
@@ -168,6 +169,7 @@ HOST_HARNESS = textwrap.dedent(
 
     int oc_test_flag_cp(void) { return g_flag_cp; }
     int oc_test_flag_aa(void) { return g_flag_aa; }
+    int oc_test_flag_all(void) { return g_flag_all; }
     size_t oc_test_read_cmdline(char *buf, size_t cap) {
         if (!g_cmdline || g_cmdline_len == 0) return 0;
         size_t n = g_cmdline_len < cap ? g_cmdline_len : cap;
@@ -1780,6 +1782,156 @@ HOST_HARNESS = textwrap.dedent(
         assert(udev_monitor_receive_device(&m) == &pixel);
         assert(g_aoa_calls == 0);
 
+        /* ---- Wireless-only mode (prefer-wireless=2 / prefer-wireless-all.on) ---- */
+        oc_usbmgr_test_reset();
+        g_flag_cp = 0;
+        g_flag_aa = 0;
+        g_flag_all = 1;
+        g_cmdline = NULL;
+        g_cmdline_len = 0;
+        g_usleep_calls = 0;
+        g_aoa_calls = 0;
+        g_iface_class = OC_IFACE_PROBE;
+        set_aoa_proto(2);
+
+        /* Guest iPhone (never in WCP table, even with NULL serial) blocked with zero WCP wait! */
+        struct udev_device guest_no_ser = {
+            .syspath = "/sys/devices/platform/usb/1-1.1",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/030",
+            .vid = "05ac",
+            .pid = "12a8",
+            .serial = NULL,
+            .devclass = "00",
+        };
+        g_next_dev = &guest_no_ser;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(guest_no_ser.unref_count == 1);
+        assert(g_usleep_calls == 0);
+
+        /* Child interface of suppressed guest iPhone is also suppressed in mode 2. */
+        struct udev_device guest_child = {
+            .syspath = "/sys/devices/platform/usb/1-1.1/1-1.1:1.0",
+            .subsystem = "usb",
+            .devtype = "usb_interface",
+            .action = "add",
+            .parent = &guest_no_ser,
+        };
+        g_next_dev = &guest_child;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(guest_child.unref_count == 1);
+
+        /* Remove event for suppressed guest iPhone is suppressed and clears table entry. */
+        guest_no_ser.action = "remove";
+        guest_no_ser.unref_count = 0;
+        g_next_dev = &guest_no_ser;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(guest_no_ser.unref_count == 1);
+
+        /* Coldplug (action == NULL via udev_device_new_from_syspath) blocks guest iPhone with zero WCP wait. */
+        struct udev_device guest_cold = {
+            .syspath = "/sys/devices/platform/usb/1-1.6",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = NULL,
+            .devnode = "/dev/bus/usb/001/035",
+            .vid = "05ac",
+            .pid = "12a8",
+            .serial = NULL,
+            .devclass = "00",
+        };
+        g_next_dev = &guest_cold;
+        assert(udev_device_new_from_syspath(&u, guest_cold.syspath) == NULL);
+        assert(guest_cold.unref_count == 1);
+        assert(g_usleep_calls == 0);
+
+        /* Already-AOA Android device (18d1:2d01) blocked in mode 2 with zero AOA control probe. */
+        struct udev_device aoa_all = {
+            .syspath = "/sys/devices/platform/usb/1-1.7",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/036",
+            .vid = "18d1",
+            .pid = "2d01",
+            .serial = "AOA123",
+            .devclass = "00",
+        };
+        g_aoa_calls = 0;
+        g_next_dev = &aoa_all;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(aoa_all.unref_count == 1);
+        assert(g_aoa_calls == 0);
+
+        /* Apple USB Ethernet Adapter (05ac:1402) STILL passes through! */
+        struct udev_device apple_eth_all = {
+            .syspath = "/sys/devices/platform/usb/1-1.2",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/031",
+            .vid = "05ac",
+            .pid = "1402",
+            .serial = "ETH123",
+            .devclass = "00",
+        };
+        g_next_dev = &apple_eth_all;
+        assert(udev_monitor_receive_device(&m) == &apple_eth_all);
+        assert(apple_eth_all.unref_count == 0);
+
+        /* Android AOA phone blocked even though aa_en == 0! */
+        struct udev_device guest_android = {
+            .syspath = "/sys/devices/platform/usb/1-1.3",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/032",
+            .vid = "18d1",
+            .pid = "4ee7",
+            .serial = "AND123",
+            .devclass = "00",
+        };
+        g_next_dev = &guest_android;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        assert(guest_android.unref_count == 1);
+        assert(g_aoa_calls == 1);
+
+        /* Pure MSC USB flash drive STILL passes through with zero AOA probe! */
+        g_iface_class = OC_IFACE_PURE_MSC;
+        g_aoa_calls = 0;
+        struct udev_device flash_all = {
+            .syspath = "/sys/devices/platform/usb/1-1.4",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/033",
+            .vid = "0781",
+            .pid = "5581",
+            .serial = "FLASH1",
+            .devclass = "00",
+        };
+        g_next_dev = &flash_all;
+        assert(udev_monitor_receive_device(&m) == &flash_all);
+        assert(flash_all.unref_count == 0);
+        assert(g_aoa_calls == 0);
+
+        /* USB hub & Microchip bridge STILL pass through! */
+        struct udev_device mchp_all = {
+            .syspath = "/sys/devices/platform/usb/1-1.5",
+            .subsystem = "usb",
+            .devtype = "usb_device",
+            .action = "add",
+            .devnode = "/dev/bus/usb/001/034",
+            .vid = "0424",
+            .pid = "2530",
+            .serial = NULL,
+            .devclass = "00",
+        };
+        g_next_dev = &mchp_all;
+        assert(udev_monitor_receive_device(&m) == &mchp_all);
+
         printf("ALL_USBMGR_TESTS_OK\n");
         return 0;
     }
@@ -1839,6 +1991,7 @@ DIAG_HARNESS = textwrap.dedent(
     static pthread_mutex_t g_mock_mu = PTHREAD_MUTEX_INITIALIZER;
     static int g_flag_cp = 1;
     static int g_flag_aa = 1;
+    static int g_flag_all = 0;
     static int g_aoa_raw = 1;
     static uint16_t g_aoa_proto = 2;
     static int g_aoa_err = 0;
@@ -1870,6 +2023,7 @@ DIAG_HARNESS = textwrap.dedent(
 
     int oc_test_flag_cp(void) { return __atomic_load_n(&g_flag_cp, __ATOMIC_ACQUIRE); }
     int oc_test_flag_aa(void) { return __atomic_load_n(&g_flag_aa, __ATOMIC_ACQUIRE); }
+    int oc_test_flag_all(void) { return __atomic_load_n(&g_flag_all, __ATOMIC_ACQUIRE); }
     size_t oc_test_read_cmdline(char *buf, size_t cap) { (void)buf; (void)cap; return 0; }
     int oc_test_probe_aoa(const char *devnode, uint16_t *proto_out, int *err_out) {
         (void)devnode;
@@ -2135,6 +2289,7 @@ DIAG_HARNESS = textwrap.dedent(
             assert(strlen(buf) <= 511u);
             assert(parse_i32_field(buf, "cp_en") == 1);
             assert(parse_i32_field(buf, "aa_en") == 1);
+            assert(parse_i32_field(buf, "blk_all") == 0);
             assert(parse_i32_field(buf, "wcp_loaded") == 1);
             assert(parse_i32_field(buf, "wcp_cnt") == 1);
             assert(parse_i32_field(buf, "sup_aa") >= 40);
@@ -2142,6 +2297,26 @@ DIAG_HARNESS = textwrap.dedent(
             assert(parse_i32_field(buf, "alw") >= 20);
             assert(parse_i32_field(buf, "exp_cnt") == 1);
             assert(parse_u32_field(buf, "ts_ms") > 0u);
+
+            /* Mode-2 (blk_all=1) concurrent TSan pass: guest iPhone + Android blocked, Ethernet allowed. */
+            oc_usbmgr_test_reset();
+            oc_usbmgr_test_set_diag_paths(diag_path, diag_tmp);
+            g_flag_cp = 0;
+            g_flag_aa = 0;
+            g_flag_all = 1;
+            devs[0].serial = NULL;
+            devs[1].pid = "1402"; /* Apple USB Ethernet allowed */
+            for (int i = 0; i < 4; ++i) {
+                assert(pthread_create(&thrs[i], NULL, tsan_worker_fn, &args[i]) == 0);
+            }
+            for (int i = 0; i < 4; ++i) assert(pthread_join(thrs[i], NULL) == 0);
+            deliver_wcp_table();
+            read_file_str(diag_path, buf, sizeof(buf));
+            assert(parse_i32_field(buf, "cp_en") == 0);
+            assert(parse_i32_field(buf, "aa_en") == 0);
+            assert(parse_i32_field(buf, "blk_all") == 1);
+            assert(parse_i32_field(buf, "sup_aa") >= 40);
+            assert(parse_i32_field(buf, "alw") >= 20);
             puts("USBMGR_DIAG_TSAN_OK");
             return 0;
         }
@@ -2356,7 +2531,48 @@ DIAG_HARNESS = textwrap.dedent(
         assert(ts_last > 0u);
         assert((int32_t)(ts_last - ts_mid) >= 0);
 
-        /* 5. Unwritable diag path fails silently without affecting suppression. */
+        /* 5. Mode-2 (blk_all=1) diag verification: cp_en=0 aa_en=0 blk_all=1,
+         *    blocks guest iPhone & Android while allowing Apple USB Ethernet. */
+        oc_usbmgr_test_reset();
+        oc_usbmgr_test_set_diag_paths(diag_path, diag_tmp);
+        g_flag_cp = 0;
+        g_flag_aa = 0;
+        g_flag_all = 1;
+        g_iface_mode = OC_IFACE_PROBE;
+        g_aoa_raw = 1;
+        g_aoa_proto = 2;
+        g_aoa_err = 0;
+        struct udev_device m2_iphone = {
+            .syspath = "/sys/devices/usb1/1-1/1-3.1", .subsystem = "usb",
+            .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/040",
+            .vid = "05ac", .pid = "12a8", .serial = NULL, .devclass = "00",
+        };
+        g_next_dev = &m2_iphone;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        struct udev_device m2_android = {
+            .syspath = "/sys/devices/usb1/1-1/1-3.2", .subsystem = "usb",
+            .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/041",
+            .vid = "18d1", .pid = "4ee7", .devclass = "00",
+        };
+        g_next_dev = &m2_android;
+        assert(udev_monitor_receive_device(&m) == NULL);
+        struct udev_device m2_eth = {
+            .syspath = "/sys/devices/usb1/1-1/1-3.3", .subsystem = "usb",
+            .devtype = "usb_device", .action = "add", .devnode = "/dev/bus/usb/001/042",
+            .vid = "05ac", .pid = "1402", .serial = "ETH", .devclass = "00",
+        };
+        g_next_dev = &m2_eth;
+        assert(udev_monitor_receive_device(&m) == &m2_eth);
+        read_file_str(diag_path, buf, sizeof(buf));
+        assert(parse_i32_field(buf, "cp_en") == 0);
+        assert(parse_i32_field(buf, "aa_en") == 0);
+        assert(parse_i32_field(buf, "blk_all") == 1);
+        assert(parse_i32_field(buf, "sup_cp") == 1);
+        assert(parse_i32_field(buf, "sup_aa") == 1);
+        assert(parse_i32_field(buf, "alw") == 1);
+        g_flag_all = 0;
+
+        /* 6. Unwritable diag path fails silently without affecting suppression. */
         oc_usbmgr_test_set_diag_paths("/nonexistent_oc_usb_dir/usbmgr.diag",
                                       "/nonexistent_oc_usb_dir/usbmgr.diag.tmp");
         g_next_dev = &bd21;

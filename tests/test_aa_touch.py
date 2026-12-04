@@ -103,6 +103,7 @@ class AATouchInterposer(unittest.TestCase):
             undefs,
             {
                 "__errno_location",
+                "bind",
                 "clock_gettime",
                 "close",
                 "dbus_connection_close",
@@ -155,7 +156,10 @@ class AATouchInterposer(unittest.TestCase):
                 "pthread_mutex_unlock",
                 "pthread_self",
                 "read",
+                "recv",
                 "rename",
+                "sendto",
+                "socket",
                 "syscall",
                 "unlink",
                 "write",

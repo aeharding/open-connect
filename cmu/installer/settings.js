@@ -12,7 +12,8 @@ var OpenConnectSettings = (function () {
     {key: "touch", title: "Touchscreen", choices: ["Factory behavior", "Always enabled", "Always disabled", "Always enabled (menus & nav)"]},
     {key: "warning", title: "Startup disclaimer", choices: ["Show", "Skip"]},
     {key: "carplayAutoshow", title: "Show CarPlay on connection", choices: ["Factory behavior", "Automatically show"]},
-    {key: "sourceOrder", title: "Source order", choices: ["Factory order", "Phone & media first"]}
+    {key: "sourceOrder", title: "Source order", choices: ["Factory order", "Phone & media first"]},
+    {key: "preferWireless", title: "USB phone projection", choices: ["Wired priority", "Prefer wireless", "Wireless only"]}
   ];
 
   var own = Object.prototype.hasOwnProperty;
@@ -21,6 +22,10 @@ var OpenConnectSettings = (function () {
 
   function isBit(value) {
     return value === 0 || value === 1;
+  }
+
+  function isUsbPolicy(value) {
+    return isBit(value) || value === 2;
   }
 
   function has(obj, key) {
@@ -70,6 +75,10 @@ var OpenConnectSettings = (function () {
     return !has(status, key) || (isBit(status[key]) && isBit(status[key + "Current"]));
   }
 
+  function usbPolicyPair(status, key) {
+    return !has(status, key) || (isUsbPolicy(status[key]) && isUsbPolicy(status[key + "Current"]));
+  }
+
   function valid(values) {
     return (
       values &&
@@ -79,7 +88,7 @@ var OpenConnectSettings = (function () {
       optBit(values.pandora) &&
       optBit(values.base) &&
       optKeys.every(function (key) {
-        return bitPair(values, key);
+        return key === "preferWireless" ? usbPolicyPair(values, key) : bitPair(values, key);
       }) &&
       optBit(values.wireless) &&
       (!has(values, "wirelessFactory") || typeof values.wirelessFactory === "boolean")
@@ -515,6 +524,7 @@ var OpenConnectSettings = (function () {
 
     var page;
     var choice;
+    var entryParent = null;
     var dismiss = null;
     var wait = null;
     var moving = null;
@@ -609,7 +619,7 @@ var OpenConnectSettings = (function () {
         }
       }
 
-      function addEntry(entryIndex) {
+      function addEntry(entryIndex, disabled) {
         var entry = entries[entryIndex];
         if (has(values, entry.key)) {
           var summary =
@@ -619,15 +629,21 @@ var OpenConnectSettings = (function () {
                 ? ["Factory", "Auto"][values.carplayAutoshow]
                 : entryIndex === 3
                   ? ["Factory", "Phone first"][values.sourceOrder]
-                  : entry.choices[values[entry.key]];
-          rows.push({
+                  : entryIndex === 4
+                    ? ["Wired", "Wireless", "Wireless only"][values.preferWireless]
+                    : entry.choices[values[entry.key]];
+          var itemRow = {
             text1: entry.title,
             label1: summary,
             itemStyle: "style06",
             labelWidth: entryIndex ? "normal" : "wide",
             hasCaret: true,
             appData: entryIndex
-          });
+          };
+          if (disabled) {
+            itemRow.disabled = true;
+          }
+          rows.push(itemRow);
         }
       }
 
@@ -699,7 +715,7 @@ var OpenConnectSettings = (function () {
             appData: "wireless"
           });
         }
-        addToggle("Prefer wireless over USB", "preferWireless");
+        addEntry(4);
         addEntry(2);
         addToggle("Enhanced CarPlay", "carplayEnhanced");
         addToggle("High-resolution CarPlay", "carplayHd");
@@ -710,7 +726,7 @@ var OpenConnectSettings = (function () {
         var aaOff = !!(row && !row.saved);
         addIntegrations(true);
         addToggle("Wireless Android Auto", "aaWireless", aaOff);
-        addToggle("Prefer wireless over USB", "preferWireless", aaOff);
+        addEntry(4, aaOff);
         addToggle("Touchscreen", "aaTouch", aaOff);
         addToggle("HUD navigation", "hudNav", aaOff);
       } else if (index === "unknown") {
@@ -947,9 +963,20 @@ var OpenConnectSettings = (function () {
         render(item, 0);
         return;
       }
-      if ((choice === "carplay" && item === 2) || (choice === "sources" && item === 3)) {
+      if (
+        (choice === "carplay" && (item === 2 || item === 4)) ||
+        (choice === "androidAuto" && item === 4) ||
+        (choice === "sources" && item === 3)
+      ) {
         values = prefs.values();
         if (values) {
+          if (choice === "androidAuto" && item === 4) {
+            row = findService(values, "android-auto");
+            if (row && !row.saved) {
+              return;
+            }
+          }
+          entryParent = choice;
           render(item, values[entries[item].key]);
         }
         return;
@@ -1034,20 +1061,6 @@ var OpenConnectSettings = (function () {
               : enabling
                 ? "Enables Wireless Android Auto over Bluetooth and Wi-Fi after restarting Mazda Connect."
                 : "Restores wired-only Android Auto after restarting Mazda Connect.";
-        } else if (item === "preferWireless") {
-          if (!has(values, item) || values[item] === desired) {
-            return;
-          }
-          if (choice === "androidAuto") {
-            row = findService(values, "android-auto");
-            if (row && !row.saved) {
-              return;
-            }
-          }
-          label = "Prefer wireless over USB";
-          text = enabling
-            ? "Keeps USB charge-only for paired wireless iPhones and Android phones (guest iPhones still use wired). Restart to apply."
-            : "Restores stock USB-first behavior for wired CarPlay and Android Auto after restarting Mazda Connect.";
         } else if (item === "hudNav") {
           if (!has(values, item) || values[item] === desired) {
             return;
@@ -1356,7 +1369,11 @@ var OpenConnectSettings = (function () {
           if (dismiss) {
             dismiss("cancel");
           } else if (choice !== null && choice !== "unknown") {
-            render(choice === 2 ? "carplay" : choice === 3 ? "sources" : null, choice, true);
+            render(
+              choice === 2 ? "carplay" : choice === 3 ? "sources" : choice === 4 ? entryParent || "carplay" : null,
+              choice,
+              true
+            );
           } else {
             if (choice === "unknown") {
               prefs.failure = null;

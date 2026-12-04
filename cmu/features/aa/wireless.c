@@ -38,9 +38,15 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #define OC_ERRNO errno
+#define OC_AF_UNIX AF_UNIX
+#define OC_SOCK_DGRAM SOCK_DGRAM
+#define OC_SOCKADDR_CAST(p) ((const struct sockaddr *)(p))
+typedef struct sockaddr_un oc_sockaddr_un_t;
 #define OC_O_RDONLY O_RDONLY
 #define OC_O_RDWR O_RDWR
 #define OC_O_NOCTTY O_NOCTTY
@@ -136,6 +142,14 @@ typedef struct {
 
 typedef long oc_wssize_t;
 
+#define OC_AF_UNIX 1
+#define OC_SOCK_DGRAM 2
+#define OC_SOCKADDR_CAST(p) ((const void *)(p))
+typedef struct {
+    uint16_t sun_family;
+    char sun_path[108];
+} oc_sockaddr_un_t;
+
 extern void *dlsym(void *handle, const char *symbol);
 extern int *__errno_location(void);
 #define OC_ERRNO (*__errno_location())
@@ -164,6 +178,12 @@ extern oc_wssize_t write(int fd, const void *buf, size_t count);
 extern int pipe(int fds[2]);
 extern int poll(oc_wpollfd_t *fds, unsigned long nfds, int timeout);
 extern int ioctl(int fd, unsigned long req, ...);
+extern int socket(int domain, int type, int protocol);
+extern int bind(int fd, const void *addr, uint32_t addrlen);
+extern oc_wssize_t sendto(int fd, const void *buf, size_t len, int flags,
+                          const void *dest_addr, uint32_t addrlen);
+extern oc_wssize_t recv(int fd, void *buf, size_t len, int flags);
+extern int unlink(const char *pathname);
 extern int clock_gettime(int clk_id, oc_timespec_t *tp);
 #define OC_CLOCK_MONOTONIC 1
 
@@ -441,6 +461,7 @@ typedef struct {
     uint32_t cdrp_0;
     uint32_t ctl_conn;
     uint32_t ctl_disc;
+    uint32_t deauth;
     uint32_t add_match_fail;
 } oc_wdiag_snap_t;
 
@@ -454,6 +475,7 @@ static uint32_t g_wdiag_cdrp_1;
 static uint32_t g_wdiag_cdrp_0;
 static uint32_t g_wdiag_ctl_conn;
 static uint32_t g_wdiag_ctl_disc;
+static uint32_t g_wdiag_deauth;
 static uint32_t g_wdiag_add_match_fail;
 
 static uint32_t g_tr_kind;
@@ -466,6 +488,10 @@ static uint32_t g_test_wdiag_writes;
 static char g_test_tr_path[256];
 static char g_test_tr_tmp[256];
 static uint32_t g_test_tr_writes;
+static char g_test_proc_tcp_path[256];
+static char g_test_proc_arp_path[256];
+static char g_test_hostapd_sock_path[256];
+static char g_test_hostapd_client_path[256];
 #endif
 
 static void *g_aap_handle;
@@ -480,6 +506,7 @@ static void *g_dm_tbl_copy[3];
 
 static int g_wired_active;
 static int g_wired_seen_clear_manual;
+static uint32_t g_pending_wifi_deauth_gen;
 static void *g_wired_handles[OC_MAX_WIRED_HANDLES];
 static uint32_t g_wired_count;
 static int g_tcp_connected;
@@ -488,6 +515,7 @@ static int g_wifi_pending_start;
 static int g_wifi_eligible;
 static int g_wifi_bt_ready;
 static uint32_t g_wifi_gen;
+static uint32_t g_wifi_session_id;
 static int g_bt_add_held;
 static int g_bt_add_unlock_pending;
 static uint32_t g_pending_ev;
@@ -581,6 +609,7 @@ static size_t format_wireless_diag(char buf[512], const oc_wdiag_snap_t *s, uint
     pos = oc_aa_diag_kv(buf, 512u, pos, "cdrp_0", s->cdrp_0);
     pos = oc_aa_diag_kv(buf, 512u, pos, "ctl_conn", s->ctl_conn);
     pos = oc_aa_diag_kv(buf, 512u, pos, "ctl_disc", s->ctl_disc);
+    pos = oc_aa_diag_kv(buf, 512u, pos, "deauth", s->deauth);
     pos = oc_aa_diag_kv(buf, 512u, pos, "add_match_fail", s->add_match_fail);
     pos = oc_aa_diag_kv(buf, 512u, pos, "ts_ms", ts_ms);
     pos = oc_aa_diag_str(buf, 512u, pos, "\n");
@@ -715,8 +744,22 @@ void oc_test_wireless_reset_diag(void) {
     __atomic_store_n(&g_wdiag_cdrp_0, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_wdiag_ctl_conn, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_wdiag_ctl_disc, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_wdiag_deauth, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_wdiag_add_match_fail, 0u, __ATOMIC_RELAXED);
     __atomic_store_n(&g_test_wdiag_writes, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&g_wdiag_lock);
+}
+
+void oc_test_wireless_set_deauth_paths(const char *tcp_path, const char *arp_path,
+                                       const char *hostapd_sock, const char *client_sock) {
+    ensure_wsync();
+    pthread_mutex_lock(&g_wdiag_lock);
+    oc_aa_strlcpy(g_test_proc_tcp_path, tcp_path ? tcp_path : "", sizeof(g_test_proc_tcp_path));
+    oc_aa_strlcpy(g_test_proc_arp_path, arp_path ? arp_path : "", sizeof(g_test_proc_arp_path));
+    oc_aa_strlcpy(g_test_hostapd_sock_path, hostapd_sock ? hostapd_sock : "",
+                  sizeof(g_test_hostapd_sock_path));
+    oc_aa_strlcpy(g_test_hostapd_client_path, client_sock ? client_sock : "",
+                  sizeof(g_test_hostapd_client_path));
     pthread_mutex_unlock(&g_wdiag_lock);
 }
 
@@ -742,6 +785,7 @@ size_t oc_test_wireless_format_max(char buf[512]) {
     s.cdrp_0 = 0xffffffffu;
     s.ctl_conn = 0xffffffffu;
     s.ctl_disc = 0xffffffffu;
+    s.deauth = 0xffffffffu;
     s.add_match_fail = 0xffffffffu;
     return format_wireless_diag(buf, &s, 0xffffffffu);
 }
@@ -1884,6 +1928,8 @@ typedef struct {
     int carplay_usb_yield_active;
     uint32_t carplay_usb_yield_until_ms;
     int manual_disconnect_active;
+    char aa_peer_wifi_mac[18];
+    uint32_t aa_peer_wifi_gen;
     int carplay_usb_attached;
     char carplay_usb_serial[64];
     char dbus_unique_name[64];
@@ -2324,6 +2370,426 @@ static void pump_pty_rx(oc_sup_state_t *st, int stop_fd) {
 }
 
 /*
+ * Resolve the active Wireless AA phone's wlan0 Wi-Fi MAC strictly from the
+ * established TCP :5277 socket in /proc/net/tcp joined with /proc/net/arp on
+ * wlan0, so targeted STA deauth can never kick an incoming CarPlay iPhone.
+ */
+static int oc_hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static int oc_parse_hex_u32(const char *s, size_t n, uint32_t *out) {
+    uint32_t v = 0u;
+    for (size_t i = 0u; i < n; ++i) {
+        int d = oc_hex_val(s[i]);
+        if (d < 0) return 0;
+        v = (v << 4) | (uint32_t)d;
+    }
+    *out = v;
+    return 1;
+}
+
+static int oc_normalize_wlan_mac(const char *in, char out[18]) {
+    if (out) out[0] = '\0';
+    if (!in || !out) return 0;
+    int all_zero = 1;
+    int all_ff = 1;
+    for (int i = 0; i < 17; ++i) {
+        char c = in[i];
+        if (i == 2 || i == 5 || i == 8 || i == 11 || i == 14) {
+            if (c != ':') {
+                out[0] = '\0';
+                return 0;
+            }
+            out[i] = ':';
+        } else {
+            if (c >= 'A' && c <= 'F') c = (char)(c + ('a' - 'A'));
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                out[0] = '\0';
+                return 0;
+            }
+            if (c != '0') all_zero = 0;
+            if (c != 'f') all_ff = 0;
+            out[i] = c;
+        }
+    }
+    if (in[17] != '\0' || all_zero || all_ff) {
+        out[0] = '\0';
+        return 0;
+    }
+    /* Reject multicast/group STA MACs (LSB of first octet == 1). */
+    int hi = oc_hex_val(out[0]);
+    int lo = oc_hex_val(out[1]);
+    if (hi < 0 || lo < 0 || ((((uint32_t)hi << 4) | (uint32_t)lo) & 1u) != 0u) {
+        out[0] = '\0';
+        return 0;
+    }
+    out[17] = '\0';
+    return 1;
+}
+
+static size_t oc_split_ws(const char *line, const char *tok[8], size_t tlen[8], size_t max_tok) {
+    size_t count = 0u;
+    const char *p = line;
+    while (*p && count < max_tok) {
+        while (*p == ' ' || *p == '\t' || *p == '\r') ++p;
+        if (!*p) break;
+        const char *start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r') ++p;
+        tok[count] = start;
+        tlen[count] = (size_t)(p - start);
+        ++count;
+    }
+    return count;
+}
+
+static int parse_proc_net_tcp_line(const char *line, char ip_out[16]) {
+    const char *tok[8];
+    size_t tlen[8];
+    if (oc_split_ws(line, tok, tlen, 4u) < 4u) return 0;
+    /* tok[1] = local_address (HHHHHHHH:PPPP), tok[2] = rem_address, tok[3] = st */
+    if (tlen[1] != 13u || tok[1][8] != ':' || tlen[2] != 13u || tok[2][8] != ':' ||
+        tlen[3] != 2u) {
+        return 0;
+    }
+    uint32_t local_port = 0u;
+    uint32_t rem_ip = 0u;
+    uint32_t st = 0u;
+    if (!oc_parse_hex_u32(tok[1] + 9u, 4u, &local_port) || local_port != OC_AA_PORT) return 0;
+    if (!oc_parse_hex_u32(tok[3], 2u, &st) || st != 0x01u) return 0;
+    if (!oc_parse_hex_u32(tok[2], 8u, &rem_ip)) return 0;
+    /* Reject 0.0.0.0 and 127.0.0.0/8 loopback (little-endian low byte == 127). */
+    if (rem_ip == 0u || (rem_ip & 0xffu) == 127u) return 0;
+    size_t pos = 0u;
+    pos = oc_aa_diag_u32(ip_out, 16u, pos, rem_ip & 0xffu);
+    pos = oc_aa_diag_str(ip_out, 16u, pos, ".");
+    pos = oc_aa_diag_u32(ip_out, 16u, pos, (rem_ip >> 8) & 0xffu);
+    pos = oc_aa_diag_str(ip_out, 16u, pos, ".");
+    pos = oc_aa_diag_u32(ip_out, 16u, pos, (rem_ip >> 16) & 0xffu);
+    pos = oc_aa_diag_str(ip_out, 16u, pos, ".");
+    (void)oc_aa_diag_u32(ip_out, 16u, pos, (rem_ip >> 24) & 0xffu);
+    return 1;
+}
+
+static int parse_proc_net_arp_line(const char *line, const char *target_ip, char mac_out[18]) {
+    const char *tok[8];
+    size_t tlen[8];
+    if (oc_split_ws(line, tok, tlen, 6u) < 6u) return 0;
+    size_t ip_len = oc_aa_strlen(target_ip);
+    if (tlen[0] != ip_len) return 0;
+    for (size_t i = 0u; i < ip_len; ++i) {
+        if (tok[0][i] != target_ip[i]) return 0;
+    }
+    /* Parse hex ARP flags (0x...) and require ATF_COM (0x2). */
+    if (tlen[2] < 3u || tlen[2] > 10u || tok[2][0] != '0' ||
+        (tok[2][1] != 'x' && tok[2][1] != 'X')) {
+        return 0;
+    }
+    uint32_t arp_flags = 0u;
+    if (!oc_parse_hex_u32(tok[2] + 2u, tlen[2] - 2u, &arp_flags) || (arp_flags & 0x2u) == 0u) {
+        return 0;
+    }
+    if (tlen[5] != 5u || tok[5][0] != 'w' || tok[5][1] != 'l' || tok[5][2] != 'a' ||
+        tok[5][3] != 'n' || tok[5][4] != '0') {
+        return 0;
+    }
+    if (tlen[3] != 17u) return 0;
+    char raw_mac[18];
+    oc_aa_copy(raw_mac, tok[3], 17u);
+    raw_mac[17] = '\0';
+    return oc_normalize_wlan_mac(raw_mac, mac_out);
+}
+
+static int find_wlan0_arp_mac(const char *arp_path, const char *target_ip, char mac_out[18]) {
+    mac_out[0] = '\0';
+    if (!arp_path || !arp_path[0] || !target_ip || !target_ip[0]) return 0;
+    int fd = open(arp_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+
+    char chunk[512];
+    char line[256];
+    size_t lpos = 0u;
+    int overflow = 0;
+    uint32_t line_no = 0u;
+    int found = 0;
+
+    for (;;) {
+        oc_wssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (OC_ERRNO == OC_EINTR) continue;
+            break;
+        }
+        if (n == 0) {
+            if (lpos > 0u && !overflow && line_no > 0u) {
+                line[lpos] = '\0';
+                if (parse_proc_net_arp_line(line, target_ip, mac_out)) found = 1;
+            }
+            break;
+        }
+        for (oc_wssize_t i = 0; i < n; ++i) {
+            char c = chunk[i];
+            if (c == '\n') {
+                if (!overflow && line_no > 0u) {
+                    line[lpos] = '\0';
+                    if (parse_proc_net_arp_line(line, target_ip, mac_out)) {
+                        found = 1;
+                        break;
+                    }
+                }
+                lpos = 0u;
+                overflow = 0;
+                ++line_no;
+            } else if (!overflow) {
+                if (lpos + 1u < sizeof(line)) line[lpos++] = c;
+                else overflow = 1;
+            }
+        }
+        if (found) break;
+    }
+    close(fd);
+    return found;
+}
+
+static void match_tcp_line_against_wlan0_arp(const char *line, const char *arp_path,
+                                             int *found, int *ambiguous, char mac_out[18]) {
+    char ip[16];
+    if (!parse_proc_net_tcp_line(line, ip)) return;
+    char cand[18];
+    if (!find_wlan0_arp_mac(arp_path, ip, cand)) return;
+    if (!(*found)) {
+        oc_aa_strlcpy(mac_out, cand, 18u);
+        *found = 1;
+    } else if (!oc_aa_streq(mac_out, cand)) {
+        *ambiguous = 1;
+    }
+}
+
+static int resolve_aa_peer_wifi_mac(char mac_out[18]) {
+    mac_out[0] = '\0';
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    char tcp_path[256];
+    char arp_path[256];
+    pthread_mutex_lock(&g_wdiag_lock);
+    oc_aa_strlcpy(tcp_path, g_test_proc_tcp_path, sizeof(tcp_path));
+    oc_aa_strlcpy(arp_path, g_test_proc_arp_path, sizeof(arp_path));
+    pthread_mutex_unlock(&g_wdiag_lock);
+    if (!tcp_path[0] || !arp_path[0]) return 0;
+#else
+    static const char tcp_path[] = "/proc/net/tcp";
+    static const char arp_path[] = "/proc/net/arp";
+#endif
+    int fd = open(tcp_path, OC_O_RDONLY | OC_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+
+    char chunk[512];
+    char line[256];
+    size_t lpos = 0u;
+    int overflow = 0;
+    uint32_t line_no = 0u;
+    int found = 0;
+    int ambiguous = 0;
+
+    for (;;) {
+        oc_wssize_t n = read(fd, chunk, sizeof(chunk));
+        if (n < 0) {
+            if (OC_ERRNO == OC_EINTR) continue;
+            break;
+        }
+        if (n == 0) {
+            if (lpos > 0u && !overflow && line_no > 0u && !ambiguous) {
+                line[lpos] = '\0';
+                match_tcp_line_against_wlan0_arp(line, arp_path, &found, &ambiguous, mac_out);
+            }
+            break;
+        }
+        for (oc_wssize_t i = 0; i < n; ++i) {
+            char c = chunk[i];
+            if (c == '\n') {
+                if (!overflow && line_no > 0u) {
+                    line[lpos] = '\0';
+                    match_tcp_line_against_wlan0_arp(line, arp_path, &found, &ambiguous, mac_out);
+                    if (ambiguous) break;
+                }
+                lpos = 0u;
+                overflow = 0;
+                ++line_no;
+            } else if (!overflow) {
+                if (lpos + 1u < sizeof(line)) line[lpos++] = c;
+                else overflow = 1;
+            }
+        }
+        if (ambiguous) break;
+    }
+    close(fd);
+    if (!found || ambiguous) {
+        mac_out[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
+/*
+ * Send targeted `DEAUTHENTICATE <mac>` to Mazda's running hostapd control
+ * socket (/var/run/hostapd-wlan0/wlan0) via AF_UNIX SOCK_DGRAM (bounded
+ * <= 200 ms, interrupts immediately on stop_fd, zero fork/exec, never restarts
+ * hostapd). Frees WL1285Q's 3 hardware BA_RX slots immediately when Wireless
+ * AA tears down or yields.
+ */
+static int hostapd_deauth_wlan0_sta(const char *mac, int stop_fd) {
+    char norm[18];
+    if (!oc_normalize_wlan_mac(mac, norm)) return 0;
+
+#ifdef OC_AA_WIRELESS_HOST_TEST
+    char sock_path[256];
+    char client_path[256];
+    pthread_mutex_lock(&g_wdiag_lock);
+    oc_aa_strlcpy(sock_path, g_test_hostapd_sock_path, sizeof(sock_path));
+    oc_aa_strlcpy(client_path, g_test_hostapd_client_path, sizeof(client_path));
+    pthread_mutex_unlock(&g_wdiag_lock);
+    if (!sock_path[0] || !client_path[0]) return 0;
+#else
+    static const char sock_path[] = "/var/run/hostapd-wlan0/wlan0";
+    static const char client_path[] = "/tmp/open-connect/hapd-aa.sock";
+#endif
+
+    size_t dst_len_s = oc_aa_strlen(sock_path);
+    size_t cli_len_s = oc_aa_strlen(client_path);
+    if (dst_len_s == 0u || dst_len_s >= sizeof(((oc_sockaddr_un_t *)0)->sun_path) ||
+        cli_len_s == 0u || cli_len_s >= sizeof(((oc_sockaddr_un_t *)0)->sun_path)) {
+        return 0;
+    }
+
+    int fd = socket(OC_AF_UNIX, OC_SOCK_DGRAM, 0);
+    if (fd < 0) return 0;
+    (void)fcntl(fd, OC_F_SETFD, OC_FD_CLOEXEC);
+    int fl = fcntl(fd, OC_F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, OC_F_SETFL, fl | OC_O_NONBLOCK);
+
+    oc_sockaddr_un_t local;
+    oc_aa_zero(&local, sizeof(local));
+    local.sun_family = OC_AF_UNIX;
+    oc_aa_copy(local.sun_path, client_path, cli_len_s + 1u);
+    uint32_t local_len = (uint32_t)(offsetof(oc_sockaddr_un_t, sun_path) + cli_len_s + 1u);
+
+    (void)unlink(client_path);
+    if (bind(fd, OC_SOCKADDR_CAST(&local), local_len) != 0) {
+        close(fd);
+        return 0;
+    }
+
+    oc_sockaddr_un_t dst;
+    oc_aa_zero(&dst, sizeof(dst));
+    dst.sun_family = OC_AF_UNIX;
+    oc_aa_copy(dst.sun_path, sock_path, dst_len_s + 1u);
+    uint32_t dst_len = (uint32_t)(offsetof(oc_sockaddr_un_t, sun_path) + dst_len_s + 1u);
+
+    char cmd[40];
+    size_t cmd_len = 0u;
+    cmd_len = oc_aa_diag_str(cmd, sizeof(cmd), cmd_len, "DEAUTHENTICATE ");
+    cmd_len = oc_aa_diag_str(cmd, sizeof(cmd), cmd_len, norm);
+
+    oc_wssize_t sent;
+    do {
+        sent = sendto(fd, cmd, cmd_len, 0, OC_SOCKADDR_CAST(&dst), dst_len);
+    } while (sent < 0 && OC_ERRNO == OC_EINTR);
+
+    int ok = 0;
+    if (sent == (oc_wssize_t)cmd_len) {
+        uint32_t deadline = wdiag_now_ms() + 200u;
+        for (;;) {
+            uint32_t now = wdiag_now_ms();
+            if (time_reached(now, deadline)) break;
+            int rem = (int)(deadline - now);
+            oc_wpollfd_t pfds[2];
+            unsigned long nfds = 1u;
+            pfds[0].fd = fd;
+            pfds[0].events = OC_POLLIN;
+            pfds[0].revents = 0;
+            if (stop_fd >= 0) {
+                pfds[1].fd = stop_fd;
+                pfds[1].events = OC_POLLIN;
+                pfds[1].revents = 0;
+                nfds = 2u;
+            }
+            int pr = poll(pfds, nfds, rem);
+            if (pr < 0) {
+                if (OC_ERRNO == OC_EINTR) continue;
+                break;
+            }
+            if (pr == 0) break;
+            if (nfds == 2u && (pfds[1].revents & OC_WPOLL_STOP)) break;
+            if (pfds[0].revents & (OC_POLLERR | OC_POLLHUP | OC_POLLNVAL)) break;
+            if (pfds[0].revents & OC_POLLIN) {
+                char rep[32];
+                oc_wssize_t rn;
+                do {
+                    rn = recv(fd, rep, sizeof(rep) - 1u, 0);
+                } while (rn < 0 && OC_ERRNO == OC_EINTR);
+                if (rn < 0 && (OC_ERRNO == OC_EAGAIN || OC_ERRNO == OC_EWOULDBLOCK)) {
+                    continue;
+                }
+                if (rn >= 2 && rep[0] == 'O' && rep[1] == 'K') ok = 1;
+                break;
+            }
+        }
+    }
+
+    close(fd);
+    (void)unlink(client_path);
+    return ok;
+}
+
+static void refresh_aa_peer_wifi_mac(oc_sup_state_t *st, int clear_first) {
+    if (!st) return;
+    if (clear_first) {
+        st->aa_peer_wifi_mac[0] = '\0';
+        st->aa_peer_wifi_gen = 0u;
+    }
+    char mac[18];
+    if (resolve_aa_peer_wifi_mac(mac)) {
+        oc_aa_strlcpy(st->aa_peer_wifi_mac, mac, sizeof(st->aa_peer_wifi_mac));
+    }
+}
+
+static void deauth_cached_aa_peer(oc_sup_state_t *st, int stop_fd) {
+    if (!st || !st->aa_peer_wifi_mac[0]) return;
+    char mac[18];
+    oc_aa_strlcpy(mac, st->aa_peer_wifi_mac, sizeof(mac));
+    st->aa_peer_wifi_mac[0] = '\0';
+    st->aa_peer_wifi_gen = 0u;
+    if (hostapd_deauth_wlan0_sta(mac, stop_fd)) {
+        __atomic_add_fetch(&g_wdiag_deauth, 1u, __ATOMIC_RELAXED);
+    }
+}
+
+static void drain_wired_side_effects(oc_sup_state_t *st, int stop_fd) {
+    if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
+        st->manual_disconnect_active = 0;
+    }
+    uint32_t pgen = __atomic_exchange_n(&g_pending_wifi_deauth_gen, 0u, __ATOMIC_ACQ_REL);
+    if (pgen != 0u) {
+        pthread_mutex_lock(&g_wlock);
+        int still_wifi = g_wifi_active;
+        pthread_mutex_unlock(&g_wlock);
+        if (!still_wifi && st->aa_peer_wifi_gen == pgen) {
+            deauth_cached_aa_peer(st, stop_fd);
+        }
+    }
+}
+
+#ifdef OC_AA_WIRELESS_HOST_TEST
+int oc_test_resolve_aa_peer_wifi_mac(char mac_out[18]) {
+    return resolve_aa_peer_wifi_mac(mac_out);
+}
+int oc_test_hostapd_deauth_wlan0_sta(const char *mac) {
+    return hostapd_deauth_wlan0_sta(mac, -1);
+}
+#endif
+
+/*
  * Cleanly yield an active Wireless AA session for explicit CarPlay activation
  * (CDRP SetDeviceSettings index=4/1, BLM_CARPLAY LockAddSignal, wired USB
  * CarPlay ConnectedDeviceSignal index=1) or manual AA disconnect. Releases the
@@ -2350,6 +2816,15 @@ static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn, int stop
      * LockAddSignal never races AA's unlock (Neon R1 B4 / M5). */
     sync_a2dp_policy(st, dbus_conn, stop_fd);
 
+    /* Only fall back to /proc lookup if connect-time MAC was not yet cached,
+     * keeping the connect-time MAC authoritative against DHCP/ARP IP reuse. */
+    pthread_mutex_lock(&g_wlock);
+    int wifi_pre = g_wifi_active;
+    pthread_mutex_unlock(&g_wlock);
+    if (wifi_pre && !st->aa_peer_wifi_mac[0]) {
+        refresh_aa_peer_wifi_mac(st, 0);
+    }
+
     pthread_mutex_lock(&g_dm_cb_lock);
     pthread_mutex_lock(&g_wlock);
     int was_wifi = g_wifi_active;
@@ -2372,6 +2847,13 @@ static void yield_wifi_for_carplay(oc_sup_state_t *st, void *dbus_conn, int stop
         dis_cb(dm_h, g_wifi_dev_info, detach, dm_ctx);
     }
     pthread_mutex_unlock(&g_dm_cb_lock);
+
+    if (was_wifi) {
+        deauth_cached_aa_peer(st, stop_fd);
+    } else {
+        st->aa_peer_wifi_mac[0] = '\0';
+        st->aa_peer_wifi_gen = 0u;
+    }
 }
 
 static void handle_bds_event(oc_sup_state_t *st, void *dbus_conn, int stop_fd,
@@ -3028,6 +3510,12 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                 drain_dbus_signals(st, conn_io, dbus_fd_io, stop_fd, 0);
             }
             int cp_busy = sup_carplay_busy(st, *conn_io);
+            char conn_mac[18];
+            conn_mac[0] = '\0';
+            if (!cp_busy) {
+                (void)resolve_aa_peer_wifi_mac(conn_mac);
+            }
+            drain_wired_side_effects(st, stop_fd);
             pthread_mutex_lock(&g_dm_cb_lock);
             if (cp_busy) {
                 pthread_mutex_lock(&g_wlock);
@@ -3049,6 +3537,7 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                 break;
             }
             build_wifi_dev_info(mac);
+            uint32_t active_sid = 0u;
             pthread_mutex_lock(&g_wlock);
             if (!g_wired_active && g_aap_handle && g_tcp_connected && !wstop_requested(stop_fd)) {
                 g_wifi_pending_start = 1;
@@ -3056,17 +3545,33 @@ static void handle_wake_events(oc_sup_state_t *st, void **conn_io, int *dbus_fd_
                 g_wifi_eligible = 0;
                 g_wifi_bt_ready = 0;
                 ++g_wifi_gen;
+                active_sid = ++g_wifi_session_id;
+                if (active_sid == 0u) active_sid = ++g_wifi_session_id;
             } else {
                 en_cb = NULL;
             }
             pthread_mutex_unlock(&g_wlock);
+            int activated = 0;
             if (en_cb) {
                 st->connect_tries = 0;
+                st->aa_peer_wifi_gen = active_sid;
+                oc_aa_strlcpy(st->aa_peer_wifi_mac, conn_mac, sizeof(st->aa_peer_wifi_mac));
                 en_cb(dm_h, g_wifi_dev_info, dm_ctx);
+                activated = 1;
             }
+            pthread_mutex_unlock(&g_dm_cb_lock);
+            if (activated && !st->aa_peer_wifi_mac[0]) {
+                refresh_aa_peer_wifi_mac(st, 0);
+            }
+            continue;
         }
 
         pthread_mutex_unlock(&g_dm_cb_lock);
+        if (ev == OC_WEV_DISC) {
+            drain_wired_side_effects(st, stop_fd);
+            st->aa_peer_wifi_mac[0] = '\0';
+            st->aa_peer_wifi_gen = 0u;
+        }
     }
 }
 
@@ -3097,6 +3602,7 @@ static void wdiag_snapshot(const oc_sup_state_t *st, oc_wdiag_snap_t *out) {
     out->cdrp_0 = __atomic_load_n(&g_wdiag_cdrp_0, __ATOMIC_RELAXED);
     out->ctl_conn = __atomic_load_n(&g_wdiag_ctl_conn, __ATOMIC_RELAXED);
     out->ctl_disc = __atomic_load_n(&g_wdiag_ctl_disc, __ATOMIC_RELAXED);
+    out->deauth = __atomic_load_n(&g_wdiag_deauth, __ATOMIC_RELAXED);
     out->add_match_fail = __atomic_load_n(&g_wdiag_add_match_fail, __ATOMIC_RELAXED);
 }
 
@@ -3115,7 +3621,7 @@ static int wdiag_counters_differ(const oc_wdiag_snap_t *a, const oc_wdiag_snap_t
            a->wdev_3 != b->wdev_3 || a->wdev_4 != b->wdev_4 ||
            a->cdrp_1 != b->cdrp_1 || a->cdrp_0 != b->cdrp_0 ||
            a->ctl_conn != b->ctl_conn || a->ctl_disc != b->ctl_disc ||
-           a->add_match_fail != b->add_match_fail;
+           a->deauth != b->deauth || a->add_match_fail != b->add_match_fail;
 }
 
 static void *wireless_supervisor_main(void *arg) {
@@ -3128,6 +3634,7 @@ static void *wireless_supervisor_main(void *arg) {
     oc_aa_zero(&st, sizeof(st));
     st.pty_fd = -1;
     __atomic_store_n(&g_wired_seen_clear_manual, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_pending_wifi_deauth_gen, 0u, __ATOMIC_RELEASE);
     pthread_mutex_lock(&g_wlock);
     st.bt_add_need_unlock = g_bt_add_unlock_pending;
     g_bt_add_held = st.bt_add_need_unlock ? 1 : 0;
@@ -3157,22 +3664,22 @@ static void *wireless_supervisor_main(void *arg) {
             sup_dbus_close(&conn, &dbus_fd, st.dbus_unique_name);
         }
 
+        drain_wired_side_effects(&st, stop_fd);
+        if (wstop_requested(stop_fd)) break;
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
-        if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
-            st.manual_disconnect_active = 0;
-        }
+        drain_wired_side_effects(&st, stop_fd);
         sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
         if (wstop_requested(stop_fd)) break;
+        drain_wired_side_effects(&st, stop_fd);
         handle_wake_events(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
+        drain_wired_side_effects(&st, stop_fd);
         drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
         if (wstop_requested(stop_fd)) break;
-        if (__atomic_exchange_n(&g_wired_seen_clear_manual, 0, __ATOMIC_ACQ_REL)) {
-            st.manual_disconnect_active = 0;
-        }
+        drain_wired_side_effects(&st, stop_fd);
         sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
         if (wstop_requested(stop_fd)) break;
         flush_pending_wired(&st);
@@ -3304,6 +3811,7 @@ static void *wireless_supervisor_main(void *arg) {
          * CarPlay LockAddSignal is observed before AA decides to unlock. */
         if (dbus_idx >= 0 && (pfds[dbus_idx].revents & OC_WPOLL_STOP)) {
             int stop_now = (pfds[0].revents & OC_WPOLL_STOP) ? 1 : 0;
+            if (!stop_now) drain_wired_side_effects(&st, stop_fd);
             if (pfds[dbus_idx].revents & OC_POLLNVAL) {
                 sup_dbus_close(&conn, &dbus_fd, st.dbus_unique_name);
             } else {
@@ -3313,16 +3821,22 @@ static void *wireless_supervisor_main(void *arg) {
         if (pfds[0].revents & OC_WPOLL_STOP) break;
         if (pfds[1].revents & OC_POLLIN) {
             drain_fd(wake_fd);
+            drain_wired_side_effects(&st, stop_fd);
+            if (wstop_requested(stop_fd)) break;
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
+            drain_wired_side_effects(&st, stop_fd);
             sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
             if (wstop_requested(stop_fd)) break;
+            drain_wired_side_effects(&st, stop_fd);
             handle_wake_events(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
+            drain_wired_side_effects(&st, stop_fd);
             drain_dbus_signals(&st, &conn, &dbus_fd, stop_fd, 0);
             if (wstop_requested(stop_fd)) break;
+            drain_wired_side_effects(&st, stop_fd);
             sync_a2dp_and_drain(&st, &conn, &dbus_fd, stop_fd);
             if (wstop_requested(stop_fd)) break;
             flush_pending_wired(&st);
@@ -3618,6 +4132,9 @@ static void oc_dm_enabled_wrap(void *dm_handle, const void *dev_info, void *ctx)
     if (real_h && real_h != OC_WIFI_DEV_HANDLE) {
         wired_add_locked(real_h);
         had_wifi = g_wifi_active;
+        if (had_wifi && g_wifi_session_id != 0u) {
+            __atomic_store_n(&g_pending_wifi_deauth_gen, g_wifi_session_id, __ATOMIC_RELEASE);
+        }
         g_wifi_active = 0;
         g_wifi_pending_start = 0;
         g_wifi_eligible = 0;

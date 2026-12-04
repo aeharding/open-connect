@@ -1443,6 +1443,7 @@ def part_b_full_lifecycle(
         assert not (ram / "feature/usbmgr.so").exists()
         assert not (ram / "feature/prefer-wireless-cp.on").exists()
         assert not (ram / "feature/prefer-wireless-aa.on").exists()
+        assert not (ram / "feature/prefer-wireless-all.on").exists()
         assert not (ram / "feature/wireless.on").exists()
         assert (ram / "feature/wireless.sh").is_file()
         assert (ram / "feature/wireless-device.awk").is_file()
@@ -4603,7 +4604,7 @@ static void test_aa_and_usbmgr(const char *rel_dir) {
     int recvs = 0, syspaths = 0;
     udev_stats(&recvs, &syspaths);
     CHECK(recvs == 1 && syspaths == 1);
-    printf("  [ARMv7 aa.so + usbmgr.so] RTLD_NOW (all 57+23 symbols) + fail-open forward OK\n");
+    printf("  [ARMv7 aa.so + usbmgr.so] RTLD_NOW (all 61+23 symbols) + fail-open forward OK\n");
 }
 
 static void test_aa_tcp_preload(void) {
@@ -4665,6 +4666,7 @@ def part_d_armv7_so_shims(work: Path, release_dir: Path, qemu: Path) -> None:
         "aa-wireless.on",
         "prefer-wireless-cp.on",
         "prefer-wireless-aa.on",
+        "prefer-wireless-all.on",
     ):
         flag_path = Path("/tmp/open-connect/feature") / flag
         assert not flag_path.exists(), f"unexpected host feature flag present: {flag_path}"

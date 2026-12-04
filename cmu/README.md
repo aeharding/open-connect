@@ -135,10 +135,10 @@ unlock gated on `cp-unlimited-ui.on` when `touch=3`, and `iap-idle.c` for
 lock-free `SYS_futex` idle waiting in `WifiTransportReadServer::run()` during
 Wireless CarPlay), and
 `features/usbmgr/` builds `usbmgr.so` (boot-scoped `jciUSBMGR` interposer loaded
-only when `prefer-wireless=1`, keeping paired Wireless CarPlay iPhones and
-AOA-capable Android phones charge-only on USB so active wireless sessions are
-never interrupted while allowing unpaired guest iPhones, flash drives, SD
-readers, and USB Ethernet adapters through).
+when `prefer-wireless=1` or `2`: mode `1` keeps paired Wireless CarPlay iPhones
+and AOA-capable Android phones charge-only on USB while allowing unpaired guest
+iPhones through; mode `2` blocks all wired CarPlay and Android Auto while still
+allowing USB flash drives, SD readers, hubs, and USB Ethernet adapters through).
 `startup/flush.c` provides checked file/directory durability. Its generic
 publication template is bench instrumentation for native file trials.
 

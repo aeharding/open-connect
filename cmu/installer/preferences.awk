@@ -4,6 +4,7 @@
 function refuse() { invalid=1; print "invalid_preferences" > "/dev/stderr"; exit 1 }
 function bit(v) { return v=="0" || v=="1" }
 function touch_mode(v) { return bit(v) || v=="2" || v=="3" }
+function usb_policy(v) { return bit(v) || v=="2" }
 function service_id(v) {
   return length(v)<=32 && v~/^[a-z][a-z0-9-]*$/ &&
     v!~/^(aa-touch|aa-wireless|hud-nav|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/
@@ -72,7 +73,7 @@ function validate_preferences(k, v) {
   if(length(v)!=64 || v~/[^a-f0-9]/ || !metadata(prefs["metadata"]) ||
     prefs["nvram"]!~/^(absent|enable|disable)$/) refuse()
   for(k in prefs)
-    if(k!~/^(package|metadata|nvram|service-ids)$/ && !(k=="touch" ? touch_mode(prefs[k]) : bit(prefs[k]))) refuse()
+    if(k!~/^(package|metadata|nvram|service-ids)$/ && !(k=="touch" ? touch_mode(prefs[k]) : k=="prefer-wireless" ? usb_policy(prefs[k]) : bit(prefs[k]))) refuse()
 }
 BEGIN {
   if(legacy!="" || operation!="compose" || input=="") refuse()

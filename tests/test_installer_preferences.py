@@ -160,7 +160,16 @@ class InstallerPreferences(unittest.TestCase):
             self.assertEqual(
                 self.run_preferences("compose", self.fresh(**{key: "1"})).returncode, 0
             )
-            for bad in (b"2", b"01", b"1\0", f"1\n{key}=1".encode()):
+            if key == "prefer-wireless":
+                self.assertEqual(
+                    self.run_preferences("compose", self.fresh(**{key: "2"})).returncode, 0
+                )
+            bad_vals = (
+                (b"3", b"01", b"1\0", f"1\n{key}=1".encode())
+                if key == "prefer-wireless"
+                else (b"2", b"01", b"1\0", f"1\n{key}=1".encode())
+            )
+            for bad in bad_vals:
                 self.assertNotEqual(
                     self.run_preferences(
                         "compose", current.replace(f"{key}=0".encode(), f"{key}=".encode() + bad)
@@ -1087,6 +1096,9 @@ class InstallerPreferences(unittest.TestCase):
             ("1", "0", "1", "1", False, shim),
             ("1", "1", "1", "1", False, shim),
             ("1", "0", "0", "1", True, shim),  # Factory WCP board
+            ("2", "0", "0", "1", False, shim),  # Wireless only blocks USB
+            ("2", "0", "0", "0", False, shim),
+            ("2", "1", "1", "1", False, shim),
         ):
             with self.subTest(pw=pw, wl=wl, aaw=aaw, aa_svc=aa_svc, wcp_prof=wcp_prof):
                 cfg = self.fresh(
@@ -1107,6 +1119,10 @@ class InstallerPreferences(unittest.TestCase):
         cfg_on = self.fresh(**{"prefer-wireless": "1", "wireless": "1"})
         bad_src = self.profile(False).replace(stock, "/wrong/usbmgr.so")
         self.assertNotEqual(self.compose(bad_src, cfg_on).returncode, 0)
+        cfg_all = self.fresh(**{"prefer-wireless": "2", "wireless": "0"})
+        self.assertNotEqual(self.compose(bad_src, cfg_all).returncode, 0)
+        cfg_bad_pw = self.fresh(**{"prefer-wireless": "3", "wireless": "1"})
+        self.assertNotEqual(self.compose(self.profile(False), cfg_bad_pw).returncode, 0)
 
     def test_hud_nav_sm_profile_wraps_aapa_and_carplay(self):
         aa_stock = "/jci/aapa/blmjciaapa.so"

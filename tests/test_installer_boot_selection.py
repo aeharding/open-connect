@@ -3564,6 +3564,9 @@ class NativeBootSelection(unittest.TestCase):
             (1, 0, 1, 1),
             (1, 0, 1, 0),
             (1, 1, 1, 1),
+            (2, 0, 0, 0),
+            (2, 0, 0, 1),
+            (2, 1, 1, 1),
         ):
             with self.subTest(pw=pw, wl=wl, aaw=aaw, aa_svc=aa_svc):
                 self.setUp()
@@ -3584,7 +3587,8 @@ class NativeBootSelection(unittest.TestCase):
                 usbmgr_so = self.ram / "feature/usbmgr.so"
                 cp_flag = self.ram / "feature/prefer-wireless-cp.on"
                 aa_flag = self.ram / "feature/prefer-wireless-aa.on"
-                if pw:
+                all_flag = self.ram / "feature/prefer-wireless-all.on"
+                if pw == 1:
                     self.assertTrue(usbmgr_so.is_file())
                     self.assertEqual(usbmgr_so.stat().st_mode & 0o777, 0o755)
                     self.assertEqual(
@@ -3592,10 +3596,21 @@ class NativeBootSelection(unittest.TestCase):
                     )
                     self.assertEqual(cp_flag.is_file(), bool(wl))
                     self.assertEqual(aa_flag.is_file(), bool(aaw and aa_svc))
+                    self.assertFalse(all_flag.exists())
+                elif pw == 2:
+                    self.assertTrue(usbmgr_so.is_file())
+                    self.assertEqual(usbmgr_so.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(
+                        usbmgr_so.read_bytes(), (self.package / "usbmgr.so").read_bytes()
+                    )
+                    self.assertFalse(cp_flag.exists())
+                    self.assertFalse(aa_flag.exists())
+                    self.assertTrue(all_flag.is_file())
                 else:
                     self.assertFalse(usbmgr_so.exists())
                     self.assertFalse(cp_flag.exists())
                     self.assertFalse(aa_flag.exists())
+                    self.assertFalse(all_flag.exists())
 
     def test_hud_nav_stages_carplay_flag_and_aapa_shim(self):
         for hud, aa_svc in ((0, 1), (1, 0), (1, 1)):

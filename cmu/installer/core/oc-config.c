@@ -6,6 +6,7 @@
 
 int oc_bit(const char *p) { return oc_equal(p,"0")||oc_equal(p,"1"); }
 int oc_touch_mode(const char *p) { return oc_bit(p)||oc_equal(p,"2")||oc_equal(p,"3"); }
+int oc_usb_policy(const char *p) { return oc_bit(p)||oc_equal(p,"2"); }
 int oc_touch_unlocks_lvds(const char *p) { return oc_equal(p,"1")||oc_equal(p,"3"); }
 int oc_nvram_value(const char *p) { return oc_equal(p,"absent")||oc_equal(p,"enable")||oc_equal(p,"disable"); }
 
@@ -101,7 +102,7 @@ static int oc_oc2_decode(char *text, int active, OcPrefs *out, char svc_digest[6
         }
         unsigned found=0;
         for (unsigned i=0; i<17; ++i) if (oc_equal(key,keys[i])) {
-            if (i<10) { if (!oc_bit(value)) return 0; *opt_has[i]=1; }
+            if (i<10) { if (!(i==9?oc_usb_policy(value):oc_bit(value))) return 0; *opt_has[i]=1; }
             else seen|=1u<<(i-10);
             *vals[i]=value; found=1; break;
         }

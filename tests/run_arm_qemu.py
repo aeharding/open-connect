@@ -3600,23 +3600,32 @@ void stub_devices_stats(int *gets, int *derefs, int *sends, int *refs) {
 static int g_post_calls;
 static size_t g_last_post_len;
 static int g_sock_read_calls;
+static int g_sock_write_calls;
 static int g_ns_read_calls;
 
+static const uint8_t g_fake_st_desc[24] = {
+    0x05,0x0d, 0x09,0x04, 0xa1,0x01,
+    0x05,0x0d, 0x09,0x22, 0xa1,0x02,
+    0x09,0x33, 0x15,0x00, 0x25,0x01,
+    0x75,0x08, 0x95,0x01, 0x81,0x02
+};
+
 unsigned long CFGetTypeID(const void *cf) {
-    (void)cf;
-    return 1UL;
+    return (cf == (const void *)g_fake_st_desc) ? 2UL : 1UL;
 }
 
 unsigned long CFDataGetTypeID(void) { return 2UL; }
 
 const uint8_t *CFDataGetBytePtr(const void *data) {
-    (void)data;
-    return NULL;
+    return (data == (const void *)g_fake_st_desc) ? g_fake_st_desc : NULL;
 }
 
 long CFDataGetLength(const void *data) {
-    (void)data;
-    return 0L;
+    return (data == (const void *)g_fake_st_desc) ? (long)sizeof(g_fake_st_desc) : 0L;
+}
+
+const void *stub_coreutils_touch_desc(void) {
+    return (const void *)g_fake_st_desc;
 }
 
 int HIDDeviceSetProperty(void *dev, void *prop, void *qual, void *val) {
@@ -3649,6 +3658,14 @@ int SocketReadData(int fd, void *buf, size_t len, size_t *io_offset) {
     return 0;
 }
 
+int SocketWriteData(int fd, void *io_array, int *io_count) {
+    (void)fd;
+    (void)io_array;
+    (void)io_count;
+    ++g_sock_write_calls;
+    return 0;
+}
+
 int SocketTransportRead(void *buf, size_t max_len, size_t *out_len, void *ctx) {
     (void)buf;
     (void)max_len;
@@ -3678,6 +3695,10 @@ void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *ns
     *last_len = g_last_post_len;
     *sock_reads = g_sock_read_calls;
     *ns_reads = g_ns_read_calls;
+}
+
+int stub_coreutils_sock_writes(void) {
+    return g_sock_write_calls;
 }
 """,
     "libAirPlay.so": r"""
@@ -4263,6 +4284,7 @@ static void test_carplay_touch(const char *rel_dir) {
         "AirPlayReceiverSessionSetDelegate",
         "AirPlayReceiverSessionSendCommand",
         "SocketReadData",
+        "SocketWriteData",
         "SocketTransportRead",
         "NetSocket_ReadInternal",
         "ScreenStreamProcessData",
@@ -4271,19 +4293,28 @@ static void test_carplay_touch(const char *rel_dir) {
         CHECK(must_shim_sym(h, "carplay-touch.so", cp_touch_syms[i]) != NULL);
     }
 
+    typedef int (*set_prop_fn)(void *, void *, void *, void *);
+    typedef int (*dereg_fn)(void *);
     typedef int (*post_fn)(void *, const void *, size_t);
     typedef int (*sock_read_fn)(int, void *, size_t, size_t *);
+    typedef int (*sock_write_fn)(int, void *, int *);
     typedef int (*ns_read_fn)(void *, size_t, size_t, void *, size_t *, int, int32_t);
     typedef int (*ap_cmd_fn)(void *, void *, void *, void *);
     typedef int (*screen_data_fn)(void *, const void *, size_t, uint64_t, void *, void *, void *);
     typedef void (*cu_stats_fn)(int *, size_t *, int *, int *);
+    typedef int (*cu_swrites_fn)(void);
+    typedef const void *(*cu_desc_fn)(void);
     typedef void (*ap_stats_fn)(int *, int *);
     typedef void (*ap_screen_stats_fn)(int *, void **, const void **, size_t *,
                                        uint64_t *, void **, void **, void **);
 
+    set_prop_fn set_prop = (set_prop_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDeviceSetProperty");
+    dereg_fn dereg = (dereg_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDeregisterDevice");
     post_fn post = (post_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDevicePostReport");
     sock_read_fn sock_read =
         (sock_read_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "SocketReadData");
+    sock_write_fn sock_write =
+        (sock_write_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "SocketWriteData");
     ns_read_fn ns_read =
         (ns_read_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "NetSocket_ReadInternal");
     ap_cmd_fn ap_cmd = (ap_cmd_fn)(uintptr_t)must_shim_sym(
@@ -4291,6 +4322,8 @@ static void test_carplay_touch(const char *rel_dir) {
     screen_data_fn screen_data = (screen_data_fn)(uintptr_t)must_shim_sym(
         h, "carplay-touch.so", "ScreenStreamProcessData");
     cu_stats_fn cu_stats = (cu_stats_fn)(uintptr_t)must_sym(h, "stub_coreutils_stats");
+    cu_swrites_fn cu_swrites = (cu_swrites_fn)(uintptr_t)must_sym(h, "stub_coreutils_sock_writes");
+    cu_desc_fn cu_desc = (cu_desc_fn)(uintptr_t)must_sym(h, "stub_coreutils_touch_desc");
     ap_stats_fn ap_stats = (ap_stats_fn)(uintptr_t)must_sym(h, "stub_airplay_stats");
     ap_screen_stats_fn ap_screen_stats =
         (ap_screen_stats_fn)(uintptr_t)must_sym(h, "stub_airplay_screen_stats");
@@ -4299,7 +4332,12 @@ static void test_carplay_touch(const char *rel_dir) {
     uint8_t rep[5] = {1u, 2u, 3u, 4u, 5u};
     CHECK(post((void *)0x9999, rep, sizeof(rep)) == 0);
 
-    /* Real loopback TCP socket proves ARMv7 svc #0 one-shot TCP_QUICKACK (1 -> 0) restores pingpong=1. */
+    /* Register touch device -> starts flusher_main + resampler_main & enables SocketWriteData AC_VO path. */
+    void *tdev = (void *)0x7777;
+    CHECK(set_prop(tdev, (void *)0x1, NULL, (void *)(uintptr_t)cu_desc()) == 0);
+
+    /* Real loopback TCP socket proves ARMv7 svc #0 one-shot TCP_QUICKACK (1 -> 0) and
+     * SocketWriteData getsockopt(SO_TYPE)/getsockname loopback skip (IP_TOS stays 0). */
     int cli = -1, srv = -1;
     make_loopback_tcp_pair(&cli, &srv);
     uint8_t buf[16] = {0};
@@ -4309,6 +4347,12 @@ static void test_carplay_touch(const char *rel_dir) {
     CHECK(sock_read(cli, buf, sizeof(buf), &io_off) == 0 && io_off == 1u);
     CHECK(get_tcp_quickack(cli) == 0);
 
+    int ioc = 1;
+    int tos_val = -1;
+    socklen_t tos_len = sizeof(tos_val);
+    CHECK(sock_write(cli, buf, &ioc) == 0);
+    CHECK(getsockopt(cli, IPPROTO_IP, IP_TOS, &tos_val, &tos_len) == 0 && (tos_val & 0xFC) == 0);
+
     size_t ns_out = 0u;
     set_tcp_quickack(cli, 1);
     CHECK(get_tcp_quickack(cli) == 1);
@@ -4316,6 +4360,15 @@ static void test_carplay_touch(const char *rel_dir) {
     CHECK(get_tcp_quickack(cli) == 0);
     close(cli);
     close(srv);
+
+    /* Exercise ARMv7 resampler DOWN -> MOVE -> UP (real clock_gettime / clock_nanosleep) & deregister. */
+    uint8_t dn[5] = {1u, 100u, 0u, 100u, 0u};
+    uint8_t mv[5] = {1u, 120u, 0u, 100u, 0u};
+    uint8_t up[5] = {0u, 120u, 0u, 100u, 0u};
+    CHECK(post(tdev, dn, sizeof(dn)) == 0);
+    CHECK(post(tdev, mv, sizeof(mv)) == 0);
+    CHECK(post(tdev, up, sizeof(up)) == 0);
+    CHECK(dereg(tdev) == 0);
 
     CHECK(ap_cmd((void *)0x1, (void *)0x2, NULL, NULL) == 0);
     /* Verify ARMv7 AAPCS 7-arg forwarding (64-bit aligned display_ticks + 3 stack args). */
@@ -4335,9 +4388,9 @@ static void test_carplay_touch(const char *rel_dir) {
     size_t last_len = 0u;
     cu_stats(&posts, &last_len, &sreads, &nsreads);
     ap_stats(&dels, &cmds);
-    CHECK(posts == 1 && last_len == sizeof(rep) && sreads == 1 && nsreads == 1);
+    CHECK(posts >= 4 && last_len == sizeof(rep) && sreads == 1 && nsreads == 1 && cu_swrites() == 1);
     CHECK(dels == 0 && cmds == 1);
-    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK one-shot (1->0) + ScreenStreamProcessData 7-arg EABI OK\n");
+    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + resampler + svc #0 QUICKACK/AC_VO + ScreenStreamProcessData 7-arg EABI OK\n");
 }
 
 static void test_aa_nms_and_tcp(const char *rel_dir) {

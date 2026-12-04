@@ -328,7 +328,7 @@ class CarPlayTouchInterposer(unittest.TestCase):
     def test_touch_socket_ac_vo_tagging(self):
         stdout, diag_kv = self._run_host_scenario("touch_ac_vo")
         self.assertIn("touch_ac_vo passed", stdout)
-        self.assertEqual(int(diag_kv["vo"]), 2)
+        self.assertEqual(int(diag_kv["vo"]), 3)
 
     def test_tsan_all_scenarios(self):
         program = self.folder / "fixture_tsan"

@@ -1526,16 +1526,39 @@ static void run_video_pacing(const char *diag_path, const char *diag_tmp) {
     printf("video_pacing passed\n");
 }
 
+static void *concurrent_pll_acvo_worker(void *arg) {
+    (void)arg;
+    uint8_t frame[16] = { 0x67 };
+    int ioc = 1;
+    void *iov = (void *)0x1234;
+    for (int i = 0; i < 40; ++i) {
+        (void)g_sym_screen_process((void *)0x1111, frame, sizeof(frame), (uint64_t)(i + 1),
+                                   NULL, NULL, NULL);
+        (void)g_sym_socket_write_data(11, iov, &ioc);
+        (void)g_sym_socket_write_data(10, iov, &ioc);
+        if ((i % 13) == 12) {
+            g_sym_set_del(g_session_ptr, (const void *)(uintptr_t)(0xD100 + i));
+        }
+        usleep(1000);
+    }
+    return NULL;
+}
+
 static void run_resample_math(void) {
-    /* 1. Division & signed-shift helpers (positive, negative, zero, 64-bit). */
+    /* 1. Division & signed-shift helpers (positive, negative, zero, INT64_MIN, 64-bit). */
     uint32_t rem = 99u;
     assert(oc_rs_udiv64_u32(100000000000ULL, 16667u, &rem) == 5999880ULL);
     assert(rem == 40ULL);
     assert(oc_rs_udiv64_u32(42ULL, 0u, &rem) == 0ULL && rem == 0u);
     assert(oc_rs_sdiv64_u32(-123456789LL, 1000u) == -123456LL);
     assert(oc_rs_sdiv64_u32(123456789LL, 1000u) == 123456LL);
-    assert(oc_rs_sar_pow2(-32, 4u) == -2);
-    assert(oc_rs_sar_pow2(32, 4u) == 2);
+    assert(oc_rs_sdiv64_u32(INT64_MIN, 1u) == INT64_MIN);
+    assert(oc_rs_sar4(-32) == -2);
+    assert(oc_rs_sar4(32) == 2);
+    assert(oc_rs_sar4(INT64_MIN) == -(1LL << 59));
+    assert(oc_rs_sar8(-512) == -2);
+    assert(oc_rs_sar8(512) == 2);
+    assert(oc_rs_sar8(INT64_MIN) == -(1LL << 55));
 
     /* 2. PWL interpolation strictly between real samples (positive & negative directions). */
     oc_rs_finger_t f;
@@ -1544,49 +1567,94 @@ static void run_resample_math(void) {
     /* Stationary pre-move repeat refreshes anchor timestamp without setting moved. */
     assert(oc_rs_finger_move(&f, 400u, 240u, 120000ULL) == 0);
     assert(f.moved == 0u && f.count == 1u && f.t_us[f.head] == 120000ULL);
-    /* First movement returns start_move = 1. */
+    /* First movement returns start_move = 1 and marks dirty. */
     assert(oc_rs_finger_move(&f, 360u, 200u, 140000ULL) == 1);
-    assert(f.moved == 1u && f.count == 2u);
+    assert(f.moved == 1u && f.count == 2u && f.dirty == 1u);
     assert(oc_rs_finger_move(&f, 320u, 160u, 160000ULL) == 0);
     assert(f.count == 3u);
 
-    /* Evaluate at now=160000, L=10000 -> t_eval=150000 = midpoint between (140000,360,200) and (160000,320,160). */
+    /* Evaluate at now=160000, L=10000 -> t_eval=150000 = midpoint (340, 180). */
     uint16_t ox = 0u, oy = 0u;
     oc_rs_finger_eval(&f, 160000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
     assert(ox == 340u && oy == 180u);
     f.emit_x = ox;
     f.emit_y = oy;
 
-    /* 3. Bounded extrapolation capped to min(max_pred=10ms, 0.6*dt_last=12ms) = 10ms.
-     * At now=185000, L=10000 -> t_eval=175000 (15ms past t_last=160000) -> clamped to +10ms -> -20px. */
+    /* now_us < latency_us must clamp cleanly to oldest sample without unsigned underflow. */
+    oc_rs_finger_eval(&f, 5000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 340u && oy == 180u); /* monotonicity keeps emit_x/y */
+
+    /* 3. Bounded extrapolation capped to min(max_pred=10ms, 0.6*dt_last=12ms) = 10ms. */
     oc_rs_finger_eval(&f, 185000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
     assert(ox == 300u && oy == 140u);
     f.emit_x = ox;
     f.emit_y = oy;
 
-    /* 4. Chromium monotonicity invariant: decelerating flick must NEVER snap backward.
-     * Suppose we already emitted ahead at x=300 (moving left, chord -40px), and now next
-     * real sample arrives at t=180000 with slower step x=305 (decelerated!). Evaluating
-     * t_eval=170000 yields ~312 which is RIGHTWARD against real leftward chord (-15px):
-     * dot product < 0 -> clamped to last emit (300, 140), zero opposite-direction flick! */
+    /* 3b. Mid-drag stationary repeat after overshoot: zeroes velocity & never snaps backward. */
+    assert(oc_rs_finger_move(&f, 320u, 160u, 180000ULL) == 0);
+    assert(f.vx_q12 == 0 && f.vy_q12 == 0);
+    oc_rs_finger_eval(&f, 195000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 300u && oy == 140u); /* held at 300,140: zero forward drift, zero backward snap */
+
+    /* 3c. Mid-drag stationary repeat while lagging behind real coord: catches up to exact rest. */
+    oc_rs_finger_t fl;
+    memset(&fl, 0, sizeof(fl));
+    oc_rs_finger_down(&fl, 100u, 100u, 100000ULL);
+    assert(oc_rs_finger_move(&fl, 200u, 100u, 120000ULL) == 1);
+    assert(oc_rs_finger_move(&fl, 300u, 100u, 140000ULL) == 0);
+    fl.emit_x = 270u;
+    fl.emit_y = 100u;
+    assert(oc_rs_finger_move(&fl, 300u, 100u, 160000ULL) == 0);
+    assert(fl.vx_q12 == 0 && fl.vy_q12 == 0);
+    oc_rs_finger_eval(&fl, 165000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 300u && oy == 100u); /* catches up to exact 300, zero overshoot */
+
+    /* 3d. Burst sample with dt_us < 2000 updates latest coordinate in place without velocity spike. */
+    int32_t prev_vx = fl.vx_q12;
+    assert(oc_rs_finger_move(&fl, 308u, 102u, 140500ULL) == 0);
+    assert(fl.x[fl.head] == 308u && fl.y[fl.head] == 102u && fl.vx_q12 == prev_vx && fl.dirty == 1u);
+    assert(oc_rs_finger_move(&fl, 312u, 104u, 140000ULL) == 0); /* dt_us <= 0 */
+    assert(fl.x[fl.head] == 312u && fl.y[fl.head] == 104u);
+
+    /* 4. Chromium monotonicity invariant: decelerating flick must NEVER snap backward. */
     assert(oc_rs_finger_move(&f, 305u, 145u, 180000ULL) == 0);
     oc_rs_finger_eval(&f, 180000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
     assert(ox == 300u && oy == 140u);
 
-    /* 5. UP resolution: repeat of last raw within 24ms stays forward/monotonic; >24ms holds emit. */
+    /* 5. UP resolution: repeat of last raw within 24ms, >24ms, and raw != last (forward & backward). */
     oc_rs_finger_up(&f, 305u, 145u, 190000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
     assert(ox <= 300u && oy <= 140u);
     oc_rs_finger_up(&f, 305u, 145u, 220000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
     assert(ox == 300u && oy == 140u);
+    /* raw != last moving further leftward (forward along chord) -> accepted. */
+    oc_rs_finger_up(&f, 290u, 135u, 190000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 290u && oy == 135u);
+    /* raw != last reversing rightward (against leftward chord) -> clamped to emit. */
+    oc_rs_finger_up(&f, 315u, 155u, 190000ULL, 10000, 10000, 800u, 480u, &ox, &oy);
+    assert(ox == 300u && oy == 140u);
 
     /* 6. Long hold (>60ms) re-anchors cleanly without velocity spike. */
     assert(oc_rs_finger_move(&f, 310u, 150u, 260000ULL) == 1);
-    assert(f.count == 1u && f.vx_q12 == 0 && f.vy_q12 == 0);
+    assert(f.count == 1u && f.vx_q12 == 0 && f.vy_q12 == 0 && f.dirty == 1u);
 
-    /* 7. 60 Hz PLL outlier gating & reset_gen. */
+    /* 7. 60 Hz PLL: now_us == 0 first frame, outlier gating, base >= min_us, 32-bit wrap, reset wrap. */
     oc_rs_pll_t pll;
     memset(&pll, 0, sizeof(pll));
     assert(oc_rs_pll_is_locked(&pll) == 0);
+    oc_rs_pll_observe_frame(&pll, 0ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 0);
+    oc_rs_pll_observe_frame(&pll, 16667ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 1);
+    /* base >= min_us branch: anchor=16667, phase=12000 -> base=28667 >= min_us=20000. */
+    assert(oc_rs_pll_next_tick_us(&pll, 20000ULL, 12000u) == 28667ULL);
+
+    /* Reset wraparound across 0xfffffffe -> 0x00000000 never collides with unlocked sentinel. */
+    pll.reset_gen = 0xfffffffeu;
+    oc_rs_pll_observe_frame(&pll, 500000ULL);
+    oc_rs_pll_observe_frame(&pll, 516667ULL);
+    assert(oc_rs_pll_is_locked(&pll) == 1 && pll.locked_gen == 0xffffffffu);
+    oc_rs_pll_reset(&pll);
+    assert(pll.reset_gen == 0u && oc_rs_pll_is_locked(&pll) == 0);
     oc_rs_pll_observe_frame(&pll, 1000000ULL);
     assert(oc_rs_pll_is_locked(&pll) == 0);
     /* Burst (<14ms) and stall (>19ms) must NOT lock PLL. */
@@ -1599,36 +1667,99 @@ static void run_resample_math(void) {
     assert(oc_rs_pll_is_locked(&pll) == 1);
     uint64_t next_tick = oc_rs_pll_next_tick_us(&pll, 1070000ULL, 12000u);
     assert(next_tick == 1066667ULL + 12000ULL);
-    /* Reset unlocks immediately until a fresh clean pair arrives. */
+    /* 32-bit anchor_lo wraparound (~71.58 min uptime). */
     oc_rs_pll_reset(&pll);
-    assert(oc_rs_pll_is_locked(&pll) == 0);
-    oc_rs_pll_observe_frame(&pll, 1083334ULL);
-    assert(oc_rs_pll_is_locked(&pll) == 0);
-    oc_rs_pll_observe_frame(&pll, 1100001ULL);
+    oc_rs_pll_observe_frame(&pll, 0x00000000fffff000ULL);
+    oc_rs_pll_observe_frame(&pll, 0x000000010000311bULL); /* +16667 us across 2^32 boundary */
     assert(oc_rs_pll_is_locked(&pll) == 1);
+    uint64_t wrap_tick = oc_rs_pll_next_tick_us(&pll, 0x0000000100004000ULL, 12000u);
+    assert(wrap_tick == 0x000000010000311bULL + 12000ULL);
 
     printf("resample_math passed\n");
 }
 
+static void register_hd_mt_device(void *dev) {
+    /* MT descriptor with Generic Desktop X Logical Maximum = 1024 (0x0400), Y = 608 (0x0260). */
+    static const uint8_t hd_desc[] = {
+        0x05,0x0d, 0x09,0x04, 0xa1,0x01,
+        0x05,0x0d, 0x09,0x22, 0xa1,0x02,
+        0x09,0x38, 0x09,0x33, 0x15,0x00, 0x25,0x01, 0x75,0x08, 0x95,0x02, 0x81,0x02,
+        0x05,0x01, 0x09,0x30, 0x26,0x00,0x04, 0x75,0x10, 0x95,0x01, 0x81,0x02,
+        0x09,0x31, 0x26,0x60,0x02, 0x75,0x10, 0x95,0x01, 0x81,0x02,
+        0xc0, 0xc0
+    };
+    struct MockCFData cf_hd = { MOCK_CFDATA_TYPE, hd_desc, (long)sizeof(hd_desc) };
+    assert(g_sym_set_prop(dev, (void *)0xB009, NULL, &cf_hd) == 0);
+}
+
 static void run_resample_live(const char *diag_path, const char *diag_tmp) {
     run_resample_math();
+    g_sym_set_resample(1, 10000, 12000u, 10000);
+    set_send_mode(0, 1); /* auto-complete */
+
+    /* Phase A: HD 1024x608 descriptor parses Logical Maximum dynamically (no 800x480 clamping). */
+    void *hd_dev = (void *)0xA10A;
+    register_hd_mt_device(hd_dev);
+    reset_counts();
+    uint8_t hd_dn[12] = { 0, 1, 0x84, 0x03, 0x12, 0x02, 1, 0, 0, 0, 0, 0 }; /* (900, 530) */
+    assert(g_sym_post(hd_dev, hd_dn, 12) == 0);
+    usleep(18000);
+    uint8_t hd_m1[12] = { 0, 1, 0x98, 0x03, 0x1c, 0x02, 1, 0, 0, 0, 0, 0 }; /* (920, 540) */
+    assert(g_sym_post(hd_dev, hd_m1, 12) == 0);
+    usleep(18000);
+    uint8_t hd_m2[12] = { 0, 1, 0xb6, 0x03, 0x26, 0x02, 1, 0, 0, 0, 0, 0 }; /* (950, 550) */
+    assert(g_sym_post(hd_dev, hd_m2, 12) == 0);
+    usleep(40000);
+    pthread_mutex_lock(&g_m);
+    assert(g_nposted >= 3);
+    uint16_t max_hd_x = 0u, max_hd_y = 0u;
+    for (int i = 0; i < g_nposted; ++i) {
+        uint16_t x = (uint16_t)((uint16_t)g_posted[i].data[2] | ((uint16_t)g_posted[i].data[3] << 8));
+        uint16_t y = (uint16_t)((uint16_t)g_posted[i].data[4] | ((uint16_t)g_posted[i].data[5] << 8));
+        if (x > max_hd_x) max_hd_x = x;
+        if (y > max_hd_y) max_hd_y = y;
+    }
+    assert(max_hd_x >= 950u && max_hd_x <= 1024u);
+    assert(max_hd_y >= 550u && max_hd_y <= 608u);
+    pthread_mutex_unlock(&g_m);
+    uint8_t hd_up[12] = { 0, 0, 0xb6, 0x03, 0x26, 0x02, 1, 0, 0, 0, 0, 0 };
+    assert(g_sym_post(hd_dev, hd_up, 12) == 0);
+
+    /* Phase B: Concurrent TSan stress (video PLL + SetDelegate + SocketWriteData vs HID/resampler). */
+    pthread_t worker;
+    assert(pthread_create(&worker, NULL, concurrent_pll_acvo_worker, NULL) == 0);
+    for (int k = 0; k < 5; ++k) {
+        uint8_t d[12] = { 0, 1, (uint8_t)(100 + k * 5), 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+        assert(g_sym_post(hd_dev, d, 12) == 0);
+        usleep(4000);
+        uint8_t m[12] = { 0, 1, (uint8_t)(120 + k * 5), 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+        assert(g_sym_post(hd_dev, m, 12) == 0);
+        usleep(4000);
+        uint8_t u[12] = { 0, 0, (uint8_t)(120 + k * 5), 0, 100, 0, 1, 0, 0, 0, 0, 0 };
+        assert(g_sym_post(hd_dev, u, 12) == 0);
+    }
+    assert(pthread_join(worker, NULL) == 0);
+
+    /* Phase 1: Register 800x480 MT device, lock 60 Hz PLL, and run 50 Hz -> 60 Hz 2-finger drag. */
     void *mt_dev = (void *)0xA109;
     register_mt_device(mt_dev);
     g_sym_set_del(g_session_ptr, (const void *)0xD090);
-    g_sym_set_resample(1, 10000, 12000u, 10000);
     reset_counts();
     set_send_mode(0, 1); /* auto-complete */
+    char buf[768];
+    /* Snapshot baseline up count after Phase B's concurrent SetDelegate stress. */
+    usleep(30000);
+    assert(read_diag_text(diag_path, diag_tmp, buf, sizeof(buf)));
+    uint32_t up_base = must_diag_u32(buf, "up");
 
-    /* Feed real-time ~16 ms video frames (15.5 ms sleep lands cleanly inside 14..19 ms
-     * even with macOS/CI timer slack) to lock the 60 Hz PLL. */
+    /* Feed real-time ~16 ms video frames to reliably lock the 60 Hz PLL even under CI jitter. */
     uint8_t frame[16] = { 0x67 };
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 8; ++i) {
         assert(g_sym_screen_process((void *)0x1111, frame, sizeof(frame), (uint64_t)(i + 1),
                                     NULL, NULL, NULL) == 0);
-        usleep(15500);
+        usleep(16000);
     }
 
-    /* Phase 1: 50 Hz 2-finger MT drag -> immediate start_move + 60 Hz resampled ticks. */
     uint8_t f2_down[12] = { 0, 1, 100, 0, 100, 0, 1, 1, 200, 0, 200, 0 };
     assert(g_sym_post(mt_dev, f2_down, 12) == 0);
     assert(get_nposted() == 1);
@@ -1643,11 +1774,11 @@ static void run_resample_live(const char *diag_path, const char *diag_tmp) {
         };
         assert(g_sym_post(mt_dev, mv, 12) == 0);
     }
-    usleep(15000);
+    usleep(40000); /* allow final resting point to settle and resampler_main to park cleanly */
     int n_after_drag = get_nposted();
-    assert(n_after_drag >= 5); /* DOWN + start_move + multiple resampled 60 Hz ticks */
+    assert(n_after_drag >= 5);
 
-    /* Check monotonic x0 across emitted 2-finger reports. */
+    /* Check monotonic x0 across emitted 2-finger reports and exact final resting flush (220). */
     pthread_mutex_lock(&g_m);
     uint16_t prev_x0 = 0u;
     for (int i = 0; i < n_after_drag; ++i) {
@@ -1656,44 +1787,84 @@ static void run_resample_live(const char *diag_path, const char *diag_tmp) {
         assert(x0 >= prev_x0);
         prev_x0 = x0;
     }
+    assert(prev_x0 >= 220u);
     pthread_mutex_unlock(&g_m);
 
-    /* Phase 2: Hold an in-flight command past a 60 Hz tick while fresh samples keep
-     * streaming active (rs_skif >= 1, g_rs_missed = 1), then complete it and verify
-     * resampler_main wakes immediately via g_rs_cond and emits the next point. */
+    /* Phase 1b: 2 -> 1 5B slot shift (Finger 0 lifts, Finger 1 at x=320,y=200 shifts to slot 0).
+     * Must NOT inject a cross-finger velocity spike from slot 0 (220,100) -> (320,200)! */
+    reset_counts();
+    uint8_t f1_shift[5] = { 1, 68, 1, 200, 0 }; /* x=324, y=200 (near Finger 1 at 320,200) */
+    assert(g_sym_post(mt_dev, f1_shift, 5) == 0);
+    assert(get_nposted() == 1);
+    usleep(18000);
+    uint8_t f1_next[5] = { 1, 72, 1, 200, 0 }; /* x=328, y=200 (+4 px only) */
+    assert(g_sym_post(mt_dev, f1_next, 5) == 0);
+    usleep(40000);
+    pthread_mutex_lock(&g_m);
+    for (int i = 0; i < g_nposted; ++i) {
+        uint16_t x0 = (uint16_t)((uint16_t)g_posted[i].data[2] | ((uint16_t)g_posted[i].data[3] << 8));
+        assert(x0 >= 320u && x0 <= 345u); /* no +100px bogus extrapolation spike! */
+    }
+    pthread_mutex_unlock(&g_m);
+    uint8_t f1_up[5] = { 0, 72, 1, 200, 0 };
+    assert(g_sym_post(mt_dev, f1_up, 5) == 0);
+
+    /* Phase 2: Hold an in-flight command across >30 ms (exceeding 23 ms streaming cutoff) so
+     * both rs_skif >= 1 AND drag-and-hold dirty final-position flush are verified cleanly.
+     * Starting from UP ensures resampler_main is parked -> zero race with set_send_mode/reset_counts! */
     set_send_mode(0, 0); /* hold completions */
     reset_counts();
-    usleep(15000);
-    uint8_t mv7[12] = { 0, 1, 240, 0, 100, 0, 1, 1, 84, 1, 200, 0 }; /* x0=240, x1=340 */
-    assert(g_sym_post(mt_dev, mv7, 12) == 0);
-    wait_posted_and_comps(1, 1, 500); /* tick emits #0 and leaves g_inflight == 1 */
-    /* Keep stream fresh (< 23 ms) while holding g_inflight == 1 across at least one 60 Hz tick. */
+    uint8_t d2[12] = { 0, 1, 100, 0, 100, 0, 1, 1, 200, 0, 200, 0 };
+    assert(g_sym_post(mt_dev, d2, 12) == 0); /* DOWN #0, leaves g_inflight == 1 */
+    wait_posted_and_comps(1, 1, 500);
+    /* Send start_move while g_inflight == 1 after >40 ms dwell (re-anchors with count=1, dirty=1). */
+    usleep(45000);
+    uint8_t m_busy[12] = { 0, 1, 130, 0, 100, 0, 1, 1, 230, 0, 200, 0 };
+    assert(g_sym_post(mt_dev, m_busy, 12) == 0);
+    assert(get_nposted() == 1);
+    complete_one(0, 0); /* drain inflight -> resampler_main wakes immediately and flushes (130,230)! */
+    wait_posted_and_comps(2, 2, 500);
+    pthread_mutex_lock(&g_m);
+    uint16_t flushed_x0 = (uint16_t)((uint16_t)g_posted[1].data[2] | ((uint16_t)g_posted[1].data[3] << 8));
+    assert(flushed_x0 == 130u);
+    pthread_mutex_unlock(&g_m);
+
+    /* Now keep g_inflight == 1 (comp #1 held) across 30 ms of moves -> triggers rs_skif >= 1,
+     * then wait 30 ms (> 23 ms cutoff) before completing #1 -> dirty resting coordinate 160 MUST flush! */
     for (int j = 1; j <= 3; ++j) {
         usleep(10000);
-        uint16_t x0 = (uint16_t)(240 + j * 10);
-        uint16_t x1 = (uint16_t)(340 + j * 10);
+        uint16_t x0 = (uint16_t)(130 + j * 10);
+        uint16_t x1 = (uint16_t)(230 + j * 10);
         uint8_t mvj[12] = {
             0, 1, (uint8_t)(x0 & 0xffu), (uint8_t)(x0 >> 8), 100, 0,
             1, 1, (uint8_t)(x1 & 0xffu), (uint8_t)(x1 >> 8), 200, 0
         };
         assert(g_sym_post(mt_dev, mvj, 12) == 0);
     }
-    assert(get_nposted() == 1); /* tick(s) fired with g_inflight == 1 -> skipped & set g_rs_missed */
-    complete_one(0, 0);
-    wait_posted_and_comps(2, 2, 500); /* woke via g_rs_cond and emitted immediately */
+    usleep(30000); /* > 23 ms streaming cutoff! */
+    assert(get_nposted() == 2);
     complete_one(1, 0);
+    wait_posted_and_comps(3, 3, 500);
+    pthread_mutex_lock(&g_m);
+    uint16_t rest_x0 = (uint16_t)((uint16_t)g_posted[2].data[2] | ((uint16_t)g_posted[2].data[3] << 8));
+    assert(rest_x0 == 160u); /* drag-and-hold final resting coordinate preserved! */
+    pthread_mutex_unlock(&g_m);
+    complete_one(2, 0);
 
-    /* Phase 3: Finger UP repeats raw coordinate -> resolved cleanly, resampler stops. */
+    /* Phase 3: 12B 2 -> 1 transition lifts slot 1 cleanly, then final UP after >260 ms debounce margin. */
     set_send_mode(0, 1);
-    uint8_t f2_up[12] = { 0, 0, 14, 1, 100, 0, 1, 0, 114, 1, 200, 0 }; /* x0=270, x1=370 */
+    uint8_t lift_s1[12] = { 0, 1, 160, 0, 100, 0, 1, 0, 4, 1, 200, 0 }; /* slot 1 lifts at x=260 */
+    assert(g_sym_post(mt_dev, lift_s1, 12) == 0);
+    usleep(270000); /* clear OC_TOUCH_DIAG_UP_DEBOUNCE_MS (250 ms) with ample CI/TSan margin */
+    uint8_t f2_up[12] = { 0, 0, 160, 0, 100, 0, 1, 0, 4, 1, 200, 0 };
     assert(g_sym_post(mt_dev, f2_up, 12) == 0);
 
-    char buf[768];
-    wait_diag_kv(diag_path, diag_tmp, "up", 1u, 1000, buf, sizeof(buf));
+    wait_diag_kv(diag_path, diag_tmp, "up", up_base + 2u, 1000, buf, sizeof(buf));
     assert(must_diag_u32(buf, "rs_on") == 1u);
     assert(must_diag_u32(buf, "pll") == 1u);
     assert(must_diag_u32(buf, "rs_emit") >= 3u);
     assert(must_diag_u32(buf, "rs_skif") >= 1u);
+    assert(must_diag_u32(buf, "gap_max") >= 10u);
     assert(must_diag_u32(buf, "in") == 0u);
     g_sym_set_resample(0, 10000, 12000u, 10000);
 
@@ -1707,10 +1878,10 @@ static void run_touch_ac_vo(const char *diag_path, const char *diag_tmp) {
 
     pthread_mutex_lock(&g_m);
     for (int i = 0; i < 64; ++i) g_tos_rc_by_fd[i] = 0;
-    g_tos_rc_by_fd[10] = 0;  /* ineligible (e.g. loopback / port 7000 / video DSCP) */
-    g_tos_rc_by_fd[11] = 1;  /* eligible CarPlay HID command socket -> tags 0xC0 */
-    g_tos_rc_by_fd[12] = 2;  /* already tagged 0xC0 -> caches without incrementing vo */
-    g_tos_rc_by_fd[13] = -1; /* syscall error -> does not cache or increment */
+    g_tos_rc_by_fd[10] = 0;  /* ineligible (e.g. loopback / port 7000 / video DSCP) -> cached */
+    g_tos_rc_by_fd[11] = 1;  /* eligible CarPlay HID command socket -> tags 0xC0 & cached */
+    g_tos_rc_by_fd[12] = 2;  /* unseen already-tagged 0xC0 -> NOT cached (avoids old-fd reuse) */
+    g_tos_rc_by_fd[13] = -1; /* syscall error -> NOT cached */
     g_tos_calls = 0;
     g_swd_calls = 0;
     g_swd_rc = 0;
@@ -1736,11 +1907,13 @@ static void run_touch_ac_vo(const char *diag_path, const char *diag_tmp) {
     assert(g_tos_calls == 0);
     pthread_mutex_unlock(&g_m);
 
-    /* 3. Ineligible fd 10 and error fd 13: checked, NOT cached, vo stays 0. */
+    /* 3. Ineligible fd 10 (cached on first miss -> 2nd write skips syscall) and error fd 13 (not cached). */
+    assert(g_sym_socket_write_data(10, iov, &ioc) == 0);
     assert(g_sym_socket_write_data(10, iov, &ioc) == 0);
     assert(g_sym_socket_write_data(13, iov, &ioc) == 0);
+    assert(g_sym_socket_write_data(13, iov, &ioc) == 0);
     pthread_mutex_lock(&g_m);
-    assert(g_tos_calls == 2 && g_tos_last_fd == 13);
+    assert(g_tos_calls == 3 && g_tos_last_fd == 13);
     pthread_mutex_unlock(&g_m);
 
     /* 4. Eligible fd 11: tagged once (vo=1) and cached -> next 5 writes skip syscall! */
@@ -1750,28 +1923,45 @@ static void run_touch_ac_vo(const char *diag_path, const char *diag_tmp) {
         assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
     }
     pthread_mutex_lock(&g_m);
-    assert(g_tos_calls == 3 && g_tos_last_fd == 11);
+    assert(g_tos_calls == 4 && g_tos_last_fd == 11);
     pthread_mutex_unlock(&g_m);
 
-    /* 5. Already-tagged fd 12: caches without incrementing vo. */
+    /* 5. Unseen already-tagged fd 12 does NOT increment vo and does NOT evict fd 11 from cache. */
     assert(g_sym_socket_write_data(12, iov, &ioc) == 0);
-    assert(g_sym_socket_write_data(12, iov, &ioc) == 0);
-    pthread_mutex_lock(&g_m);
-    assert(g_tos_calls == 4 && g_tos_last_fd == 12);
-    pthread_mutex_unlock(&g_m);
-
-    /* 6. Reconnect (AirPlayReceiverSessionSetDelegate) resets cache -> fd 11 tagged again (vo=2). */
-    g_sym_set_del(g_session_ptr, (const void *)0xD091);
     assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
-    wait_diag_kv(diag_path, diag_tmp, "gen", 1u, 1000, buf, sizeof(buf));
-    assert(must_diag_u32(buf, "vo") == 2u);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 5 && g_tos_last_fd == 12);
+    pthread_mutex_unlock(&g_m);
 
-    /* 7. HIDDeregisterDevice clears device tracking -> fd 11 no longer tagged. */
+    /* 6. SocketWriteData error invalidates cache -> next write to fd 11 re-tags (vo=2). */
+    pthread_mutex_lock(&g_m);
+    g_swd_rc = -1;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == -1);
+    pthread_mutex_lock(&g_m);
+    g_swd_rc = 0;
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
+    pthread_mutex_lock(&g_m);
+    assert(g_tos_calls == 6 && g_tos_last_fd == 11);
+    pthread_mutex_unlock(&g_m);
+
+    /* 7. Reconnect (SetDelegate) resets cache; trailing old fd 12 (rc==2) must NOT poison reuse
+     * of fd 12 as a fresh IP_TOS==0 socket -> re-tags (vo=3), flushed cleanly on dereg (gen=2). */
+    g_sym_set_del(g_session_ptr, (const void *)0xD091);
+    assert(g_sym_socket_write_data(12, iov, &ioc) == 0); /* trailing old fd (rc==2), NOT cached */
+    pthread_mutex_lock(&g_m);
+    g_tos_rc_by_fd[12] = 1; /* new session reuses fd 12 with IP_TOS==0 */
+    pthread_mutex_unlock(&g_m);
+    assert(g_sym_socket_write_data(12, iov, &ioc) == 0); /* MUST tag -> vo=3! */
+
+    /* 8. HIDDeregisterDevice flushes diag (gen=2) strictly after vo=3 is atomic-stored, then stops tagging. */
     assert(g_sym_dereg(st_dev) == 0);
     wait_diag_kv(diag_path, diag_tmp, "gen", 2u, 1000, buf, sizeof(buf));
+    assert(must_diag_u32(buf, "vo") == 3u);
     assert(g_sym_socket_write_data(11, iov, &ioc) == 0);
     pthread_mutex_lock(&g_m);
-    assert(g_tos_calls == 5);
+    assert(g_tos_calls == 8);
     pthread_mutex_unlock(&g_m);
 
     printf("touch_ac_vo passed\n");

@@ -209,6 +209,12 @@ class NativeInstall(unittest.TestCase):
             b"#!/bin/sh\n"
             b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
             b"ifconfig wlan0 up\n"
+            b"if test ! -d /sys/kernel/debug/ieee80211 && /bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null; then\n"
+            b"    printf '1000\\n' > /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout 2>/dev/null || :\n"
+            b"    /bin/umount /sys/kernel/debug 2>/dev/null || :\n"
+            b"elif test -w /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout; then\n"
+            b"    printf '1000\\n' > /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout 2>/dev/null || :\n"
+            b"fi\n"
             b"touch /var/run/start_wifi_ready\n"
         )
         bds_xml_bytes = (

@@ -564,7 +564,7 @@ static const char *const oc_wcfg_out_keys[4]={
 };
 static const char *const oc_wcfg_out_digests[4]={
     "6969735cf0c102fb133a8dcdeca9142093add808a4fe40180b88ff394538bb8b",
-    "5e528e49b92d4092aa2bcb7c173081511757986be1345168f5d0c932fce3b601",
+    "d79730a727fa7254ab18065898052c16f8c433a77d9bded698a77c4a66fd0007",
     "17c19ab8b818a1c504550ee14892c9f38092e0afb6b380bb7ddff035bb1cca04",
     "b2c097a37a9fcab775bba6cac33bba8081c3f64bf43e3a0e27f7da0d2ed1e448"
 };
@@ -658,7 +658,8 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
             if (idx==1 && already_composed==2) {
                 if (oc_equal(cm.line,"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :") ||
                     oc_equal(cm.line,"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :") ||
-                    oc_equal(cm.line,"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :")) {
+                    oc_equal(cm.line,"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :") ||
+                    oc_equal(cm.line,"touch /var/run/start_wifi_ready")) {
                     continue;
                 }
                 unsigned ll=oc_length(cm.line);
@@ -750,8 +751,14 @@ static int oc_compose_wireless_cfg(int sdir, unsigned idx, int already_composed,
             }
         }
         if (ok && r!=0) ok=0;
-        if (ok && idx==1 && already_composed==0) {
+        if (ok && idx==1 && already_composed!=1) {
             static const char kTail[]=
+                "if test ! -d /sys/kernel/debug/ieee80211 && /bin/mount -t debugfs none /sys/kernel/debug 2>/dev/null; then\n"
+                "    printf '1000\\n' > /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout 2>/dev/null || :\n"
+                "    /bin/umount /sys/kernel/debug 2>/dev/null || :\n"
+                "elif test -w /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout; then\n"
+                "    printf '1000\\n' > /sys/kernel/debug/ieee80211/phy0/wl12xx/elp_timeout 2>/dev/null || :\n"
+                "fi\n"
                 "touch /var/run/start_wifi_ready\n";
             ok=oc_write_all((int)ofd,kTail,sizeof kTail-1);
         }

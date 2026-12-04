@@ -1175,6 +1175,33 @@ def part_b_full_lifecycle(
             b"#!/bin/sh\n"
             b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
             b"ifconfig wlan0 up\n"
+            b"oc_dbg_mounted=0\n"
+            b"oc_dbg_ready=0\n"
+            b"if /bin/busybox grep -Fq ' /sys/kernel/debug debugfs ' /proc/self/mounts 2>/dev/null; then\n"
+            b"    oc_dbg_ready=1\n"
+            b"elif test -d /sys/kernel/debug && test ! -L /sys/kernel/debug && /bin/busybox mount -i -n -t debugfs none /sys/kernel/debug 2>/dev/null; then\n"
+            b"    oc_dbg_mounted=1\n"
+            b"    oc_dbg_ready=1\n"
+            b"fi\n"
+            b'if test "$oc_dbg_ready" = 1; then\n'
+            b"    oc_elp_try=0\n"
+            b'    while test "$oc_elp_try" -lt 20; do\n'
+            b"        oc_elp_ok=0\n"
+            b"        for oc_elp in /sys/kernel/debug/ieee80211/phy*/wl12xx/elp_timeout; do\n"
+            b'            if test -w "$oc_elp"; then\n'
+            b"                { printf '1000\\n' > \"$oc_elp\"; } 2>/dev/null && oc_elp_ok=1 || :\n"
+            b"            fi\n"
+            b"        done\n"
+            b'        if test "$oc_elp_ok" = 1; then\n'
+            b"            break\n"
+            b"        fi\n"
+            b"        oc_elp_try=$((oc_elp_try + 1))\n"
+            b"        /bin/busybox usleep 50000 2>/dev/null || break\n"
+            b"    done\n"
+            b'    if test "$oc_dbg_mounted" = 1; then\n'
+            b"        /bin/busybox umount -n /sys/kernel/debug 2>/dev/null || /bin/busybox umount -n -l /sys/kernel/debug 2>/dev/null || :\n"
+            b"    fi\n"
+            b"fi\n"
             b"touch /var/run/start_wifi_ready\n"
         )
         bds_xml_bytes = (
@@ -2832,6 +2859,33 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
             start_wifi_exp = (
                 b"#!/bin/sh\n"
                 b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
+                b"oc_dbg_mounted=0\n"
+                b"oc_dbg_ready=0\n"
+                b"if /bin/busybox grep -Fq ' /sys/kernel/debug debugfs ' /proc/self/mounts 2>/dev/null; then\n"
+                b"    oc_dbg_ready=1\n"
+                b"elif test -d /sys/kernel/debug && test ! -L /sys/kernel/debug && /bin/busybox mount -i -n -t debugfs none /sys/kernel/debug 2>/dev/null; then\n"
+                b"    oc_dbg_mounted=1\n"
+                b"    oc_dbg_ready=1\n"
+                b"fi\n"
+                b'if test "$oc_dbg_ready" = 1; then\n'
+                b"    oc_elp_try=0\n"
+                b'    while test "$oc_elp_try" -lt 20; do\n'
+                b"        oc_elp_ok=0\n"
+                b"        for oc_elp in /sys/kernel/debug/ieee80211/phy*/wl12xx/elp_timeout; do\n"
+                b'            if test -w "$oc_elp"; then\n'
+                b"                { printf '1000\\n' > \"$oc_elp\"; } 2>/dev/null && oc_elp_ok=1 || :\n"
+                b"            fi\n"
+                b"        done\n"
+                b'        if test "$oc_elp_ok" = 1; then\n'
+                b"            break\n"
+                b"        fi\n"
+                b"        oc_elp_try=$((oc_elp_try + 1))\n"
+                b"        /bin/busybox usleep 50000 2>/dev/null || break\n"
+                b"    done\n"
+                b'    if test "$oc_dbg_mounted" = 1; then\n'
+                b"        /bin/busybox umount -n /sys/kernel/debug 2>/dev/null || /bin/busybox umount -n -l /sys/kernel/debug 2>/dev/null || :\n"
+                b"    fi\n"
+                b"fi\n"
                 b"touch /var/run/start_wifi_ready\n"
             )
             bds_xml_bytes = (

@@ -24,7 +24,7 @@ layers (plus one cross-layer interaction):
 | --- | --- | --- |
 | **Open Connect** | Blanket `wlan0` `DSCP EF` (`AC_VO`) ([PR #277](https://github.com/aeharding/open-connect/pull/277), `v0.3.0-dev.30`–`dev.40`) starved AirPlay `AC_VI` video A-MPDUs; persistent `TCP_QUICKACK=1` + `NetSocket_Wait` ([PR #384](https://github.com/aeharding/open-connect/pull/384), `v0.3.0-dev.36`–`dev.40`) flooded 2.4 GHz with 1:1 unaggregated ACKs. | **Fixed in [PR #411](https://github.com/aeharding/open-connect/pull/411)** |
 | **Open Connect × `wl12xx`** | Composed `ap_profiles.xml` sets `beacon_int=40`, exposing a TI `wl12xx` driver bug where `wl1271_op_add_interface` resets `wlvif->beacon_int=100` on AP restart/phone swap without `mac80211` raising `BSS_CHANGED_BEACON_INT`. | **Root-caused; follow-up candidate** |
-| **Linux 3.0.35 / TI `wl12xx`** | Zero TX Block-Ack (`BA_TX=0` on all TIDs in AP mode); `elp_timeout=20 ms` puts the radio into ELP sleep during idle gaps; 2.4 GHz only (`Band 2` has 0 NVS channels, `enable_11a=0`). | **`elp_timeout=1000` A/B proven; follow-up candidate** |
+| **Linux 3.0.35 / TI `wl12xx`** | Zero TX Block-Ack (`BA_TX=0` on all TIDs in AP mode); `elp_timeout=20 ms` puts the radio into ELP sleep during idle gaps; 2.4 GHz only (`Band 2` has 0 NVS channels, `enable_11a=0`). | **`elp_timeout=1000` persisted in composed `start_wifi.sh` ([PR #416](https://github.com/aeharding/open-connect/pull/416))** |
 | **Mazda v74 userspace** | `Opera` 154 Hz timer loop pinned to `CPU1` alongside `carplayd`; 17–40 MiB default `tcp_rmem`; `lowFidelity="TRUE"` touch; `L_NMS_svc` caches `ap_profiles.xml` in RAM at boot; `libjciuiacarplay.so` (`lastVideo=1`) forces `CarPlayUI` directly even after Home-cancel. | **Touch/IRQ/CPU1 fixed ([PR #278](https://github.com/aeharding/open-connect/pull/278), [PR #390](https://github.com/aeharding/open-connect/pull/390), [PR #410](https://github.com/aeharding/open-connect/pull/410)); native Home-cancel proposed in [PR #412](https://github.com/aeharding/open-connect/pull/412)** |
 | **Apple iOS / iPhone 17 (Apple N1)** | Aggressive 8–16 ms Tail Loss Probe (TLP) retransmits; periodic ~60–120 s off-channel 2.4 GHz background Wi-Fi/AWDL scans; Apple N1 reacts far more severely than older Broadcom iPhones to `beacon_int` `40 vs 100` beacon-interval mismatch (`160 ms` RF blackout loop). | **Measured & documented** |
 
@@ -292,11 +292,10 @@ When isolating a new stutter, pair two freestanding static ARMv7 helpers on
    forcing a `beacon_int` transition on AP bring-up, A/B testing across **iPhone
    SE, iPhone 17, and Wireless Android Auto** (to verify against the earlier
    `elp_timeout=20 ms` `beacon_int=100` regression).
-2. **Persist `elp_timeout=1000` after `wl12xx.ko` loads:** Because
-   `wireless.sh` runs ahead of `start_wifi.sh` (`insmod wl12xx.ko`), persisting
-   `elp_timeout=1000` must happen post-probe (e.g., via composed `start_wifi.sh`
-   or a post-probe hook, unmounting or avoiding unnecessary `debugfs` exposure)
-   after verifying power/thermal behavior.
+2. **Persist `elp_timeout=1000` after `wl12xx.ko` loads:** Implemented in
+   composed `start_wifi.sh` ([PR #416](https://github.com/aeharding/open-connect/pull/416))
+   via transient `/bin/busybox mount -i -n -t debugfs` + bounded poll +
+   `/bin/busybox umount -n` (leaving `/proc/self/mounts` clean).
 3. **Physical touchscreen, `L_devices`, and VPU/IPU display path:** Investigate
    wired USB + wireless hitching by measuring raw `/dev/input/event0` (LVDS
    back-channel) vs. `/dev/input/event5` (`L_devices`, `nice=0` → `-15`) sample

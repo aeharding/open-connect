@@ -2030,3 +2030,185 @@ class InstallerWireless(unittest.TestCase):
                 self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
                 self.assert_released(1)
                 self.assertEqual(aff_file.read_text(), "2\n")
+
+    def test_composed_start_wifi_elp_timeout_tail_behavior(self):
+        """Execute the exact kTail from oc-compose.c under /bin/sh across all debugfs/poll scenarios."""
+        compose_src = (ROOT / "cmu/installer/core/oc-compose.c").read_text()
+        marker = "static const char kTail[]=\n"
+        start = compose_src.index(marker) + len(marker)
+        end = compose_src.index(";\n            ok=oc_write_all", start)
+        raw_lines = []
+        for line in compose_src[start:end].splitlines():
+            s = line.strip()
+            self.assertTrue(s.startswith('"') and s.endswith('"'), s)
+            # Unescape C string literal escapes used in kTail (\\n, \\", \\\\).
+            body = s[1:-1]
+            out = []
+            i = 0
+            while i < len(body):
+                if body[i] == "\\" and i + 1 < len(body):
+                    nxt = body[i + 1]
+                    if nxt == "n":
+                        out.append("\n")
+                    elif nxt == '"':
+                        out.append('"')
+                    elif nxt == "\\":
+                        out.append("\\")
+                    else:
+                        out.append(body[i : i + 2])
+                    i += 2
+                else:
+                    out.append(body[i])
+                    i += 1
+            raw_lines.append("".join(out))
+        tail_script = "#!/bin/sh\n" + "".join(raw_lines)
+
+        # Syntax check exact unmodified tail with self.shell -n.
+        raw_path = self.root / "start_wifi_tail_raw.sh"
+        raw_path.write_text(tail_script)
+        syn = subprocess.run([*self.shell, "-n", str(raw_path)], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        dbg_dir = self.root / "debug"
+        mounts_file = self.root / "proc_mounts"
+        ready_file = self.root / "start_wifi_ready"
+        bb_stub = self.root / "busybox_stub.sh"
+        bb_log = self.root / "busybox.log"
+        usleep_cnt = self.root / "usleep.cnt"
+
+        rewritten = (
+            tail_script.replace("/bin/busybox", str(bb_stub))
+            .replace("/proc/self/mounts", str(mounts_file))
+            .replace("/sys/kernel/debug", str(dbg_dir))
+            .replace("/var/run/start_wifi_ready", str(ready_file))
+        )
+        run_path = self.root / "start_wifi_tail_run.sh"
+        run_path.write_text(rewritten)
+        run_path.chmod(0o700)
+
+        def write_bb_stub(
+            *,
+            mount_rc: int = 0,
+            umount_rc: int = 0,
+            umount_lazy_rc: int = 0,
+            create_on_mount: str = "",
+            create_on_usleep: tuple[int, str] | None = None,
+        ) -> None:
+            on_mount = ""
+            if create_on_mount:
+                target = dbg_dir / create_on_mount
+                on_mount = (
+                    f"mkdir -p {shlex.quote(str(target.parent))} && "
+                    f": > {shlex.quote(str(target))}\n"
+                )
+            on_usleep = ""
+            if create_on_usleep is not None:
+                after_n, rel = create_on_usleep
+                target = dbg_dir / rel
+                on_usleep = (
+                    f"c=0; test -f {shlex.quote(str(usleep_cnt))} && c=$(cat {shlex.quote(str(usleep_cnt))})\n"
+                    f'c=$((c + 1)); printf "%s\\n" "$c" > {shlex.quote(str(usleep_cnt))}\n'
+                    f'if test "$c" -eq {after_n}; then '
+                    f"mkdir -p {shlex.quote(str(target.parent))} && : > {shlex.quote(str(target))}; fi\n"
+                )
+            grep_bin = shutil.which("grep") or "/usr/bin/grep"
+            bb_stub.write_text(
+                "#!/bin/sh\n"
+                'cmd="$1"; shift\n'
+                f'printf "%s %s\\n" "$cmd" "$*" >> {shlex.quote(str(bb_log))}\n'
+                'case "$cmd" in\n'
+                f'  grep) exec {shlex.quote(grep_bin)} "$@" ;;\n'
+                "  mount)\n"
+                f"    if test {mount_rc} -ne 0; then exit {mount_rc}; fi\n"
+                f"    {on_mount}"
+                "    exit 0 ;;\n"
+                "  umount)\n"
+                '    case " $* " in\n'
+                f'      *" -l "*) exit {umount_lazy_rc} ;;\n'
+                f"      *) exit {umount_rc} ;;\n"
+                "    esac ;;\n"
+                "  usleep)\n"
+                f"    {on_usleep}"
+                "    exit 0 ;;\n"
+                "  *) exit 1 ;;\n"
+                "esac\n"
+            )
+            bb_stub.chmod(0o700)
+
+        def reset_case() -> None:
+            if dbg_dir.is_symlink() or dbg_dir.is_file():
+                dbg_dir.unlink()
+            elif dbg_dir.is_dir():
+                shutil.rmtree(dbg_dir)
+            dbg_dir.mkdir(mode=0o700)
+            for p in (ready_file, bb_log, usleep_cnt):
+                p.unlink(missing_ok=True)
+            mounts_file.write_text("/dev/ffx01p1 / relfs ro,noatime 0 0\n")
+
+        # (a) Unmounted debugfs -> mounts with -i -n, writes 1000\n to phy0, unmounts with -n, zero stderr.
+        reset_case()
+        write_bb_stub(create_on_mount="ieee80211/phy0/wl12xx/elp_timeout")
+        r = subprocess.run([*self.shell, str(run_path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue(ready_file.exists())
+        self.assertEqual((dbg_dir / "ieee80211/phy0/wl12xx/elp_timeout").read_text(), "1000\n")
+        log_lines = bb_log.read_text().splitlines()
+        self.assertIn(f"mount -i -n -t debugfs none {dbg_dir}", log_lines)
+        self.assertIn(f"umount -n {dbg_dir}", log_lines)
+        self.assertFalse(any(line.startswith("usleep ") for line in log_lines))
+
+        # (b) Already-mounted debugfs -> writes to phy1 without mounting or unmounting.
+        reset_case()
+        mounts_file.write_text(f"none {dbg_dir} debugfs rw,relatime 0 0\n")
+        elp1 = dbg_dir / "ieee80211/phy1/wl12xx/elp_timeout"
+        elp1.parent.mkdir(parents=True)
+        elp1.write_text("20\n")
+        write_bb_stub()
+        r = subprocess.run([*self.shell, str(run_path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue(ready_file.exists())
+        self.assertEqual(elp1.read_text(), "1000\n")
+        log_lines = bb_log.read_text().splitlines()
+        self.assertFalse(any(line.startswith("mount ") for line in log_lines))
+        self.assertFalse(any(line.startswith("umount ") for line in log_lines))
+
+        # (c) Delayed elp_timeout creation + primary umount EBUSY -> poll succeeds & falls back to umount -n -l.
+        reset_case()
+        write_bb_stub(
+            umount_rc=1,
+            umount_lazy_rc=0,
+            create_on_usleep=(3, "ieee80211/phy0/wl12xx/elp_timeout"),
+        )
+        r = subprocess.run([*self.shell, str(run_path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue(ready_file.exists())
+        self.assertEqual((dbg_dir / "ieee80211/phy0/wl12xx/elp_timeout").read_text(), "1000\n")
+        log_lines = bb_log.read_text().splitlines()
+        self.assertEqual(sum(1 for line in log_lines if line == "usleep 50000"), 3)
+        self.assertIn(f"umount -n {dbg_dir}", log_lines)
+        self.assertIn(f"umount -n -l {dbg_dir}", log_lines)
+
+        # (d) Mount failure AND missing elp_timeout -> zero stderr noise, fails open, touches start_wifi_ready.
+        reset_case()
+        write_bb_stub(mount_rc=1)
+        r = subprocess.run([*self.shell, str(run_path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue(ready_file.exists())
+        log_lines = bb_log.read_text().splitlines()
+        self.assertFalse(any(line.startswith("umount ") for line in log_lines))
+
+        reset_case()
+        write_bb_stub(
+            mount_rc=0
+        )  # never creates elp_timeout -> bounded 20-try poll then clean umount
+        r = subprocess.run([*self.shell, str(run_path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stderr, "")
+        self.assertTrue(ready_file.exists())
+        log_lines = bb_log.read_text().splitlines()
+        self.assertEqual(sum(1 for line in log_lines if line == "usleep 50000"), 20)
+        self.assertIn(f"umount -n {dbg_dir}", log_lines)

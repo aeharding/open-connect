@@ -28,8 +28,14 @@ var ocCarPlay = (function (fw, win) {
   var connectingSeq = 0;
   var reverseResumeApp = "";
   var reverseResumeSeq = 0;
+  var SAFETY_APP = /^(backupparking|phone|mobile911)$/;
   var connectBoundarySeq = 0;
   var skipConnectUntil = 0;
+  var reclaimUntil = 0;
+  var reclaimCount = 0;
+  var lastReclaim = 0;
+  var reclaimMinSeq = 0;
+  var reclaiming = false;
 
   var api = {
     busy: 0,
@@ -107,10 +113,70 @@ var ocCarPlay = (function (fw, win) {
     connectBoundarySeq = seqNum;
   }
 
+  function clearReclaim() {
+    reclaimUntil = 0;
+    reclaimCount = 0;
+    lastReclaim = 0;
+    reclaimMinSeq = 0;
+  }
+
+  function clearSkip() {
+    skipConnectUntil = 0;
+    clearReclaim();
+  }
+
   function suppressPendingConnect() {
+    var minSeq = connectingSeq ? connectingSeq - 1 : seqNum;
     clearConnectingAlert();
     skipConnectUntil = Date.now() + 60000;
+    reclaimUntil = skipConnectUntil;
+    reclaimCount = 0;
+    lastReclaim = 0;
+    reclaimMinSeq = minSeq;
     stop();
+  }
+
+  function tryReclaimNativeCarPlay(ctxSeq) {
+    var now = Date.now();
+    if (
+      !reclaimUntil ||
+      now >= reclaimUntil ||
+      reclaimUntil - now > 60000 ||
+      (reclaimCount > 0 && now < lastReclaim) ||
+      reclaimCount >= 3
+    ) {
+      clearReclaim();
+      return;
+    }
+    if (reclaimCount > 0 && now - lastReclaim < 1000) {
+      return;
+    }
+    if (
+      (focusList && focusList[0] && SAFETY_APP.test(focusList[0].id)) ||
+      (fw._focusStack && fw._focusStack[0] && SAFETY_APP.test(fw._focusStack[0].id)) ||
+      (typeof fw.getCurrentApp === "function" && SAFETY_APP.test(fw.getCurrentApp())) ||
+      typeof fw.sendEventToMmui !== "function"
+    ) {
+      return;
+    }
+    reclaimCount++;
+    lastReclaim = now;
+    if (ctxSeq && ctxSeq > reclaimMinSeq) {
+      reclaimMinSeq = ctxSeq;
+    }
+    /* Shrink reclaim window to 3 s after first bounce-back so a subsequent
+     * user-initiated physical long-press Home into CarPlay is not fought. */
+    if (reclaimUntil > now + 3000) {
+      reclaimUntil = now + 3000;
+    }
+    reclaiming = true;
+    try {
+      fw.sendEventToMmui("common", "Global.IntentHome");
+    } catch (err) {
+      clearReclaim();
+    } finally {
+      reclaiming = false;
+    }
   }
 
   function observeContext(uiaId, ctxtId, params, fromFocus, ctxSeq) {
@@ -149,6 +215,9 @@ var ocCarPlay = (function (fw, win) {
     } else if (uiaId !== "backupparking") {
       reverseResumeApp = "";
       reverseResumeSeq = 0;
+    }
+    if (uiaId === "carplay" && ctxtId === "CarPlayUI" && (!fromFocus || (ctxSeq && ctxSeq > reclaimMinSeq))) {
+      tryReclaimNativeCarPlay(ctxSeq);
     }
   }
 
@@ -224,14 +293,17 @@ var ocCarPlay = (function (fw, win) {
 
     if (msg.uiaId === "carplay" && msgId === "TimedSbn_CarplaySessionFailure") {
       clearConnectingAlert();
-      skipConnectUntil = 0;
+      clearSkip();
     }
 
     if (msg.uiaId === "carplay" && msgId === "SendCPSessionState" && payload) {
       if (payload.state === false) {
+        var hadLive = !!liveDevice;
         stop();
-        clearConnectingAlert();
-        skipConnectUntil = 0;
+        if (hadLive) {
+          clearConnectingAlert();
+          clearSkip();
+        }
         liveDevice = "";
         armed = saveMarker("A");
         firstConnection = false;
@@ -250,14 +322,26 @@ var ocCarPlay = (function (fw, win) {
         clearConnectingAlert();
         liveDevice = deviceKey;
         var wasArmed = armed;
-        var skipped = !!(skipConnectUntil && Date.now() < skipConnectUntil);
+        var now = Date.now();
+        var skipped = !!(skipConnectUntil && now < skipConnectUntil && skipConnectUntil - now <= 60000);
         skipConnectUntil = 0;
+        if (skipped) {
+          /* Cap an active reclaim window to 6 s post-connect (never resurrect an
+           * already expired, exhausted, or cleared reclaimUntil). Bounded
+           * trade-off: physical long-press Home directly into CarPlayUI without
+           * SelectCarPlay is reclaimed until this 6 s / 3 s window expires. */
+          if (reclaimUntil > now + 6000) {
+            reclaimUntil = now + 6000;
+          }
+        } else {
+          clearReclaim();
+        }
         armed = false;
         if (saveMarker("C") && wasArmed && !skipped && (!firstConnection || !inputCount)) {
           var tmplt = fw._currTmpltInstance;
           edge = msg._cp;
           edge.origin = api.copy(tmplt && tmplt.contextInfo);
-          ttlTimer = setTimeout(stop, Math.max(0, edge.end - Date.now()));
+          ttlTimer = setTimeout(stop, Math.max(0, edge.end - now));
         }
         firstConnection = false;
       }
@@ -335,6 +419,11 @@ var ocCarPlay = (function (fw, win) {
     wrap(fw, "sendEventToMmui", function (uiaId, eventId) {
       if (connectingAlert && uiaId === "common" && eventId === "Global.IntentHome") {
         suppressPendingConnect();
+      } else if (
+        (uiaId === "system" && eventId === "SelectCarPlay") ||
+        (uiaId === "carplay" && typeof eventId === "string" && eventId && eventId.indexOf("Global.") !== 0)
+      ) {
+        clearSkip();
       }
     });
   }
@@ -355,6 +444,9 @@ var ocCarPlay = (function (fw, win) {
   });
 
   function onUserAction(ev) {
+    if (reclaiming) {
+      return;
+    }
     if (!api.agree || !api.agree(ev)) {
       inputCount++;
       stop();

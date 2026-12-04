@@ -23,6 +23,7 @@ complete firmware specification.
 - [How do USB launch, SD bench storage and wired CarPlay coexist?](../reverse-engineering.md#v74-usb-launch-and-sd-bench-storage)
 - [How does Mazda select wireless CarPlay and Wi-Fi modes?](wireless-carplay.md)
 - [How does native Wireless Android Auto handle startup, touch, and 2.4 GHz coexistence?](wireless-android-auto.md)
+- [Why do wireless drags stutter and how do we measure each layer?](wireless-diagnostics.md)
 - [What does Mazda Factory Reset delete?](factory-reset.md)
 
 The [architecture discussion](../extension-architecture.md) distinguishes the

@@ -1,45 +1,79 @@
-* Open Connect Bench USB Matrix - Analog Sim 2: Worst-Case Schottky-OR Rail & 3-Relay Inrush
+* Open Connect Bench USB Matrix (Rev 2.0) - Analog Sim 2: Worst-Case Schottky-OR Rail & 4-Relay Inrush
 * Uses conservative worst-case datasheet models:
 *   - Supply: USB 5V minimum (4.75V) + 0.30 Ohm (cable + connector + PTC F1 + wide 1oz PCB trace)
-*   - D1/D2: Worst-case SSA34/SS34 Schottky (Vf ~ 0.42V @ 300mA)
+*   - Concurrent 1.0A KAC idle phone charging load drawn upstream of D1 (realistic full bench load!)
+*   - D1/D2: Worst-case SS34/SSA34 Schottky (Vf ~ 0.42V @ 350mA)
 *   - TBD62003AFWG: Datasheet MAX Ron = 3.25 Ohm (Vds <= 0.65V @ 200mA) + silicon PN clamp diodes (Vf ~ 1.0V)
-*   - 3x Omron G5LE-1-DC5 coils simultaneous (K1+K4+K5): 56.7 Ohm (63 Ohm - 10% worst-case min), 100mH
-* Also simulates Nano-USB-only dual-Schottky path (J8 open) to quantify why J5 USB-C is required for 3-relay margin.
+*   - 4x Hongfa HF3FF/005-1ZTF coils simultaneous (K_dev + K4 + K5 + K6): 63.0 Ohm (70 Ohm - 10% min), 100mH
+*     Pick-up voltage spec = 75% of 5V = 3.75V max!
+* Also simulates Nano-USB-only dual-Schottky path (J8 open) to quantify why J5 USB-C is required for 4-relay margin.
 
-* --- Path A: Primary KAC_5V USB-C Power (J5 -> F1 -> D1 -> BOARD_5V) ---
+* --- Path A: Primary KAC_5V USB-C Power (J5 -> F1 -> D1 -> BOARD_5V) with 1A concurrent KAC load ---
 VKAC kac_src 0 DC 4.75
 RCABLE kac_src kac_in 0.30
+* 1.0A idle phone charging load on KAC_5V (upstream of D1, through J5 + F1!)
+IKAC_PHONE kac_in 0 DC 1.0
 
 .model DSSA34_WC D(IS=0.4u N=1.15 RS=0.08 CJO=180p BV=40)
 .model DCLAMP_PN D(IS=1n N=1.8 RS=1.5 CJO=30p BV=50)
 D1 kac_in board_5v DSSA34_WC
 
-* 470uF bulk electrolytic reservoir (C10) with 0.15 Ohm ESR + 0.5uF ceramic decoupling
-C10 board_5v c10_esr 470u IC=4.35
-RESR c10_esr 0 0.15
-CDEC board_5v 0 0.5u IC=4.35
+* 470uF SMD electrolytic bulk reservoir (C10, C165531) with 0.25 Ohm ESR + 0.6uF ceramic decoupling
+C10 board_5v c10_esr 470u IC=4.05
+RESR c10_esr 0 0.25
+CDEC board_5v 0 0.6u IC=4.05
 
-* Static logic + Nano + LED load (~45mA -> ~105 Ohm)
-RLOGIC board_5v 0 105
+* Static logic + Nano + XC6206 3.3V LDO + LEDs load (~55mA -> ~78 Ohm)
+RLOGIC board_5v 0 78
 
-* 3x Omron G5LE-1-DC5 coils (56.7 Ohm worst-case min, 100mH) driven by TBD62003AFWG (Ron=3.25 Ohm max)
+* 4x Hongfa HF3FF/005-1ZTF coils (63.0 Ohm worst-case min, 100mH) driven by TBD62003AFWG (Ron=3.25 Ohm max)
 .model SW_DMOS_WC SW(VT=2.5 VH=0.1 RON=3.25 ROFF=10Meg)
 VCTRL ctrl 0 PULSE(0 5 2m 10u 10u 40m 100m)
 
 L1 board_5v k1_m 100m
-RK1 k1_m k1_n 56.7
+RK1 k1_m k1_n 63.0
 S1 k1_n 0 ctrl 0 SW_DMOS_WC
 DCLAMP1 k1_n board_5v DCLAMP_PN
 
 L2 board_5v k4_m 100m
-RK4 k4_m k4_n 56.7
+RK4 k4_m k4_n 63.0
 S2 k4_n 0 ctrl 0 SW_DMOS_WC
 DCLAMP2 k4_n board_5v DCLAMP_PN
 
 L3 board_5v k5_m 100m
-RK5 k5_m k5_n 56.7
+RK5 k5_m k5_n 63.0
 S3 k5_n 0 ctrl 0 SW_DMOS_WC
 DCLAMP3 k5_n board_5v DCLAMP_PN
+
+L4 board_5v k6_m 100m
+RK6 k6_m k6_n 63.0
+S4 k6_n 0 ctrl 0 SW_DMOS_WC
+DCLAMP4 k6_n board_5v DCLAMP_PN
+
+* --- Path A2: Nominal 5.0V USB-C Charger (0.20 Ohm cable+PTC) with 1A KAC load + 4 relays ---
+VKAC_NOM kac_nom_src 0 DC 5.00
+RCABLE_NOM kac_nom_src kac_nom_in 0.20
+IKAC_NOM kac_nom_in 0 DC 1.0
+D1_NOM kac_nom_in b5v_nom DSSA34_WC
+C10_NOM b5v_nom c10n_esr 470u IC=4.40
+RESR_NOM c10n_esr 0 0.25
+RLOGIC_NOM b5v_nom 0 78
+L1N b5v_nom k1n_m 100m
+RK1N k1n_m k1n_n 63.0
+S1N k1n_n 0 ctrl 0 SW_DMOS_WC
+DCLAMP1N k1n_n b5v_nom DCLAMP_PN
+L2N b5v_nom k4n_m 100m
+RK4N k4n_m k4n_n 63.0
+S2N k4n_n 0 ctrl 0 SW_DMOS_WC
+DCLAMP2N k4n_n b5v_nom DCLAMP_PN
+L3N b5v_nom k5n_m 100m
+RK5N k5n_m k5n_n 63.0
+S3N k5n_n 0 ctrl 0 SW_DMOS_WC
+DCLAMP3N k5n_n b5v_nom DCLAMP_PN
+L4N b5v_nom k6n_m 100m
+RK6N k6n_m k6n_n 63.0
+S4N k6n_n 0 ctrl 0 SW_DMOS_WC
+DCLAMP4N k6n_n b5v_nom DCLAMP_PN
 
 * --- Path B: Nano-USB-Only (J5 unplugged, J8 open: 4.85V -> Nano SS14 -> D2 -> BOARD_5V) ---
 VNANO nano_src 0 DC 4.85
@@ -47,20 +81,24 @@ RNANO_CAB nano_src nano_in 0.20
 DNANO_OB nano_in nano_5v DSSA34_WC
 D2_ONLY nano_5v b5v_nano DSSA34_WC
 C10B b5v_nano c10b_esr 470u IC=4.05
-RESRB c10b_esr 0 0.15
-RLOGICB b5v_nano 0 105
+RESRB c10b_esr 0 0.25
+RLOGICB b5v_nano 0 78
 L1B b5v_nano k1b_m 100m
-RK1B k1b_m k1b_n 56.7
+RK1B k1b_m k1b_n 63.0
 S1B k1b_n 0 ctrl 0 SW_DMOS_WC
 DCLAMP1B k1b_n b5v_nano DCLAMP_PN
 L2B b5v_nano k4b_m 100m
-RK4B k4b_m k4b_n 56.7
+RK4B k4b_m k4b_n 63.0
 S2B k4b_n 0 ctrl 0 SW_DMOS_WC
 DCLAMP2B k4b_n b5v_nano DCLAMP_PN
 L3B b5v_nano k5b_m 100m
-RK5B k5b_m k5b_n 56.7
+RK5B k5b_m k5b_n 63.0
 S3B k5b_n 0 ctrl 0 SW_DMOS_WC
 DCLAMP3B k5b_n b5v_nano DCLAMP_PN
+L4B b5v_nano k6b_m 100m
+RK6B k6b_m k6b_n 63.0
+S4B k6b_n 0 ctrl 0 SW_DMOS_WC
+DCLAMP4B k6b_n b5v_nano DCLAMP_PN
 
 .tran 50u 60m UIC
 .control
@@ -69,9 +107,11 @@ DCLAMP3B k5b_n b5v_nano DCLAMP_PN
   let vcoil = v(board_5v) - v(k1_n)
   meas tran vcoil_ss FIND vcoil AT=35m
   meas tran vmax_flyback MAX v(k1_n) FROM=40m TO=55m
+  let vcoil_nom = v(b5v_nom) - v(k1n_n)
+  meas tran vcoil_nom_ss FIND vcoil_nom AT=35m
   let vcoil_nano = v(b5v_nano) - v(k1b_n)
   meas tran vcoil_nano_ss FIND vcoil_nano AT=35m
-  echo "RESULT vmin_rail=$&vmin_rail vcoil_ss=$&vcoil_ss vmax_flyback=$&vmax_flyback vcoil_nano_ss=$&vcoil_nano_ss"
+  echo "RESULT vmin_rail=$&vmin_rail vcoil_ss=$&vcoil_ss vcoil_nom_ss=$&vcoil_nom_ss vmax_flyback=$&vmax_flyback vcoil_nano_ss=$&vcoil_nano_ss"
   quit
 .endc
 .end

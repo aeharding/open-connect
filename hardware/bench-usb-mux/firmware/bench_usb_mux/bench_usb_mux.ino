@@ -1,4 +1,4 @@
-// Open Connect Bench USB 2.0 Matrix & Isolated 12V ACC Controller
+// Open Connect Bench USB 2.0 Matrix & Isolated 12V ACC Controller (Rev 2.0)
 // Target: TZT Arduino Nano 3.0 (ATmega328P, CH340 USB, 16MHz, 5V)
 //
 // Flashing note: Remove jumper J7 (RUN/FLASH) to allow avrdude DTR auto-reset.
@@ -13,17 +13,20 @@ static MuxController g_mux;
 static char g_line_buf[MAX_CMD_LINE_LEN + 1];
 static size_t g_line_len = 0;
 static bool g_line_overflow = false;
-static char g_reply_buf[224];
+static char g_reply_buf[256];
 
 static bool g_hw_initialized = false;
 static bool g_hw_sel0 = false;
 static bool g_hw_sel1 = false;
+static bool g_hw_host_sel = false;
 
 static void write_hardware_outputs(const GpioOutputs& o) {
-  const bool addr_changing = (!g_hw_initialized) || (o.usb_sel0 != g_hw_sel0) || (o.usb_sel1 != g_hw_sel1);
+  const bool addr_changing =
+      (!g_hw_initialized) || (o.usb_sel0 != g_hw_sel0) || (o.usb_sel1 != g_hw_sel1) ||
+      (o.host_sel != g_hw_host_sel);
 
-  // Always blank data mux and decoder enable BEFORE mutating address bits SEL0/SEL1,
-  // eliminating any transient SN74HC238/CH442E address glitch!
+  // Always blank data muxes (U4/U5) and decoder enable (U2) BEFORE mutating address bits
+  // SEL0/SEL1 or HOST_SEL, eliminating any transient CD74HC238 / CH442E / SN74CB3Q3253 glitch!
   if (o.mux_oe_n || addr_changing) {
     digitalWrite(PIN_MUX_OE_N, HIGH);
   }
@@ -33,10 +36,12 @@ static void write_hardware_outputs(const GpioOutputs& o) {
   if (addr_changing) {
     digitalWrite(PIN_USB_SEL0, o.usb_sel0 ? HIGH : LOW);
     digitalWrite(PIN_USB_SEL1, o.usb_sel1 ? HIGH : LOW);
+    digitalWrite(PIN_HOST_SEL, o.host_sel ? HIGH : LOW);
     g_hw_sel0 = o.usb_sel0;
     g_hw_sel1 = o.usb_sel1;
+    g_hw_host_sel = o.host_sel;
     g_hw_initialized = true;
-    delayMicroseconds(20);  // Settling time for 74HC238 & CH442E address inputs
+    delayMicroseconds(20);  // Settling time for CD74HC238, CH442E & SN74CB3Q3253 address inputs
   }
   digitalWrite(PIN_KAC_BLEED, o.kac_bleed ? HIGH : LOW);
   digitalWrite(PIN_ACC_CTL, o.acc_ctl ? HIGH : LOW);
@@ -56,6 +61,7 @@ void setup() {
   digitalWrite(PIN_USB_EN, LOW);
   digitalWrite(PIN_USB_SEL0, LOW);
   digitalWrite(PIN_USB_SEL1, LOW);
+  digitalWrite(PIN_HOST_SEL, LOW);
   digitalWrite(PIN_KAC_BLEED, LOW);
   digitalWrite(PIN_ACC_CTL, LOW);
   digitalWrite(PIN_LED_KAC, HIGH);
@@ -65,6 +71,7 @@ void setup() {
   pinMode(PIN_USB_EN, OUTPUT);
   pinMode(PIN_USB_SEL0, OUTPUT);
   pinMode(PIN_USB_SEL1, OUTPUT);
+  pinMode(PIN_HOST_SEL, OUTPUT);
   pinMode(PIN_KAC_BLEED, OUTPUT);
   pinMode(PIN_ACC_CTL, OUTPUT);
   pinMode(PIN_LED_KAC, OUTPUT);
@@ -72,6 +79,7 @@ void setup() {
 
   pinMode(PIN_BTN_USB, INPUT_PULLUP);
   pinMode(PIN_BTN_ACC, INPUT_PULLUP);
+  pinMode(PIN_BTN_HOST, INPUT_PULLUP);
 
   g_mux.reset(millis());
   write_hardware_outputs(g_mux.outputs());
@@ -106,6 +114,7 @@ void loop() {
 
   bool btn_usb = (digitalRead(PIN_BTN_USB) == HIGH);
   bool btn_acc = (digitalRead(PIN_BTN_ACC) == HIGH);
-  g_mux.tick(now, btn_usb, btn_acc);
+  bool btn_host = (digitalRead(PIN_BTN_HOST) == HIGH);
+  g_mux.tick(now, btn_usb, btn_acc, btn_host);
   write_hardware_outputs(g_mux.outputs());
 }

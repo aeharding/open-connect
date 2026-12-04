@@ -81,7 +81,16 @@
         "solder_mask_to_copper_clearance": 0.0,
         "use_height_for_length_calcs": true
       },
-      "track_widths": [0.2, 0.24, 0.25, 0.4, 0.8, 1.5, 2.0, 2.8],
+      "track_widths": [
+        0.2,
+        0.24,
+        0.25,
+        0.4,
+        0.8,
+        1.5,
+        2.0,
+        2.8
+      ],
       "via_dimensions": [
         {
           "diameter": 0.6,
@@ -102,18 +111,174 @@
       "version": 0
     },
     "pin_map": [
-      [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2],
-      [0, 2, 0, 1, 0, 0, 1, 0, 2, 2, 1, 2],
-      [0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 2],
-      [0, 1, 0, 0, 0, 0, 1, 1, 2, 1, 1, 2],
-      [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2],
-      [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
-      [1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 2],
-      [0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 2],
-      [0, 2, 1, 2, 0, 0, 1, 0, 2, 2, 2, 2],
-      [0, 2, 0, 1, 0, 0, 1, 0, 2, 0, 1, 2],
-      [0, 1, 1, 1, 0, 0, 1, 0, 2, 1, 1, 2],
-      [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2]
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2
+      ],
+      [
+        0,
+        2,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        2,
+        2,
+        1,
+        2
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        1,
+        0,
+        1,
+        2
+      ],
+      [
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        2,
+        1,
+        1,
+        2
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2
+      ],
+      [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        2
+      ],
+      [
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        1,
+        1,
+        1,
+        1,
+        1,
+        2
+      ],
+      [
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        2
+      ],
+      [
+        0,
+        2,
+        1,
+        2,
+        0,
+        0,
+        1,
+        0,
+        2,
+        2,
+        2,
+        2
+      ],
+      [
+        0,
+        2,
+        0,
+        1,
+        0,
+        0,
+        1,
+        0,
+        2,
+        0,
+        1,
+        2
+      ],
+      [
+        0,
+        1,
+        1,
+        1,
+        0,
+        0,
+        1,
+        0,
+        2,
+        1,
+        1,
+        2
+      ],
+      [
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2
+      ]
     ],
     "rule_severities": {
       "bus_definition_conflict": "error",
@@ -235,32 +400,126 @@
     },
     "net_colors": null,
     "netclass_assignments": {
-      "ACC_COM": ["ACC_12V"],
-      "ACC_NC": ["ACC_12V"],
-      "ACC_NO": ["ACC_12V"],
-      "BOARD_5V": ["POWER"],
-      "CMU_5V": ["POWER"],
-      "CMU_DM": ["USB_90"],
-      "CMU_DP": ["USB_90"],
-      "DEV0_DM": ["USB_90"],
-      "DEV0_DP": ["USB_90"],
-      "DEV0_VBUS": ["POWER"],
-      "DEV1_DM": ["USB_90"],
-      "DEV1_DP": ["USB_90"],
-      "DEV1_VBUS": ["POWER"],
-      "DEV2_DM": ["USB_90"],
-      "DEV2_DP": ["USB_90"],
-      "DEV2_VBUS": ["POWER"],
-      "KAC_5V": ["POWER"],
-      "KAC_5V_RAW": ["POWER"],
-      "KAC_BUS": ["POWER"],
-      "M01_DM": ["USB_90"],
-      "M01_DP": ["USB_90"],
-      "M02_DM": ["USB_90"],
-      "M02_DP": ["USB_90"],
-      "NANO_5V": ["POWER"]
+      "ACC_COM": [
+        "ACC_12V"
+      ],
+      "ACC_NC": [
+        "ACC_12V"
+      ],
+      "ACC_NO": [
+        "ACC_12V"
+      ],
+      "BOARD_5V": [
+        "POWER"
+      ],
+      "CMU_5V": [
+        "POWER"
+      ],
+      "CMU_DM": [
+        "USB_90"
+      ],
+      "CMU_DP": [
+        "USB_90"
+      ],
+      "DEV0_DM": [
+        "USB_90"
+      ],
+      "DEV0_DP": [
+        "USB_90"
+      ],
+      "DEV0_VBUS": [
+        "POWER"
+      ],
+      "DEV1_DM": [
+        "USB_90"
+      ],
+      "DEV1_DP": [
+        "USB_90"
+      ],
+      "DEV1_VBUS": [
+        "POWER"
+      ],
+      "DEV2_DM": [
+        "USB_90"
+      ],
+      "DEV2_DP": [
+        "USB_90"
+      ],
+      "DEV2_VBUS": [
+        "POWER"
+      ],
+      "KAC_5V": [
+        "POWER"
+      ],
+      "KAC_5V_RAW": [
+        "POWER"
+      ],
+      "KAC_BUS": [
+        "POWER"
+      ],
+      "ACTIVE_HOST_5V": [
+        "POWER"
+      ],
+      "HOST_DM": [
+        "USB_90"
+      ],
+      "HOST_DP": [
+        "USB_90"
+      ],
+      "MINI_5V": [
+        "POWER"
+      ],
+      "MINI_DM": [
+        "USB_90"
+      ],
+      "MINI_DP": [
+        "USB_90"
+      ],
+      "NANO_5V": [
+        "POWER"
+      ],
+      "3V3": [
+        "POWER"
+      ]
     },
-    "netclass_patterns": []
+    "netclass_patterns": [
+      {
+        "netclass": "USB_90",
+        "pattern": "*_DP"
+      },
+      {
+        "netclass": "USB_90",
+        "pattern": "*_DM"
+      },
+      {
+        "netclass": "POWER",
+        "pattern": "*_5V*"
+      },
+      {
+        "netclass": "POWER",
+        "pattern": "*_VBUS"
+      },
+      {
+        "netclass": "POWER",
+        "pattern": "KAC_BUS"
+      },
+      {
+        "netclass": "POWER",
+        "pattern": "3V3"
+      },
+      {
+        "netclass": "ACC_12V",
+        "pattern": "ACC_COM"
+      },
+      {
+        "netclass": "ACC_12V",
+        "pattern": "ACC_NO"
+      },
+      {
+        "netclass": "ACC_12V",
+        "pattern": "ACC_NC"
+      }
+    ]
   },
   "schematic": {
     "legacy_lib_dir": "",

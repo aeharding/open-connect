@@ -1,7 +1,8 @@
 """Host-side CLI driver for the Open Connect Bench USB 2.0 Matrix & Isolated 12V ACC board.
 
 Communicates with the plug-in Arduino Nano 3.0 (CH340, 115200 8N1, newline-delimited
-JSON protocol) defined in hardware/bench-usb-mux/. Dry-run by default; pass --live to
+JSON protocol) defined in hardware/bench-usb-mux/ (Rev 2.0 dual-host CMU/Mac mini +
+3x downstream USB devices + isolated 12V ACC). Dry-run by default; pass --live to
 open the serial port and mutate bench hardware state.
 
 Coexistence note: both this board's Arduino Nano (CH340) and legacy LCUS-1 USB relays
@@ -33,6 +34,8 @@ USB_TARGET_MAP = {
     "2": ("USB 2", "dev2"),
     "dev2": ("USB 2", "dev2"),
 }
+
+USB_HOSTS = ("cmu", "mini")
 
 
 class MuxError(RuntimeError):
@@ -89,6 +92,7 @@ def send_mux_command(
     timeout: float = 1.5,
     wait_usb_idle: bool = False,
     expected_usb: str | None = None,
+    expected_host: str | None = None,
     wait_timeout: float = 3.0,
     serial_factory: Any = None,
 ) -> dict[str, Any]:
@@ -116,6 +120,11 @@ def send_mux_command(
                 raise MuxError(
                     f"USB channel converged to {reply.get('usb')!r} instead of expected "
                     f"{expected_usb!r} (interrupted by manual button or concurrent command)"
+                )
+            if expected_host is not None and reply.get("host") != expected_host:
+                raise MuxError(
+                    f"USB host converged to {reply.get('host')!r} instead of expected "
+                    f"{expected_host!r} (interrupted by manual button or concurrent command)"
                 )
         return reply
 
@@ -165,24 +174,30 @@ def discover_mux_port(
     )
 
 
-def _build_command(args: argparse.Namespace) -> tuple[str, bool, str | None]:
-    """Return (wire_command, wait_usb_idle, expected_usb) for parsed CLI args."""
+def _build_command(args: argparse.Namespace) -> tuple[str, bool, str | None, str | None]:
+    """Return (wire_command, wait_usb_idle, expected_usb, expected_host) for parsed CLI args."""
     if args.subcmd == "status":
-        return ("STATUS", False, None)
+        return ("STATUS", False, None, None)
     if args.subcmd == "ping":
-        return ("PING", False, None)
+        return ("PING", False, None, None)
     if args.subcmd == "reset":
-        return ("RESET", False, None)
+        return ("RESET", False, None, None)
+    if args.subcmd == "host":
+        host = str(args.target)
+        return (f"HOST {host.upper()}", bool(args.wait), None, host)
     if args.subcmd == "usb":
         wire, expected = USB_TARGET_MAP[args.channel]
-        return (wire, bool(args.wait), expected)
+        host = getattr(args, "host", None)
+        if host:
+            wire = f"{wire} {host.upper()}"
+        return (wire, bool(args.wait), expected, host)
     if args.subcmd == "kac":
-        return (f"KAC {args.state.upper()}", False, None)
+        return (f"KAC {args.state.upper()}", False, None, None)
     if args.subcmd == "acc":
         if args.state == "cycle":
             secs = int(round(args.off_seconds))
-            return (f"ACC CYCLE {secs}", False, None)
-        return (f"ACC {args.state.upper()}", False, None)
+            return (f"ACC CYCLE {secs}", False, None, None)
+        return (f"ACC {args.state.upper()}", False, None, None)
     raise ValueError(f"unsupported subcommand: {args.subcmd}")
 
 
@@ -213,22 +228,42 @@ def mux_main(
     )
 
     sub = parser.add_subparsers(dest="subcmd", required=True)
-    sub.add_parser("status", parents=[common], help="read current USB channel, KAC, and ACC state")
+    sub.add_parser(
+        "status", parents=[common], help="read current USB host, channel, KAC, and ACC state"
+    )
     sub.add_parser(
         "ping", parents=[common], help="verify controller responsiveness and firmware version"
     )
     sub.add_parser(
         "reset",
         parents=[common],
-        help="reset controller to fail-safe defaults (USB OFF, KAC ON, ACC OFF)",
+        help="reset controller to fail-safe defaults (HOST CMU, USB OFF, KAC ON, ACC OFF)",
+    )
+
+    p_host = sub.add_parser(
+        "host",
+        parents=[common],
+        help="select active upstream USB host (cmu = Mazda CMU Port 1, mini = Mac mini wired USB)",
+    )
+    p_host.add_argument("target", choices=USB_HOSTS)
+    p_host.add_argument(
+        "--wait",
+        action="store_true",
+        help="wait until break-before-make 0.0V bleed and dry relay settle completes",
     )
 
     p_usb = sub.add_parser(
         "usb",
         parents=[common],
-        help="select CMU Port 1 USB device (break-before-make with 0.0V bleed)",
+        help="select downstream USB device (break-before-make with 0.0V bleed)",
     )
     p_usb.add_argument("channel", choices=tuple(USB_TARGET_MAP))
+    p_usb.add_argument(
+        "--host",
+        choices=USB_HOSTS,
+        default=None,
+        help="optionally switch upstream host (cmu or mini) atomically with the device switch",
+    )
     p_usb.add_argument(
         "--wait",
         action="store_true",
@@ -272,7 +307,7 @@ def mux_main(
                 "--off-seconds < 15 may not allow full CMU shutdown; use >= 15 or pass --allow-short"
             )
 
-    wire_cmd, wait_idle, expected_usb = _build_command(args)
+    wire_cmd, wait_idle, expected_usb, expected_host = _build_command(args)
 
     if not live:
         print(
@@ -297,6 +332,7 @@ def mux_main(
             wire_cmd,
             wait_usb_idle=wait_idle,
             expected_usb=expected_usb,
+            expected_host=expected_host,
             serial_factory=serial_factory,
         )
     except (Exception, KeyboardInterrupt) as exc:

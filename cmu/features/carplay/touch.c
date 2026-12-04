@@ -31,10 +31,13 @@
  *      session delegate registration so reconnects (even at a recycled session
  *      pointer) start clean and ignore stale completions.
  *
- * 4. SocketReadData / SocketTransportRead / NetSocket_ReadInternal / NetSocket_Wait:
- *    - Re-arms Linux TCP_QUICKACK via direct ARM EABI setsockopt(294) after
- *      positive CoreUtils reads and before read-side NetSocket_Wait sleeps,
- *      eliminating Linux 3.0.35's 40 ms delayed ACK vs iOS's ~15-25 ms TLP.
+ * 4. SocketReadData / SocketTransportRead / NetSocket_ReadInternal:
+ *    - Performs a one-shot Linux TCP_QUICKACK flush (setsockopt 1 then 0) via
+ *      direct ARM EABI setsockopt(294) after positive CoreUtils reads: the 1
+ *      immediately flushes any trailing odd-segment delayed ACK (preventing
+ *      Linux 3.0.35's 40 ms delayed ACK vs iOS's TLP), and the 0 restores
+ *      pingpong=1 so bulk multi-segment video frames use 1:2 ACK decimation
+ *      instead of flooding half-duplex 2.4 GHz Wi-Fi with 1:1 ACKs.
  *
  * 5. ScreenStreamProcessData:
  *    - Lock-free video frame-pacing telemetry (inter-frame gaps in [25,40),
@@ -115,7 +118,6 @@ typedef int (*socket_read_data_fn)(int fd, void *buf, size_t len, size_t *io_off
 typedef int (*socket_transport_read_fn)(void *buf, size_t max_len, size_t *out_len, void *ctx);
 typedef int (*netsocket_read_internal_fn)(void *sock, size_t min_len, size_t max_len, void *buf,
                                           size_t *out_len, int flags, int32_t timeout_secs);
-typedef int (*netsocket_wait_fn)(void *sock, int fd, int wait_type, int32_t timeout_secs);
 typedef int (*netsocket_get_native_fn)(void *sock);
 typedef int (*screen_stream_process_data_fn)(void *me, const void *data, size_t len,
                                              uint64_t display_ticks, void *options,
@@ -129,7 +131,6 @@ static ap_set_delegate_fn real_ap_set_delegate;
 static socket_read_data_fn real_socket_read_data;
 static socket_transport_read_fn real_socket_transport_read;
 static netsocket_read_internal_fn real_netsocket_read_internal;
-static netsocket_wait_fn real_netsocket_wait;
 static netsocket_get_native_fn real_netsocket_get_native;
 static screen_stream_process_data_fn real_screen_stream_process_data;
 
@@ -271,8 +272,19 @@ static long touch_sys5(long nr, long a0, long a1, long a2, long a3, long a4) {
 
 static int touch_set_quickack(int fd) {
     int one = 1;
-    /* ARM EABI __NR_setsockopt = 294, IPPROTO_TCP = 6, TCP_QUICKACK = 12 */
-    return touch_sys5(294, (long)fd, 6L, 12L, (long)&one, (long)sizeof(one)) == 0 ? 0 : -1;
+    int zero = 0;
+    /*
+     * ARM EABI __NR_setsockopt = 294, IPPROTO_TCP = 6, TCP_QUICKACK = 12.
+     * Setting 1 immediately flushes any pending trailing delayed ACK (avoiding
+     * Linux 3.0.35's 40 ms delayed ACK vs iOS's TLP), then immediately setting
+     * 0 restores pingpong=1 so multi-segment video frames use 1:2 ACK
+     * decimation instead of flooding half-duplex 2.4 GHz Wi-Fi with 1:1 ACKs.
+     */
+    if (touch_sys5(294, (long)fd, 6L, 12L, (long)&one, (long)sizeof(one)) != 0) {
+        return -1;
+    }
+    (void)touch_sys5(294, (long)fd, 6L, 12L, (long)&zero, (long)sizeof(zero));
+    return 0;
 }
 
 static uint32_t touch_now_ms(void) {
@@ -321,8 +333,10 @@ static void touch_write_file(const char *buf, size_t len) {
 #else
 static int touch_set_quickack(int fd) {
 #ifdef OC_CARPLAY_TOUCH_HOST_TEST
-    extern int oc_test_set_quickack(int fd);
-    return oc_test_set_quickack(fd);
+    extern int oc_test_set_quickack(int fd, int val);
+    if (oc_test_set_quickack(fd, 1) != 0) return -1;
+    (void)oc_test_set_quickack(fd, 0);
+    return 0;
 #else
     (void)fd;
     return -1;
@@ -691,10 +705,10 @@ static void maybe_signal_diag_locked_check(void) {
 }
 
 /*
- * Re-arm Linux TCP_QUICKACK after TCP reads in libCoreUtils.so / libAirPlay.so.
- * Linux 3.0.35 otherwise leaves incoming CarPlay video/control streams in 40 ms
- * delayed ACK while iOS's Tail Loss Probe fires at ~15-25 ms, causing ~85/min
- * spurious iOS retransmissions (DelayedACKLost == TCPDSACKOldSent).
+ * One-shot Linux TCP_QUICKACK flush after completed CoreUtils reads: setting 1
+ * flushes any trailing odd-segment delayed ACK immediately (avoiding Linux
+ * 3.0.35's 40 ms delayed ACK vs iOS's TLP), then setting 0 restores pingpong=1
+ * so multi-segment video bursts use 1:2 ACK decimation over half-duplex Wi-Fi.
  */
 static void arm_tcp_quickack(int fd) {
     if (fd < 0) return;
@@ -785,16 +799,6 @@ int ScreenStreamProcessData(void *me, const void *data, size_t len,
         maybe_signal_diag_locked_check();
     }
     return rc;
-}
-
-__attribute__((visibility("default")))
-int NetSocket_Wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
-    netsocket_wait_fn fn = (netsocket_wait_fn)resolve_next(
-        (void **)&real_netsocket_wait, "NetSocket_Wait");
-    if (sock != NULL && fd >= 0 && wait_type == 0) {
-        arm_tcp_quickack(fd);
-    }
-    return fn(sock, fd, wait_type, timeout_secs);
 }
 
 static void on_touch_command_done(int status, void *resp, void *ctx) {

@@ -1175,9 +1175,6 @@ def part_b_full_lifecycle(
             b"#!/bin/sh\n"
             b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
             b"ifconfig wlan0 up\n"
-            b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
-            b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
-            b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
             b"touch /var/run/start_wifi_ready\n"
         )
         bds_xml_bytes = (
@@ -2835,9 +2832,6 @@ def part_c_region_matrix(work: Path, release_dir: Path, test_bins: dict[str, Pat
             start_wifi_exp = (
                 b"#!/bin/sh\n"
                 b"insmod /lib/modules/3.0.35/kernel/drivers/net/wireless/wl12xx/wl12xx.ko ap_ch_is_dominant=1\n"
-                b"insmod /lib/modules/3.0.35/kernel/net/ipv4/netfilter/iptable_mangle.ko 2>/dev/null || :\n"
-                b"insmod /lib/modules/3.0.35/kernel/net/netfilter/xt_DSCP.ko 2>/dev/null || :\n"
-                b"/usr/sbin/iptables -t mangle -A POSTROUTING -o wlan0 -j DSCP --set-dscp-class EF 2>/dev/null || :\n"
                 b"touch /var/run/start_wifi_ready\n"
             )
             bds_xml_bytes = (
@@ -3606,7 +3600,7 @@ void stub_devices_stats(int *gets, int *derefs, int *sends, int *refs) {
 static int g_post_calls;
 static size_t g_last_post_len;
 static int g_sock_read_calls;
-static int g_wait_calls;
+static int g_ns_read_calls;
 
 unsigned long CFGetTypeID(const void *cf) {
     (void)cf;
@@ -3665,35 +3659,25 @@ int SocketTransportRead(void *buf, size_t max_len, size_t *out_len, void *ctx) {
 
 int NetSocket_ReadInternal(void *sock, size_t min_len, size_t max_len, void *buf,
                            size_t *out_len, int flags, int32_t timeout_secs) {
-    (void)sock;
     (void)min_len;
     (void)max_len;
     (void)buf;
     (void)flags;
     (void)timeout_secs;
-    if (out_len) *out_len = 0u;
+    ++g_ns_read_calls;
+    if (out_len) *out_len = (sock != NULL) ? 1u : 0u;
     return 0;
 }
 
 int NetSocket_GetNative(void *sock) {
-    (void)sock;
-    return -1;
+    return (sock != NULL) ? (int)(intptr_t)sock : -1;
 }
 
-int NetSocket_Wait(void *sock, int fd, int wait_type, int32_t timeout_secs) {
-    (void)sock;
-    (void)fd;
-    (void)wait_type;
-    (void)timeout_secs;
-    ++g_wait_calls;
-    return 0;
-}
-
-void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *waits) {
+void stub_coreutils_stats(int *posts, size_t *last_len, int *sock_reads, int *ns_reads) {
     *posts = g_post_calls;
     *last_len = g_last_post_len;
     *sock_reads = g_sock_read_calls;
-    *waits = g_wait_calls;
+    *ns_reads = g_ns_read_calls;
 }
 """,
     "libAirPlay.so": r"""
@@ -4281,7 +4265,6 @@ static void test_carplay_touch(const char *rel_dir) {
         "SocketReadData",
         "SocketTransportRead",
         "NetSocket_ReadInternal",
-        "NetSocket_Wait",
         "ScreenStreamProcessData",
     };
     for (size_t i = 0u; i < sizeof(cp_touch_syms) / sizeof(cp_touch_syms[0]); ++i) {
@@ -4290,7 +4273,7 @@ static void test_carplay_touch(const char *rel_dir) {
 
     typedef int (*post_fn)(void *, const void *, size_t);
     typedef int (*sock_read_fn)(int, void *, size_t, size_t *);
-    typedef int (*ns_wait_fn)(void *, int, int, int32_t);
+    typedef int (*ns_read_fn)(void *, size_t, size_t, void *, size_t *, int, int32_t);
     typedef int (*ap_cmd_fn)(void *, void *, void *, void *);
     typedef int (*screen_data_fn)(void *, const void *, size_t, uint64_t, void *, void *, void *);
     typedef void (*cu_stats_fn)(int *, size_t *, int *, int *);
@@ -4301,8 +4284,8 @@ static void test_carplay_touch(const char *rel_dir) {
     post_fn post = (post_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "HIDDevicePostReport");
     sock_read_fn sock_read =
         (sock_read_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "SocketReadData");
-    ns_wait_fn ns_wait =
-        (ns_wait_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "NetSocket_Wait");
+    ns_read_fn ns_read =
+        (ns_read_fn)(uintptr_t)must_shim_sym(h, "carplay-touch.so", "NetSocket_ReadInternal");
     ap_cmd_fn ap_cmd = (ap_cmd_fn)(uintptr_t)must_shim_sym(
         h, "carplay-touch.so", "AirPlayReceiverSessionSendCommand");
     screen_data_fn screen_data = (screen_data_fn)(uintptr_t)must_shim_sym(
@@ -4316,20 +4299,21 @@ static void test_carplay_touch(const char *rel_dir) {
     uint8_t rep[5] = {1u, 2u, 3u, 4u, 5u};
     CHECK(post((void *)0x9999, rep, sizeof(rep)) == 0);
 
-    /* Real loopback TCP socket proves ARMv7 svc #0 setsockopt(294, TCP_QUICKACK) flipped 0 -> 1. */
+    /* Real loopback TCP socket proves ARMv7 svc #0 one-shot TCP_QUICKACK (1 -> 0) restores pingpong=1. */
     int cli = -1, srv = -1;
     make_loopback_tcp_pair(&cli, &srv);
     uint8_t buf[16] = {0};
     size_t io_off = 0u;
-    set_tcp_quickack(cli, 0);
-    CHECK(get_tcp_quickack(cli) == 0);
+    set_tcp_quickack(cli, 1);
+    CHECK(get_tcp_quickack(cli) == 1);
     CHECK(sock_read(cli, buf, sizeof(buf), &io_off) == 0 && io_off == 1u);
-    CHECK(get_tcp_quickack(cli) == 1);
-
-    set_tcp_quickack(cli, 0);
     CHECK(get_tcp_quickack(cli) == 0);
-    CHECK(ns_wait((void *)0x1, cli, 0, 1) == 0);
+
+    size_t ns_out = 0u;
+    set_tcp_quickack(cli, 1);
     CHECK(get_tcp_quickack(cli) == 1);
+    CHECK(ns_read((void *)(intptr_t)cli, 1u, sizeof(buf), buf, &ns_out, 0, 1) == 0 && ns_out == 1u);
+    CHECK(get_tcp_quickack(cli) == 0);
     close(cli);
     close(srv);
 
@@ -4347,13 +4331,13 @@ static void test_carplay_touch(const char *rel_dir) {
     CHECK(sc_calls == 1 && sc_me == (void *)0x1111 && sc_data == fake_frame &&
           sc_len == sizeof(fake_frame) && sc_ticks == 0x1122334455667788ULL &&
           sc_opts == (void *)0x2222 && sc_comp == (void *)0x3333 && sc_ctx == (void *)0x4444);
-    int posts = 0, sreads = 0, waits = 0, dels = 0, cmds = 0;
+    int posts = 0, sreads = 0, nsreads = 0, dels = 0, cmds = 0;
     size_t last_len = 0u;
-    cu_stats(&posts, &last_len, &sreads, &waits);
+    cu_stats(&posts, &last_len, &sreads, &nsreads);
     ap_stats(&dels, &cmds);
-    CHECK(posts == 1 && last_len == sizeof(rep) && sreads == 1 && waits == 1);
+    CHECK(posts == 1 && last_len == sizeof(rep) && sreads == 1 && nsreads == 1);
     CHECK(dels == 0 && cmds == 1);
-    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK (0->1) + ScreenStreamProcessData 7-arg EABI OK\n");
+    printf("  [ARMv7 carplay-touch.so] RTLD_NOW + fail-open HID + svc #0 TCP_QUICKACK one-shot (1->0) + ScreenStreamProcessData 7-arg EABI OK\n");
 }
 
 static void test_aa_nms_and_tcp(const char *rel_dir) {

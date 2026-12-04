@@ -189,11 +189,15 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    capabilities in `ht_capab`, setting `wpa_pairwise=4` enforces CCMP, and
    raising `logger_*_level` from `2` to `4` raises the configured `hostapd`
    syslog/stdout severity threshold.
-2. **Radio priority and WMM voice queue:** Loading `wl12xx.ko ap_ch_is_dominant=1`
-   and marking outgoing `wlan0` traffic `DSCP EF` (`0x2e`, WMM `AC_VO`) via
-   `iptable_mangle` + `xt_DSCP` prioritizes HID input and TCP ACKs over
-   background contention.
-3. **TCP buffering, quick-ACK, and service scheduling:** Setting
+2. **Radio priority and native WMM isolation:** Loading `wl12xx.ko ap_ch_is_dominant=1`
+   gives the CarPlay AP radio priority without overriding AirPlay's native
+   `SocketSetQoS` `IP_TOS` markings (`0x80` = `DSCP 0x20`/CS4 -> `AC_VI` for
+   H.264 video, `0xc0` = `DSCP 0x30`/CS6 -> `AC_VO` for TimeSync/audio, `0x02`
+   = `DSCP 0x00`/CS0 + `ECT(0)` -> `AC_BE` for control/HID). Earlier blanket
+   `DSCP EF` (`AC_VO`) mangling on `wlan0` was removed after microsecond TX+RX
+   drag traces showed it starved `AC_VI` video A-MPDUs and inflated `40–70 ms`
+   frame stutters ~3×.
+3. **TCP buffering, one-shot quick-ACK flush, and service scheduling:** Setting
    `tcp_low_latency=1`, bounding `tcp_rmem` to `4096 262144 1048576` (down from
    stock 17–40 MiB), raising default `tcp_wmem` to `4096 65536 770048`,
    enabling thin-stream recovery (`tcp_slow_start_after_idle=0`,
@@ -205,10 +209,13 @@ fixable wireless latency sources and one hardware limit on the 2.4 GHz
    `carplayd`/`aap_service` and cutting cross-CPU rescheduling IPIs), evicting
    `Opera` from `CPU1` (`affinity_mask="0x02"`) to `CPU0` (`"0x01"`) whenever
    wireless projection is enabled so its 154 Hz timer loop no longer preempts
-   CarPlay/AA video or Wi-Fi threads, re-arming `TCP_QUICKACK` on `carplayd`'s
-   CoreUtils reads and read-side `NetSocket_Wait` calls inside
-   `carplay-touch.so` (avoiding Linux 3.0.35's 40 ms delayed ACK vs iOS's
-   ~15–25 ms Tail Loss Probe), tracking lock-free video frame-pacing counters
+   CarPlay/AA video or Wi-Fi threads, performing a one-shot `TCP_QUICKACK` flush
+   (`1` then `0`) after completed `carplayd` CoreUtils reads (`SocketReadData`,
+   `SocketTransportRead`, `NetSocket_ReadInternal`) inside `carplay-touch.so`
+   (flushing trailing odd-segment delayed ACKs immediately against iOS's Tail
+   Loss Probe while restoring `pingpong=1` so bulk multi-segment video frames
+   keep 1:2 ACK decimation over half-duplex 2.4 GHz Wi-Fi instead of 1:1 ACK
+   flooding), tracking lock-free video frame-pacing counters
    (`vf`, `vf25`, `vf40`, `vf70`, `vf150`, `vfgap`, `vpmax` via
    `ScreenStreamProcessData`), and setting `sched_priority="-15"` on `carplayd`
    and `jciCARPLAY` reduce queuing jitter, micro-stutters, and spurious

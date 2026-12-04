@@ -8,6 +8,12 @@
  * GetServiceInterfaces transparently, identical to aa.so and aa-nms.so).
  *
  * Policy (controlled independently by boot-staged flag files):
+ *  - /tmp/open-connect/feature/prefer-wireless-all.on (mode 2, "Wireless only"):
+ *      Blocks ALL wired Apple CarPlay (05ac:1290..12af, even unpaired guest
+ *      iPhones, with zero WCP table wait) and ALL wired Android Auto (AOA
+ *      v1/v2 phones and 18d1:2d00..2d05) so USB stays charge-only for phones,
+ *      while passing through flash drives, SD readers, hubs, the Microchip
+ *      FlexConnect bridge (0424:*), and Apple USB Ethernet (05ac:1402).
  *  - /tmp/open-connect/feature/prefer-wireless-cp.on (or '-a wcp' cmdline):
  *      Tracks Mazda's live WirelessCarPlay01..14 settings by interposing
  *      SerialID_BufGetWCP(). When a USB Apple mobile device (05ac:1290..12af)

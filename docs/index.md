@@ -20,8 +20,8 @@ Plug-and-play USB install.
 - **[Touchscreen](touchscreen.md)**: keep touch working while moving, unlock speed-restricted menus and navigation, use Mazda’s default lockout, or choose **Always disabled** for ghost-touch panels.
 - **[Startup disclaimer](disclaimer.md)**: skip Mazda’s startup warning and auto-accept CarPlay / Android Auto connection prompts.
 - **[Startup optimizations](startup-optimizations.md)**: reduce background logging and stop unused services (Aha, Stitcher, TV, [DVD](dvd.md), and DAB on NA; DAB stays on for EU and ADR).
-- **Apple CarPlay**: [Wireless CarPlay](wireless-carplay.md), [Prefer wireless over USB](prefer-wireless.md), [Show CarPlay on connection](carplay-on-connection.md), [Enhanced CarPlay](enhanced-carplay.md), [High-resolution CarPlay](high-resolution-carplay.md), and [HUD navigation](hud-navigation.md).
-- **Android Auto**: [Android Auto](android-auto.md), [Wireless Android Auto](android-auto.md#wireless-android-auto), [Prefer wireless over USB](prefer-wireless.md), [Touchscreen](android-auto.md#android-auto-touchscreen), and [HUD navigation](hud-navigation.md).
+- **Apple CarPlay**: [Wireless CarPlay](wireless-carplay.md), [USB phone projection](prefer-wireless.md), [Show CarPlay on connection](carplay-on-connection.md), [Enhanced CarPlay](enhanced-carplay.md), [High-resolution CarPlay](high-resolution-carplay.md), and [HUD navigation](hud-navigation.md).
+- **Android Auto**: [Android Auto](android-auto.md), [Wireless Android Auto](android-auto.md#wireless-android-auto), [USB phone projection](prefer-wireless.md), [Touchscreen](android-auto.md#android-auto-touchscreen), and [HUD navigation](hud-navigation.md).
 - **Audio sources**: [Source order](source-order.md) and built-in [Pandora](pandora.md) and [SiriusXM](siriusxm.md) toggles.
 - **[Commander Dial](commander-dial.md)**: wrap-around menus & lists and faster hold-scroll.
 - **[Backup & restore](backup-restore.md)**: export, import, or preset your preferences on a USB drive.

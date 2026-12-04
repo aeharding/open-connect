@@ -726,7 +726,8 @@ class NativeInstall(unittest.TestCase):
             )
 
             # Mode 2 (Wireless only) wraps usbmgr.so in BOTH sm-normal.conf and sm-wcp.conf
-            # even when wireless=0 and aa-wireless=0; invalid value 3 is rejected.
+            # even when wireless=0 and aa-wireless=0; 1 -> 2 -> 1 and 2 -> 2 (no-op) work cleanly;
+            # invalid value 3 is rejected.
             p_pw2_on, r_pw2_on = self._call_api(
                 api_bin, set_sess, snap_mod, "set", "prefer-wireless", "0", "2", env=env
             )
@@ -740,6 +741,36 @@ class NativeInstall(unittest.TestCase):
                     "/tmp/open-connect/feature/usbmgr.so",
                     (data / "snapshots" / snap_pw2_on / prof).read_text(),
                 )
+            p_pw2_noop, r_pw2_noop = self._call_api(
+                api_bin, set_sess, snap_pw2_on, "set", "prefer-wireless", "2", "2", env=env
+            )
+            self.assertEqual(p_pw2_noop.returncode, 0, (r_pw2_noop, p_pw2_noop.stderr))
+            self.assertEqual(r_pw2_noop["preferWireless"], 2)
+            self.assertEqual(r_pw2_noop["revision"], snap_pw2_on)
+            p_pw2_to1, r_pw2_to1 = self._call_api(
+                api_bin, set_sess, snap_pw2_on, "set", "prefer-wireless", "2", "1", env=env
+            )
+            self.assertEqual(p_pw2_to1.returncode, 0, (r_pw2_to1, p_pw2_to1.stderr))
+            self.assertEqual(r_pw2_to1["preferWireless"], 1)
+            snap_pw2_1 = r_pw2_to1["revision"]
+            self.assertNotIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap_pw2_1 / "sm-normal.conf").read_text(),
+            )
+            self.assertIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap_pw2_1 / "sm-wcp.conf").read_text(),
+            )
+            p_pw1_to2, r_pw1_to2 = self._call_api(
+                api_bin, set_sess, snap_pw2_1, "set", "prefer-wireless", "1", "2", env=env
+            )
+            self.assertEqual(p_pw1_to2.returncode, 0, (r_pw1_to2, p_pw1_to2.stderr))
+            self.assertEqual(r_pw1_to2["preferWireless"], 2)
+            snap_pw2_on = r_pw1_to2["revision"]
+            self.assertIn(
+                "/tmp/open-connect/feature/usbmgr.so",
+                (data / "snapshots" / snap_pw2_on / "sm-normal.conf").read_text(),
+            )
             p_pw_bad, _ = self._call_api(
                 api_bin, set_sess, snap_pw2_on, "set", "prefer-wireless", "2", "3", env=env
             )
@@ -749,6 +780,7 @@ class NativeInstall(unittest.TestCase):
             )
             self.assertEqual(p_pw2_off.returncode, 0, (r_pw2_off, p_pw2_off.stderr))
             self.assertEqual(r_pw2_off["preferWireless"], 0)
+            self.assertEqual(r_pw2_off["preferWirelessCurrent"], 0)
             snap_mod = r_pw2_off["revision"]
             for prof in ("sm-normal.conf", "sm-wcp.conf"):
                 self.assertNotIn(
@@ -3113,6 +3145,24 @@ class NativeInstall(unittest.TestCase):
             self.assertIn(
                 "/tmp/open-connect/feature/usbmgr.so",
                 (data / "snapshots" / snap4_pw2 / "sm-normal.conf").read_text(),
+            )
+            # Exporting prefs while mode=2 writes prefer-wireless=2 cleanly;
+            # importing out-of-range prefer-wireless=3 is refused without mutating state.
+            p_exp2, r_exp2 = self._call_api(
+                api_bin, set_sess, snap4_pw2, "export", "prefs", env=env_wl
+            )
+            self.assertEqual(p_exp2.returncode, 0, (r_exp2, p_exp2.stderr))
+            self.assertIn("prefer-wireless=2\n", (vol / "open-connect.prefs").read_text())
+            (vol / "open-connect.prefs").write_text("OCPREFS1\nprefer-wireless=3\n")
+            p_im3, r_im3 = self._call_api(
+                api_bin, set_sess, snap4_pw2, "import", "prefs", env=env_wl
+            )
+            self.assertNotEqual(p_im3.returncode, 0, (r_im3, p_im3.stderr))
+            self.assertEqual(
+                self._call_api(api_bin, set_sess, snap4_pw2, "status", env=env_wl)[1][
+                    "preferWireless"
+                ],
+                2,
             )
             (vol / "open-connect.prefs").write_text("OCPREFS1\nprefer-wireless=1\n")
             p_pw_im1, r_pw_im1 = self._call_api(

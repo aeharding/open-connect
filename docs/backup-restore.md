@@ -95,7 +95,7 @@ wireless=0
 | `hold-scroll` | `0`, `1` | [Commander Dial — Faster hold-scroll](commander-dial.md#faster-hold-scroll) (`0` Off, `1` On) |
 | `hud-nav` | `0`, `1` | [HUD navigation](hud-navigation.md) (`0` Off, `1` On) |
 | `menu-loop` | `0`, `1` | [Commander Dial — Wrap-around menus & lists](commander-dial.md#wrap-around-menus-lists) (`0` Off, `1` On) |
-| `prefer-wireless` | `0`, `1` | [Prefer wireless over USB](prefer-wireless.md) (`0` Off, `1` On) |
+| `prefer-wireless` | `0`–`2` | [USB phone projection](prefer-wireless.md) (`0` Wired priority, `1` Prefer wireless, `2` Wireless only) |
 | `service.android-auto` | `0`, `1` | [Android Auto](android-auto.md) (`0` Off, `1` On) |
 | `service.pandora` | `0`, `1` | [Pandora](pandora.md) (`0` Off, `1` On) |
 | `service.siriusxm` | `0`, `1` | [SiriusXM](siriusxm.md) (`0` Off, `1` On) |

@@ -1,6 +1,6 @@
-# Prefer wireless over USB
+# USB phone projection
 
-Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and Android phones so plugging in to charge never interrupts Wireless CarPlay or Wireless Android Auto.
+Control how Mazda Connect handles CarPlay and Android Auto phones plugged into the car’s USB ports — from normal wired priority to keeping USB charge-only for paired phones or all phones.
 
 <dl class="oc-spec">
   <div>
@@ -9,7 +9,7 @@ Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and A
   </div>
   <div>
     <dt>Default</dt>
-    <dd><span class="oc-default oc-default--off">Off</span></dd>
+    <dd><span class="oc-default oc-default--off">Wired priority</span></dd>
   </div>
   <div>
     <dt>Impact</dt>
@@ -22,24 +22,21 @@ Keep the car’s USB ports charge-only for paired Wireless CarPlay iPhones and A
 </dl>
 
 <figure class="oc-screen">
-  <div class="oc-screen-frame"><img src="assets/guide/setting-prefer-wireless.png" alt="Prefer wireless over USB highlighted and off in the Apple CarPlay submenu." width="800" height="480"></div>
-  <figcaption>Prefer wireless over USB highlighted in Apple CarPlay (fresh-install default: Off).</figcaption>
+  <div class="oc-screen-frame"><img src="assets/guide/setting-prefer-wireless.png" alt="USB phone projection highlighted in the Apple CarPlay submenu." width="800" height="480"></div>
+  <figcaption>USB phone projection in Apple CarPlay (fresh-install default: Wired priority).</figcaption>
 </figure>
 
 ## Notes
 
-- **Shared setting:** Shown under both **Apple CarPlay** and **Android Auto** — toggling either updates both. Disabled on the **Android Auto** page while Android Auto is off, but still available under **Apple CarPlay**.
+- **Shared setting:** Shown under both **Apple CarPlay** and **Android Auto** — changing either updates both. Disabled on the **Android Auto** page while Android Auto is off, but still available under **Apple CarPlay**.
 - **Applies & status:** Saves automatically; restart with [Apply changes](apply-changes.md) or wait for the next full startup. Not measured separately ([Performance evidence](performance.md)). Bench-tested on **74.00.324A NA**; offline and emulator-verified on **74.00.324A EU** and **74.00.333A ADR**; real-car testing pending.
 
-## How it behaves
+## Choices
 
-When **On** and a wireless mode is active:
+- **Wired priority** *(default, summary: **Wired**)* — plugging a phone into the CarPlay/Android Auto USB port switches to wired USB as usual.
+- **Prefer wireless** *(summary: **Wireless**)* — when wireless mode is active, keeps USB charge-only for paired Wireless CarPlay iPhones (while [Wireless CarPlay](wireless-carplay.md) is enabled) and Android phones (while [Wireless Android Auto](android-auto.md#wireless-android-auto) is enabled). Unpaired guest iPhones still connect over wired USB CarPlay.
+- **Wireless only** *(summary: **Wireless only**)* — blocks **all** wired CarPlay (including guest iPhones) and **all** wired Android Auto phones over USB so every phone stays charge-only, regardless of wireless settings.
 
-- **Paired Wireless CarPlay iPhones:** stay charge-only on USB while [Wireless CarPlay](wireless-carplay.md) is enabled (Open Connect or factory enabled).
-- **Guest iPhones:** iPhones not paired for Wireless CarPlay still connect normally over wired USB CarPlay.
-- **Android phones:** stay charge-only on USB while [Wireless Android Auto](android-auto.md#wireless-android-auto) is enabled.
-- **USB flash drives:** music, installer, preference, and diagnostic drives continue working normally.
-
-When **Off** (default), plugging a phone into the CarPlay/Android Auto USB port switches to wired USB as usual.
+In all modes, USB flash drives (music, installer, preference, and diagnostic drives), SD card readers, hubs, and Apple USB Ethernet adapters continue working normally.
 
 [Back to Settings](settings.md)

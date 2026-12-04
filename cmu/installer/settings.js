@@ -629,12 +629,14 @@ var OpenConnectSettings = (function () {
                 ? ["Factory", "Auto"][values.carplayAutoshow]
                 : entryIndex === 3
                   ? ["Factory", "Phone first"][values.sourceOrder]
-                  : entry.choices[values[entry.key]];
+                  : entryIndex === 4
+                    ? ["Wired", "Wireless", "Wireless only"][values.preferWireless]
+                    : entry.choices[values[entry.key]];
           var itemRow = {
             text1: entry.title,
             label1: summary,
             itemStyle: "style06",
-            labelWidth: entryIndex === 0 || entryIndex === 4 ? "wide" : "normal",
+            labelWidth: entryIndex ? "normal" : "wide",
             hasCaret: true,
             appData: entryIndex
           };

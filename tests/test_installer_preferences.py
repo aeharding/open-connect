@@ -1096,7 +1096,7 @@ class InstallerPreferences(unittest.TestCase):
             ("1", "0", "1", "1", False, shim),
             ("1", "1", "1", "1", False, shim),
             ("1", "0", "0", "1", True, shim),  # Factory WCP board
-            ("2", "0", "0", "1", False, shim),  # Wireless only blocks USB even if wireless flags off
+            ("2", "0", "0", "1", False, shim),  # Wireless only blocks USB
             ("2", "0", "0", "0", False, shim),
             ("2", "1", "1", "1", False, shim),
         ):

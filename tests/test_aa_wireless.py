@@ -4176,6 +4176,7 @@ static int g_en_calls = 0;
 static int g_dis_calls = 0;
 static int g_dbus_pipe[2] = {-1, -1};
 static int g_dbus_tok = 1;
+static uint32_t g_clock_ms = 10000u;
 
 static void orig_status_cb(void *ctx, const uint32_t *info) { (void)ctx; (void)info; }
 static void orig_dm_en(void *dm_h, const void *info, void *ctx) {
@@ -4252,7 +4253,12 @@ int mock_bds_send_connect_filter(const uint8_t p[184]) { (void)p; return 1; }
 int mock_bca_set_add_lock(void *c, int l) { (void)c; (void)l; return 1; }
 int mock_carplay_is_active(void) { return 0; }
 int mock_open_pty(const char *p) { (void)p; return -1; }
-uint32_t mock_now_ms(void) { return 10000u; }
+uint32_t mock_now_ms(void) {
+    pthread_mutex_lock(&g_mu);
+    uint32_t t = g_clock_ms;
+    pthread_mutex_unlock(&g_mu);
+    return t;
+}
 void *mock_dbus_open(int subscribe, int *fd_out) {
     if (fd_out) *fd_out = subscribe ? g_dbus_pipe[0] : -1;
     return &g_dbus_tok;
@@ -4501,11 +4507,11 @@ typedef struct test_aap_update_info {
 } test_aap_update_info_t;
 
 typedef struct test_ap_creds {
-    int ready;
     char ssid[128];
     char passphrase[256];
     char bssid[32];
     uint32_t freq_mhz;
+    int ready;
 } test_ap_creds_t;
 
 typedef struct test_bds_event {
@@ -4520,17 +4526,21 @@ typedef struct test_bds_event {
     char serial[64];
 } test_bds_event_t;
 
-extern int aap_create_session(const char *xml, void *ctx, void *cbs, void **out);
+struct oc_aap_touch_event;
+
+extern int aap_create_session(const char *xml, void *ctx, void *cbs, void *out);
 extern int aap_start_session(void *handle, void *start_info);
 extern int aap_stop_session(void *handle);
 extern int aap_destroy_session(void *handle);
 extern int eDevMgrRegisterProcess(void **out, uint32_t cap, void *cbs, void *ctx);
+extern void oc_test_wireless_set_diag_paths(const char *path, const char *tmp_path);
+extern void oc_test_wireless_reset_diag(void);
 extern void oc_test_wireless_set_deauth_paths(const char *tcp_path, const char *arp_path,
                                               const char *hostapd_sock, const char *client_sock);
 extern int oc_test_resolve_aa_peer_wifi_mac(char mac_out[18]);
 extern int oc_test_hostapd_deauth_wlan0_sta(const char *mac);
 
-typedef void (*status_cb_t)(void *ctx, const void *info);
+typedef void (*status_cb_t)(void *ctx, const uint32_t *info);
 typedef void (*dm_en_cb_t)(void *dm_h, const void *info, void *ctx);
 typedef void (*dm_dis_cb_t)(void *dm_h, const void *info, const void *cause, void *ctx);
 
@@ -4543,12 +4553,14 @@ static int g_en_calls = 0;
 static int g_dis_calls = 0;
 static int g_dbus_pipe[2] = {-1, -1};
 static int g_dbus_tok = 1;
-static test_bds_event_t g_ev_q[8];
+static uint32_t g_clock_ms = 10000u;
+static test_bds_event_t g_ev_q[16];
 static int g_ev_head = 0;
 static int g_ev_tail = 0;
 
 static int g_hapd_fd = -1;
 static volatile int g_hapd_stop = 0;
+static int g_hapd_mode = 0; /* 0="OK\n", 1="FAIL\n", 2=drop */
 static int g_hapd_rx_count = 0;
 static char g_hapd_last_cmd[64];
 
@@ -4568,8 +4580,13 @@ static void *mock_hostapd_thread(void *arg) {
             pthread_mutex_lock(&g_mu);
             g_hapd_rx_count++;
             snprintf(g_hapd_last_cmd, sizeof(g_hapd_last_cmd), "%s", buf);
+            int mode = g_hapd_mode;
             pthread_mutex_unlock(&g_mu);
-            (void)sendto(g_hapd_fd, "OK\n", 3, 0, (struct sockaddr *)&peer, plen);
+            if (mode == 0) {
+                (void)sendto(g_hapd_fd, "OK\n", 3, 0, (struct sockaddr *)&peer, plen);
+            } else if (mode == 1) {
+                (void)sendto(g_hapd_fd, "FAIL\n", 5, 0, (struct sockaddr *)&peer, plen);
+            }
         }
     }
     return NULL;
@@ -4577,7 +4594,7 @@ static void *mock_hostapd_thread(void *arg) {
 
 static void push_bds_ev(const test_bds_event_t *ev) {
     pthread_mutex_lock(&g_mu);
-    g_ev_q[g_ev_tail++ & 7] = *ev;
+    g_ev_q[g_ev_tail++ & 15] = *ev;
     pthread_mutex_unlock(&g_mu);
     char b = 1;
     (void)write(g_dbus_pipe[1], &b, 1);
@@ -4604,6 +4621,15 @@ static void write_file_str(const char *path, const char *s) {
     close(fd);
 }
 
+static void read_file_str(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    assert(fd >= 0);
+    ssize_t n = read(fd, buf, cap - 1u);
+    assert(n > 0);
+    buf[n] = '\0';
+    close(fd);
+}
+
 int mock_aa_touch_enabled(void) { return 0; }
 int mock_aa_warning_enabled(void) { return 0; }
 int mock_aa_wireless_enabled(void) { return 1; }
@@ -4614,12 +4640,12 @@ int mock_ioctl(int fd, unsigned long req, void *arg) { (void)fd; (void)req; (voi
 int mock_xml_in_allowed(const char *p) { (void)p; return 0; }
 const char *mock_xml_out_path(void) { return NULL; }
 const char *mock_xml_tmp_path(void) { return NULL; }
-int mock_aap_send_touch_input(void *h, const void *e) { (void)h; (void)e; return 0; }
-int mock_aap_create_session(const char *x, void *c, void *cbs, void **out) {
+int mock_aap_send_touch_input(void *h, const struct oc_aap_touch_event *e) { (void)h; (void)e; return 0; }
+int mock_aap_create_session(const char *x, void *c, void *cbs, void *out) {
     (void)x; (void)c;
     void **words = (void **)cbs;
     g_status_cb = (status_cb_t)words[1];
-    if (out) *out = (void *)(uintptr_t)0xaa000010u;
+    if (out) *(void **)out = (void *)(uintptr_t)0xaa000010u;
     return 0;
 }
 int mock_aap_start_session(void *h, void *si) { (void)h; (void)si; return 0; }
@@ -4655,7 +4681,12 @@ int mock_bds_send_connect_filter(const uint8_t p[184]) { (void)p; return 1; }
 int mock_bca_set_add_lock(void *c, int l) { (void)c; (void)l; return 1; }
 int mock_carplay_is_active(void) { return 0; }
 int mock_open_pty(const char *p) { (void)p; return -1; }
-uint32_t mock_now_ms(void) { return 10000u; }
+uint32_t mock_now_ms(void) {
+    pthread_mutex_lock(&g_mu);
+    uint32_t t = g_clock_ms;
+    pthread_mutex_unlock(&g_mu);
+    return t;
+}
 void *mock_dbus_open(int subscribe, int *fd_out) {
     if (fd_out) *fd_out = subscribe ? g_dbus_pipe[0] : -1;
     return &g_dbus_tok;
@@ -4669,12 +4700,12 @@ int mock_dbus_pop_bds_event(void *c, test_bds_event_t *out) {
     while (read(g_dbus_pipe[0], drain, sizeof(drain)) > 0) {}
     pthread_mutex_lock(&g_mu);
     int has = (g_ev_head != g_ev_tail);
-    if (has) *out = g_ev_q[g_ev_head++ & 7];
+    if (has) *out = g_ev_q[g_ev_head++ & 15];
     pthread_mutex_unlock(&g_mu);
     return has;
 }
 
-static void fake_orig_status_cb(void *ctx, const void *info) { (void)ctx; (void)info; }
+static void fake_orig_status_cb(void *ctx, const uint32_t *info) { (void)ctx; (void)info; }
 static void fake_dm_en(void *d, const void *i, void *c) {
     (void)d; (void)i; (void)c;
     pthread_mutex_lock(&g_mu); g_en_calls++; pthread_mutex_unlock(&g_mu);
@@ -4688,35 +4719,93 @@ int main(int argc, char **argv) {
     assert(argc == 3);
     const char *work_dir = argv[1];
     const char *sock_dir = argv[2];
-    char tcp_path[256], arp_path[256], hapd_sock[96], cli_sock[96];
+    char tcp_path[256], arp_path[256], diag_path[256], diag_tmp[256], hapd_sock[96], cli_sock[96];
     snprintf(tcp_path, sizeof(tcp_path), "%s/proc_tcp", work_dir);
     snprintf(arp_path, sizeof(arp_path), "%s/proc_arp", work_dir);
+    snprintf(diag_path, sizeof(diag_path), "%s/aa-wireless.diag", work_dir);
+    snprintf(diag_tmp, sizeof(diag_tmp), "%s/aa-wireless.diag.tmp", work_dir);
     snprintf(hapd_sock, sizeof(hapd_sock), "%s/s", sock_dir);
     snprintf(cli_sock, sizeof(cli_sock), "%s/c", sock_dir);
 
     /* 1. Unit-test /proc/net/tcp + /proc/net/arp parsing and edge cases. */
     oc_test_wireless_set_deauth_paths(tcp_path, arp_path, hapd_sock, cli_sock);
-    /* Valid AA peer 192.168.100.100 (0x6464A8C0) on local port 5277 (0x149D), st=01;
-     * plus CarPlay iPhone 192.168.100.101 on port 7000 (0x1B58), loopback, and LISTENING 5277. */
-    write_file_str(tcp_path,
+    oc_test_wireless_set_diag_paths(diag_path, diag_tmp);
+    oc_test_wireless_reset_diag();
+
+    /* 1a. >255 B overflow line + missing trailing LF + earlier non-wlan0 :5277 entry +
+     *     loopback 127.0.0.2 + CarPlay iPhone 192.168.100.101 + real wlan0 AA peer .100. */
+    const char *base_tcp =
         "  sl  local_address rem_address   st tx_queue rx_queue\n"
         "   0: 00000000:149D 00000000:0000 0A 00000000:00000000\n"
         "   1: 0164A8C0:1B58 6564A8C0:C001 01 00000000:00000000\n"
-        "   2: 0100007F:149D 0100007F:9999 01 00000000:00000000\n"
-        "   3: 0164A8C0:149D 6464A8C0:B832 01 00000000:00000000\n");
-    write_file_str(arp_path,
+        "   2: 0200007F:149D 0200007F:9999 01 00000000:00000000\n"
+        "   3: 0164A8C0:149D 6664A8C0:B800 01 00000000:00000000\n"
+        "   4: 0164A8C0:149D 6464A8C0:B832 01 00000000:00000000";
+    char big_tcp[1024];
+    snprintf(big_tcp, sizeof(big_tcp),
+        "  sl  local_address rem_address   st tx_queue rx_queue "
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n%s",
+        base_tcp + 55);
+    write_file_str(tcp_path, big_tcp);
+
+    const char *base_arp =
         "IP address       HW type     Flags       HW address            Mask     Device\n"
         "192.168.100.100  0x1         0x0         00:00:00:00:00:00     *        wlan0\n"
-        "192.168.100.100  0x1         0x2         de:ad:be:ef:00:99     *        usb0\n"
-        "192.168.100.101  0x1         0x2         11:22:33:44:55:66     *        wlan0\n"
-        "192.168.100.100  0x1         0x2         AA:BB:CC:DD:EE:11     *        wlan0\n");
-    char mac[18] = {0};
+        "192.168.100.100  0x1         0x1         aa:bb:cc:dd:ee:99     *        wlan0\n"
+        "192.168.100.102  0x1         0x2         de:ad:be:ef:00:99     *        usb0\n"
+        "192.168.100.101  0x1         0x2         12:22:33:44:55:66     *        wlan0\n"
+        "192.168.100.100  0x1         0x2         AA:BB:CC:DD:EE:11     *        wlan0";
+    write_file_str(arp_path, base_arp);
+
+    char mac[18] = "stale";
     assert(oc_test_resolve_aa_peer_wifi_mac(mac) == 1);
     assert(strcmp(mac, "aa:bb:cc:dd:ee:11") == 0);
 
-    /* Broadcast MAC and missing socket fail safely. */
+    /* 1b. Duplicate :5277 connections for the SAME wlan0 MAC succeed. */
+    write_file_str(tcp_path,
+        "  sl  local_address rem_address   st\n"
+        "   0: 0164A8C0:149D 6464A8C0:B832 01\n"
+        "   1: 0164A8C0:149D 6464A8C0:B833 01\n");
+    assert(oc_test_resolve_aa_peer_wifi_mac(mac) == 1);
+    assert(strcmp(mac, "aa:bb:cc:dd:ee:11") == 0);
+
+    /* 1c. Two :5277 peers mapping to DIFFERENT wlan0 MACs fail closed (ambiguous). */
+    write_file_str(tcp_path,
+        "  sl  local_address rem_address   st\n"
+        "   0: 0164A8C0:149D 6464A8C0:B832 01\n"
+        "   1: 0164A8C0:149D 6564A8C0:B833 01\n");
+    snprintf(mac, sizeof(mac), "stale");
+    assert(oc_test_resolve_aa_peer_wifi_mac(mac) == 0);
+    assert(mac[0] == '\0');
+
+    /* 1d. Multicast MAC and non-ATF_COM (0x01) ARP entries fail closed & clear out[0]. */
+    write_file_str(tcp_path,
+        "  sl  local_address rem_address   st\n"
+        "   0: 0164A8C0:149D 6464A8C0:B832 01\n");
+    write_file_str(arp_path,
+        "IP address       HW type     Flags       HW address            Mask     Device\n"
+        "192.168.100.100  0x1         0x2         01:00:5e:00:00:01     *        wlan0\n");
+    snprintf(mac, sizeof(mac), "stale");
+    assert(oc_test_resolve_aa_peer_wifi_mac(mac) == 0);
+    assert(mac[0] == '\0');
+
+    write_file_str(arp_path,
+        "IP address       HW type     Flags       HW address            Mask     Device\n"
+        "192.168.100.100  0x1         0x1         aa:bb:cc:dd:ee:11     *        wlan0\n");
+    snprintf(mac, sizeof(mac), "stale");
+    assert(oc_test_resolve_aa_peer_wifi_mac(mac) == 0);
+    assert(mac[0] == '\0');
+
+    /* Restore valid AA peer (.100 -> aa:bb:cc:dd:ee:11) + CarPlay iPhone (.101 -> 11:22:33:44:55:66). */
+    write_file_str(tcp_path, base_tcp);
+    write_file_str(arp_path, base_arp);
+
+    /* Broadcast, zero, multicast MACs and missing socket fail safely. */
     assert(oc_test_hostapd_deauth_wlan0_sta("ff:ff:ff:ff:ff:ff") == 0);
     assert(oc_test_hostapd_deauth_wlan0_sta("00:00:00:00:00:00") == 0);
+    assert(oc_test_hostapd_deauth_wlan0_sta("01:00:5e:00:00:01") == 0);
     assert(oc_test_hostapd_deauth_wlan0_sta("aa:bb:cc:dd:ee:11") == 0); /* No server yet */
 
     /* 2. Start real AF_UNIX SOCK_DGRAM mock hostapd server. */
@@ -4731,18 +4820,34 @@ int main(int argc, char **argv) {
     pthread_t hapd_thr;
     assert(pthread_create(&hapd_thr, NULL, mock_hostapd_thread, NULL) == 0);
 
-    /* Direct helper test. */
+    /* Direct helper tests: OK, FAIL, and timeout (unresponsive server). */
     assert(oc_test_hostapd_deauth_wlan0_sta("AA:BB:CC:DD:EE:11") == 1);
     pthread_mutex_lock(&g_mu);
     assert(g_hapd_rx_count == 1);
     assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
+    g_hapd_mode = 1; /* FAIL\n */
+    pthread_mutex_unlock(&g_mu);
+    assert(oc_test_hostapd_deauth_wlan0_sta("AA:BB:CC:DD:EE:11") == 0);
+
+    pthread_mutex_lock(&g_mu);
+    g_hapd_mode = 2; /* unresponsive -> ~200ms timeout */
+    pthread_mutex_unlock(&g_mu);
+    assert(oc_test_hostapd_deauth_wlan0_sta("AA:BB:CC:DD:EE:11") == 0);
+
+    pthread_mutex_lock(&g_mu);
+    g_hapd_mode = 0;
     g_hapd_rx_count = 0;
     g_hapd_last_cmd[0] = '\0';
     pthread_mutex_unlock(&g_mu);
 
-    /* 3. Supervisor integration: Wireless AA connect -> manual disconnect sends DEAUTHENTICATE
-     *    for the exact AA peer MAC; CarPlay yield when was_wifi==0 sends ZERO DEAUTHENTICATE;
-     *    Wireless AA reconnect -> wired AA preemption sends DEAUTHENTICATE! */
+    /* 3. Supervisor integration:
+     *    a) Manual disconnect (1006) -> DEAUTHENTICATE Android MAC only (count=1)
+     *    b) CarPlay ResetAA (1003) when was_wifi==0 -> ZERO DEAUTHENTICATE
+     *    c) CarPlay ResetAA (1003) while Wireless AA active -> DEAUTHENTICATE Android MAC only (count=2)
+     *    d) CarPlay ConnectedDevice(1) (1008) while Wireless AA active -> DEAUTHENTICATE Android MAC only (count=3)
+     *    e) OC_WEV_DISC (0x300) clears cached MAC so subsequent CarPlay ResetAA sends ZERO DEAUTHENTICATE
+     *    f) Wired USB preemption -> DEAUTHENTICATE Android MAC (count=4)
+     *    g) P1.1 quick-unplug + wireless reconnect with new peer MAC does NOT deauth new peer! */
     assert(pipe(g_dbus_pipe) == 0);
     fcntl(g_dbus_pipe[0], F_SETFL, O_NONBLOCK);
     void *dm_tbl[3] = {(void *)fake_dm_en, (void *)fake_dm_dis, NULL};
@@ -4754,13 +4859,12 @@ int main(int argc, char **argv) {
     void *aap_h = NULL;
     assert(aap_create_session("/etc/aap_system_attributes.xml", NULL, aap_cbs, &aap_h) == 0);
 
-    /* Activate Wireless AA (event 0x303). */
+    /* 3a. Activate Wireless AA (0x303) -> manual disconnect (1006u). */
     uint32_t ev_wifi_conn = 0x303u;
+    uint32_t ev_wifi_disc = 0x300u;
     g_status_cb(NULL, &ev_wifi_conn);
     wait_int(&g_en_calls, 1);
-    usleep(30000); /* Let refresh_aa_peer_wifi_mac complete after en_cb */
 
-    /* Manual disconnect (OC_AA_CTL_DISCONNECT = 1006u) -> triggers DEAUTHENTICATE! */
     test_bds_event_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.msg_type = 1006u;
@@ -4771,7 +4875,7 @@ int main(int argc, char **argv) {
     assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
     pthread_mutex_unlock(&g_mu);
 
-    /* CarPlay ResetAA (OC_CDRP_REQ_RESET_AA = 1003u) while Wireless AA is NOT active -> ZERO DEAUTHENTICATE! */
+    /* 3b. CarPlay ResetAA (1003u) while Wireless AA is NOT active -> ZERO DEAUTHENTICATE! */
     memset(&ev, 0, sizeof(ev));
     ev.msg_type = 1003u;
     ev.status = 4u;
@@ -4781,7 +4885,8 @@ int main(int argc, char **argv) {
     assert(g_hapd_rx_count == 1);
     pthread_mutex_unlock(&g_mu);
 
-    /* Clear manual disconnect via OC_AA_CTL_CONNECT (1007u) and bring Wireless AA back up. */
+    /* 3c. Clear manual disconnect (1007u), bring Wireless AA back up, then CarPlay ResetAA (1003u)
+     *     while concurrent CarPlay iPhone (.101) is in /proc/net/tcp+/proc/net/arp -> deauth Android only! */
     memset(&ev, 0, sizeof(ev));
     ev.msg_type = 1007u;
     ev.device_id = 1u;
@@ -4791,21 +4896,121 @@ int main(int argc, char **argv) {
     usleep(30000);
     g_status_cb(NULL, &ev_wifi_conn);
     wait_int(&g_en_calls, 2);
-    usleep(30000);
 
-    /* Wired USB AA attaches while Wireless AA is active -> preempts & sends DEAUTHENTICATE! */
-    uint8_t wired_info[2184] = {0};
-    void *wired_h = (void *)(uintptr_t)0xdead0009u;
-    memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
-    g_wrapped_en(dm_h, wired_info, g_dm_ctx);
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1003u;
+    ev.status = 4u;
+    push_bds_ev(&ev);
     wait_int(&g_dis_calls, 2);
     wait_int(&g_hapd_rx_count, 2);
     pthread_mutex_lock(&g_mu);
     assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
     pthread_mutex_unlock(&g_mu);
 
+    /* 3d. Clear CarPlay yield (advance past yield window + 1008u status=0), reconnect
+     *     Wireless AA, then CarPlay ConnectedDevice(1) (1008u) -> deauth Android only! */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms += 50000u;
+    pthread_mutex_unlock(&g_mu);
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1008u;
+    ev.status = 0u;
+    push_bds_ev(&ev);
+    usleep(30000);
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 3);
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1008u;
+    ev.status = 1u;
+    snprintf(ev.serial, sizeof(ev.serial), "IPHONE_SER");
+    push_bds_ev(&ev);
+    wait_int(&g_dis_calls, 3);
+    wait_int(&g_hapd_rx_count, 3);
+    pthread_mutex_lock(&g_mu);
+    assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
+    pthread_mutex_unlock(&g_mu);
+
+    /* Clear CarPlay ConnectedDevice(0) + advance past yield window before next Wireless AA session. */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms += 50000u;
+    pthread_mutex_unlock(&g_mu);
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1008u;
+    ev.status = 0u;
+    push_bds_ev(&ev);
+    usleep(30000);
+
+    /* 3e. OC_WEV_DISC (0x300) clears cached MAC -> subsequent ResetAA sends ZERO deauth. */
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 4);
+    g_status_cb(NULL, &ev_wifi_disc);
+    wait_int(&g_dis_calls, 4);
+    usleep(30000);
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1003u;
+    ev.status = 4u;
+    push_bds_ev(&ev);
+    usleep(50000);
+    pthread_mutex_lock(&g_mu);
+    assert(g_hapd_rx_count == 3);
+    pthread_mutex_unlock(&g_mu);
+
+    /* 3f. Clear CarPlay yield, reconnect Wireless AA -> wired USB preemption sends DEAUTHENTICATE (count=4). */
+    pthread_mutex_lock(&g_mu);
+    g_clock_ms += 50000u;
+    pthread_mutex_unlock(&g_mu);
+    memset(&ev, 0, sizeof(ev));
+    ev.msg_type = 1008u;
+    ev.status = 0u;
+    push_bds_ev(&ev);
+    usleep(30000);
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 5);
+
+    uint8_t wired_info[2184] = {0};
+    void *wired_h = (void *)(uintptr_t)0xdead0009u;
+    memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
+    g_wrapped_en(dm_h, wired_info, g_dm_ctx);
+    wait_int(&g_dis_calls, 5);
+    wait_int(&g_hapd_rx_count, 4);
+    pthread_mutex_lock(&g_mu);
+    assert(strcmp(g_hapd_last_cmd, "DEAUTHENTICATE aa:bb:cc:dd:ee:11") == 0);
+    pthread_mutex_unlock(&g_mu);
+
     uint8_t detach_cause[8] = {0};
     g_wrapped_dis(dm_h, wired_info, detach_cause, g_dm_ctx);
+
+    /* 3g. P1.1 quick wired plug/unplug + new peer wireless reconnect never deauths new peer! */
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 7); /* en=6 was wired attach, en=7 is wireless */
+    write_file_str(arp_path,
+        "IP address       HW type     Flags       HW address            Mask     Device\n"
+        "192.168.100.100  0x1         0x2         aa:bb:cc:dd:ee:22     *        wlan0\n");
+    g_wrapped_en(dm_h, wired_info, g_dm_ctx);
+    g_wrapped_dis(dm_h, wired_info, detach_cause, g_dm_ctx);
+    g_status_cb(NULL, &ev_wifi_conn);
+    wait_int(&g_en_calls, 9); /* en=8 was wired, en=9 is new wireless peer :22 */
+    usleep(50000);
+    pthread_mutex_lock(&g_mu);
+    /* Must NEVER have deauthed the newly reconnected :22 peer! */
+    assert(strstr(g_hapd_last_cmd, "aa:bb:cc:dd:ee:22") == NULL);
+    int deauth_total = g_hapd_rx_count;
+    pthread_mutex_unlock(&g_mu);
+    assert(deauth_total == 4 || deauth_total == 5);
+
+    /* Verify aa-wireless.diag reflects exact deauth= counter. */
+    char diag_buf[512] = {0};
+    char expect_kv[32];
+    snprintf(expect_kv, sizeof(expect_kv), "deauth=%d", deauth_total);
+    for (int i = 0; i < 60; ++i) {
+        if (access(diag_path, F_OK) == 0) {
+            read_file_str(diag_path, diag_buf, sizeof(diag_buf));
+            if (strstr(diag_buf, expect_kv) != NULL) break;
+        }
+        usleep(20000);
+    }
+    assert(strstr(diag_buf, expect_kv) != NULL);
+
     assert(aap_destroy_session(&aap_h) == 0);
 
     __atomic_store_n(&g_hapd_stop, 1, __ATOMIC_RELEASE);

@@ -2006,6 +2006,10 @@ def _run_features_suite(
                     "prefer-wireless-cp.on absent",
                     "test ! -e /tmp/open-connect/feature/prefer-wireless-cp.on",
                 ),
+                (
+                    "prefer-wireless-all.on absent",
+                    "test ! -e /tmp/open-connect/feature/prefer-wireless-all.on",
+                ),
                 ("wireless.sh staged", "test -f /tmp/open-connect/feature/wireless.sh"),
                 (
                     "wireless-device.awk staged",

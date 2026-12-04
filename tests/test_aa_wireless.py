@@ -2869,16 +2869,16 @@ int main(int argc, char **argv) {
         }
         usleep(40000);
         assert(g_bds_connect_calls == conn_h5_1);
-        /* After TTL expires, passive TCP reconnect works again. */
+        /* Manual disconnect holds indefinitely (never auto-expires after 45 s) until
+         * explicit OC_AA_CTL_CONNECT or wired USB AA attach. */
         g_captured_status_cb(NULL, tcp10_conn);
-        wait_cond(&g_en_calls, en_m4 + 2, __LINE__);
-        /* Manual disconnect again -> OC_AA_CTL_CONNECT clears manual cooldown immediately. */
-        push_bds_event(&ctl_disc10);
-        wait_cond(&g_dis_calls, dis_m4 + 2, __LINE__);
+        usleep(30000);
+        assert(g_en_calls == en_m4 + 1);
+        /* Explicit OC_AA_CTL_CONNECT clears manual disconnect hold immediately. */
         push_bds_event(&ctl_conn10);
         wait_cond(&g_bds_connect_calls, conn_h5_1 + 1, __LINE__);
         g_captured_status_cb(NULL, tcp10_conn);
-        wait_cond(&g_en_calls, en_m4 + 3, __LINE__);
+        wait_cond(&g_en_calls, en_m4 + 2, __LINE__);
 
         /* 10b-2. H5: WirelessDeviceStatusSignal(1) while carplay_add_locked == 1 MUST NOT clear
          *        carplay_yield_active (prevents background search cancel from breaking manual CP). */
@@ -3788,7 +3788,7 @@ static int pred_cdrp_clear(const diag_vals_t *v) {
     return v->cp_usb_yield == 0u && v->cdrp_0 == 1u;
 }
 static int pred_man_disc(const diag_vals_t *v) {
-    return v->wifi == 0u && v->man_disc == 1u && v->ctl_disc == 1u;
+    return v->wifi == 0u && v->man_disc == 1u && v->ctl_disc >= 1u;
 }
 static int pred_ctl_conn(const diag_vals_t *v) {
     return v->man_disc == 0u && v->ctl_conn == 1u;
@@ -4023,13 +4023,18 @@ int main(int argc, char **argv) {
     push_ev(&ctl);
     wait_diag(dpath, dtmp, pred_ctl_conn, &dv, __LINE__);
 
-    /* 11. Wired USB AA attach & detach (wired=1 -> 0). */
+    /* 11. Wired USB AA attach & detach (wired=1 -> 0); wired attach also clears manual disconnect. */
     uint8_t wired_info[2184] = {0};
     void *wired_h = (void *)(uintptr_t)0xdeadbeefu;
     memcpy(wired_info + 4, &wired_h, sizeof(wired_h));
     uint8_t detach_cause[8] = {0};
+    memset(&ctl, 0, sizeof(ctl));
+    ctl.msg_type = 1006u;
+    push_ev(&ctl);
+    wait_diag(dpath, dtmp, pred_man_disc, &dv, __LINE__);
     g_wrapped_en(dm_h, wired_info, g_dm_ctx_saved);
     wait_diag(dpath, dtmp, pred_wired_on, &dv, __LINE__);
+    assert(dv.man_disc == 0u);
     g_wrapped_dis(dm_h, wired_info, detach_cause, g_dm_ctx_saved);
     wait_diag(dpath, dtmp, pred_wired_off, &dv, __LINE__);
 
@@ -4054,7 +4059,7 @@ int main(int argc, char **argv) {
     assert(dv.lock_add == 3u && dv.unlock_add == 2u);
     assert(dv.wdev_1 == 6u && dv.wdev_2 == 3u && dv.wdev_3 == 1u && dv.wdev_4 == 1u);
     assert(dv.cdrp_1 == 1u && dv.cdrp_0 == 1u);
-    assert(dv.ctl_conn == 1u && dv.ctl_disc == 1u);
+    assert(dv.ctl_conn == 1u && dv.ctl_disc == 2u);
     assert(dv.add_match_fail == amf_total);
     assert(dv.ts_ms > 0u);
     assert((int32_t)(dv.ts_ms - ts_first) >= 0);

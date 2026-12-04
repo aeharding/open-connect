@@ -81,16 +81,16 @@ static int aa_write_json_str(const char *s) {
     return oc_write_all(1, buf, n);
 }
 
-static int aa_dbus_send(const char *bus, const char *dest, const char *path,
-                        const char *method, const char *arg1, const char *arg2,
-                        char *out, unsigned out_cap) {
+static int aa_dbus_send_to(const char *bus, const char *dest, const char *path,
+                           const char *method, const char *arg1, const char *arg2,
+                           const char *timeout_arg, char *out, unsigned out_cap) {
     const char *prog = aa_dbus_send_path();
     char *argv[10];
     unsigned n = 0;
     argv[n++] = (char *)prog;
     argv[n++] = (char *)bus;
     argv[n++] = "--print-reply";
-    argv[n++] = "--reply-timeout=1500";
+    argv[n++] = (char *)timeout_arg;
     argv[n++] = (char *)dest;
     argv[n++] = (char *)path;
     argv[n++] = (char *)method;
@@ -98,6 +98,13 @@ static int aa_dbus_send(const char *bus, const char *dest, const char *path,
     if (arg2) argv[n++] = (char *)arg2;
     argv[n] = 0;
     return oc_run_cmd(prog, argv, -1, out, out_cap, -1) == 0;
+}
+
+static int aa_dbus_send(const char *bus, const char *dest, const char *path,
+                        const char *method, const char *arg1, const char *arg2,
+                        char *out, unsigned out_cap) {
+    return aa_dbus_send_to(bus, dest, path, method, arg1, arg2,
+                           "--reply-timeout=1500", out, out_cap);
 }
 
 static int aa_dbus_signal(const char *action, unsigned dev_id, const char *mac) {
@@ -147,14 +154,43 @@ static int aa_find_bool_tri(const char *buf) {
     return -1;
 }
 
-static int aa_query_aa_active(void) {
+static int aa_query_aa_active_to(const char *timeout_arg) {
     aa_out_buf[0] = 0;
-    if (!aa_dbus_send("--address=unix:path=/tmp/dbus_hmi_socket",
-                      "--dest=com.jci.aapa", "/com/jci/aapa",
-                      "com.jci.aapa.GetStatusMenuInfo", 0, 0,
-                      aa_out_buf, sizeof aa_out_buf))
-        return 0;
-    return aa_find_bool_tri(aa_out_buf) == 1 ? 1 : 0;
+    if (!aa_dbus_send_to("--address=unix:path=/tmp/dbus_hmi_socket",
+                         "--dest=com.jci.aapa", "/com/jci/aapa",
+                         "com.jci.aapa.GetStatusMenuInfo", 0, 0,
+                         timeout_arg, aa_out_buf, sizeof aa_out_buf))
+        return -1;
+    return aa_find_bool_tri(aa_out_buf);
+}
+
+static int aa_query_aa_active(void) {
+    return aa_query_aa_active_to("--reply-timeout=1500");
+}
+
+static int aa_ctl_try_lock(const char *token_path, int *fd_out) {
+    *fd_out = -1;
+    if (!token_path || !token_path[0]) return 1;
+    char dir[512], lpath[512];
+    const char *leaf = 0;
+    if (!oc_split_parent_leaf(token_path, dir, sizeof dir, &leaf)) return -1;
+    if (!oc_join(lpath, sizeof lpath, dir, "/aa-ctl.lock")) return -1;
+    long fd = oc_openat(OC_CWD, lpath, OC_WRITE | OC_CREATE | OC_BLOCKING, 0600);
+    if (fd < 0) return -1;
+    long lr = oc_lock((int)fd);
+    if (lr < 0) {
+        (void)oc_close((int)fd);
+        return oc_is_wouldblock(lr) ? 0 : -1;
+    }
+    *fd_out = (int)fd;
+    return 1;
+}
+
+static void aa_ctl_unlock(int fd) {
+    if (fd >= 0) {
+        (void)oc_unlock(fd);
+        (void)oc_close(fd);
+    }
 }
 
 static int aa_query_carplay_active(void) {
@@ -393,12 +429,12 @@ static int aa_fetch_paired(OcAaDev *devs, unsigned max_devs) {
     return aa_parse_paired_resp(aa_mon_buf, devs, max_devs);
 }
 
-int oc_aa_ctl_handle(const char *action, const char *id_str) {
+int oc_aa_ctl_handle(const char *token_path, const char *action, const char *id_str) {
     if (oc_equal(action, "devices")) {
         OcAaDev devs[12];
         int count = aa_fetch_paired(devs, 12u);
         if (count < 0) return aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
-        int aa_active = aa_query_aa_active();
+        int aa_active = aa_query_aa_active() == 1 ? 1 : 0;
         int cp_active = aa_query_carplay_active() == 1 ? 1 : 0;
         unsigned hfp_id = aa_query_hfp_dev_id();
         char num[24];
@@ -435,18 +471,49 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
     }
 
     if (oc_equal(action, "disconnect")) {
-        /* jciBCA exposes only global DisconnectAll; emit OpenConnectCtl
-         * "disconnect" first so wireless.c drops TCP :5277 and enters yield. */
+        /* Single-flight lock prevents racing concurrent connect/disconnect calls. */
+        int lock_fd = -1;
+        int lrc = aa_ctl_try_lock(token_path, &lock_fd);
+        if (lrc <= 0) {
+            return aa_write(lrc == 0 ? "{\"ok\":false,\"error\":\"busy\"}\n"
+                                     : "{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
+        }
+        /* Tear down only AA projection via OpenConnectCtl("disconnect") so
+         * wireless.c closes TCP :5277 / 0xaa02 and latches manual-disconnect
+         * hold WITHOUT calling jciBCA.DisconnectAll (which would drop active
+         * Bluetooth HFP phone calls). Sleep-then-poll within 8 s XHR budget
+         * (8 x (<=250 ms sleep + 500 ms D-Bus timeout) <= 6.0 s). */
         int sig_ok = aa_dbus_signal("disconnect", (unsigned)id, "");
-        int ok = aa_dbus_send("--address=unix:path=/tmp/dbus_hmi_socket",
-                              "--dest=com.jci.bca", "/com/jci/bca",
-                              "com.jci.bca.DisconnectAll", 0, 0,
-                              aa_out_buf, sizeof aa_out_buf);
-        if (!sig_ok || !ok) return aa_write("{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
+        if (!sig_ok) {
+            aa_ctl_unlock(lock_fd);
+            return aa_write("{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
+        }
+        unsigned poll_ms = aa_poll_ms();
+        if (poll_ms > 250u) poll_ms = 250u;
+        int torn_down = 0;
+        int saw_active = 0;
+        for (unsigned t = 0; t < 8u; ++t) {
+            oc_sleep_ms(poll_ms);
+            int act = aa_query_aa_active_to("--reply-timeout=500");
+            if (act == 0) { torn_down = 1; break; }
+            if (act == 1) saw_active = 1;
+        }
+        aa_ctl_unlock(lock_fd);
+        if (!torn_down) {
+            return aa_write(saw_active ? "{\"ok\":false,\"error\":\"disconnect_timeout\"}\n"
+                                       : "{\"ok\":false,\"error\":\"disconnect_failed\"}\n");
+        }
         return aa_write("{\"ok\":true,\"id\":") && aa_write(num) && aa_write("}\n");
     }
 
     if (oc_equal(action, "connect")) {
+        int lock_fd = -1;
+        int lrc = aa_ctl_try_lock(token_path, &lock_fd);
+        if (lrc <= 0) {
+            return aa_write(lrc == 0 ? "{\"ok\":false,\"error\":\"busy\"}\n"
+                                     : "{\"ok\":false,\"error\":\"connect_failed\"}\n");
+        }
+        int ret = 0;
         unsigned retry_ms = aa_poll_ms();
         if (retry_ms > 150u) retry_ms = 150u;
 
@@ -459,7 +526,8 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
             pcnt = aa_fetch_paired(devs, 12u);
         }
         if (pcnt < 0) {
-            return aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
+            ret = aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
+            goto conn_out;
         }
         for (int i = 0; i < pcnt; ++i) {
             if (devs[i].id == (unsigned)id) {
@@ -468,7 +536,8 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
             }
         }
         if (!target_mac[0]) {
-            return aa_write("{\"ok\":false,\"error\":\"invalid_device\"}\n");
+            ret = aa_write("{\"ok\":false,\"error\":\"invalid_device\"}\n");
+            goto conn_out;
         }
 
         int cp_rc = aa_query_carplay_active();
@@ -477,12 +546,15 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
             cp_rc = aa_query_carplay_active();
         }
         if (cp_rc < 0) {
-            return aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
+            ret = aa_write("{\"ok\":false,\"error\":\"query_failed\"}\n");
+            goto conn_out;
         }
         int cp_active = cp_rc == 1 ? 1 : 0;
-        int aa_active = aa_query_aa_active();
+        int aa_active = aa_query_aa_active() == 1 ? 1 : 0;
         unsigned hfp_id = aa_query_hfp_dev_id();
         int switched = 0;
+
+        if (oc_poll_hup(1)) goto conn_out;
 
         if (cp_active) {
             /* Official Mazda CarPlay -> AA handoff: triggers AAPA_DisconnectCP
@@ -493,13 +565,17 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
                                "boolean:true", 0, aa_out_buf, sizeof aa_out_buf);
             int cp_stopped = 0;
             for (unsigned t = 0; t < 14u; ++t) {
+                if (oc_poll_hup(1)) goto conn_out;
                 oc_sleep_ms(250u);
+                if (oc_poll_hup(1)) goto conn_out;
                 if (aa_query_carplay_active() == 0) { cp_stopped = 1; break; }
             }
             if (!cp_stopped) {
-                return aa_write("{\"ok\":false,\"error\":\"carplay_active\"}\n");
+                ret = aa_write("{\"ok\":false,\"error\":\"carplay_active\"}\n");
+                goto conn_out;
             }
             oc_sleep_ms(500u);
+            if (oc_poll_hup(1)) goto conn_out;
             /* Re-query HFP in case another phone's HFP remains active after CarPlay stops. */
             hfp_id = aa_query_hfp_dev_id();
             if (hfp_id != 0u && hfp_id != (unsigned)id) {
@@ -530,12 +606,17 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
             switched = 1;
         }
 
+        if (oc_poll_hup(1)) goto conn_out;
+
         if (hfp_id != (unsigned)id) {
             int ok = aa_dbus_send("--address=unix:path=/tmp/dbus_hmi_socket",
                                   "--dest=com.jci.bca", "/com/jci/bca",
                                   "com.jci.bca.ConnectRequestHfpAndAvp", uarg, 0,
                                   aa_out_buf, sizeof aa_out_buf);
-            if (!ok) return aa_write("{\"ok\":false,\"error\":\"connect_failed\"}\n");
+            if (!ok) {
+                ret = aa_write("{\"ok\":false,\"error\":\"connect_failed\"}\n");
+                goto conn_out;
+            }
             /* Wait for HFP to reach Connected before releasing wireless.c's yield
              * cooldown; otherwise an early TCP :5277 reconnect triggers
              * AAPA_BTPairingRequest while HFP is still Connecting, causing jciBCA
@@ -548,20 +629,29 @@ int oc_aa_ctl_handle(const char *action, const char *id_str) {
             int hfp_ready = 0;
             unsigned poll_ms = aa_poll_ms();
             for (unsigned t = 0; t < 24u; ++t) {
+                if (oc_poll_hup(1)) goto conn_out;
                 oc_sleep_ms(poll_ms);
+                if (oc_poll_hup(1)) goto conn_out;
                 if (aa_query_hfp_dev_id() == (unsigned)id) { hfp_ready = 1; break; }
             }
             if (!hfp_ready) {
-                return aa_write("{\"ok\":false,\"error\":\"hfp_timeout\"}\n");
+                ret = aa_write("{\"ok\":false,\"error\":\"hfp_timeout\"}\n");
+                goto conn_out;
             }
         }
 
+        if (oc_poll_hup(1)) goto conn_out;
+
         if (!aa_dbus_signal("connect", (unsigned)id, target_mac)) {
-            return aa_write("{\"ok\":false,\"error\":\"signal_failed\"}\n");
+            ret = aa_write("{\"ok\":false,\"error\":\"signal_failed\"}\n");
+            goto conn_out;
         }
-        return aa_write("{\"ok\":true,\"id\":") && aa_write(num) &&
-               aa_write(",\"switched\":") && aa_write(switched ? "true" : "false") &&
-               aa_write("}\n");
+        ret = aa_write("{\"ok\":true,\"id\":") && aa_write(num) &&
+              aa_write(",\"switched\":") && aa_write(switched ? "true" : "false") &&
+              aa_write("}\n");
+    conn_out:
+        aa_ctl_unlock(lock_fd);
+        return ret;
     }
 
     return aa_write("{\"ok\":false,\"error\":\"invalid_request\"}\n");

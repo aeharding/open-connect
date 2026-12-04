@@ -52,19 +52,19 @@ class BenchMuxTests(unittest.TestCase):
     def test_mux_host_dry_run_and_atomic_usb_host(self) -> None:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = bench.main(["mux", "host", "mini", "--wait"])
+            rc = bench.main(["mux", "host", "pc", "--wait"])
         self.assertEqual(rc, 0)
         out = json.loads(buf.getvalue())
         self.assertEqual(out["outcome"], "dry_run_not_executed")
-        self.assertEqual(out["command"], "HOST MINI")
+        self.assertEqual(out["command"], "HOST PC")
         self.assertTrue(out["wait_usb_idle"])
 
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
-            rc2 = bench.main(["mux", "usb", "dev1", "--host", "mini", "--wait"])
+            rc2 = bench.main(["mux", "usb", "dev1", "--host", "pc", "--wait"])
         self.assertEqual(rc2, 0)
         out2 = json.loads(buf2.getvalue())
-        self.assertEqual(out2["command"], "USB 1 MINI")
+        self.assertEqual(out2["command"], "USB 1 PC")
         self.assertTrue(out2["wait_usb_idle"])
 
     def test_mux_post_subcommand_live_and_port_flags(self) -> None:
@@ -117,8 +117,8 @@ class BenchMuxTests(unittest.TestCase):
     def test_mux_live_usb_and_host_switch_with_wait(self) -> None:
         fake = FakeSerial(
             [
-                b'{"ok":true,"proto":2,"host":"cmu","host_target":"mini","usb":"off","usb_target":"dev1","usb_busy":true,"kac":true,"acc":false}\n',
-                b'{"ok":true,"proto":2,"host":"mini","host_target":"mini","usb":"dev1","usb_target":"dev1","usb_busy":false,"kac":true,"acc":false}\n',
+                b'{"ok":true,"proto":2,"host":"cmu","host_target":"pc","usb":"off","usb_target":"dev1","usb_busy":true,"kac":true,"acc":false}\n',
+                b'{"ok":true,"proto":2,"host":"pc","host_target":"pc","usb":"dev1","usb_target":"dev1","usb_busy":false,"kac":true,"acc":false}\n',
             ]
         )
         buf = io.StringIO()
@@ -128,7 +128,7 @@ class BenchMuxTests(unittest.TestCase):
                     "usb",
                     "dev1",
                     "--host",
-                    "mini",
+                    "pc",
                     "--wait",
                     "--port",
                     "/dev/cu.usbserial-test",
@@ -137,11 +137,11 @@ class BenchMuxTests(unittest.TestCase):
                 serial_factory=lambda _p, timeout=1.5: fake,
             )
         self.assertEqual(rc, 0)
-        self.assertEqual(fake.writes, [b"USB 1 MINI\n", b"STATUS\n"])
+        self.assertEqual(fake.writes, [b"USB 1 PC\n", b"STATUS\n"])
         out = json.loads(buf.getvalue())
         self.assertEqual(out["outcome"], "ok")
         self.assertEqual(out["controller"]["usb"], "dev1")
-        self.assertEqual(out["controller"]["host"], "mini")
+        self.assertEqual(out["controller"]["host"], "pc")
         self.assertFalse(out["controller"]["usb_busy"])
 
     def test_mux_wait_rejects_divergent_target_channel_or_host(self) -> None:
@@ -164,20 +164,20 @@ class BenchMuxTests(unittest.TestCase):
 
         fake_host = FakeSerial(
             [
-                b'{"ok":true,"proto":2,"host":"cmu","host_target":"mini","usb":"dev1","usb_busy":true}\n',
+                b'{"ok":true,"proto":2,"host":"cmu","host_target":"pc","usb":"dev1","usb_busy":true}\n',
                 b'{"ok":true,"proto":2,"host":"cmu","host_target":"cmu","usb":"dev1","usb_busy":false}\n',
             ]
         )
         buf2 = io.StringIO()
         with contextlib.redirect_stdout(buf2):
             rc2 = mux.mux_main(
-                ["host", "mini", "--wait", "--port", "/dev/cu.usbserial-test", "--live"],
+                ["host", "pc", "--wait", "--port", "/dev/cu.usbserial-test", "--live"],
                 serial_factory=lambda _p, timeout=1.5: fake_host,
             )
         self.assertEqual(rc2, 1)
         out2 = json.loads(buf2.getvalue())
         self.assertEqual(out2["outcome"], "failed")
-        self.assertIn("USB host converged to 'cmu' instead of expected 'mini'", out2["error"])
+        self.assertIn("USB host converged to 'cmu' instead of expected 'pc'", out2["error"])
 
     def test_mux_non_ascii_reply_raises_mux_error(self) -> None:
         fake = FakeSerial([b"\x80\xffgarbage\n"])

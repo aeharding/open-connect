@@ -23,7 +23,7 @@ FAB_DIR = ROOT / "fab"
 
 USB_PAIRS = [
     ("CMU", "CMU_DP", "CMU_DM"),
-    ("MINI", "MINI_DP", "MINI_DM"),
+    ("PC", "PC_DP", "PC_DM"),
     ("HOST", "HOST_DP", "HOST_DM"),
     ("M01", "M01_DP", "M01_DM"),
     ("M12", "M12_DP", "M12_DM"),
@@ -434,7 +434,7 @@ def main() -> int:
         # strictly inside J1/J9 pad field (x <= 9.2mm) from routed 90-Ohm 0.24mm diff-pair tracks!
         def is_usbc_pad_bridge(seg: tuple[float, float, float, float, float, str]) -> bool:
             return (
-                label in ("CMU", "MINI")
+                label in ("CMU", "PC")
                 and seg[5] == "F.Cu"
                 and abs(seg[4] - 0.15) < 1e-3
                 and max(seg[0], seg[2]) <= 9.2
@@ -503,7 +503,7 @@ def main() -> int:
 
     # Also enforce >= 68% tight coupling across EVERY complete end-to-end Host -> Device path (even incl. both 2.28mm SOT-23-6 bodies)!
     min_e2e = 1.0
-    for h_lbl in ("CMU", "MINI"):
+    for h_lbl in ("CMU", "PC"):
         for d_lbl, grp_lbl in [("DEV0", "M01"), ("DEV1", "M12"), ("DEV2", "M12")]:
             path_c = sum(pair_stats[p][0] for p in (h_lbl, "HOST", grp_lbl, d_lbl))
             path_t = sum(pair_stats[p][1] for p in (h_lbl, "HOST", grp_lbl, d_lbl))
@@ -527,7 +527,7 @@ def main() -> int:
 
     # 6. High-current power trunk ampacity audit (ZERO 0.5oz In2.Cu segments on VBUS/KAC/HOST/NANO_5V nets!)
     for pnet in (
-        "KAC_5V_RAW", "KAC_5V", "KAC_BUS", "CMU_5V", "MINI_5V",
+        "KAC_5V_RAW", "KAC_5V", "KAC_BUS", "CMU_5V", "PC_5V",
         "ACTIVE_HOST_5V", "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS", "NANO_5V",
     ):
         psegs = segs_by_net[pnet]

@@ -17,7 +17,7 @@ static constexpr uint8_t PIN_KAC_BLEED = 6;   // D6  -> U3.5 (I5 -> K4)         
 static constexpr uint8_t PIN_ACC_CTL   = 7;   // D7  -> U3.4 (I4 -> K5)                   (10k PD R8)
 static constexpr uint8_t PIN_BTN_USB   = 8;   // D8  -> SW1 (active-LOW, INPUT_PULLUP + 100nF C7)
 static constexpr uint8_t PIN_BTN_ACC   = 9;   // D9  -> SW2 (active-LOW, INPUT_PULLUP + 100nF C8)
-static constexpr uint8_t PIN_HOST_SEL  = 10;  // D10 -> 330R -> U3.6 (I6 -> K6) + 5.1k/10k -> U4 SEL (0=CMU, 1=MINI)
+static constexpr uint8_t PIN_HOST_SEL  = 10;  // D10 -> 330R -> U3.6 (I6 -> K6) + 5.1k/10k -> U4 SEL (0=CMU, 1=PC)
 static constexpr uint8_t PIN_LED_KAC   = 11;  // D11 -> D8 (Green KAC enabled LED)
 static constexpr uint8_t PIN_LED_STAT  = 12;  // D12 -> D9 (White heartbeat / serial activity LED)
 static constexpr uint8_t PIN_BTN_HOST  = 14;  // A0  -> SW3 (active-LOW, INPUT_PULLUP + 100nF C11)
@@ -34,7 +34,7 @@ static constexpr size_t   MAX_CMD_LINE_LEN   = 95;   // Matches bench_usb_mux.in
 
 enum class UsbHost : uint8_t {
   CMU  = 0,  // HOST_SEL=0 (power-on default): Mazda CMU Port 1 (J1)
-  MINI = 1,  // HOST_SEL=1: Mac mini wired USB host (J9)
+  PC = 1,  // HOST_SEL=1: PC wired USB host (J9)
 };
 
 enum class UsbChannel : uint8_t {
@@ -63,7 +63,7 @@ struct GpioOutputs {
   bool usb_sel1;
   bool usb_en;
   bool mux_oe_n;   // active-LOW (true = Hi-Z / disconnected)
-  bool host_sel;   // false = CMU (J1), true = Mac mini (J9)
+  bool host_sel;   // false = CMU (J1), true = PC (J9)
   bool kac_bleed;  // true = K4 energized -> KAC_BUS bled through 100R to 0.0V
   bool acc_ctl;    // true = K5 energized -> 12V ACC ON
   bool led_kac;
@@ -282,7 +282,7 @@ class MuxController {
       set_usb(static_cast<UsbChannel>(next), ControlSource::BUTTON, now_ms, false);
     }
     if (btn_host_.update(btn_host_raw, now_ms)) {
-      UsbHost next_host = (target_host_ == UsbHost::CMU) ? UsbHost::MINI : UsbHost::CMU;
+      UsbHost next_host = (target_host_ == UsbHost::CMU) ? UsbHost::PC : UsbHost::CMU;
       set_host(next_host, ControlSource::BUTTON, now_ms);
     }
     if (btn_acc_.update(btn_acc_raw, now_ms)) {
@@ -389,8 +389,8 @@ class MuxController {
       format_status(now_ms, out, out_cap, true, nullptr);
       return;
     }
-    if (strcmp(cmd, "HOST MINI") == 0) {
-      set_host(UsbHost::MINI, ControlSource::HOST_SERIAL, now_ms);
+    if (strcmp(cmd, "HOST PC") == 0) {
+      set_host(UsbHost::PC, ControlSource::HOST_SERIAL, now_ms);
       format_status(now_ms, out, out_cap, true, nullptr);
       return;
     }
@@ -435,8 +435,8 @@ class MuxController {
         if (n2 > 0) {
           if (strcmp(tok2, "CMU") == 0) {
             host = UsbHost::CMU;
-          } else if (strcmp(tok2, "MINI") == 0) {
-            host = UsbHost::MINI;
+          } else if (strcmp(tok2, "PC") == 0) {
+            host = UsbHost::PC;
           } else {
             format_status(now_ms, out, out_cap, false, "invalid_host");
             return;
@@ -521,7 +521,7 @@ class MuxController {
   static const char* host_name(UsbHost h) {
     switch (h) {
       case UsbHost::CMU:  return "cmu";
-      case UsbHost::MINI: return "mini";
+      case UsbHost::PC: return "pc";
     }
     return "cmu";
   }
@@ -602,7 +602,7 @@ class MuxController {
     out_.usb_sel1 = (bits & 0x02) != 0;
     out_.usb_en = usb_en;
     out_.mux_oe_n = mux_oe_n;
-    out_.host_sel = (current_host_ == UsbHost::MINI);
+    out_.host_sel = (current_host_ == UsbHost::PC);
     out_.kac_bleed = bleed;
     out_.acc_ctl = acc_on_;
     out_.led_kac = kac_enabled_ && !bleed;

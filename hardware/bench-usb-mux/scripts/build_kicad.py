@@ -6,13 +6,13 @@ Open Connect Bench USB 2.0 High-Speed Matrix & Isolated 12V ACC Controller (Rev 
 Architecture (100% JLCPCB Full-Turnkey SMD + THT PCBA — Zero Soldering Required):
 - Plug-in TZT Arduino Nano 3.0 (ATmega328P / CH340, 5V) via 2x soldered 1x15 2.54mm female headers (J10, J11)
 - Dual-Host Passive 2x3 USB 2.0 High-Speed Matrix (ZERO hub silicon -> Mazda FlexConnect CarPlay native!):
-  * Upstream Hosts: J1 (Mazda CMU Port 1, USB-C) & J9 (Mac mini Wired USB Host, USB-C)
+  * Upstream Hosts: J1 (Mazda CMU Port 1, USB-C) & J9 (PC Wired USB Host, USB-C)
   * Power Input:    J5 (5V / 3A Keep-Alive Charge & Board Power, USB-C)
     (All 3 USB-C ports share 1x HRO TYPE-C-31-M-12 C165948 5A SMD SKU + 5.1k CC1/CC2 pull-downs)
   * Downstream Devices: J2 (DEV0 iPhone SE), J3 (DEV1 Pixel 7a), J4 (DEV2 USB Flash)
     (3x Molex 67643-2910 C564920 1.5A Horizontal THT USB-A)
   * 3-Stage Ultra-Low-Cap Passive Data Path (4x TI TS3USB3000RSER, C882807 — 1 single Extended SKU!):
-    - U4  (HOST_MUX): TS3USB3000RSER (UQFN-10 0.5mm pitch, ~3.9 Ohm, 1.4-1.6 pF, 6.1 GHz) switches CMU <-> MINI
+    - U4  (HOST_MUX): TS3USB3000RSER (UQFN-10 0.5mm pitch, ~3.9 Ohm, 1.4-1.6 pF, 6.1 GHz) switches CMU <-> PC
     - U5  (GRP_MUX):  TS3USB3000RSER switches HOST -> M01 (OFF/DEV0) or M12 (DEV1/DEV2) via USB_SEL1_3V3
     - U6  (DEV0_MUX): TS3USB3000RSER switches M01 -> NC (00=OFF) or DEV0 (01) via USB_SEL0_3V3
     - U13 (D12_MUX):  TS3USB3000RSER switches M12 -> DEV1 (10) or DEV2 (11) via USB_SEL0_3V3
@@ -23,11 +23,11 @@ Architecture (100% JLCPCB Full-Turnkey SMD + THT PCBA — Zero Soldering Require
   * CD74HC238M96 (U2, C68225) active-high 1-of-4 decoder sharing USB_SEL[1:0] with U5/U6/U13
   * TBD62003AFWG (U3, C114084) 7-ch DMOS relay driver (Ch1..Ch6 drive K1..K6, built-in clamps)
   * 6x Hongfa HF3FF/005-1ZTF (K1..K6, C2764967, 5V 10A SPDT, 70 Ohm coil, 3.80V max pick-up):
-    - K6: HOST_SEL   (COM=ACTIVE_HOST_5V, NC=CMU_5V, NO=MINI_5V — CMU_5V/MINI_5V short physically impossible!)
+    - K6: HOST_SEL   (COM=ACTIVE_HOST_5V, NC=CMU_5V, NO=PC_5V — CMU_5V/PC_5V short physically impossible!)
     - K1..K3: DEV0..2 VBUS (COM=DEVx_VBUS, NC=KAC_BUS, NO=ACTIVE_HOST_5V)
     - K4: KAC_MASTER (COM=KAC_BUS, NC=KAC_5V, NO=R9 100R 0.5W bleed to GND for true 0.0V unplug)
     - K5: ACC_12V    (100% galvanically isolated 12V COM/NO/NC -> J6 3-pin 5.08mm KF129 terminal)
-- 5x USBLC6-2SC6 flow-through USB 2.0 ESD protection arrays (U7 CMU, U11 MINI, U8..U10 DEV0..2)
+- 5x USBLC6-2SC6 flow-through USB 2.0 ESD protection arrays (U7 CMU, U11 PC, U8..U10 DEV0..2)
 - 3A 1812 PTC (F1) + low-Vf SS54 Basic Schottky-OR (D1, D2 C22452) + 470uF 16V SMD bulk cap (C10)
 - 3x JLCPCB Basic SMD tactile pushbuttons (SW1=USB, SW3=HOST, SW2=ACC) + 8x Basic 0805 status LEDs
 - DTR auto-reset blocker jumper (J7 + 10uF C9) & standalone-only jumper (J8)
@@ -257,7 +257,7 @@ def build_parts() -> list[Part]:
                 "1": "NC",           # Nano Pin 16 (D13)
                 "2": "NC",           # Nano Pin 17 (3V3)
                 "3": "NC",           # Nano Pin 18 (AREF)
-                "4": "BTN_HOST",     # Nano Pin 19 (A0: Manual Host Toggle CMU<->MINI)
+                "4": "BTN_HOST",     # Nano Pin 19 (A0: Manual Host Toggle CMU<->PC)
                 "5": "NC",           # Nano Pin 20 (A1)
                 "6": "NC",           # Nano Pin 21 (A2)
                 "7": "NC",           # Nano Pin 22 (A3)
@@ -336,7 +336,7 @@ def build_parts() -> list[Part]:
                 "3": "DEC_Y3",       # I3 -> K3 (DEV2 VBUS)
                 "4": "ACC_CTL",      # I4 -> K5 (12V ACC)
                 "5": "KAC_BLEED",    # I5 -> K4 (KAC_MASTER bleed)
-                "6": "HOST_SEL",     # I6 -> K6 (HOST_SEL: 0=CMU_5V, 1=MINI_5V)
+                "6": "HOST_SEL",     # I6 -> K6 (HOST_SEL: 0=CMU_5V, 1=PC_5V)
                 "7": "GND",          # unused Ch7 tied low
                 "8": "GND",
                 "9": "BOARD_5V",     # COM internal flyback clamp diodes
@@ -372,13 +372,13 @@ def build_parts() -> list[Part]:
             "U4",
             {
                 "1": "CMU_DM", "2": "CMU_DP",       # SEL=0: Mazda CMU Port 1
-                "3": "MINI_DM", "4": "MINI_DP",     # SEL=1: Mac mini Wired Host
+                "3": "PC_DM", "4": "PC_DP",     # SEL=1: PC Wired Host
                 "5": "GND", "6": "MUX_OE_N_3V3",
                 "7": "HOST_DP", "8": "HOST_DM",
                 "9": "HOST_SEL_3V3", "10": "3V3",
             },
             177.8, 76.2, 22.3, 22.0, 0.0,
-            "TI 6.1GHz 1.5pF USB 2.0 HS SPDT Switch UQFN-10 (Host Mux CMU/MINI)",
+            "TI 6.1GHz 1.5pF USB 2.0 HS SPDT Switch UQFN-10 (Host Mux CMU/PC)",
         ),
         (
             "U5",
@@ -469,7 +469,7 @@ def build_parts() -> list[Part]:
     )
 
     # ---- 4. 5x Flow-Through USB 2.0 ESD Arrays (USBLC6-2SC6, C7519, SOT-23-6 -> 270 deg JLCPCB CPL offset!) ----
-    # U7 (CMU Port 1) & U11 (Mac mini Host): rot=180, DM top & DP bottom flow LEFT->RIGHT straight into U4!
+    # U7 (CMU Port 1) & U11 (PC Host): rot=180, DM top & DP bottom flow LEFT->RIGHT straight into U4!
     parts.append(
         Part(
             ref="U7",
@@ -497,7 +497,7 @@ def build_parts() -> list[Part]:
             value="USBLC6-2SC6",
             lib_id="Power_Protection:USBLC6-2SC6",
             footprint="Package_TO_SOT_SMD:SOT-23-6",
-            pins={"1": "MINI_DP", "2": "GND", "3": "MINI_DM", "4": "MINI_DM", "5": "MINI_5V", "6": "MINI_DP"},
+            pins={"1": "PC_DP", "2": "GND", "3": "PC_DM", "4": "PC_DM", "5": "PC_5V", "6": "PC_DP"},
             sch_x=114.3,
             sch_y=101.6,
             pcb_x=14.0,
@@ -509,7 +509,7 @@ def build_parts() -> list[Part]:
             jlc_type="Extended",
             jlc_mount="SMD",
             jlc_rot_offset=270.0,
-            desc="USB 2.0 ESD protection SOT-23-6 (Mac mini Host Upstream)",
+            desc="USB 2.0 ESD protection SOT-23-6 (PC Host Upstream)",
         )
     )
 
@@ -544,7 +544,7 @@ def build_parts() -> list[Part]:
 
     # ---- 5. Connectors ----
     # 3x Unified SMD 16-Pin USB-C 5A Receptacles (HRO TYPE-C-31-M-12, C165948) on LEFT edge (x=0, rot=270)!
-    # J1 (CMU Port 1 @ y=15.0), J9 (Mac mini Host @ y=30.0), J5 (KAC 5V 3A Power @ y=45.0)
+    # J1 (CMU Port 1 @ y=15.0), J9 (PC Host @ y=30.0), J5 (KAC 5V 3A Power @ y=45.0)
     def usbc_pins(vbus: str, cc1: str, cc2: str, dp: str = "NC", dm: str = "NC") -> dict[str, str]:
         return {
             "A1": "GND", "B1": "GND", "A12": "GND", "B12": "GND", "SH": "GND",
@@ -579,10 +579,10 @@ def build_parts() -> list[Part]:
     parts.append(
         Part(
             ref="J9",
-            value="USB_C_MINI",
+            value="USB_C_PC",
             lib_id="Connector:USB_C_Receptacle_USB2.0_16P",
             footprint="bench-usb-mux:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
-            pins=usbc_pins("MINI_5V", "MINI_CC1", "MINI_CC2", "MINI_DP", "MINI_DM"),
+            pins=usbc_pins("PC_5V", "PC_CC1", "PC_CC2", "PC_DP", "PC_DM"),
             sch_x=48.26,
             sch_y=101.6,
             pcb_x=3.85,
@@ -594,7 +594,7 @@ def build_parts() -> list[Part]:
             jlc_type="Extended",
             jlc_mount="SMD",
             jlc_rot_offset=180.0,
-            desc="HRO USB-C 16-pin 5A USB 2.0 Receptacle (Mac mini Wired Host Upstream)",
+            desc="HRO USB-C 16-pin 5A USB 2.0 Receptacle (PC Wired Host Upstream)",
         )
     )
     parts.append(
@@ -720,8 +720,8 @@ def build_parts() -> list[Part]:
     # 5 relays in a single row at y0=38.5 (K6, K1, K2, K3, K4) spaced 16.6mm apart -> >= 0.3mm clear silk!
     for ref, com, no, nc, coil_n, sx, sy, px, py, desc in [
         (
-            "K6", "ACTIVE_HOST_5V", "MINI_5V", "CMU_5V", "K6_COIL_N",
-            447.04, 172.72, 30.8, 38.5, "Hongfa 5V 10A SPDT Relay (HOST_SEL: NC=CMU_5V, NO=MINI_5V)",
+            "K6", "ACTIVE_HOST_5V", "PC_5V", "CMU_5V", "K6_COIL_N",
+            447.04, 172.72, 30.8, 38.5, "Hongfa 5V 10A SPDT Relay (HOST_SEL: NC=CMU_5V, NO=PC_5V)",
         ),
         (
             "K1", "DEV0_VBUS", "ACTIVE_HOST_5V", "KAC_BUS", "K1_COIL_N",
@@ -770,7 +770,7 @@ def build_parts() -> list[Part]:
     # (non-square 5.20 x 3.70 mm pad pitch — NOT 90/270 deg invariant; verify horizontal lead alignment in JLCPCB 3D preview).
     for ref, val, net, sx, sy, px, desc in [
         ("SW1", "BTN_USB", "BTN_USB", 147.32, 200.66, 42.0, "SMD Tactile Pushbutton 5.1x5.1mm (Manual USB Channel Cycle)"),
-        ("SW3", "BTN_HOST", "BTN_HOST", 147.32, 223.52, 52.0, "SMD Tactile Pushbutton 5.1x5.1mm (Manual Host Toggle CMU/MINI)"),
+        ("SW3", "BTN_HOST", "BTN_HOST", 147.32, 223.52, 52.0, "SMD Tactile Pushbutton 5.1x5.1mm (Manual Host Toggle CMU/PC)"),
         ("SW2", "BTN_ACC", "BTN_ACC", 147.32, 246.38, 62.0, "SMD Tactile Pushbutton 5.1x5.1mm (Manual 12V ACC Toggle)"),
     ]:
         parts.append(
@@ -886,12 +886,12 @@ def build_parts() -> list[Part]:
     )
 
     # ---- 9. Resistors (All 0603 Basic + 1x 100R 0.5W 1206 Extended) ----
-    # 6x 5.1k CC pull-downs (2 each for J1 CMU, J9 MINI, J5 KAC) — placed cleanly clear of USB-C VBUS vias!
+    # 6x 5.1k CC pull-downs (2 each for J1 CMU, J9 PC, J5 KAC) — placed cleanly clear of USB-C VBUS vias!
     cc_res = [
         ("R1", "CMU_CC1", 81.28, 68.58, 13.4, 9.6, 0.0, "5.1k 0603 (J1 CMU CC1)"),
         ("R2", "CMU_CC2", 96.52, 68.58, 13.4, 19.6, 0.0, "5.1k 0603 (J1 CMU CC2)"),
-        ("R19", "MINI_CC1", 81.28, 114.3, 13.4, 24.4, 0.0, "5.1k 0603 (J9 Mac mini CC1)"),
-        ("R20", "MINI_CC2", 96.52, 114.3, 17.6, 32.8, 0.0, "5.1k 0603 (J9 Mac mini CC2)"),
+        ("R19", "PC_CC1", 81.28, 114.3, 13.4, 24.4, 0.0, "5.1k 0603 (J9 PC CC1)"),
+        ("R20", "PC_CC2", 96.52, 114.3, 17.6, 32.8, 0.0, "5.1k 0603 (J9 PC CC2)"),
         ("R21", "KAC_CC1", 81.28, 345.44, 5.8, 37.6, 0.0, "5.1k 0603 (J5 KAC 5V CC1)"),
         ("R22", "KAC_CC2", 96.52, 345.44, 9.8, 37.6, 0.0, "5.1k 0603 (J5 KAC 5V CC2)"),
     ]
@@ -986,12 +986,12 @@ def build_parts() -> list[Part]:
     )
 
     # ---- 10. 8x JLCPCB Basic 0805 Status LEDs + 1k Basic 0603 Resistors ----
-    # Ordered cleanly left-to-right on PCB: MINI (25.0) | D0 (40.0) | D1 (52.0) | D2 (64.0) | ACC (75.5) | KAC (95.8)
+    # Ordered cleanly left-to-right on PCB: PC (25.0) | D0 (40.0) | D1 (52.0) | D2 (64.0) | ACC (75.5) | KAC (95.8)
     leds_spec = [
         ("D3", "LED_GRN_PWR", "R10", "BOARD_5V", "GND", 266.7, 304.8, 10.4, 84.2,
          "KT-0805G", "C2297", "160-1435-1-ND", "Green 0805 Basic LED: 5V Power"),
-        ("D10", "LED_YEL_MINI", "R18", "BOARD_5V", "K6_COIL_N", 360.68, 241.3, 25.0, 56.6,
-         "KT-0805Y", "C2296", "160-1437-1-ND", "Yellow 0805 Basic LED: Mac mini Host Active (OFF=CMU)"),
+        ("D10", "LED_YEL_PC", "R18", "BOARD_5V", "K6_COIL_N", 360.68, 241.3, 25.0, 56.6,
+         "KT-0805Y", "C2296", "160-1437-1-ND", "Yellow 0805 Basic LED: PC Host Active (OFF=CMU)"),
         ("D4", "LED_GRN_DEV0", "R11", "BOARD_5V", "K1_COIL_N", 360.68, 172.72, 40.0, 56.6,
          "KT-0805G", "C2297", "160-1435-1-ND", "Green 0805 Basic LED: DEV0 (iPhone SE) Active"),
         ("D5", "LED_WHT_DEV1", "R12", "BOARD_5V", "K2_COIL_N", 360.68, 195.58, 52.0, 56.6,
@@ -1165,7 +1165,7 @@ def generate_schematic(parts: list[Part], out_path: Path) -> None:
     lines.append('\t\t(date "2026-12-04")')
     lines.append('\t\t(rev "2.0")')
     lines.append('\t\t(company "Open Connect")')
-    lines.append('\t\t(comment 1 "Passive 2x3 USB 2.0 HS Mux (CMU/MINI -> DEV0/1/2) - Zero Hub Silicon")')
+    lines.append('\t\t(comment 1 "Passive 2x3 USB 2.0 HS Mux (CMU/PC -> DEV0/1/2) - Zero Hub Silicon")')
     lines.append('\t\t(comment 2 "JLCPCB Turnkey PCBA: 4x TS3USB3000RSER + CD74HC238M96 + TBD62003AFWG + 6x HF3FF + SS54")')
     lines.append("\t)")
 
@@ -1177,7 +1177,7 @@ def generate_schematic(parts: list[Part], out_path: Path) -> None:
 
     section_titles = [
         (25.4, 17.78, "OPEN CONNECT BENCH USB 2.0 MATRIX & ISOLATED 12V ACC CONTROLLER (REV 2.0 — JLCPCB PCBA)"),
-        (25.4, 30.48, "1. DUAL-HOST UPSTREAM (CMU + MAC MINI USB-C) & 3-STAGE 6.1GHz USB 2.0 HS MATRIX (4x TS3USB3000RSER)"),
+        (25.4, 30.48, "1. DUAL-HOST UPSTREAM (CMU + PC USB-C) & 3-STAGE 6.1GHz USB 2.0 HS MATRIX (4x TS3USB3000RSER)"),
         (477.52, 30.48, "MOUNTING HOLES (H4 NPTH ISO)"),
         (25.4, 152.4, "2. NANO SOCKETS (J10/J11), DTR BLOCKER, 330R PROTECTION & BUTTONS"),
         (195.58, 152.4, "3. MUTUAL EXCLUSION (CD74HC238M96) & DRIVER (TBD62003AFWG)"),
@@ -1286,7 +1286,7 @@ def generate_schematic(parts: list[Part], out_path: Path) -> None:
                 emit_label(net, ex, ey, 0, f"{p.ref}/{pin_num}/{net}")
 
     # Emit PWR_FLAG on all passive-driven power nets (3V3 is already driven by U12 power_out!)
-    for idx, pnet in enumerate(["GND", "BOARD_5V", "CMU_5V", "MINI_5V", "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS"]):
+    for idx, pnet in enumerate(["GND", "BOARD_5V", "CMU_5V", "PC_5V", "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS"]):
         fx = 25.4 + idx * 35.56
         fy = 386.08
         emit_power_sym("power:PWR_FLAG", "PWR_FLAG", fx, fy, 0)
@@ -1502,7 +1502,7 @@ def route_usb_diff_pairs(
 ) -> tuple[list[Segment], list[Via]]:
     """Hand-crafted, tightly coupled (>=75% coupled!) 90-ohm USB 2.0 HS differential pairs (Rev 2.0):
       Pair 1: CMU_DP/DM   (J1 -> U7 -> U4.2/1)             — 0 vias, 100% F.Cu!
-      Pair 2: MINI_DP/DM  (J9 -> U11 -> U4.4/3)            — 0 vias, 100% F.Cu!
+      Pair 2: PC_DP/DM  (J9 -> U11 -> U4.4/3)            — 0 vias, 100% F.Cu!
       Pair 3: HOST_DP/DM  (U4.7/8 -> U5.7/8)               — 1 tiny 3.4mm symmetric 2+2 B.Cu polarity swap
       Pair 4: M01_DP/DM   (U5.2/1 -> U6.7/8)               — 0 vias, 100% F.Cu!
       Pair 5: M12_DP/DM   (U5.4/3 -> U13.7/8)              — 1 tiny 3.5mm symmetric 2+2 B.Cu hop
@@ -1549,9 +1549,9 @@ def route_usb_diff_pairs(
     print(f"  [diff-pair] CMU_DP/CMU_DM  : lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm (0 vias)")
 
     # ------------------------------------------------------------------
-    # Pair 2: MINI_DP / MINI_DM (J9 -> U11 rot=180 -> U4.4/3) — 0 vias!
+    # Pair 2: PC_DP / PC_DM (J9 -> U11 rot=180 -> U4.4/3) — 0 vias!
     # ------------------------------------------------------------------
-    j9_dp, j9_dm = bridge_usbc_reversible("J9", "MINI_DP", "MINI_DM")
+    j9_dp, j9_dm = bridge_usbc_reversible("J9", "PC_DP", "PC_DM")
     u11_4, u11_3, u11_6, u11_1 = P("U11", "4"), P("U11", "3"), P("U11", "6"), P("U11", "1")
     u4_3, u4_4 = P("U4", "3"), P("U4", "4")
     mini_m = [
@@ -1562,9 +1562,9 @@ def route_usb_diff_pairs(
         j9_dp, (9.15, 29.69), (10.55, 29.69), (11.15, u11_6[1]), u11_6, u11_1,
         (15.65, u11_1[1]), (16.25, 29.69), (18.69, 29.69), (18.69, 22.69), (20.8, 22.69), u4_4,
     ]
-    sp = add_poly(segs, mini_p, W, "F.Cu", "MINI_DP")
-    sm = add_poly(segs, mini_m, W, "F.Cu", "MINI_DM")
-    print(f"  [diff-pair] MINI_DP/MINI_DM: lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm (0 vias)")
+    sp = add_poly(segs, mini_p, W, "F.Cu", "PC_DP")
+    sm = add_poly(segs, mini_m, W, "F.Cu", "PC_DM")
+    print(f"  [diff-pair] PC_DP/PC_DM: lenP={seg_len(sp):.2f}mm lenM={seg_len(sm):.2f}mm skew={abs(seg_len(sp)-seg_len(sm)):.2f}mm (0 vias)")
 
     # ------------------------------------------------------------------
     # Pair 3: HOST_DP / HOST_DM (U4.7/8 -> tiny 3.4mm symmetric 2+2 B.Cu flip -> U5.7/8)
@@ -1774,19 +1774,19 @@ def route_high_current_power(
     add_poly(segs, [(11.8, 18.8), (16.0, 18.8), (16.0, 59.4), (30.8, 59.4), k6_12], 2.0, "B.Cu", "CMU_5V")
     add_poly(segs, [(11.65, 14.5), (11.8, 14.5)], 0.40, "B.Cu", "CMU_5V")
 
-    # 5. MINI_5V (J9.A4/A9 -> clean 0.50mm escapes -> B.Cu join @ x=11.8 -> F.Cu 1.5mm bridge @ y=35.2 -> 3x vias @ x=20.6..22.6 -> B.Cu 2.0mm @ x=21.6 -> K6.14): ZERO crossings!
+    # 5. PC_5V (J9.A4/A9 -> clean 0.50mm escapes -> B.Cu join @ x=11.8 -> F.Cu 1.5mm bridge @ y=35.2 -> 3x vias @ x=20.6..22.6 -> B.Cu 2.0mm @ x=21.6 -> K6.14): ZERO crossings!
     j9_a4, j9_a9, k6_14 = P("J9", "A4"), P("J9", "A9"), P("K6", "14")
-    add_poly(segs, [j9_a4, (8.7, 27.55), (9.0, 27.40), (9.8, 27.40), (9.8, 26.2)], 0.50, "F.Cu", "MINI_5V")
-    add_poly(segs, [j9_a9, (8.7, 32.45), (9.0, 32.60), (9.8, 32.60), (9.8, 33.8)], 0.50, "F.Cu", "MINI_5V")
+    add_poly(segs, [j9_a4, (8.7, 27.55), (9.0, 27.40), (9.8, 27.40), (9.8, 26.2)], 0.50, "F.Cu", "PC_5V")
+    add_poly(segs, [j9_a9, (8.7, 32.45), (9.0, 32.60), (9.8, 32.60), (9.8, 33.8)], 0.50, "F.Cu", "PC_5V")
     for vx, vy in [(9.8, 26.2), (10.8, 26.2), (9.8, 33.8), (10.8, 33.8), (11.8, 33.8), (20.6, 35.0), (21.6, 35.0), (22.6, 35.0)]:
-        vias.append(Via(vx, vy, 0.70, 0.35, "MINI_5V"))
-    add_poly(segs, [(9.8, 26.2), (10.8, 26.2)], 1.0, "F.Cu", "MINI_5V")
-    add_poly(segs, [(9.8, 33.8), (11.8, 33.8), (11.8, 35.2), (22.6, 35.2)], 1.5, "F.Cu", "MINI_5V")
-    add_poly(segs, [(20.6, 35.0), (22.6, 35.0)], 1.5, "F.Cu", "MINI_5V")
-    add_poly(segs, [(9.8, 26.2), (11.8, 26.2), (11.8, 33.8), (9.8, 33.8)], 1.2, "B.Cu", "MINI_5V")
-    add_poly(segs, [(11.65, 29.5), (11.8, 29.5)], 0.40, "B.Cu", "MINI_5V")
-    add_poly(segs, [(20.6, 35.0), (22.6, 35.0)], 1.6, "B.Cu", "MINI_5V")
-    add_poly(segs, [(21.6, 35.0), (21.6, 50.7), k6_14], 2.0, "B.Cu", "MINI_5V")
+        vias.append(Via(vx, vy, 0.70, 0.35, "PC_5V"))
+    add_poly(segs, [(9.8, 26.2), (10.8, 26.2)], 1.0, "F.Cu", "PC_5V")
+    add_poly(segs, [(9.8, 33.8), (11.8, 33.8), (11.8, 35.2), (22.6, 35.2)], 1.5, "F.Cu", "PC_5V")
+    add_poly(segs, [(20.6, 35.0), (22.6, 35.0)], 1.5, "F.Cu", "PC_5V")
+    add_poly(segs, [(9.8, 26.2), (11.8, 26.2), (11.8, 33.8), (9.8, 33.8)], 1.2, "B.Cu", "PC_5V")
+    add_poly(segs, [(11.65, 29.5), (11.8, 29.5)], 0.40, "B.Cu", "PC_5V")
+    add_poly(segs, [(20.6, 35.0), (22.6, 35.0)], 1.6, "B.Cu", "PC_5V")
+    add_poly(segs, [(21.6, 35.0), (21.6, 50.7), k6_14], 2.0, "B.Cu", "PC_5V")
 
     # 6. ACTIVE_HOST_5V (K6.11 -> y=47.2 -> K1.14 -> K2.14 -> K3.14): 100% B.Cu 1oz (2.0mm!), ZERO crossings!
     k6_11, k1_14, k2_14, k3_14 = P("K6", "11"), P("K1", "14"), P("K2", "14"), P("K3", "14")
@@ -2210,7 +2210,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
             pad_lookup[(p.ref, pnum)] = (bx, by)
 
     # 1. Hand-crafted 90-ohm USB 2.0 diff pairs (8 pairs, 4x TS3USB3000RSER)
-    print("Routing Rev 2.0 90-ohm USB 2.0 differential pairs (CMU, MINI, HOST, M01, M12, DEV0..2)...")
+    print("Routing Rev 2.0 90-ohm USB 2.0 differential pairs (CMU, PC, HOST, M01, M12, DEV0..2)...")
     usb_segs, usb_vias = route_usb_diff_pairs(pad_lookup)
 
     # 1b. Clean SMD escape fanouts (STRICT ZERO via-in-SMD-pad — every via >= 0.16mm clear of every SMD pad!)
@@ -2225,7 +2225,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         escaped_anchors[(ref, pin)] = (vx, vy)
 
     # USB-C CC1 (A5), CC2 (B5), and direct F.Cu A1/B12 & A12/B1 -> rear plated SH GND bonds (ZERO vias near SH slots!)
-    for jref, cc1, cc2, yc in [("J1", "CMU_CC1", "CMU_CC2", 15.0), ("J9", "MINI_CC1", "MINI_CC2", 30.0), ("J5", "KAC_CC1", "KAC_CC2", 44.0)]:
+    for jref, cc1, cc2, yc in [("J1", "CMU_CC1", "CMU_CC2", 15.0), ("J9", "PC_CC1", "PC_CC2", 30.0), ("J5", "KAC_CC1", "KAC_CC2", 44.0)]:
         a5 = pad_lookup[(jref, "A5")]
         vx1, vy1 = 9.55, round(yc - 1.45, 2)
         add_poly(fanout_segs, [a5, (9.15, a5[1]), (vx1, vy1)], 0.15, "F.Cu", cc1)
@@ -2249,7 +2249,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
     # U7 & U11 (rot=180): Pin 5 VBUS via OUTSIDE left (x=11.65, 0.275mm clear!), Pin 2 GND via dead-center (x=14.00, 0.200mm clear!)
     add_fanout("U7", "5", "CMU_5V", 11.65, 14.5)
     add_fanout("U7", "2", "GND", 14.00, 14.5)
-    add_fanout("U11", "5", "MINI_5V", 11.65, 29.5)
+    add_fanout("U11", "5", "PC_5V", 11.65, 29.5)
     add_fanout("U11", "2", "GND", 14.00, 29.5)
 
     # U8, U9, U10 (rot=90, y=17.85): Pin 5 VBUS via dead-center (ux, 17.85, 0.200mm clear!), Pin 2 GND via OUTSIDE below (ux, 20.20, 0.275mm clear!)
@@ -2445,10 +2445,10 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
 
     pre_routed = {
         "GND", "ACC_COM", "ACC_NO", "ACC_NC",
-        "CMU_DP", "CMU_DM", "MINI_DP", "MINI_DM", "HOST_DP", "HOST_DM",
+        "CMU_DP", "CMU_DM", "PC_DP", "PC_DM", "HOST_DP", "HOST_DM",
         "M01_DP", "M01_DM", "M12_DP", "M12_DM",
         "DEV0_DP", "DEV0_DM", "DEV1_DP", "DEV1_DM", "DEV2_DP", "DEV2_DM",
-        "KAC_5V_RAW", "KAC_5V", "KAC_BUS", "CMU_5V", "MINI_5V", "ACTIVE_HOST_5V",
+        "KAC_5V_RAW", "KAC_5V", "KAC_BUS", "CMU_5V", "PC_5V", "ACTIVE_HOST_5V",
         "DEV0_VBUS", "DEV1_VBUS", "DEV2_VBUS", "NANO_5V",
     }
     power_nets = {"BOARD_5V", "KAC_BLEED_NODE", "3V3"}
@@ -2625,7 +2625,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         (68.5, 10.5, "<DEV1", 0.9),
         (92.5, 10.5, "<DEV2", 0.9),
         (8.8, 8.8, "CMU", 0.85),
-        (8.8, 22.8, "MINI", 0.85),
+        (8.8, 22.8, "PC", 0.85),
         (3.2, 36.2, "5V PWR", 0.85),
         (16.0, 88.2, "RUN", 0.8),
         (25.5, 88.2, "STBY", 0.8),
@@ -2641,7 +2641,7 @@ def generate_pcb(parts: list[Part], sch_path: Path, out_path: Path) -> None:
         (87.10, 72.42, "2:NO", 0.8, 90),
         (93.6, 63.4, "3:NC", 0.8, 0),
         (10.4, 87.8, "PWR", 0.80, 0),
-        (28.4, 56.6, "MINI", 0.80, 0),
+        (28.0, 56.6, "PC", 0.80, 0),
         (43.2, 56.6, "D0", 0.80, 0),
         (55.2, 56.6, "D1", 0.80, 0),
         (67.2, 56.6, "D2", 0.80, 0),
@@ -2721,18 +2721,31 @@ def generate_boms(parts: list[Part]) -> None:
         groups.setdefault(key, []).append(p)
 
     # 1. Primary JLCPCB PCBA Upload BOM (upload directly to https://cart.jlcpcb.com/quote!)
-    #    IMPORTANT: Excludes non-soldered clip-on jumper shunts so JLCPCB matches 100% of designators to CPL!
+    #    IMPORTANT:
+    #    - Excludes non-soldered clip-on jumper shunts so JLCPCB matches 100% of designators to CPL!
+    #    - Grouped strictly 1 row per unique LCSC SKU so JLCPCB never flags "Multiple lines matched to the same part"!
+    jlc_sku_groups: dict[tuple, list[Part]] = {}
+    for p in parts:
+        if not p.in_bom:
+            continue
+        sku_key = (p.lcsc, p.footprint.split(":")[-1], p.mpn)
+        jlc_sku_groups.setdefault(sku_key, []).append(p)
+
     jlc_pcba_lines = ["Comment,Designator,Footprint,LCSC Part #"]
+    for (lcsc, fp, mpn), plist in sorted(jlc_sku_groups.items(), key=lambda kv: kv[1][0].ref):
+        refs_comma = ",".join(p.ref for p in plist)
+        unique_vals = list(dict.fromkeys(p.value for p in plist))
+        comment = unique_vals[0] if len(unique_vals) == 1 else mpn
+        jlc_pcba_lines.append(f'"{comment}","{refs_comma}","{fp}","{lcsc}"')
+
     lcsc_lines = ["Comment,Designator,Footprint,Qty,LCSC Part #,Tier,Mount,MPN,Description"]
     dk_lines = ["Comment,Designator,Footprint,Qty,DigiKey Part #,MPN,Description"]
     total_board_parts = 0
     for (val, fp, mpn, lcsc, dk, tier, mount), plist in sorted(groups.items(), key=lambda kv: kv[1][0].ref):
-        refs_comma = ",".join(p.ref for p in plist)
         refs_space = " ".join(p.ref for p in plist)
         qty = len(plist)
         total_board_parts += qty
         desc = plist[0].desc.replace(",", ";")
-        jlc_pcba_lines.append(f'"{val}","{refs_comma}","{fp}","{lcsc}"')
         lcsc_lines.append(f'"{val}","{refs_space}","{fp}",{qty},"{lcsc}","{tier}","{mount}","{mpn}","{desc}"')
         dk_lines.append(f'"{val}","{refs_space}","{fp}",{qty},"{dk}","{mpn}","{desc}"')
 
@@ -2740,7 +2753,7 @@ def generate_boms(parts: list[Part]) -> None:
     (fab_dir / "bom-lcsc.csv").write_text("\n".join(lcsc_lines) + "\n")
     (fab_dir / "bom-digikey.csv").write_text("\n".join(dk_lines) + "\n")
 
-    print(f"Generated Rev 2.0 JLCPCB Turnkey BOMs ({len(groups)} BOM lines, {total_board_parts} assembled parts) in {fab_dir}")
+    print(f"Generated Rev 2.0 JLCPCB Turnkey BOMs ({len(jlc_sku_groups)} unique SKU PCBA lines, {total_board_parts} assembled parts) in {fab_dir}")
 
 
 def main() -> int:

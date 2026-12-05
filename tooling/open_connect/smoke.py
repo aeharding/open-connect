@@ -41,8 +41,9 @@ from pathlib import Path
 from typing import Any
 
 from open_connect.capture import CaptureError, capture_snapshot
-from open_connect.doctor import DEFAULT_SSH_CONFIG_REL, DEFAULT_SSH_HOST
 from open_connect.ops import (
+    DEFAULT_SSH_CONFIG_REL,
+    DEFAULT_SSH_HOST,
     REMOTE_ENV,
     UUID_RE,
     _terminate_and_reap,
@@ -50,6 +51,7 @@ from open_connect.ops import (
     discover_relay_port,
     parse_boot_id,
     parse_uptime,
+    resolve_default_ssh_config,
     run_ssh,
     run_ssh_bytes,
     send_relay_state,
@@ -2468,13 +2470,6 @@ def _run_factory_reset_stage(
     return result
 
 
-def _resolve_ssh_config(explicit: Path | None) -> Path | None:
-    if explicit is not None:
-        return explicit
-    candidate = Path.cwd() / DEFAULT_SSH_CONFIG_REL
-    return candidate if candidate.is_file() else None
-
-
 def _build_parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(
@@ -2608,7 +2603,7 @@ def smoke_main(argv: list[str] | None = None) -> int:
 
     if explicit_ssh_cfg is not None and not explicit_ssh_cfg.is_file():
         parser.error(f"ssh config does not exist: {explicit_ssh_cfg}")
-    ssh_cfg = _resolve_ssh_config(explicit_ssh_cfg)
+    ssh_cfg = resolve_default_ssh_config(explicit_ssh_cfg)
 
     if not 0 < args.off_seconds <= 600:
         parser.error("--off-seconds must be > 0 and <= 600")

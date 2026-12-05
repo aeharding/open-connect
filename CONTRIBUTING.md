@@ -69,6 +69,8 @@ python3 -m venv .venv
 npm ci --ignore-scripts
 .venv/bin/ruff check tooling tests
 .venv/bin/ruff format --check tooling tests
+make check-ui
+make -j$(sysctl -n hw.ncpu 2>/dev/null || nproc) check-static-analysis
 .venv/bin/python tests/run_offline.py
 ~~~
 
@@ -92,8 +94,8 @@ The offline runner includes the CLI and bench profile and opens no physical devi
 The installed entry point is oc; python -m open_connect is equivalent.
 
 CI runs on Linux with Python 3.13 for every PR and `main` push:
-`Host checks` (lint, format, `make check-ui`, `make release`, and the installed CLI
-dry-run outside the checkout), three sharded `Offline tests (1/3..3/3)` jobs,
+`Host checks` (lint, format, `make check-ui`, `make check-static-analysis`, `make release`,
+and the installed CLI dry-run outside the checkout), four sharded `Offline tests (1/4..4/4)` jobs,
 `ARMv7 QEMU userspace tests` (running the unmodified `make release` ARMv7 binaries
 and synthetic ARMv7 lifecycle binaries under `qemu-arm` with BusyBox on tmpfs), and
 a 6-job `CMU simulator E2E` matrix (`[na, eu, adr]` × `[lifecycle, features]`,

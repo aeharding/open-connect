@@ -4,6 +4,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -109,17 +110,56 @@ class MetricsTests(unittest.TestCase):
         ):
             self.assertEqual(bench.main(["sample", "--seconds", "5"]), 0)
         opener.assert_not_called()
-        self.assertIn('"opens_ssh": false', output.getvalue())
+        doc = json.loads(output.getvalue())
+        self.assertFalse(doc["opens_ssh"])
+        self.assertEqual(doc["host"], "cmu-bench")
+        self.assertIn("ssh_config", doc)
+
+    def test_live_sample_uses_default_host_and_auto_discovered_ssh_config(self):
+        captured: list[list[str]] = []
+
+        def fake_popen(cmd, **_kwargs):
+            captured.append(list(cmd))
+            raise RuntimeError("stop after capturing ssh argv")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            cfg = cwd / ".bench-state" / "replacement-ssh.conf"
+            cfg.parent.mkdir(parents=True)
+            cfg.write_text("Host cmu-bench\n", encoding="utf-8")
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(cwd)
+                with (
+                    patch.object(metrics.subprocess, "Popen", side_effect=fake_popen),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    rc = bench.main(
+                        ["sample", "--live", "--seconds", "1", "--bundle", str(cwd / "trace")]
+                    )
+            finally:
+                os.chdir(old_cwd)
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(captured), 1)
+        self.assertIn("-F", captured[0])
+        self.assertEqual(
+            Path(captured[0][captured[0].index("-F") + 1]).resolve(),
+            cfg.resolve(),
+        )
+        self.assertIn("cmu-bench", captured[0])
 
     def test_alias_and_process_names_cannot_inject_commands(self):
-        for args in (
-            ["--host", "-oProxyCommand=bad"],
-            ["--host", "$(bad)"],
-            ["--process", "opera;bad"],
-            ["--seconds", "601"],
-        ):
-            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                metrics.main(args)
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_cfg = Path(tmp) / "missing.conf"
+            for args in (
+                ["--host", "-oProxyCommand=bad"],
+                ["--host", "$(bad)"],
+                ["--process", "opera;bad"],
+                ["--seconds", "601"],
+                ["--ssh-config", str(missing_cfg)],
+            ):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    metrics.main(args)
 
     def test_live_front_door_preserves_sources_raw_failures_and_closes_ssh(self):
         real_popen = subprocess.Popen

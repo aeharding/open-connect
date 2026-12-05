@@ -1,6 +1,6 @@
 # Open Connect — roadmap
 
-Updated 2026-11-28. [STEERING.md](STEERING.md) defines product intent; GitHub
+Updated 2026-12-04. [STEERING.md](STEERING.md) defines product intent; GitHub
 issues track implementation. This roadmap sets delivery order and completion
 criteria, without calendar promises. One primary owns each complete release.
 
@@ -10,8 +10,9 @@ criteria, without calendar promises. One primary owns each complete release.
 maintain—with optional improvements people can install and undo.**
 
 Keep Mazda’s interface and normal controls. The first production release combines
-always-enabled touchscreen input and the startup disclaimer bypass on one exact
-firmware. A small developer menu follows that release. Then establish performance
+always-enabled touchscreen input and the startup disclaimer bypass on the exact pinned
+v74 firmware baselines (`74.00.324A NA`, `74.00.324A EU`, and `74.00.333A ADR`). A small
+developer menu follows that release. Then establish performance
 baselines and ship qualified controls in a dedicated Services menu. Cold-start native
 wireless CarPlay reliability is last in the agreed sequence. Establish stock
 wired CarPlay early as a qualification and measurement fixture.
@@ -137,13 +138,15 @@ specific release blockers rather than becoming a separate product milestone.
 
 ## Phase 1: finish the v74 release
 
-Current source targets exactly **74.00.324A NA / cmu150_NA**; release
+Current source targets the exact pinned v74 baselines **74.00.324A NA (`cmu150_NA`)**,
+**74.00.324A EU (`cmu150_EU`)**, and **74.00.333A ADR (`cmu150_ADR`)**; release
 qualification is in progress. A qualified download is not published yet.
-The verified Mazda package and demonstrated [v74 development access](docs/reverse-engineering.md#owner-key-access-after-the-replacements-v74-upgrade)
+The verified Mazda packages and demonstrated [v74 development access](docs/reverse-engineering.md#owner-key-access-after-the-replacements-v74-upgrade)
 make the port possible; they do not qualify the features or a general upgrade
-procedure. The owner has confirmed the car matches **74.00.324A NA**; retain the
-installer’s exact identity/source checks before writes.
-Maintain one exact baseline; do not add a firmware matrix or reuse unchecked patch offsets.
+procedure. The owner has confirmed the real car matches **74.00.324A NA** (the physical
+bench baseline); retain the installer’s exact identity/source checks before writes.
+Support only these exact pinned v74 baselines; do not add legacy-version matrices or
+reuse unchecked patch offsets.
 
 1. **Establish the stock baseline.** Complete the read-only intake, identify the
    board and actual startup branch, preserve originals/metadata and touch NVRAM,
@@ -309,7 +312,8 @@ qualification work. Every feature needs applicable firmware, evidence and undo;
 every merged PR needs independent review and passing checks. Publish original
 AGPL-compatible work and sanitized findings; see [THIRD_PARTY.md](THIRD_PARTY.md).
 
-Changing device state and the next concrete bench task stay in
-[docs/bench-state.txt](docs/bench-state.txt). Detailed implementation questions
-belong in GitHub issues. Update the roadmap after meaningful results or owner
-priority changes, without accumulating another progress dashboard.
+Live bench hardware/SSH state stays in the local gitignored `.bench-state/hardware.md`
+([docs/bench-state.txt](docs/bench-state.txt) is a frozen historical handoff, not live
+lab state). Detailed implementation questions and concrete tasks belong in GitHub issues.
+Update the roadmap after meaningful results or owner priority changes, without
+accumulating another progress dashboard.

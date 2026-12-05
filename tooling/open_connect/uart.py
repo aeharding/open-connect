@@ -16,7 +16,7 @@ from open_connect.session import (
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__)
+    p = argparse.ArgumentParser(prog="oc uart", description=__doc__)
     p.add_argument(
         "--live", action="store_true", help="open only the uniquely enumerated known FTDI"
     )

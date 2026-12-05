@@ -14,6 +14,11 @@ import subprocess
 import time
 from pathlib import Path
 
+from open_connect.ops import (
+    DEFAULT_SSH_CONFIG_REL,
+    DEFAULT_SSH_HOST,
+    resolve_default_ssh_config,
+)
 from open_connect.paths import ROOT, verify_package
 from open_connect.session import Bundle, digest
 
@@ -142,9 +147,18 @@ def memory_csv(trace):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="my-cmu", help="existing SSH host alias")
-    parser.add_argument("--ssh-config", type=Path)
+    parser = argparse.ArgumentParser(prog="oc bench sample", description=__doc__)
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_SSH_HOST,
+        help=f"existing SSH host alias (default: {DEFAULT_SSH_HOST})",
+    )
+    parser.add_argument(
+        "--ssh-config",
+        type=Path,
+        default=None,
+        help=f"SSH config path (defaults to {DEFAULT_SSH_CONFIG_REL} if present)",
+    )
     parser.add_argument("--seconds", type=int, default=180)
     parser.add_argument("--interval", type=int, default=1, help="minimum pause between samples")
     parser.add_argument("--process", action="append", default=None, help="exact /proc comm name")
@@ -159,12 +173,17 @@ def main(argv=None):
         not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,14}", name) for name in processes
     ):
         parser.error("use a plain SSH alias and exact kernel process names")
+    if args.ssh_config is not None and not args.ssh_config.is_file():
+        parser.error(f"ssh config does not exist: {args.ssh_config}")
+    ssh_cfg = resolve_default_ssh_config(args.ssh_config)
     if not args.live:
         print(
             json.dumps(
                 {
                     "outcome": "dry_run_not_executed",
                     "opens_ssh": False,
+                    "host": args.host,
+                    "ssh_config": str(ssh_cfg) if ssh_cfg else None,
                     "seconds": args.seconds,
                     "interval": args.interval,
                     "processes": processes,
@@ -188,8 +207,8 @@ def main(argv=None):
         "-oControlMaster=no",
         "-oControlPath=none",
     ]
-    if args.ssh_config:
-        command += ["-F", str(args.ssh_config)]
+    if ssh_cfg:
+        command += ["-F", str(ssh_cfg)]
     command += [
         args.host,
         "timeout -t "

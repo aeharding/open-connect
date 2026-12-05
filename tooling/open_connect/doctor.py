@@ -17,10 +17,13 @@ from typing import Any
 
 from open_connect.capture import CaptureError, list_avfoundation_devices
 from open_connect.ops import (
+    DEFAULT_SSH_CONFIG_REL,
+    DEFAULT_SSH_HOST,
     REMOTE_ENV,
     discover_relay_port,
     parse_boot_id,
     parse_uptime,
+    resolve_default_ssh_config,
     run_ssh,
     utc_now,
     validate_host,
@@ -34,9 +37,6 @@ from open_connect.power import (
     discover_dps150_port,
 )
 from open_connect.session import IDENTITY
-
-DEFAULT_SSH_HOST = "cmu-bench"
-DEFAULT_SSH_CONFIG_REL = Path(".bench-state/replacement-ssh.conf")
 
 
 def _probe_uart_port() -> dict[str, Any]:
@@ -184,7 +184,7 @@ def doctor_main(argv: list[str] | None = None) -> int:
         "--ssh-config",
         type=Path,
         default=None,
-        help="SSH config path (defaults to .bench-state/replacement-ssh.conf if present)",
+        help=f"SSH config path (defaults to {DEFAULT_SSH_CONFIG_REL} if present)",
     )
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
 
@@ -193,11 +193,7 @@ def doctor_main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
-    ssh_cfg = args.ssh_config
-    if ssh_cfg is None:
-        candidate = Path.cwd() / DEFAULT_SSH_CONFIG_REL
-        if candidate.is_file():
-            ssh_cfg = candidate
+    ssh_cfg = resolve_default_ssh_config(args.ssh_config)
 
     if not args.live:
         print(

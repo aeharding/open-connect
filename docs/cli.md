@@ -278,10 +278,12 @@ All commands below default to a dry run unless `--live` is passed:
 ## Pre-release hardware smoke suite
 
 Use `oc bench smoke` for repeatable 1-command `cmu-bench` sign-off on a release USB zip
-(or an already-installed CMU via `--skip-install`). It defaults to a dry run unless `--live`
-is supplied, auto-detects `.bench-state/replacement-ssh.conf`, and **always** restores ACC OFF
-in a `finally` block unless `--keep-acc-on` is passed (handling `SIGTERM` cleanly and returning
-exit code `2` with `acc_left_on: true` if ACC OFF cleanup fails):
+(`--zip`, mutually exclusive with `--skip-install` for an already-installed CMU). It defaults
+to a dry run unless `--live` is supplied, auto-detects `.bench-state/replacement-ssh.conf`,
+and **always** restores ACC OFF in a `finally` block unless `--keep-acc-on` is passed
+(handling `SIGTERM` cleanly and returning exit code `2` with `outcome: "unknown"` if ACC OFF
+cleanup fails (`acc_left_on: true`) or if `--factory-reset` leaves flash/config restoration
+incomplete (`factory_reset_dirty: true`)):
 
 ~~~sh
 # Dry-run preview (validates zip manifest/SHA-256 locally without touching hardware)
@@ -295,12 +297,21 @@ exit code `2` with `acc_left_on: true` if ACC OFF cleanup fails):
 .venv/bin/oc bench smoke --live --skip-install --bundle runs/smoke-verify
 ~~~
 
-`--live` requires a fresh `--bundle` directory and saves `smoke-report.json`, `diag-body.txt`,
-`diag-body.err`, optional `power-telemetry.json` (DPS-150 sleep current `< 0.15 A`),
-optional `display.jpg` (`--snap-cam`, under `ResourceLock("camera")`), and optional
-`factory-reset-backup.json` (`--factory-reset`, which tests `#56` `factoryResetNum.txt`
-reconciliation and restores the original counter and config). Core assertions verify
-`relfs ro,noatime` rootfs mounts, OC1 record & `3 -> 2` trial budget, verified snapshot
-integrity, `IRQ 55` `smp_affinity=2`, mapped `carplay-dialog.so`/`aa.so`/`usbmgr.so` shims,
-`ignition` running without `EVIOCGRAB` on `/dev/input/event1`, live `POST /control`
-`aa|transport|-|-` JSON, and `session.sh --diag-body` (`diag_rc=0`, `err_bytes=0`).
+`--live` requires a fresh, non-symlink `--bundle` directory and saves `smoke-report.json`,
+`diag-body.txt`, `diag-body.err`, optional `power-telemetry.json` (DPS-150 sleep current
+`< 0.15 A`), optional `display.jpg` (`--snap-cam`, under `ResourceLock("camera")`), and
+optional `factory-reset-backup.json` (`--factory-reset`, which tests `#56`
+`factoryResetNum.txt` reconciliation). `--factory-reset` refuses to run if Open Connect
+Developer Access (`uart`/`ssh`/imported key) is active; after verifying reconciliation, it
+restores `factoryResetNum.txt` and original OC2 settings (applied on the next boot), while
+the active snapshot's `reset-count` remains at `target_rc` until the next `install` (so
+repeated `--skip-install --factory-reset` runs advance snapshot `reset-count`).
+`--check-wcp` skips when no `wlan0` station is associated or when the sole `wlan0` station is
+an active Wireless Android Auto session (`aa|transport` `active: true, transport: "wireless"`);
+confirm an active iPhone Wireless CarPlay session for release sign-off since `wlan0` station
+count cannot distinguish iOS CarPlay from other non-AA Wi-Fi clients. Core assertions verify
+`relfs ro,noatime` rootfs & `rw` `/tmp/mnt/data_persist` mounts, OC1 record & `3 -> 2` trial
+budget, verified snapshot integrity, `IRQ 55` `smp_affinity=2`, mapped
+`carplay-dialog.so`/`aa.so`/`usbmgr.so` shims, `ignition` running without `EVIOCGRAB` on
+`/dev/input/event1`, live `POST /control` `aa|transport|-|-` JSON (validated against active OC2
+config and runtime marker), and `session.sh --diag-body` (`diag_rc=0`, `err_bytes=0`).

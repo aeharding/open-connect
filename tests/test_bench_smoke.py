@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import tempfile
 import unittest
+import warnings
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -388,9 +389,16 @@ class BenchSmokeDryRunAndCliTests(unittest.TestCase):
             (non_empty / "existing.txt").write_text("x", encoding="utf-8")
             reg_file = td_path / "file.txt"
             reg_file.write_text("x", encoding="utf-8")
+            sym_bundle = td_path / "sym-bundle"
+            sym_target = td_path / "empty-dir"
+            sym_target.mkdir()
+            sym_bundle.symlink_to(sym_target)
+            broken_sym_bundle = td_path / "broken-sym-bundle"
+            broken_sym_bundle.symlink_to(td_path / "nonexistent-target")
 
             bad_cases = [
                 ["smoke"],  # missing --zip and --skip-install
+                ["smoke", "--zip", str(zip_path), "--skip-install"],  # mutually exclusive
                 ["smoke", "--skip-install", "--host", "-oProxyCommand=evil"],
                 ["smoke", "--skip-install", "--ssh-config", str(td_path / "missing.conf")],
                 ["smoke", "--skip-install", "--off-seconds", "10"],  # < 15 without --allow-short
@@ -402,6 +410,8 @@ class BenchSmokeDryRunAndCliTests(unittest.TestCase):
                 ["smoke", "--skip-install", "--live"],  # missing --bundle
                 ["smoke", "--zip", str(zip_path), "--live", "--bundle", str(non_empty)],
                 ["smoke", "--zip", str(zip_path), "--live", "--bundle", str(reg_file)],
+                ["smoke", "--zip", str(zip_path), "--live", "--bundle", str(sym_bundle)],
+                ["smoke", "--zip", str(zip_path), "--live", "--bundle", str(broken_sym_bundle)],
             ]
             for argv in bad_cases:
                 with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
@@ -450,6 +460,7 @@ class BenchSmokeZipAndStagingTests(unittest.TestCase):
             self.assertIn(payload.manifest_sha256, script)
             self.assertIn('tar -xf - -C "$work"', script)
             self.assertIn("trap cleanup EXIT", script)
+            self.assertIn('"$work/boot-select" gc /', script)
             # Validate POSIX shell syntax of generated remote staging script offline
             sh_chk = subprocess.run(
                 ["/bin/sh", "-n"],
@@ -459,6 +470,84 @@ class BenchSmokeZipAndStagingTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(sh_chk.returncode, 0, msg=sh_chk.stderr)
+
+    def test_inspect_release_zip_rejects_duplicates_multi_manifest_special_types_and_spoofed_size(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+
+            # Duplicate zip entry
+            z_dup = td_path / "dup.zip"
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                with zipfile.ZipFile(z_dup, "w") as zf:
+                    zf.writestr("open-connect/VERSION", b"0.3.0\n")
+                    zf.writestr("open-connect/VERSION", b"0.3.0\n")
+            with self.assertRaises(smoke.SmokeError) as ctx:
+                smoke.inspect_release_zip(z_dup)
+            self.assertIn("duplicate zip entry", str(ctx.exception))
+
+            # Multiple files.sha256 manifests
+            z_multi = td_path / "multi.zip"
+            with zipfile.ZipFile(z_multi, "w") as zf:
+                zf.writestr("a/open-connect/files.sha256", b"")
+                zf.writestr("b/open-connect/files.sha256", b"")
+            with self.assertRaises(smoke.SmokeError) as ctx:
+                smoke.inspect_release_zip(z_multi)
+            self.assertIn("expected exactly one", str(ctx.exception))
+
+            # Unsupported external_attr file type (FIFO)
+            z_fifo = _make_release_zip(td_path / "fifo.zip")
+            with zipfile.ZipFile(z_fifo, "a") as zf:
+                zi = zipfile.ZipInfo("open-connect-0.3.0-dev.41-usb/open-connect/pipe")
+                zi.external_attr = (stat.S_IFIFO | 0o600) << 16
+                zf.writestr(zi, b"")
+            with self.assertRaises(smoke.SmokeError) as ctx:
+                smoke.inspect_release_zip(z_fifo)
+            self.assertIn("unsupported zip member file type", str(ctx.exception))
+
+            # Spoofed oversized zip member (central-directory file_size lied smaller than stream)
+            z_spoof = _make_release_zip(
+                td_path / "spoof.zip",
+                extra_files={"big.bin": b"A" * 2048},
+            )
+            with mock.patch.object(smoke, "MAX_MEMBER_BYTES", 1024):
+                # First verify normal header size check rejects it
+                with self.assertRaises(smoke.SmokeError) as ctx:
+                    smoke.inspect_release_zip(z_spoof)
+                self.assertIn("exceeds 1024 byte limit", str(ctx.exception))
+
+                # Spoofing info.file_size smaller than actual deflated member fails cleanly as SmokeError
+                orig_infolist = zipfile.ZipFile.infolist
+
+                def _spoofed_infolist(zf_self):
+                    infos = orig_infolist(zf_self)
+                    for inf in infos:
+                        if inf.filename.endswith("/big.bin"):
+                            inf.file_size = 10
+                    return infos
+
+                with mock.patch.object(zipfile.ZipFile, "infolist", _spoofed_infolist):
+                    with self.assertRaises(smoke.SmokeError):
+                        smoke.inspect_release_zip(z_spoof)
+
+                # And if a decompressed stream yields > MAX_MEMBER_BYTES despite small file_size,
+                # the streaming read cap catches it directly!
+                orig_open = zipfile.ZipFile.open
+
+                def _oversized_stream_open(zf_self, name, mode="r", *a, **kw):
+                    if isinstance(name, zipfile.ZipInfo) and name.filename.endswith("/big.bin"):
+                        return io.BytesIO(b"A" * 2048)
+                    return orig_open(zf_self, name, mode, *a, **kw)
+
+                with (
+                    mock.patch.object(zipfile.ZipFile, "infolist", _spoofed_infolist),
+                    mock.patch.object(zipfile.ZipFile, "open", _oversized_stream_open),
+                ):
+                    with self.assertRaises(smoke.SmokeError) as ctx:
+                        smoke.inspect_release_zip(z_spoof)
+                self.assertIn("decompressed stream exceeds 1024 byte limit", str(ctx.exception))
 
     def test_inspect_release_zip_rejects_tampering_symlinks_traversal_and_missing_files(
         self,
@@ -508,10 +597,17 @@ class BenchSmokeZipAndStagingTests(unittest.TestCase):
             with mock.patch.object(
                 smoke,
                 "run_ssh_stdin",
-                return_value=(0, f"=== RECORD_AFTER_INSTALL ===\n{rec_after}\n", ""),
+                return_value=(
+                    0,
+                    f"=== GC_AFTER_INSTALL ===\nGC_RC=0\n=== RECORD_AFTER_INSTALL ===\n{rec_after}\n",
+                    "",
+                ),
             ) as m_stdin:
                 res = smoke.stage_and_install_zip("cmu-bench", None, payload)
             self.assertTrue(res["ok"])
+            self.assertTrue(res["gc_ran"])
+            self.assertEqual(res["gc_rc"], 0)
+            self.assertTrue(res["gc_ok"])
             self.assertEqual(res["record_after_install"]["budget"], 3)
             m_stdin.assert_called_once()
 
@@ -555,6 +651,24 @@ class BenchSmokeParserTests(unittest.TestCase):
         with self.assertRaises(smoke.SmokeError):
             smoke.parse_oc2_config("not-oc2\npackage=x\n")
 
+        # S5: missing service-ids, '=' in value, invalid domains, unknown keys must fail
+        no_svc_ids = "\n".join(
+            ln for ln in _sample_oc2_config().splitlines() if not ln.startswith("service-ids=")
+        )
+        for bad_cfg in (
+            no_svc_ids,
+            _sample_oc2_config().replace("nvram=disable", "nvram=dis=able"),
+            _sample_oc2_config(touch="4"),
+            _sample_oc2_config(prefer_wireless="3"),
+            _sample_oc2_config().replace("nvram=disable", "nvram=bogus"),
+            _sample_oc2_config().replace("metadata=755:0:0", "metadata=999:0:0"),
+            _sample_oc2_config() + "unknown-key=1\n",
+            _sample_oc2_config().replace("service.pandora=0", "service.pandora=2"),
+        ):
+            with self.subTest(bad_cfg=bad_cfg[:80]):
+                with self.assertRaises(smoke.SmokeError):
+                    smoke.parse_oc2_config(bad_cfg)
+
     def test_rootfs_mounts_parser(self) -> None:
         good = (
             "rootfs / rootfs rw 0 0\n"
@@ -567,8 +681,45 @@ class BenchSmokeParserTests(unittest.TestCase):
         self.assertTrue(res["data_persist_rw"])
 
         # Writable rootfs MUST fail
-        bad_rw = "/dev/ffx01p1 / relfs rw,noatime 0 0\n"
+        bad_rw = (
+            "rootfs / rootfs rw 0 0\n"
+            "/dev/ffx01p1 / relfs rw,noatime 0 0\n"
+            "/dev/mmcblk0p2 /tmp/mnt/data_persist relfs rw,noatime 0 0\n"
+        )
         self.assertFalse(smoke.parse_rootfs_mounts(bad_rw)["ok"])
+
+        # Extra stacked mount on '/' MUST fail (S1 / S8 #6)
+        bad_stacked = good + "tmpfs / tmpfs rw 0 0\n"
+        res_stacked = smoke.parse_rootfs_mounts(bad_stacked)
+        self.assertFalse(res_stacked["ok"])
+        self.assertFalse(res_stacked["rootfs_ro_verified"])
+        self.assertEqual(res_stacked["unexpected_root_mounts"], ["tmpfs tmpfs rw"])
+
+        # Duplicate rootfs / or rootfs / after /dev/ffx01p1 MUST fail
+        bad_dup_rootfs = good + "rootfs / rootfs rw 0 0\n"
+        self.assertFalse(smoke.parse_rootfs_mounts(bad_dup_rootfs)["ok"])
+
+        # Read-only /tmp/mnt/data_persist MUST fail (S1 / S8 #6)
+        bad_dp_ro = (
+            "rootfs / rootfs rw 0 0\n"
+            "/dev/ffx01p1 / relfs ro,noatime 0 0\n"
+            "/dev/mmcblk0p2 /tmp/mnt/data_persist relfs ro,noatime 0 0\n"
+        )
+        res_dp_ro = smoke.parse_rootfs_mounts(bad_dp_ro)
+        self.assertFalse(res_dp_ro["ok"])
+        self.assertFalse(res_dp_ro["data_persist_rw"])
+
+        # Wrong device on /tmp/mnt/data_persist MUST fail
+        bad_dp_dev = (
+            "rootfs / rootfs rw 0 0\n"
+            "/dev/ffx01p1 / relfs ro,noatime 0 0\n"
+            "/dev/mmcblk0p9 /tmp/mnt/data_persist relfs rw,noatime 0 0\n"
+        )
+        self.assertFalse(smoke.parse_rootfs_mounts(bad_dp_dev)["ok"])
+
+        # Missing /tmp/mnt/data_persist MUST fail
+        bad_dp_missing = "rootfs / rootfs rw 0 0\n/dev/ffx01p1 / relfs ro,noatime 0 0\n"
+        self.assertFalse(smoke.parse_rootfs_mounts(bad_dp_missing)["ok"])
 
         # Unexpected mount under /tmp/open-connect MUST fail
         bad_oc_mnt = good + "tmpfs /tmp/open-connect/feature tmpfs rw 0 0\n"
@@ -636,7 +787,8 @@ class BenchSmokeParserTests(unittest.TestCase):
         self.assertFalse(bad_unarmed["ok"])
         self.assertIn("diag-armed=0", bad_unarmed["reason"])
 
-        # Armed passive read-only fd passes; non-readonly fd fails
+        # Armed passive read-only fd passes with evdev_readonly_verified=True,
+        # but MUST report no_eviocgrab_on_event1=False since evdev fd is open (B6 / S8 #5).
         ok_armed = smoke.parse_ignition_status(
             _sample_ignition_raw(
                 diag_armed="1",
@@ -647,6 +799,25 @@ class BenchSmokeParserTests(unittest.TestCase):
             )
         )
         self.assertTrue(ok_armed["ok"])
+        self.assertFalse(ok_armed["no_eviocgrab_on_event1"])
+        self.assertTrue(ok_armed["evdev_readonly_verified"])
+
+        # Armed with empty or unparseable fdinfo flags MUST fail closed (B6 / S8 #5).
+        for bad_flags in ("", "not-octal", "999"):
+            with self.subTest(bad_flags=bad_flags):
+                bad_missing = smoke.parse_ignition_status(
+                    _sample_ignition_raw(
+                        diag_armed="1",
+                        fds=(
+                            "3|/tmp/open-connect/ignition.lock|0100002",
+                            f"4|/dev/input/event1|{bad_flags}",
+                        ),
+                    )
+                )
+                self.assertFalse(bad_missing["ok"])
+                self.assertFalse(bad_missing["no_eviocgrab_on_event1"])
+                self.assertFalse(bad_missing["evdev_readonly_verified"])
+                self.assertIn("fdinfo flags", bad_missing["reason"])
 
         bad_rw_armed = smoke.parse_ignition_status(
             _sample_ignition_raw(
@@ -658,11 +829,20 @@ class BenchSmokeParserTests(unittest.TestCase):
             )
         )
         self.assertFalse(bad_rw_armed["ok"])
+        self.assertFalse(bad_rw_armed["evdev_readonly_verified"])
         self.assertIn("non-readonly", bad_rw_armed["reason"])
 
-        # Missing or zombie ignition MUST fail
+        # Healthy state allowlist R/S/D; stopped/dead/zombie/empty MUST fail (B6)
+        for good_st in ("R", "S", "D"):
+            self.assertTrue(smoke.parse_ignition_status(_sample_ignition_raw(state=good_st))["ok"])
+        for bad_st in ("", "Z", "X", "T", "t", "x"):
+            with self.subTest(bad_st=bad_st):
+                self.assertFalse(
+                    smoke.parse_ignition_status(_sample_ignition_raw(state=bad_st))["ok"]
+                )
+
+        # Missing or wrong exe ignition MUST fail
         self.assertFalse(smoke.parse_ignition_status(_sample_ignition_raw(pids=""))["ok"])
-        self.assertFalse(smoke.parse_ignition_status(_sample_ignition_raw(state="Z"))["ok"])
         self.assertFalse(smoke.parse_ignition_status(_sample_ignition_raw(exe="/bin/sh"))["ok"])
 
     def test_control_response_parser(self) -> None:
@@ -687,6 +867,25 @@ class BenchSmokeParserTests(unittest.TestCase):
         raw_bad_json = "HTTP/1.0 200 OK\r\n\r\nnot-json\n"
         self.assertFalse(smoke.parse_control_response(raw_bad_json, aa_wireless_enabled=True)["ok"])
 
+        # B5 / S8 #4: evaluate_control_aa_transport derives expectation from active_config
+        # and fails when aa-wireless=1 in config but AA_WIRELESS_ON=0 (no circular false-pass).
+        cfg_wl_on = smoke.parse_oc2_config(_sample_oc2_config(aa_wireless="1", android_auto="1"))
+        res_mismatch = smoke.evaluate_control_aa_transport(cfg_wl_on, "0", 0, raw_gated, "")
+        self.assertFalse(res_mismatch["ok"])
+        self.assertTrue(res_mismatch["aa_wireless_enabled"])
+        self.assertFalse(res_mismatch["runtime_marker_aa_wireless_on"])
+        self.assertIn("disagrees with active OC2 config", res_mismatch["reason"])
+
+        # Even if API returned ok, disagreeing runtime marker MUST fail
+        res_marker_only = smoke.evaluate_control_aa_transport(cfg_wl_on, "0", 0, raw_ok, "")
+        self.assertFalse(res_marker_only["ok"])
+        self.assertIn("disagrees with active OC2 config", res_marker_only["reason"])
+
+        # Fail closed when active_config is None
+        res_no_cfg = smoke.evaluate_control_aa_transport(None, "1", 0, raw_ok, "")
+        self.assertFalse(res_no_cfg["ok"])
+        self.assertIn("valid active OC2 config", res_no_cfg["reason"])
+
     def test_diag_body_parser(self) -> None:
         good = smoke.parse_diag_body_result(0, _sample_diag_body(), b"")
         self.assertTrue(good["ok"])
@@ -696,6 +895,14 @@ class BenchSmokeParserTests(unittest.TestCase):
         self.assertFalse(smoke.parse_diag_body_result(1, _sample_diag_body(), b"")["ok"])
         self.assertFalse(smoke.parse_diag_body_result(0, _sample_diag_body(), b"warn\n")["ok"])
         self.assertFalse(smoke.parse_diag_body_result(0, b"=== SYSTEM ===\n", b"")["ok"])
+
+        # S7: sections must match whole lines, not embedded substrings
+        embedded = (
+            b"noise === SYSTEM ===\n=== NETWORK ===\n=== HUD / DEVMGR ===\n=== DMESG (tail) ===\n"
+        )
+        res_emb = smoke.parse_diag_body_result(0, embedded, b"")
+        self.assertFalse(res_emb["ok"])
+        self.assertEqual(res_emb["missing_sections"], ["=== SYSTEM ==="])
 
     def test_diag_body_envelope_isolates_remote_stderr_from_ssh_banner(self) -> None:
         # OpenSSH WarnWeakCrypto / Dropbear banner on SSH stderr must NOT pollute remote stderr.
@@ -714,15 +921,19 @@ class BenchSmokeParserTests(unittest.TestCase):
         self.assertEqual(err_b2, b"ash: bad var\n")
         self.assertFalse(smoke.parse_diag_body_result(rc2, out_b2, err_b2)["ok"])
 
-        # SSH transport failure, malformed header, or truncated body MUST raise SmokeError.
+        # SSH transport failure, malformed header, or truncated/oversized body MUST raise SmokeError.
         with self.assertRaises(smoke.SmokeError):
             smoke.parse_diag_body_envelope(255, b"", b"ssh: connect refused")
         with self.assertRaises(smoke.SmokeError):
             smoke.parse_diag_body_envelope(0, b"no-newline", b"")
         with self.assertRaises(smoke.SmokeError):
             smoke.parse_diag_body_envelope(0, b"GARBAGE\nhello", b"")
-        with self.assertRaises(smoke.SmokeError):
+        with self.assertRaises(smoke.SmokeError) as ctx_short:
             smoke.parse_diag_body_envelope(0, b"OC_SMOKE_DIAG_V1 rc=0 out=100 err=0\nshort", b"")
+        self.assertIn("length mismatch", str(ctx_short.exception))
+        with self.assertRaises(smoke.SmokeError) as ctx_over:
+            smoke.parse_diag_body_envelope(0, b"OC_SMOKE_DIAG_V1 rc=0 out=2 err=0\noversized", b"")
+        self.assertIn("length mismatch", str(ctx_over.exception))
 
     def test_wcp_wakeup_sample_parser(self) -> None:
         # Healthy ~20 Hz futex wait passes
@@ -730,6 +941,7 @@ class BenchSmokeParserTests(unittest.TestCase):
         self.assertTrue(ok["ok"])
         self.assertEqual(ok["status"], "pass")
         self.assertLess(ok["max_thread_hz"], 30.0)
+        self.assertIn("station_note", ok)
 
         # Stock ~800 Hz usleep(1000) busy spin MUST fail
         spin = smoke.parse_wcp_wakeup_sample(_sample_wcp_raw(t0_vol=1000, t1_vol=5800, dt=6.0))
@@ -737,15 +949,163 @@ class BenchSmokeParserTests(unittest.TestCase):
         self.assertEqual(spin["status"], "fail")
         self.assertGreater(spin["max_thread_hz"], 750.0)
 
+        # Too-short window (< 0.5 s) MUST fail even with 0 context switches (S5)
+        short = smoke.parse_wcp_wakeup_sample(_sample_wcp_raw(t0_vol=1000, t1_vol=1000, dt=0.05))
+        self.assertFalse(short["ok"])
+        self.assertIn("too-short", short["reason"])
+
         # No associated station -> skipped cleanly (never false-pass)
         unassoc = smoke.parse_wcp_wakeup_sample(_sample_wcp_raw(associated=False))
         self.assertTrue(unassoc["ok"])
         self.assertEqual(unassoc["status"], "skipped")
         self.assertFalse(unassoc["associated"])
 
+        # Sole associated station is active Wireless AA -> skipped cleanly (S5)
+        aa_only = smoke.parse_wcp_wakeup_sample(
+            _sample_wcp_raw(t0_vol=1000, t1_vol=1005, dt=6.0), aa_wireless_active=True
+        )
+        self.assertTrue(aa_only["ok"])
+        self.assertEqual(aa_only["status"], "skipped")
+        self.assertIn("Wireless Android Auto", aa_only["reason"])
+
         # Missing L_jciCARPLAY process -> fail
         missing = smoke.parse_wcp_wakeup_sample(_sample_wcp_raw(pid=None))
         self.assertFalse(missing["ok"])
+
+    def test_read_and_write_factory_reset_num_directly(self) -> None:
+        # Absent file (B3 / S8 #2)
+        with mock.patch.object(smoke, "run_ssh", return_value=(0, "EXISTS=0\n", "")):
+            res_abs = smoke._read_factory_reset_num("cmu-bench", None)
+        self.assertEqual(res_abs, {"exists": False, "raw": None, "value": 0})
+
+        # Symlink or non-regular file MUST raise SmokeError, never report absent!
+        with mock.patch.object(smoke, "run_ssh", return_value=(0, "INVALID_TYPE\n", "")):
+            with self.assertRaises(smoke.SmokeError) as ctx_sym:
+                smoke._read_factory_reset_num("cmu-bench", None)
+        self.assertIn("non-regular or symlink", str(ctx_sym.exception))
+
+        # Valid LF, CRLF (preserved verbatim!), and bare decimal
+        for raw_body, expected_val in (("2\n", 2), ("17\r\n", 17), ("0", 0)):
+            with self.subTest(raw_body=raw_body):
+                with mock.patch.object(
+                    smoke, "run_ssh", return_value=(0, f"EXISTS=1\n{raw_body}", "")
+                ):
+                    got = smoke._read_factory_reset_num("cmu-bench", None)
+                self.assertEqual(got, {"exists": True, "raw": raw_body, "value": expected_val})
+
+        # Invalid whitespace, trailing blank lines, 19+ digits, non-ASCII digits, empty body MUST fail
+        for bad_body in (" 2\n", "2 \n", "2\n\n", "1234567890123456789\n", "²\n", "", "abc\n"):
+            with self.subTest(bad_body=bad_body):
+                with mock.patch.object(
+                    smoke, "run_ssh", return_value=(0, f"EXISTS=1\n{bad_body}", "")
+                ):
+                    with self.assertRaises(smoke.SmokeError):
+                        smoke._read_factory_reset_num("cmu-bench", None)
+
+        # _write_factory_reset_num validates exact same regex and emits EXIT trap for .oc-smoke-tmp
+        written_scripts: list[str] = []
+
+        def _cap_ssh(_h, _c, script, **_kw):
+            written_scripts.append(script)
+            return (0, "", "")
+
+        with mock.patch.object(smoke, "run_ssh", side_effect=_cap_ssh):
+            smoke._write_factory_reset_num("cmu-bench", None, exists=True, value_text="17\r\n")
+            smoke._write_factory_reset_num("cmu-bench", None, exists=False, value_text=None)
+        self.assertIn("trap 'rm -f \"$tmp\"' EXIT", written_scripts[0])
+        self.assertIn("rm -f /tmp/mnt/data_persist/factoryResetNum.txt", written_scripts[1])
+
+        for bad_val in (" 2\n", "2\n\n", "1234567890123456789\n", "²\n", ""):
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(smoke.SmokeError):
+                    smoke._write_factory_reset_num(
+                        "cmu-bench", None, exists=True, value_text=bad_val
+                    )
+
+    def test_post_control_over_ssh_propagates_timeout_and_shell_scripts_parse(self) -> None:
+        # B2 / S8 #3: timeout propagates to curl -m, nc timeout -t, and exec sleep "$http_timeout"
+        captured: list[tuple[str, float]] = []
+
+        def _cap_ssh(_h, _c, script, *, timeout=10.0, **_kw):
+            captured.append((script, timeout))
+            if "EXISTS=0" in script:
+                return (0, "EXISTS=0\n", "")
+            if "SEL=%s" in script:
+                return (0, "UP=10.0 10.0\nSEL=1\nLST=1\nTOK=1\n", "")
+            return (0, "HTTP/1.0 200 OK\r\n\r\n{}\n", "")
+
+        with mock.patch.object(smoke, "run_ssh", side_effect=_cap_ssh):
+            smoke._post_control_over_ssh("cmu-bench", None, "-|aa|transport|-|-", timeout=90.0)
+            smoke._wait_for_oc_lock_clear("cmu-bench", None, timeout=15.0)
+            smoke._fetch_core_state("cmu-bench", None)
+            smoke._fetch_mapped_sos_raw("cmu-bench", None)
+            smoke._fetch_ignition_raw("cmu-bench", None)
+            smoke._fetch_wcp_wakeup_raw("cmu-bench", None, window_s=6.0)
+            smoke._read_factory_reset_num("cmu-bench", None)
+            smoke._write_factory_reset_num("cmu-bench", None, exists=True, value_text="3\n")
+            smoke._write_factory_reset_num("cmu-bench", None, exists=False, value_text=None)
+            smoke._wait_for_oc_listener("cmu-bench", None, timeout=5.0)
+
+        ctl_script, ctl_timeout = captured[0]
+        self.assertEqual(ctl_timeout, 90.0)
+        self.assertIn("http_timeout=85;", ctl_script)
+        self.assertIn('curl -sS -i -m "$http_timeout"', ctl_script)
+        self.assertIn('exec sleep "$http_timeout"', ctl_script)
+        self.assertIn('timeout -t "$http_timeout" nc 127.0.0.1 15555', ctl_script)
+        self.assertNotIn("-m 8", ctl_script)
+        self.assertNotIn("sleep 1", ctl_script)
+
+        # Also capture _fetch_diag_body script (uses run_ssh_bytes)
+        diag_scripts: list[str] = []
+
+        def _cap_ssh_bytes(_h, _c, script, **_kw):
+            diag_scripts.append(script)
+            return (0, _sample_diag_envelope(), b"")
+
+        with mock.patch.object(smoke, "run_ssh_bytes", side_effect=_cap_ssh_bytes):
+            smoke._fetch_diag_body(
+                "cmu-bench", None, "/tmp/mnt/data_persist/open-connect/packages/x/session.sh"
+            )
+        self.assertIn("mktemp -d /tmp/oc-smoke-diag-XXXXXX", diag_scripts[0])
+        self.assertIn("trap 'exit 1' HUP INT TERM", diag_scripts[0])
+
+        # Validate POSIX /bin/sh -n syntax on EVERY emitted remote shell script!
+        all_scripts = (
+            [s for s, _t in captured] + diag_scripts + [smoke.build_stage_install_script("a" * 64)]
+        )
+        for idx, script in enumerate(all_scripts):
+            with self.subTest(script_idx=idx):
+                chk = subprocess.run(
+                    ["/bin/sh", "-n"], input=script, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(chk.returncode, 0, msg=f"script #{idx} syntax error: {chk.stderr}")
+
+    def test_poll_mapped_sos_retries_until_shims_map(self) -> None:
+        cfg = smoke.parse_oc2_config(_sample_oc2_config(prefer_wireless="1"))
+        # First call missing carplay-dialog.so, second call has all shims mapped (S3)
+        with (
+            mock.patch.object(
+                smoke,
+                "_fetch_mapped_sos_raw",
+                side_effect=[_sample_maps_raw(include_cp=False), _sample_maps_raw()],
+            ) as m_fetch,
+            mock.patch.object(smoke.time, "sleep", return_value=None),
+        ):
+            res = smoke._poll_mapped_sos("cmu-bench", None, config=cfg, timeout=10.0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["poll_attempts"], 2)
+        self.assertEqual(m_fetch.call_count, 2)
+
+        # Never maps -> finishes cleanly at bounded timeout without spinning
+        with (
+            mock.patch.object(
+                smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw(include_cp=False)
+            ),
+            mock.patch.object(smoke.time, "sleep", return_value=None),
+        ):
+            res_fail = smoke._poll_mapped_sos("cmu-bench", None, config=cfg, timeout=6.0)
+        self.assertFalse(res_fail["ok"])
+        self.assertGreaterEqual(res_fail["poll_attempts"], 2)
 
     def test_factory_reset_restore_plan_maps_service_keys_and_order(self) -> None:
         orig = smoke.parse_oc2_config(_sample_oc2_config())
@@ -1067,10 +1427,10 @@ class BenchSmokeLiveOrchestrationTests(unittest.TestCase):
                 SNAP_RESTORED_8,
                 "d" * 64,
             ]
-            ctl_calls: list[str] = []
+            ctl_calls: list[tuple[str, float | None]] = []
 
-            def _fake_control(_host, _cfg, tail: str, **_kw):
-                ctl_calls.append(tail)
+            def _fake_control(_host, _cfg, tail: str, *, timeout: float | None = None, **_kw):
+                ctl_calls.append((tail, timeout))
                 if tail == "-|aa|transport|-|-":
                     return (
                         0,
@@ -1137,20 +1497,30 @@ class BenchSmokeLiveOrchestrationTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             report = json.loads(buf.getvalue())
             self.assertEqual(report["outcome"], "passed")
+            self.assertFalse(report["factory_reset_dirty"])
             fr = report["checks"]["factory_reset"]
             self.assertTrue(fr["ok"])
+            self.assertFalse(fr["dirty"])
             self.assertEqual(fr["orig_factory_reset_num"], 2)
             self.assertEqual(fr["incremented_to"], 3)
+            self.assertEqual(fr["snapshot_reset_count_before"], 2)
+            self.assertEqual(fr["snapshot_reset_count_after"], 3)
+            self.assertIn("until reinstall", fr["snapshot_reset_count_note"])
             self.assertTrue(fr["factory_reset_num_restored"])
             self.assertTrue(fr["config_restored"])
             self.assertEqual(fr["restore_step_count"], 9)
             # Wrote incremented "3\n", then restored original "2\n"
             self.assertEqual(fr_writes, [(True, "3\n"), (True, "2\n")])
-            # First set restored service pandora (1->0) from reconciled snapshot revision
-            self.assertEqual(ctl_calls[1], f"{SNAP_FR_SHA}|set|pandora|1|0")
-            # Subsequent sets chained revisions from previous API responses
-            self.assertTrue(ctl_calls[2].startswith(f"{SNAP_RESTORED_1}|set|base|0|1"))
+            # First set restored service pandora (1->0) from reconciled snapshot revision with 90s timeout
+            self.assertEqual(ctl_calls[1], (f"{SNAP_FR_SHA}|set|pandora|1|0", 90.0))
+            # Subsequent sets chained revisions from previous API responses with 90s timeout
+            self.assertTrue(ctl_calls[2][0].startswith(f"{SNAP_RESTORED_1}|set|base|0|1"))
+            self.assertEqual(ctl_calls[2][1], 90.0)
             self.assertTrue((bundle / "factory-reset-backup.json").is_file())
+            self.assertEqual(
+                report["artifacts"]["factory_reset_backup"],
+                str(bundle / "factory-reset-backup.json"),
+            )
 
     def test_live_check_failure_still_restores_acc_off_and_reports_failed_checks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1383,13 +1753,761 @@ class BenchSmokeLiveOrchestrationTests(unittest.TestCase):
 
             self.assertEqual(rc, 1)
             report = json.loads(buf.getvalue())
+            self.assertFalse(report["factory_reset_dirty"])
             self.assertEqual(report["failed_checks"], ["factory_reset"])
             fr = report["checks"]["factory_reset"]
             self.assertFalse(fr["ok"])
+            self.assertFalse(fr["dirty"])
             self.assertIn("warning=1", fr["reason"])
             self.assertTrue(fr["factory_reset_num_restored"])
             # Incremented to "1\n", then removed (exists=False) back to original absent state!
             self.assertEqual(fr_writes, [(True, "1\n"), (False, None)])
+
+    def test_factory_reset_sigterm_during_acc_off_reports_dirty_and_exit_2(self) -> None:
+        # B1 / S8 #1 (Part A): SIGTERM during ACC-OFF hold after mutated_fr_num=True
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-fr-sigterm"
+            orig_state = _sample_core_state(
+                oc_boot_id=OC_BOOT2,
+                selected=SNAP_SHA,
+                record=_sample_record(cur=SNAP_SHA, last_boot=OC_BOOT2, notice="-"),
+                snap_sha=SNAP_SHA,
+                reset_count="2",
+            )
+            sleep_calls = 0
+
+            def _sleep_sigterm(_secs: float) -> None:
+                nonlocal sleep_calls
+                sleep_calls += 1
+                # First cold boot finishes (8 sleep chunks for 40s); trigger SIGTERM on first chunk of FR boot!
+                if sleep_calls == 9:
+                    os.kill(os.getpid(), signal.SIGTERM)
+
+            write_calls = 0
+
+            def _write_fr(_h, _c, *, exists: bool, value_text: str | None) -> None:
+                nonlocal write_calls
+                write_calls += 1
+                if write_calls == 2:
+                    raise smoke.SmokeError("SSH unreachable: CMU ACC is OFF")
+
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state"),
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={"available": False, "error": "not attached"},
+                ),
+                mock.patch.object(smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2]),
+                mock.patch.object(smoke, "sync_time_once", return_value={"host_utc": "now"}),
+                mock.patch.object(smoke, "_wait_for_oc_listener", return_value={"ready": True}),
+                mock.patch.object(smoke, "_fetch_core_state", return_value=orig_state),
+                mock.patch.object(smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()),
+                mock.patch.object(
+                    smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_post_control_over_ssh",
+                    return_value=(
+                        0,
+                        'HTTP/1.0 200 OK\r\n\r\n{"ok":true,"transport":"unknown","active":false,"gen":0}\n',
+                        "",
+                    ),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "run_ssh_bytes",
+                    return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_read_factory_reset_num",
+                    return_value={"exists": True, "raw": "2\n", "value": 2},
+                ),
+                mock.patch.object(smoke, "_write_factory_reset_num", side_effect=_write_fr),
+                mock.patch.object(smoke.time, "sleep", side_effect=_sleep_sigterm),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(
+                        [
+                            "smoke",
+                            "--live",
+                            "--skip-install",
+                            "--bundle",
+                            str(bundle),
+                            "--factory-reset",
+                        ]
+                    )
+
+            self.assertEqual(rc, 2)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["outcome"], "unknown")
+            self.assertTrue(report["factory_reset_dirty"])
+            self.assertEqual(
+                report["artifacts"]["factory_reset_backup"],
+                str(bundle / "factory-reset-backup.json"),
+            )
+            self.assertTrue((bundle / "factory-reset-backup.json").is_file())
+            fr = report["checks"]["factory_reset"]
+            self.assertFalse(fr["ok"])
+            self.assertTrue(fr["dirty"])
+            self.assertFalse(fr["factory_reset_num_restored"])
+            self.assertFalse(fr["config_restored"])
+            self.assertEqual(fr["backup_path"], str(bundle / "factory-reset-backup.json"))
+            self.assertIn("SIGTERM", fr["reason"])
+            self.assertIn("factoryResetNum restore failed", fr["reason"])
+
+    def test_factory_reset_post_boot_exception_probes_and_escalates_if_restore_fails(self) -> None:
+        # B1 / S8 #1 (Part B): exception after cold boot (sync_time_once fails) + probe fails -> dirty/exit 2
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-fr-post-exc"
+            orig_state = _sample_core_state(
+                oc_boot_id=OC_BOOT2,
+                selected=SNAP_SHA,
+                record=_sample_record(cur=SNAP_SHA, last_boot=OC_BOOT2, notice="-"),
+                snap_sha=SNAP_SHA,
+                reset_count="2",
+            )
+            sync_calls = 0
+
+            def _sync_fail_second(_h, _c):
+                nonlocal sync_calls
+                sync_calls += 1
+                if sync_calls == 2:
+                    raise RuntimeError("sync_time SSH dropped after cold boot")
+                return {"host_utc": "now"}
+
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state"),
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={"available": False, "error": "not attached"},
+                ),
+                mock.patch.object(smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2, BOOT3]),
+                mock.patch.object(smoke, "sync_time_once", side_effect=_sync_fail_second),
+                mock.patch.object(smoke, "_wait_for_oc_listener", return_value={"ready": True}),
+                mock.patch.object(
+                    smoke,
+                    "_fetch_core_state",
+                    side_effect=[orig_state, smoke.SmokeError("probe ssh timeout")],
+                ),
+                mock.patch.object(smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()),
+                mock.patch.object(
+                    smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_post_control_over_ssh",
+                    return_value=(
+                        0,
+                        'HTTP/1.0 200 OK\r\n\r\n{"ok":true,"transport":"unknown","active":false,"gen":0}\n',
+                        "",
+                    ),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "run_ssh_bytes",
+                    return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_read_factory_reset_num",
+                    side_effect=[
+                        {"exists": True, "raw": "2\n", "value": 2},
+                        {"exists": True, "raw": "2\n", "value": 2},
+                    ],
+                ),
+                mock.patch.object(smoke, "_write_factory_reset_num"),
+                mock.patch.object(smoke.time, "sleep", return_value=None),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(
+                        [
+                            "smoke",
+                            "--live",
+                            "--skip-install",
+                            "--bundle",
+                            str(bundle),
+                            "--factory-reset",
+                        ]
+                    )
+
+            self.assertEqual(rc, 2)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["outcome"], "unknown")
+            self.assertTrue(report["factory_reset_dirty"])
+            fr = report["checks"]["factory_reset"]
+            self.assertTrue(fr["dirty"])
+            self.assertTrue(fr["factory_reset_num_restored"])
+            self.assertFalse(fr["config_restored"])
+            self.assertIn("post-interrupt core state probe failed", fr["reason"])
+            self.assertEqual(
+                report["artifacts"]["factory_reset_backup"],
+                str(bundle / "factory-reset-backup.json"),
+            )
+
+    def test_factory_reset_post_boot_exception_recovers_config_when_ssh_reachable(self) -> None:
+        # B1: exception after cold boot while SSH is reachable -> probe succeeds & restores config cleanly
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-fr-recover"
+            orig_cfg = _sample_oc2_config(
+                base="0",
+                touch="0",
+                warning="1",
+                wireless="0",
+                aa_touch="0",
+                aa_wireless="0",
+                prefer_wireless="0",
+                carplay_enhanced="0",
+                pandora="1",
+            )
+            orig_state = _sample_core_state(
+                oc_boot_id=OC_BOOT2,
+                selected=SNAP_SHA,
+                aa_wireless_on="0",
+                record=_sample_record(cur=SNAP_SHA, last_boot=OC_BOOT2, notice="-"),
+                snap_sha=SNAP_SHA,
+                reset_count="0",
+                config=orig_cfg,
+            )
+            reconciled_state = _sample_core_state(
+                oc_boot_id=OC_BOOT3,
+                selected=SNAP_FR_SHA,
+                aa_wireless_on="0",
+                record=_sample_record(cur=SNAP_FR_SHA, last_boot=OC_BOOT3, budget=2, notice="-"),
+                snap_sha=SNAP_FR_SHA,
+                reset_count="1",
+                config=_factory_clean_oc2_config(),
+            )
+            restored_state = _sample_core_state(
+                oc_boot_id=OC_BOOT3,
+                selected=SNAP_FR_SHA,
+                aa_wireless_on="0",
+                record=_sample_record(
+                    cur=SNAP_RESTORED_1, last_boot=OC_BOOT3, budget=3, notice="restart"
+                ),
+                snap_sha=SNAP_RESTORED_1,
+                reset_count="1",
+                config=orig_cfg,
+            )
+            sync_calls = 0
+
+            def _sync_fail_second(_h, _c):
+                nonlocal sync_calls
+                sync_calls += 1
+                if sync_calls == 2:
+                    raise RuntimeError("transient clock sync failure")
+                return {"host_utc": "now"}
+
+            def _ctl(_h, _c, tail: str, **_kw):
+                if tail == "-|aa|transport|-|-":
+                    return (
+                        0,
+                        'HTTP/1.0 200 OK\r\n\r\n{"ok":false,"error":"invalid_request"}\n',
+                        "",
+                    )
+                return (
+                    0,
+                    f'HTTP/1.0 200 OK\r\n\r\n{{"ok":true,"revision":"{SNAP_RESTORED_1}"}}\n',
+                    "",
+                )
+
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state"),
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={"available": False, "error": "not attached"},
+                ),
+                mock.patch.object(smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2, BOOT3]),
+                mock.patch.object(smoke, "sync_time_once", side_effect=_sync_fail_second),
+                mock.patch.object(smoke, "_wait_for_oc_listener", return_value={"ready": True}),
+                mock.patch.object(
+                    smoke,
+                    "_fetch_core_state",
+                    side_effect=[orig_state, reconciled_state, restored_state],
+                ),
+                mock.patch.object(smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()),
+                mock.patch.object(
+                    smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                ),
+                mock.patch.object(smoke, "_post_control_over_ssh", side_effect=_ctl),
+                mock.patch.object(
+                    smoke,
+                    "run_ssh_bytes",
+                    return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_read_factory_reset_num",
+                    side_effect=[
+                        {"exists": False, "raw": None, "value": 0},
+                        {"exists": False, "raw": None, "value": 0},
+                    ],
+                ),
+                mock.patch.object(smoke, "_write_factory_reset_num"),
+                mock.patch.object(smoke.time, "sleep", return_value=None),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(
+                        [
+                            "smoke",
+                            "--live",
+                            "--skip-install",
+                            "--bundle",
+                            str(bundle),
+                            "--factory-reset",
+                        ]
+                    )
+
+            # Aborted due to sync error (exit 1), but clean restore succeeded -> NOT dirty!
+            self.assertEqual(rc, 1)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["outcome"], "error")
+            self.assertFalse(report["factory_reset_dirty"])
+            fr = report["checks"]["factory_reset"]
+            self.assertFalse(fr["ok"])
+            self.assertFalse(fr["dirty"])
+            self.assertTrue(fr["factory_reset_num_restored"])
+            self.assertTrue(fr["config_restored"])
+            self.assertEqual(fr["restore_step_count"], 1)
+
+    def test_factory_reset_refuses_developer_access_before_mutating_flash(self) -> None:
+        # B4: refuse --factory-reset if SNAP_ACCESS has uart/ssh/key enabled
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-fr-devacc"
+            dev_key = "f" * 64
+            orig_state = _sample_core_state(access=f"1|1|{dev_key}|755:0:0|644:0:0|12345")
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state"),
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={"available": False, "error": "not attached"},
+                ),
+                mock.patch.object(smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2]),
+                mock.patch.object(smoke, "sync_time_once", return_value={"host_utc": "now"}),
+                mock.patch.object(smoke, "_wait_for_oc_listener", return_value={"ready": True}),
+                mock.patch.object(smoke, "_fetch_core_state", return_value=orig_state),
+                mock.patch.object(smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()),
+                mock.patch.object(
+                    smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_post_control_over_ssh",
+                    return_value=(
+                        0,
+                        'HTTP/1.0 200 OK\r\n\r\n{"ok":true,"transport":"unknown","active":false,"gen":0}\n',
+                        "",
+                    ),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "run_ssh_bytes",
+                    return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                ),
+                mock.patch.object(
+                    smoke,
+                    "_write_factory_reset_num",
+                    side_effect=AssertionError("must not mutate factoryResetNum.txt"),
+                ),
+                mock.patch.object(smoke.time, "sleep", return_value=None),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(
+                        [
+                            "smoke",
+                            "--live",
+                            "--skip-install",
+                            "--bundle",
+                            str(bundle),
+                            "--factory-reset",
+                        ]
+                    )
+
+            self.assertEqual(rc, 1)
+            report = json.loads(buf.getvalue())
+            self.assertFalse(report["factory_reset_dirty"])
+            self.assertIn("Developer Access", report["error"])
+            self.assertFalse(report["checks"]["factory_reset"]["mutated_factory_reset_num"])
+            self.assertFalse((bundle / "factory-reset-backup.json").exists())
+
+    def test_factory_reset_set_timeout_waits_for_lock_before_acc_off(self) -> None:
+        # B2: POST /control set timeout (rc=124 or rc=28) waits for /tmp/open-connect/lock
+        for timeout_rc in (124, 28):
+            with self.subTest(timeout_rc=timeout_rc), tempfile.TemporaryDirectory() as td:
+                bundle = Path(td) / f"smoke-fr-to-{timeout_rc}"
+                orig_cfg = _sample_oc2_config(
+                    base="0",
+                    touch="0",
+                    warning="1",
+                    wireless="0",
+                    aa_touch="0",
+                    aa_wireless="0",
+                    prefer_wireless="0",
+                    carplay_enhanced="0",
+                    pandora="1",
+                )
+                orig_state = _sample_core_state(
+                    oc_boot_id=OC_BOOT2,
+                    selected=SNAP_SHA,
+                    aa_wireless_on="0",
+                    record=_sample_record(cur=SNAP_SHA, last_boot=OC_BOOT2, notice="-"),
+                    snap_sha=SNAP_SHA,
+                    reset_count="0",
+                    config=orig_cfg,
+                )
+                reconciled_state = _sample_core_state(
+                    oc_boot_id=OC_BOOT3,
+                    selected=SNAP_FR_SHA,
+                    aa_wireless_on="0",
+                    record=_sample_record(
+                        cur=SNAP_FR_SHA, last_boot=OC_BOOT3, budget=2, notice="-"
+                    ),
+                    snap_sha=SNAP_FR_SHA,
+                    reset_count="1",
+                    config=_factory_clean_oc2_config(),
+                )
+                events: list[str] = []
+
+                def _relay(_p, on: bool, **_kw) -> None:
+                    events.append("relay_on" if on else "relay_off")
+
+                def _ctl(_h, _c, tail: str, **_kw):
+                    if tail == "-|aa|transport|-|-":
+                        return (
+                            0,
+                            'HTTP/1.0 200 OK\r\n\r\n{"ok":false,"error":"invalid_request"}\n',
+                            "",
+                        )
+                    events.append(f"set_rc_{timeout_rc}")
+                    return (timeout_rc, "", "timed out")
+
+                def _lock_wait(_h, _c, *, timeout: float = 15.0) -> bool:
+                    events.append(f"lock_wait_{int(timeout)}")
+                    return True
+
+                with (
+                    mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                    mock.patch.object(smoke, "send_relay_state", side_effect=_relay),
+                    mock.patch.object(
+                        smoke,
+                        "_sample_dps150_once",
+                        return_value={"available": False, "error": "not attached"},
+                    ),
+                    mock.patch.object(
+                        smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2, BOOT3]
+                    ),
+                    mock.patch.object(smoke, "sync_time_once", return_value={"host_utc": "now"}),
+                    mock.patch.object(smoke, "_wait_for_oc_listener", return_value={"ready": True}),
+                    mock.patch.object(
+                        smoke, "_fetch_core_state", side_effect=[orig_state, reconciled_state]
+                    ),
+                    mock.patch.object(
+                        smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()
+                    ),
+                    mock.patch.object(
+                        smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                    ),
+                    mock.patch.object(smoke, "_post_control_over_ssh", side_effect=_ctl),
+                    mock.patch.object(smoke, "_wait_for_oc_lock_clear", side_effect=_lock_wait),
+                    mock.patch.object(
+                        smoke,
+                        "run_ssh_bytes",
+                        return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                    ),
+                    mock.patch.object(
+                        smoke,
+                        "_read_factory_reset_num",
+                        side_effect=[
+                            {"exists": False, "raw": None, "value": 0},
+                            {"exists": False, "raw": None, "value": 0},
+                        ],
+                    ),
+                    mock.patch.object(smoke, "_write_factory_reset_num"),
+                    mock.patch.object(smoke.time, "sleep", return_value=None),
+                ):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = bench.main(
+                            [
+                                "smoke",
+                                "--live",
+                                "--skip-install",
+                                "--bundle",
+                                str(bundle),
+                                "--factory-reset",
+                            ]
+                        )
+
+                self.assertEqual(rc, 2)
+                report = json.loads(buf.getvalue())
+                self.assertEqual(report["outcome"], "unknown")
+                self.assertTrue(report["factory_reset_dirty"])
+                # Lock wait MUST happen AFTER set timeout and BEFORE final relay_off!
+                self.assertEqual(events[-3:], [f"set_rc_{timeout_rc}", "lock_wait_15", "relay_off"])
+
+    def test_cold_boot_listener_not_ready_and_control_aa_marker_mismatch_fail(self) -> None:
+        # B5 + B7 (S8 #4 & #7): listener ready=False fails cold_boot, and aa-wireless=1 with
+        # AA_WIRELESS_ON=0 fails control_aa_transport even when API returns gated invalid_request!
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-b5-b7"
+            # Active OC2 config has aa-wireless=1, but runtime marker AA_WIRELESS_ON=0
+            bad_state = _sample_core_state(aa_wireless_on="0")
+            gated_resp = 'HTTP/1.0 200 OK\r\n\r\n{"ok":false,"error":"invalid_request"}\n'
+
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state"),
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={"available": False, "error": "not attached"},
+                ),
+                mock.patch.object(smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2]),
+                mock.patch.object(smoke, "sync_time_once", return_value={"host_utc": "now"}),
+                mock.patch.object(
+                    smoke,
+                    "_wait_for_oc_listener",
+                    return_value={
+                        "ready": False,
+                        "reason": "boot-select did not publish /tmp/open-connect/selected",
+                    },
+                ),
+                mock.patch.object(smoke, "_fetch_core_state", return_value=bad_state),
+                mock.patch.object(smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()),
+                mock.patch.object(
+                    smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                ),
+                mock.patch.object(
+                    smoke, "_post_control_over_ssh", return_value=(0, gated_resp, "")
+                ),
+                mock.patch.object(
+                    smoke,
+                    "run_ssh_bytes",
+                    return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                ),
+                mock.patch.object(smoke.time, "sleep", return_value=None),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(["smoke", "--live", "--skip-install", "--bundle", str(bundle)])
+
+            self.assertEqual(rc, 1)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["outcome"], "failed")
+            self.assertIn("cold_boot", report["failed_checks"])
+            self.assertFalse(report["checks"]["cold_boot"]["ok"])
+            self.assertIn("boot-select", report["checks"]["cold_boot"]["reason"])
+            self.assertIn("control_aa_transport", report["failed_checks"])
+            self.assertFalse(report["checks"]["control_aa_transport"]["ok"])
+            self.assertIn(
+                "disagrees with active OC2 config",
+                report["checks"]["control_aa_transport"]["reason"],
+            )
+
+    def test_factory_reset_fails_when_service_pandora_not_reset_or_listener_or_sleep_fails(
+        self,
+    ) -> None:
+        # B7 / S8 #7 + S2: _run_factory_reset_stage catches service.pandora=0, listener ready=False,
+        # sleep current fail, and nvram mismatch on restore!
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-fr-svc"
+            bundle.mkdir()
+            orig_cfg_text = _sample_oc2_config(
+                base="0",
+                touch="0",
+                warning="0",
+                wireless="0",
+                aa_touch="0",
+                aa_wireless="0",
+                prefer_wireless="0",
+                carplay_enhanced="0",
+                pandora="0",
+            )
+            orig_state = _sample_core_state(
+                oc_boot_id=OC_BOOT2,
+                selected=SNAP_SHA,
+                aa_wireless_on="0",
+                record=_sample_record(cur=SNAP_SHA, last_boot=OC_BOOT2, notice="-"),
+                snap_sha=SNAP_SHA,
+                reset_count="0",
+                config=orig_cfg_text,
+            )
+            # Bug: service.pandora stayed "0" instead of resetting to stock default "1"
+            bad_rec_state = _sample_core_state(
+                oc_boot_id=OC_BOOT3,
+                selected=SNAP_FR_SHA,
+                aa_wireless_on="0",
+                record=_sample_record(cur=SNAP_FR_SHA, last_boot=OC_BOOT3, budget=2, notice="-"),
+                snap_sha=SNAP_FR_SHA,
+                reset_count="1",
+                config=orig_cfg_text,
+            )
+            # Also verify S2: nvram mismatch after restore fails config restore
+            bad_nvram_state = _sample_core_state(
+                oc_boot_id=OC_BOOT3,
+                selected=SNAP_FR_SHA,
+                aa_wireless_on="0",
+                record=_sample_record(cur=SNAP_FR_SHA, last_boot=OC_BOOT3, budget=2, notice="-"),
+                snap_sha=SNAP_FR_SHA,
+                reset_count="1",
+                config=orig_cfg_text.replace("nvram=disable", "nvram=enable"),
+            )
+
+            with (
+                mock.patch.object(
+                    smoke,
+                    "_read_factory_reset_num",
+                    side_effect=[
+                        {"exists": False, "raw": None, "value": 0},
+                        {"exists": False, "raw": None, "value": 0},
+                    ],
+                ),
+                mock.patch.object(smoke, "_write_factory_reset_num"),
+                mock.patch.object(
+                    smoke,
+                    "_perform_cold_acc_boot",
+                    return_value={
+                        "prev_boot_id": BOOT2,
+                        "boot_id": BOOT3,
+                        "ssh_wait_s": 34.0,
+                        "clock_sync": {"host_utc": "now"},
+                        "listener": {"ready": False, "reason": "listener timeout"},
+                        "sleep_current_check": {
+                            "ok": False,
+                            "status": "fail",
+                            "reason": "sleep current 0.450 A >= 0.15 A",
+                        },
+                        "dps_samples": [],
+                    },
+                ),
+                mock.patch.object(
+                    smoke, "_fetch_core_state", side_effect=[bad_rec_state, bad_nvram_state]
+                ),
+            ):
+                res = smoke._run_factory_reset_stage(
+                    host="cmu-bench",
+                    ssh_config=None,
+                    acc_port="/dev/cu.relay",
+                    off_seconds=40.0,
+                    boot_timeout=120.0,
+                    dps_port=None,
+                    owner="test",
+                    bundle_dir=bundle,
+                    orig_boot_id=BOOT2,
+                    orig_record=smoke.parse_oc_record(orig_state["RECORD"]),
+                    orig_config=smoke.parse_oc2_config(orig_cfg_text),
+                    orig_state=orig_state,
+                    set_acc_state=lambda _s: None,
+                )
+
+            self.assertFalse(res["ok"])
+            self.assertIn("service.pandora=0", res["reason"])
+            self.assertIn("listener timeout", res["reason"])
+            self.assertIn("sleep current 0.450 A", res["reason"])
+            self.assertIn("nvram:enable!=disable", res["reason"])
+
+    def test_dps150_output_off_preflight_refusal(self) -> None:
+        # S8 #8: DPS-150 output OFF refuses before touching ACC or SSH
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-dps-off"
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state") as m_relay,
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={
+                        "available": True,
+                        "timestamp": "2026-12-04T00:00:00Z",
+                        "port": "/dev/cu.dps",
+                        "output_on": False,
+                        "vout_v": 0.0,
+                        "iout_a": 0.0,
+                        "pout_w": 0.0,
+                    },
+                ),
+                mock.patch.object(
+                    smoke, "_probe_cmu_boot_id", side_effect=AssertionError("should not probe SSH")
+                ),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(["smoke", "--live", "--skip-install", "--bundle", str(bundle)])
+
+            self.assertEqual(rc, 1)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["outcome"], "error")
+            self.assertIn("12 V B+ output is OFF", report["error"])
+            # ACC was never turned ON; finally turns ACC OFF once for safety
+            m_relay.assert_called_once_with("/dev/cu.relay", False)
+
+    def test_wcp_skips_when_sole_station_is_active_wireless_aa(self) -> None:
+        # S5 end-to-end: aa|transport active=true, transport=wireless + 1 wlan0 station -> WCP skipped
+        with tempfile.TemporaryDirectory() as td:
+            bundle = Path(td) / "smoke-wcp-aa-skip"
+            control_aa_active = (
+                "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n"
+                '{"ok":true,"transport":"wireless","active":true,"gen":4}\n'
+            )
+            with (
+                mock.patch.object(smoke, "discover_relay_port", return_value="/dev/cu.relay"),
+                mock.patch.object(smoke, "send_relay_state"),
+                mock.patch.object(
+                    smoke,
+                    "_sample_dps150_once",
+                    return_value={"available": False, "error": "not attached"},
+                ),
+                mock.patch.object(smoke, "_probe_cmu_boot_id", side_effect=[BOOT1, BOOT2]),
+                mock.patch.object(smoke, "sync_time_once", return_value={"host_utc": "now"}),
+                mock.patch.object(smoke, "_wait_for_oc_listener", return_value={"ready": True}),
+                mock.patch.object(smoke, "_fetch_core_state", return_value=_sample_core_state()),
+                mock.patch.object(smoke, "_fetch_mapped_sos_raw", return_value=_sample_maps_raw()),
+                mock.patch.object(
+                    smoke, "_fetch_ignition_raw", return_value=_sample_ignition_raw()
+                ),
+                mock.patch.object(
+                    smoke, "_post_control_over_ssh", return_value=(0, control_aa_active, "")
+                ),
+                mock.patch.object(
+                    smoke,
+                    "run_ssh_bytes",
+                    return_value=(0, _sample_diag_envelope(), _OPENSSH_WARN_STDERR),
+                ),
+                mock.patch.object(smoke, "_fetch_wcp_wakeup_raw", return_value=_sample_wcp_raw()),
+                mock.patch.object(smoke.time, "sleep", return_value=None),
+            ):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = bench.main(
+                        [
+                            "smoke",
+                            "--live",
+                            "--skip-install",
+                            "--bundle",
+                            str(bundle),
+                            "--check-wcp",
+                        ]
+                    )
+
+            self.assertEqual(rc, 0)
+            report = json.loads(buf.getvalue())
+            self.assertEqual(report["outcome"], "passed")
+            self.assertIn("wcp_wakeup_rate", report["skipped_checks"])
+            self.assertEqual(report["checks"]["wcp_wakeup_rate"]["status"], "skipped")
+            self.assertIn("Wireless Android Auto", report["checks"]["wcp_wakeup_rate"]["reason"])
 
 
 if __name__ == "__main__":

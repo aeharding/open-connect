@@ -35,6 +35,7 @@ import sys
 import tarfile
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,9 +73,49 @@ LEAF_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.-]{0,61}$")
 MANIFEST_LINE_RE = re.compile(r"^([a-f0-9]{64})  ([A-Za-z0-9][A-Za-z0-9._-]{0,127})$")
 
+MAX_ZIP_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 65536
 MAX_MEMBER_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_ENTRIES = 64
+
+FACTORY_RESET_NUM_RE = re.compile(r"[0-9]{1,18}\r?\n?")
+OC2_SERVICE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
+OC2_REQUIRED_KEYS = frozenset(
+    {"package", "touch", "warning", "nvram", "metadata", "base", "wireless", "service-ids"}
+)
+OC2_OPTIONAL_BIT_KEYS = frozenset(
+    {
+        "aa-touch",
+        "aa-wireless",
+        "carplay-autoshow",
+        "carplay-enhanced",
+        "carplay-hd",
+        "source-order",
+        "menu-loop",
+        "hold-scroll",
+        "hud-nav",
+    }
+)
+OC2_RESERVED_SERVICE_IDS = frozenset(
+    {
+        "aa-touch",
+        "aa-wireless",
+        "hud-nav",
+        "prefer-wireless",
+        "touch",
+        "warning",
+        "base",
+        "wireless",
+        "uart",
+        "ssh",
+        "carplay-autoshow",
+        "carplay-enhanced",
+        "carplay-hd",
+        "source-order",
+        "menu-loop",
+        "hold-scroll",
+    }
+)
 
 REQUIRED_RELEASE_FILES = frozenset(
     {
@@ -129,6 +170,10 @@ MIN_OFF_SECONDS = 15.0
 DEFAULT_BOOT_TIMEOUT = 120.0
 DEFAULT_WCP_SECONDS = 6.0
 DEFAULT_WCP_MAX_HZ = 120.0
+MIN_WCP_WINDOW_S = 0.5
+DEFAULT_MAPS_WAIT_SECONDS = 20.0
+FACTORY_RESET_CONTROL_TIMEOUT = 90.0
+LOCK_CLEAR_WAIT_SECONDS = 15.0
 
 
 class SmokeError(RuntimeError):
@@ -162,9 +207,33 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+def _check_zip_member_type(info: zipfile.ZipInfo) -> None:
     mode = (info.external_attr >> 16) & 0o170000
-    return mode == stat.S_IFLNK
+    if mode == stat.S_IFLNK:
+        raise SmokeError(f"symlink entry rejected in zip: {info.filename!r}")
+    if mode != 0 and mode not in (stat.S_IFREG, stat.S_IFDIR):
+        raise SmokeError(f"unsupported zip member file type (mode={oct(mode)}): {info.filename!r}")
+
+
+def _read_zip_member_bounded(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_bytes: int,
+    label: str,
+) -> bytes:
+    if info.file_size > max_bytes:
+        raise SmokeError(f"{label} exceeds {max_bytes} byte limit ({info.file_size} bytes)")
+    try:
+        with zf.open(info, "r") as fp:
+            data = fp.read(max_bytes + 1)
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as exc:
+        raise SmokeError(f"corrupt zip member {label}: {exc}") from exc
+    if len(data) > max_bytes:
+        raise SmokeError(
+            f"{label} decompressed stream exceeds {max_bytes} byte limit (spoofed zip header)"
+        )
+    return data
 
 
 def _validate_zip_member_path(name: str) -> None:
@@ -177,9 +246,23 @@ def _validate_zip_member_path(name: str) -> None:
 
 def inspect_release_zip(zip_path: Path) -> ReleaseZipPayload:
     """Validate a release USB zip locally against its embedded ``files.sha256``."""
-    if not zip_path.is_file():
-        raise SmokeError(f"release zip does not exist: {zip_path}")
-    raw_zip = zip_path.read_bytes()
+    try:
+        st = zip_path.stat()
+    except OSError as exc:
+        raise SmokeError(f"release zip does not exist: {zip_path}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise SmokeError(f"release zip is not a regular file: {zip_path}")
+    if st.st_size <= 0 or st.st_size > MAX_ZIP_BYTES:
+        raise SmokeError(
+            f"release zip size out of bounds ({st.st_size} bytes; max {MAX_ZIP_BYTES})"
+        )
+    try:
+        with zip_path.open("rb") as fp:
+            raw_zip = fp.read(MAX_ZIP_BYTES + 1)
+    except OSError as exc:
+        raise SmokeError(f"failed to read release zip {zip_path}: {exc}") from exc
+    if len(raw_zip) > MAX_ZIP_BYTES:
+        raise SmokeError(f"release zip exceeds {MAX_ZIP_BYTES} byte limit")
     zip_sha = _sha256_hex(raw_zip)
     try:
         zf = zipfile.ZipFile(io.BytesIO(raw_zip), "r")
@@ -191,8 +274,7 @@ def inspect_release_zip(zip_path: Path) -> ReleaseZipPayload:
         manifest_candidates: list[str] = []
         for info in zf.infolist():
             _validate_zip_member_path(info.filename)
-            if _is_zip_symlink(info):
-                raise SmokeError(f"symlink entry rejected in zip: {info.filename!r}")
+            _check_zip_member_type(info)
             if info.filename in infos_by_name:
                 raise SmokeError(f"duplicate zip entry: {info.filename!r}")
             infos_by_name[info.filename] = info
@@ -208,9 +290,13 @@ def inspect_release_zip(zip_path: Path) -> ReleaseZipPayload:
         manifest_member = manifest_candidates[0]
         prefix = manifest_member[: -len("/files.sha256")]
         m_info = infos_by_name[manifest_member]
-        if m_info.is_dir() or m_info.file_size <= 0 or m_info.file_size > MAX_MANIFEST_BYTES:
-            raise SmokeError(f"invalid files.sha256 size ({m_info.file_size} bytes)")
-        manifest_bytes = zf.read(m_info)
+        if m_info.is_dir():
+            raise SmokeError(f"files.sha256 is a directory: {manifest_member!r}")
+        manifest_bytes = _read_zip_member_bounded(
+            zf, m_info, max_bytes=MAX_MANIFEST_BYTES, label="files.sha256"
+        )
+        if not manifest_bytes:
+            raise SmokeError("invalid files.sha256 size (0 bytes)")
         try:
             manifest_text = manifest_bytes.decode("ascii")
         except UnicodeDecodeError as exc:
@@ -234,12 +320,9 @@ def inspect_release_zip(zip_path: Path) -> ReleaseZipPayload:
             member_info = infos_by_name.get(member_path)
             if member_info is None or member_info.is_dir():
                 raise SmokeError(f"manifest member missing from zip: {member_path!r}")
-            if member_info.file_size > MAX_MEMBER_BYTES:
-                raise SmokeError(
-                    f"manifest member {leaf!r} exceeds {MAX_MEMBER_BYTES} byte limit "
-                    f"({member_info.file_size} bytes)"
-                )
-            data = zf.read(member_info)
+            data = _read_zip_member_bounded(
+                zf, member_info, max_bytes=MAX_MEMBER_BYTES, label=f"manifest member {leaf!r}"
+            )
             actual_digest = _sha256_hex(data)
             if actual_digest != expected_digest:
                 raise SmokeError(
@@ -385,6 +468,7 @@ def build_stage_install_script(expected_manifest_sha256: str) -> str:
         "for b in api boot-select flush ignition install; do\n"
         '  [ -f "$work/$b" ] && chmod 700 "$work/$b"\n'
         "done\n"
+        "has_lock=0\n"
         "if [ -f /tmp/open-connect/lock ] && [ ! -L /tmp/open-connect/lock ]; then\n"
         "  exec 9<>/tmp/open-connect/lock\n"
         "  tries=0\n"
@@ -393,8 +477,23 @@ def build_stage_install_script(expected_manifest_sha256: str) -> str:
         '    [ "$tries" -le 10 ] || { echo "lock_busy" >&2; exit 27; }\n'
         "    sleep 1\n"
         "  done\n"
+        "  has_lock=1\n"
         "fi\n"
         'timeout -t 90 "$work/install" "$work" </dev/null\n'
+        "gc_rc=-1\n"
+        'if [ -x "$work/boot-select" ] && [ -f /tmp/open-connect/lock ] && [ ! -L /tmp/open-connect/lock ]; then\n'
+        '  if [ "$has_lock" -eq 1 ]; then\n'
+        "    exec 9>&-\n"
+        "    has_lock=0\n"
+        "  fi\n"
+        '  if timeout -t 30 "$work/boot-select" gc / </dev/null >/dev/null 2>&1; then\n'
+        "    gc_rc=0\n"
+        "  else\n"
+        "    gc_rc=$?\n"
+        "  fi\n"
+        "fi\n"
+        'echo "=== GC_AFTER_INSTALL ==="\n'
+        'echo "GC_RC=$gc_rc"\n'
         'echo "=== RECORD_AFTER_INSTALL ==="\n'
         f"cat {OC_DATA_DIR}/record\n"
     )
@@ -407,7 +506,7 @@ def stage_and_install_zip(
     *,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
-    """Stage release zip payload via SSH stdin, verify SHA-256, run ``install``, and parse record."""
+    """Stage release zip payload via SSH stdin, verify SHA-256, run ``install``, GC, and parse record."""
     tar_bytes = build_staging_tar(payload)
     script = build_stage_install_script(payload.manifest_sha256)
     rc, out, err = run_ssh_stdin(host, ssh_config, script, tar_bytes, timeout=timeout)
@@ -415,25 +514,37 @@ def stage_and_install_zip(
         raise SmokeError(
             f"remote install failed (rc={rc}): stdout={out.strip()[:400]!r} stderr={err.strip()[:400]!r}"
         )
+    gc_rc: int | None = None
     rec_line = ""
     capture = False
     for line in out.splitlines():
-        if line.strip() == "=== RECORD_AFTER_INSTALL ===":
+        s = line.strip()
+        if s.startswith("GC_RC="):
+            raw_gc = s.split("=", 1)[1].strip()
+            try:
+                gc_rc = int(raw_gc)
+            except ValueError:
+                gc_rc = None
+        if s == "=== RECORD_AFTER_INSTALL ===":
             capture = True
             continue
-        if capture and line.strip():
-            rec_line = line.strip()
+        if capture and s:
+            rec_line = s
             break
     record = parse_oc_record(rec_line)
     if record["phase"] != "active" or not record["settled"] or record["budget"] != 3:
         raise SmokeError(
             f"unexpected post-install record state (expected active/settled/budget=3): {record}"
         )
+    gc_ran = gc_rc is not None and gc_rc >= 0
     return {
         "ok": True,
         "version": payload.version,
         "manifest_sha256": payload.manifest_sha256,
         "tar_bytes": len(tar_bytes),
+        "gc_ran": gc_ran,
+        "gc_rc": gc_rc,
+        "gc_ok": (gc_rc == 0) if gc_ran else None,
         "record_after_install": record,
     }
 
@@ -513,8 +624,25 @@ def parse_oc_record(text: str) -> dict[str, Any]:
     }
 
 
+def _valid_oc_metadata_mode(val: str) -> bool:
+    parts = val.split(":")
+    if len(parts) != 3:
+        return False
+    mode_s, uid_s, gid_s = parts
+    if not (1 <= len(mode_s) <= 4) or any(ch not in "01234567" for ch in mode_s):
+        return False
+    if int(mode_s, 8) > 0o7777:
+        return False
+    for num_s in (uid_s, gid_s):
+        if not (1 <= len(num_s) <= 10) or not num_s.isascii() or not num_s.isdigit():
+            return False
+        if int(num_s) > 0xFFFFFFFF:
+            return False
+    return True
+
+
 def parse_oc2_config(text: str) -> dict[str, str]:
-    """Parse an active ``OC2\\n`` snapshot config file (matching ``oc-config.c``)."""
+    """Parse and validate an active ``OC2\\n`` snapshot config file (matching ``oc-config.c``)."""
     lines = text.splitlines()
     if not lines or lines[0] != "OC2":
         raise SmokeError("snapshot config does not begin with 'OC2'")
@@ -522,15 +650,74 @@ def parse_oc2_config(text: str) -> dict[str, str]:
     for line in lines[1:]:
         if not line:
             raise SmokeError("empty line in OC2 config")
-        if "=" not in line:
-            raise SmokeError(f"malformed OC2 config line: {line!r}")
+        if any(ord(ch) < 32 or ord(ch) >= 127 for ch in line):
+            raise SmokeError(f"non-printable character in OC2 config line: {line!r}")
+        if line.count("=") != 1:
+            raise SmokeError(f"malformed OC2 config line (expected single '='): {line!r}")
         key, val = line.split("=", 1)
         if not key or not val or key in cfg:
             raise SmokeError(f"invalid/duplicate OC2 key: {key!r}")
         cfg[key] = val
-    for req in ("package", "touch", "warning", "nvram", "metadata", "base", "wireless"):
+
+    for req in sorted(OC2_REQUIRED_KEYS):
         if req not in cfg:
             raise SmokeError(f"OC2 config missing required key {req!r}")
+
+    # Validate service-ids list (matching oc_service_keys in oc-config.c).
+    raw_svc_ids = cfg["service-ids"].split(",")
+    if not raw_svc_ids or len(raw_svc_ids) > 16:
+        raise SmokeError(f"invalid OC2 service-ids count: {cfg['service-ids']!r}")
+    prev_svc = ""
+    declared_svcs: set[str] = set()
+    for svc_id in raw_svc_ids:
+        if (
+            not OC2_SERVICE_ID_RE.fullmatch(svc_id)
+            or svc_id in OC2_RESERVED_SERVICE_IDS
+            or (prev_svc and svc_id <= prev_svc)
+        ):
+            raise SmokeError(
+                f"invalid/unsorted OC2 service id {svc_id!r} in {cfg['service-ids']!r}"
+            )
+        prev_svc = svc_id
+        declared_svcs.add(svc_id)
+
+    seen_svcs: set[str] = set()
+    for key, val in cfg.items():
+        if key == "service-ids":
+            continue
+        if key == "package":
+            if not HEX64_RE.fullmatch(val):
+                raise SmokeError(f"invalid OC2 package sha256: {val!r}")
+        elif key == "touch":
+            if val not in ("0", "1", "2", "3"):
+                raise SmokeError(f"invalid OC2 touch value: {val!r}")
+        elif key == "prefer-wireless":
+            if val not in ("0", "1", "2"):
+                raise SmokeError(f"invalid OC2 prefer-wireless value: {val!r}")
+        elif key == "nvram":
+            if val not in ("absent", "enable", "disable"):
+                raise SmokeError(f"invalid OC2 nvram value: {val!r}")
+        elif key == "metadata":
+            if not _valid_oc_metadata_mode(val):
+                raise SmokeError(f"invalid OC2 metadata value: {val!r}")
+        elif key in ("warning", "base", "wireless") or key in OC2_OPTIONAL_BIT_KEYS:
+            if val not in ("0", "1"):
+                raise SmokeError(f"invalid OC2 bit value for {key!r}: {val!r}")
+        elif key.startswith("service."):
+            svc_id = key[len("service.") :]
+            if svc_id not in declared_svcs:
+                raise SmokeError(f"OC2 service key {key!r} not listed in service-ids")
+            if val not in ("0", "1"):
+                raise SmokeError(f"invalid OC2 service bit value for {key!r}: {val!r}")
+            seen_svcs.add(svc_id)
+        else:
+            raise SmokeError(f"unknown OC2 config key: {key!r}")
+
+    missing_svcs = sorted(declared_svcs - seen_svcs)
+    if missing_svcs:
+        raise SmokeError(
+            f"OC2 config missing service.<id> entries for service-ids: {', '.join(missing_svcs)}"
+        )
     return cfg
 
 
@@ -566,17 +753,41 @@ def expected_so_requirements(config: dict[str, str] | None) -> dict[str, bool]:
 
 
 def parse_rootfs_mounts(mounts_text: str) -> dict[str, Any]:
-    """Verify ``/dev/ffx01p1`` is mounted ``relfs ro,noatime`` on ``/`` and OC paths are clean."""
+    """Verify mounts match ``oc-guard.c:oc_mounts_mode(..., allow_rw=0)``."""
     root_entries: list[tuple[str, str, str]] = []
+    unexpected_root_mounts: list[str] = []
+    rootfs_pseudo_count = 0
+    data_persist_entries: list[tuple[str, str, str]] = []
+    unexpected_data_persist_mounts: list[str] = []
     oc_mounts: list[str] = []
-    data_persist_rw = False
+    malformed_lines: list[str] = []
+
     for raw in mounts_text.splitlines():
+        if not raw.strip():
+            continue
         parts = raw.split()
-        if len(parts) < 4:
+        if len(parts) != 6:
+            malformed_lines.append(raw.strip())
             continue
         dev, mnt, fstype, opts = parts[0], parts[1], parts[2], parts[3]
-        if mnt == "/" and dev == "/dev/ffx01p1":
-            root_entries.append((dev, fstype, opts))
+        if mnt == "/":
+            if (
+                dev == "rootfs"
+                and fstype == "rootfs"
+                and opts == "rw"
+                and not root_entries
+                and rootfs_pseudo_count == 0
+            ):
+                rootfs_pseudo_count += 1
+            elif dev == "/dev/ffx01p1" and fstype == "relfs" and opts == "ro,noatime":
+                root_entries.append((dev, fstype, opts))
+            else:
+                unexpected_root_mounts.append(f"{dev} {fstype} {opts}")
+        if mnt == "/tmp/mnt/data_persist":
+            if dev == "/dev/mmcblk0p2" and fstype == "relfs" and opts.split(",").count("rw") == 1:
+                data_persist_entries.append((dev, fstype, opts))
+            else:
+                unexpected_data_persist_mounts.append(f"{dev} {fstype} {opts}")
         if (
             mnt == OC_RAM_DIR
             or mnt.startswith(OC_RAM_DIR + "/")
@@ -584,28 +795,40 @@ def parse_rootfs_mounts(mounts_text: str) -> dict[str, Any]:
             or mnt.startswith(OC_DATA_DIR + "/")
         ):
             oc_mounts.append(mnt)
-        if mnt == "/tmp/mnt/data_persist" and fstype == "relfs" and "rw" in opts.split(","):
-            data_persist_rw = True
 
-    rootfs_ro = len(root_entries) == 1 and root_entries[0] == (
-        "/dev/ffx01p1",
-        "relfs",
-        "ro,noatime",
+    rootfs_ro = not malformed_lines and len(root_entries) == 1 and not unexpected_root_mounts
+    data_persist_rw = (
+        not malformed_lines
+        and len(data_persist_entries) == 1
+        and not unexpected_data_persist_mounts
     )
-    ok = rootfs_ro and not oc_mounts
-    reason = None
+    ok = rootfs_ro and data_persist_rw and not oc_mounts
+    reasons: list[str] = []
+    if malformed_lines:
+        reasons.append(f"malformed /proc/self/mounts lines: {malformed_lines[:3]!r}")
     if not rootfs_ro:
-        reason = f"expected /dev/ffx01p1 relfs ro,noatime on /, got {root_entries!r}"
-    elif oc_mounts:
-        reason = f"unexpected mounts under Open Connect paths: {oc_mounts!r}"
+        reasons.append(
+            f"expected single /dev/ffx01p1 relfs ro,noatime on / without extra mounts, "
+            f"got valid={root_entries!r} unexpected={unexpected_root_mounts!r}"
+        )
+    if not data_persist_rw:
+        reasons.append(
+            f"expected single /dev/mmcblk0p2 relfs rw on /tmp/mnt/data_persist, "
+            f"got valid={data_persist_entries!r} unexpected={unexpected_data_persist_mounts!r}"
+        )
+    if oc_mounts:
+        reasons.append(f"unexpected mounts under Open Connect paths: {oc_mounts!r}")
     return {
         "ok": ok,
         "status": "pass" if ok else "fail",
         "rootfs_ro_verified": rootfs_ro,
         "root_entries": [f"{d} {f} {o}" for d, f, o in root_entries],
+        "unexpected_root_mounts": unexpected_root_mounts,
         "data_persist_rw": data_persist_rw,
+        "data_persist_entries": [f"{d} {f} {o}" for d, f, o in data_persist_entries],
+        "unexpected_data_persist_mounts": unexpected_data_persist_mounts,
         "unexpected_oc_mounts": oc_mounts,
-        **({"reason": reason} if reason else {}),
+        **({"reason": "; ".join(reasons)} if reasons else {}),
     }
 
 
@@ -779,7 +1002,7 @@ def parse_ignition_status(raw: str) -> dict[str, Any]:
         reasons.append(f"expected exactly 1 ignition PID, found {pids!r}")
     if exe != "/tmp/open-connect/ignition/ignition":
         reasons.append(f"unexpected ignition exe: {exe!r}")
-    if state in ("", "Z", "X"):
+    if state not in ("R", "S", "D"):
         reasons.append(f"invalid ignition process state: {state!r}")
 
     has_lock = any(f["target"] == "/tmp/open-connect/ignition.lock" for f in fds)
@@ -793,17 +1016,27 @@ def parse_ignition_status(raw: str) -> dict[str, Any]:
         or f["target"] == event1_target
         or f["target"].startswith("/dev/input/event")
     ]
+    evdev_readonly_verified: bool | None = None
     if not diag_armed:
         if event_fds:
             reasons.append(
                 f"ignition unexpectedly opened evdev while diag-armed=0: {[f['target'] for f in event_fds]}"
             )
     else:
+        all_ro = True
         for ef in event_fds:
-            if ef["flags"] is not None and (ef["flags"] & 3) != 0:
+            if ef["flags"] is None:
+                all_ro = False
+                reasons.append(
+                    f"ignition evdev fd {ef['target']} has missing/unparseable fdinfo flags "
+                    f"(flags={ef['flags_octal']!r})"
+                )
+            elif (ef["flags"] & 3) != 0:
+                all_ro = False
                 reasons.append(
                     f"ignition opened {ef['target']} non-readonly (flags={ef['flags_octal']})"
                 )
+        evdev_readonly_verified = all_ro
 
     ok = not reasons
     return {
@@ -816,7 +1049,8 @@ def parse_ignition_status(raw: str) -> dict[str, Any]:
         "has_ignition_lock": has_lock,
         "event1_target": event1_target,
         "evdev_fds_open": [f["target"] for f in event_fds],
-        "no_eviocgrab_on_event1": ok and (not event_fds or diag_armed),
+        "no_eviocgrab_on_event1": ok and not event_fds,
+        **({"evdev_readonly_verified": evdev_readonly_verified} if diag_armed else {}),
         "other_event1_holders": other_event1_holders,
         **({"reason": "; ".join(reasons)} if reasons else {}),
     }
@@ -905,6 +1139,51 @@ def parse_control_response(
     }
 
 
+def evaluate_control_aa_transport(
+    active_config: dict[str, str] | None,
+    aa_wireless_marker_raw: str,
+    rc_ctl: int,
+    out_ctl: str,
+    err_ctl: str,
+) -> dict[str, Any]:
+    """Verify ``POST /control`` ``aa|transport|-|-`` and runtime marker against active OC2 config."""
+    marker_on = aa_wireless_marker_raw.strip() == "1"
+    if active_config is None:
+        return {
+            "ok": False,
+            "status": "fail",
+            "runtime_marker_aa_wireless_on": marker_on,
+            "reason": "cannot determine expected aa-wireless state without valid active OC2 config",
+        }
+    expected_aa_wl = (
+        active_config.get("aa-wireless") == "1"
+        and active_config.get("service.android-auto", "1") != "0"
+    )
+    if rc_ctl != 0:
+        res: dict[str, Any] = {
+            "ok": False,
+            "status": "fail",
+            "aa_wireless_enabled": expected_aa_wl,
+            "runtime_marker_aa_wireless_on": marker_on,
+            "rc": rc_ctl,
+            "reason": f"POST /control failed (rc={rc_ctl}): {(err_ctl or out_ctl).strip()[:300]}",
+        }
+    else:
+        res = parse_control_response(out_ctl, aa_wireless_enabled=expected_aa_wl)
+        res["runtime_marker_aa_wireless_on"] = marker_on
+
+    if marker_on != expected_aa_wl:
+        marker_reason = (
+            f"runtime marker /tmp/open-connect/feature/aa-wireless.on={int(marker_on)} "
+            f"disagrees with active OC2 config (expected {int(expected_aa_wl)})"
+        )
+        res["ok"] = False
+        res["status"] = "fail"
+        existing_reason = res.get("reason")
+        res["reason"] = f"{marker_reason}; {existing_reason}" if existing_reason else marker_reason
+    return res
+
+
 def parse_diag_body_envelope(
     ssh_rc: int,
     raw_stdout: bytes,
@@ -932,7 +1211,7 @@ def parse_diag_body_envelope(
     body = raw_stdout[nl + 1 :]
     if len(body) != out_len + err_len:
         raise SmokeError(
-            f"truncated --diag-body payload: got {len(body)} bytes, expected {out_len + err_len}"
+            f"--diag-body payload length mismatch: got {len(body)} bytes, expected {out_len + err_len}"
         )
     return diag_rc, body[:out_len], body[out_len : out_len + err_len]
 
@@ -944,7 +1223,8 @@ def parse_diag_body_result(
 ) -> dict[str, Any]:
     """Validate ``session.sh --diag-body`` return code, zero stderr bytes, and required sections."""
     text = stdout_bytes.decode("utf-8", "replace")
-    missing_sections = [sec for sec in DIAG_REQUIRED_SECTIONS if sec not in text]
+    lines_set = set(text.splitlines())
+    missing_sections = [sec for sec in DIAG_REQUIRED_SECTIONS if sec not in lines_set]
     reasons: list[str] = []
     if diag_rc != 0:
         reasons.append(f"diag_rc={diag_rc} != 0")
@@ -970,6 +1250,7 @@ def parse_wcp_wakeup_sample(
     raw: str,
     *,
     max_hz: float = DEFAULT_WCP_MAX_HZ,
+    aa_wireless_active: bool = False,
 ) -> dict[str, Any]:
     """Parse two-point ``L_jciCARPLAY`` per-thread context-switch snapshot for wakeup rate."""
     section = ""
@@ -1028,14 +1309,14 @@ def parse_wcp_wakeup_sample(
             "station_count": len(stations),
             "reason": "L_jciCARPLAY process not found",
         }
-    if "T0" not in uptime or "T1" not in uptime or uptime["T1"] <= uptime["T0"]:
+    if "T0" not in uptime or "T1" not in uptime or (uptime["T1"] - uptime["T0"]) < MIN_WCP_WINDOW_S:
         return {
             "ok": False,
             "status": "fail",
             "pid": pid,
             "associated": associated,
             "station_count": len(stations),
-            "reason": f"invalid uptime window: {uptime!r}",
+            "reason": f"invalid or too-short uptime window (< {MIN_WCP_WINDOW_S}s): {uptime!r}",
         }
 
     dt = uptime["T1"] - uptime["T0"]
@@ -1099,13 +1380,40 @@ def parse_wcp_wakeup_sample(
             "reason": "no wlan0 station associated (bench iPhone not connected)",
         }
 
+    if aa_wireless_active and len(stations) == 1:
+        return {
+            "ok": True,
+            "status": "skipped",
+            "pid": pid,
+            "associated": True,
+            "station_count": 1,
+            "aa_wireless_active": True,
+            "window_s": round(dt, 3),
+            "max_allowed_hz": max_hz,
+            "max_thread_hz": max_thread_hz,
+            "total_vol_hz": total_vol_hz,
+            "total_nonvol_hz": total_nonvol_hz,
+            "total_hz": total_hz,
+            "top_thread": top_thread,
+            "reason": (
+                "sole wlan0 station is active Wireless Android Auto (aa|transport active=true, "
+                "transport=wireless); skipping CarPlay wakeup check to avoid AA-only false pass"
+            ),
+        }
+
     ok = max_thread_hz <= max_hz
+    station_note = (
+        "wlan0 station count cannot independently distinguish iOS CarPlay from non-AA Wi-Fi "
+        "clients; confirm an active Wireless CarPlay session for release sign-off"
+    )
     return {
         "ok": ok,
         "status": "pass" if ok else "fail",
         "pid": pid,
         "associated": True,
         "station_count": len(stations),
+        "aa_wireless_active": aa_wireless_active,
+        "station_note": station_note,
         "window_s": round(dt, 3),
         "max_allowed_hz": max_hz,
         "max_thread_hz": max_thread_hz,
@@ -1267,23 +1575,63 @@ def _post_control_over_ssh(
     """POST ``<token>|<command_tail>`` to ``127.0.0.1:15555/control`` on the CMU via SSH."""
     if not re.fullmatch(r"[a-z0-9|-]{10,200}", command_tail):
         raise SmokeError(f"unsafe /control payload tail: {command_tail!r}")
+    http_timeout = max(5, int(timeout) - 5)
     q_tail = shlex.quote(command_tail)
     remote = (
         f"{REMOTE_ENV}set -eu; "
         "tok=$(cat /tmp/open-connect/token); "
         f'body="$tok|"{q_tail}; '
         "len=${#body}; "
+        f"http_timeout={http_timeout}; "
         "if command -v curl >/dev/null 2>&1; then "
-        '  curl -sS -i -m 8 --http1.0 -X POST -H "Expect:" -H "Content-Type: text/plain" '
+        '  curl -sS -i -m "$http_timeout" --http1.0 -X POST -H "Expect:" -H "Content-Type: text/plain" '
         '    --data-binary "$body" http://127.0.0.1:15555/control; '
         "elif command -v nc >/dev/null 2>&1; then "
-        '  (printf "POST /control HTTP/1.0\\r\\nHost: 127.0.0.1:15555\\r\\nContent-Type: text/plain\\r\\nContent-Length: %s\\r\\n\\r\\n%s" "$len" "$body"; sleep 1) | '
-        "    timeout -t 8 nc 127.0.0.1 15555; "
+        "  umask 077; "
+        "  d=$(mktemp -d /tmp/oc-smoke-ctl-XXXXXX) || exit 98; "
+        '  w_pid=""; '
+        '  cleanup() { [ -n "$w_pid" ] && kill "$w_pid" 2>/dev/null || true; rm -rf "$d"; }; '
+        "  trap cleanup EXIT; "
+        "  trap 'exit 1' HUP INT TERM; "
+        '  mkfifo "$d/in"; '
+        '  (set +e; printf "POST /control HTTP/1.0\\r\\nHost: 127.0.0.1:15555\\r\\nContent-Type: text/plain\\r\\nContent-Length: %s\\r\\n\\r\\n%s" "$len" "$body"; exec sleep "$http_timeout") >"$d/in" 2>/dev/null & '
+        "  w_pid=$!; "
+        "  nc_rc=0; "
+        '  timeout -t "$http_timeout" nc 127.0.0.1 15555 <"$d/in" || nc_rc=$?; '
+        '  kill "$w_pid" 2>/dev/null || true; '
+        '  wait "$w_pid" 2>/dev/null || true; '
+        '  w_pid=""; '
+        '  exit "$nc_rc"; '
         "else "
         '  echo "NO_HTTP_CLIENT" >&2; exit 127; '
         "fi"
     )
     return run_ssh(host, ssh_config, remote, timeout=timeout)
+
+
+def _wait_for_oc_lock_clear(
+    host: str,
+    ssh_config: Path | None,
+    *,
+    timeout: float = LOCK_CLEAR_WAIT_SECONDS,
+) -> bool:
+    """Wait boundedly for ``/tmp/open-connect/lock`` to be released before cutting ACC power."""
+    wait_s = max(1, int(round(timeout)))
+    script = (
+        f"{REMOTE_ENV}"
+        "if [ ! -f /tmp/open-connect/lock ] || [ -L /tmp/open-connect/lock ]; then "
+        '  echo "LOCK=absent"; exit 0; '
+        "fi; "
+        "exec 9<>/tmp/open-connect/lock; "
+        "i=0; "
+        f'while [ "$i" -lt {wait_s} ]; do '
+        '  if flock -n -x 9; then echo "LOCK=free"; exit 0; fi; '
+        "  i=$((i + 1)); sleep 1; "
+        "done; "
+        'echo "LOCK=busy"; exit 1'
+    )
+    rc, _out, _err = run_ssh(host, ssh_config, script, timeout=float(wait_s) + 8.0)
+    return rc == 0
 
 
 def _fetch_core_state(host: str, ssh_config: Path | None) -> dict[str, str]:
@@ -1375,6 +1723,33 @@ def _fetch_mapped_sos_raw(host: str, ssh_config: Path | None) -> str:
     return out
 
 
+def _poll_mapped_sos(
+    host: str,
+    ssh_config: Path | None,
+    *,
+    config: dict[str, str] | None,
+    timeout: float = DEFAULT_MAPS_WAIT_SECONDS,
+    poll_interval: float = 2.0,
+) -> dict[str, Any]:
+    """Poll ``/proc/<pid>/maps`` with a bounded deadline so late-starting JCI daemons finish ``dlopen``."""
+    t0 = time.monotonic()
+    simulated_elapsed = 0.0
+    attempts = 0
+    while True:
+        attempts += 1
+        raw = _fetch_mapped_sos_raw(host, ssh_config)
+        res = parse_mapped_sos(raw, config=config)
+        real_elapsed = time.monotonic() - t0
+        elapsed = max(real_elapsed, simulated_elapsed)
+        if res["ok"] or elapsed >= timeout:
+            res["poll_attempts"] = attempts
+            res["wait_s"] = round(real_elapsed, 2)
+            return res
+        step = min(poll_interval, max(0.1, timeout - elapsed))
+        time.sleep(step)
+        simulated_elapsed += step
+
+
 def _fetch_ignition_raw(host: str, ssh_config: Path | None) -> str:
     script = (
         f"{REMOTE_ENV}"
@@ -1430,9 +1805,9 @@ def _fetch_diag_body(
     diag_cmd = (
         f"{REMOTE_ENV}"
         "umask 077; "
-        'd="/tmp/oc-smoke-diag.$$"; '
-        'rm -rf "$d" && mkdir "$d" || exit 98; '
+        "d=$(mktemp -d /tmp/oc-smoke-diag-XXXXXX) || exit 98; "
         "trap 'rm -rf \"$d\"' EXIT; "
+        "trap 'exit 1' HUP INT TERM; "
         f'timeout -t 25 /bin/sh {shlex.quote(sess_path)} --diag-body smoke >"$d/out" 2>"$d/err"; '
         "rc=$?; "
         'out_len=$(wc -c < "$d/out" | tr -d " \\t\\r\\n"); '
@@ -1447,20 +1822,26 @@ def _fetch_diag_body(
 
 def _fetch_wcp_wakeup_raw(host: str, ssh_config: Path | None, *, window_s: float) -> str:
     sleep_secs = max(1, int(round(window_s)))
+    awk_prog = (
+        "BEGIN { "
+        "for (i = 1; i < ARGC; i++) { "
+        "f = ARGV[i]; tid = f; "
+        'sub(/^.*\\/task\\//, "", tid); sub(/\\/status$/, "", tid); '
+        "if (tid !~ /^[0-9]+$/) continue; "
+        'comm = ""; vol = ""; nonvol = ""; '
+        "while ((getline line < f) > 0) { "
+        'if (index(line, "Name:") == 1) { comm = substr(line, 6); sub(/^[ \\t]+/, "", comm); gsub(/\\|/, "_", comm); } '
+        'else if (index(line, "voluntary_ctxt_switches:") == 1) { vol = substr(line, 25); sub(/^[ \\t]+/, "", vol); } '
+        'else if (index(line, "nonvoluntary_ctxt_switches:") == 1) { nonvol = substr(line, 28); sub(/^[ \\t]+/, "", nonvol); } '
+        "} "
+        "close(f); "
+        'if (vol != "" && nonvol != "") print "TID=" tid "|comm=" comm "|vol=" vol "|nonvol=" nonvol; '
+        "} exit 0; }"
+    )
     sample_fn = (
         "dump_threads() { "
         '  echo "UPTIME=$(cat /proc/uptime 2>/dev/null)"; '
-        '  for t in "/proc/$pid/task"/*; do '
-        '    [ -d "$t" ] || continue; '
-        "    tid=${t##*/}; "
-        '    c=""; IFS= read -r c < "$t/comm" 2>/dev/null || true; '
-        '    vol=""; nonvol=""; '
-        '    if [ -r "$t/status" ]; then '
-        '      vol=$(awk \'$1=="voluntary_ctxt_switches:"{print $2}\' "$t/status" 2>/dev/null || true); '
-        '      nonvol=$(awk \'$1=="nonvoluntary_ctxt_switches:"{print $2}\' "$t/status" 2>/dev/null || true); '
-        "    fi; "
-        '    echo "TID=$tid|comm=$c|vol=$vol|nonvol=$nonvol"; '
-        "  done; "
+        f'  awk {shlex.quote(awk_prog)} "/proc/$pid/task"/*/status 2>/dev/null || true; '
         "}; "
     )
     script = (
@@ -1492,24 +1873,33 @@ def _fetch_wcp_wakeup_raw(host: str, ssh_config: Path | None, *, window_s: float
 def _read_factory_reset_num(host: str, ssh_config: Path | None) -> dict[str, Any]:
     script = (
         f"{REMOTE_ENV}"
-        f"if [ -f {FACTORY_RESET_NUM_PATH} ] && [ ! -L {FACTORY_RESET_NUM_PATH} ]; then "
+        f"if [ ! -e {FACTORY_RESET_NUM_PATH} ] && [ ! -L {FACTORY_RESET_NUM_PATH} ]; then "
+        '  echo "EXISTS=0"; '
+        f"elif [ -f {FACTORY_RESET_NUM_PATH} ] && [ ! -L {FACTORY_RESET_NUM_PATH} ]; then "
         '  echo "EXISTS=1"; '
         f"  cat {FACTORY_RESET_NUM_PATH}; "
         "else "
-        '  echo "EXISTS=0"; '
+        '  echo "INVALID_TYPE"; '
         "fi"
     )
     rc, out, err = run_ssh(host, ssh_config, script, timeout=10.0)
     if rc != 0:
         raise SmokeError(f"failed to read factoryResetNum.txt (rc={rc}): {(err or out).strip()}")
-    lines = out.splitlines()
-    if not lines or lines[0].strip() == "EXISTS=0":
+    if "\n" in out:
+        header, raw_body = out.split("\n", 1)
+    else:
+        header, raw_body = out, ""
+    header_s = header.strip()
+    if header_s == "EXISTS=0":
         return {"exists": False, "raw": None, "value": 0}
-    raw_body = "\n".join(lines[1:]) + ("\n" if out.endswith("\n") else "")
-    stripped = raw_body.strip()
-    if not stripped.isdigit():
-        raise SmokeError(f"unexpected non-decimal factoryResetNum.txt: {raw_body!r}")
-    return {"exists": True, "raw": raw_body, "value": int(stripped)}
+    if header_s == "INVALID_TYPE":
+        raise SmokeError(f"refusing non-regular or symlink {FACTORY_RESET_NUM_PATH}")
+    if header_s != "EXISTS=1":
+        raise SmokeError(f"unexpected output reading factoryResetNum.txt: {out[:200]!r}")
+    if not FACTORY_RESET_NUM_RE.fullmatch(raw_body):
+        raise SmokeError(f"unexpected invalid factoryResetNum.txt content: {raw_body!r}")
+    digits = raw_body.rstrip("\r\n")
+    return {"exists": True, "raw": raw_body, "value": int(digits)}
 
 
 def _write_factory_reset_num(
@@ -1528,15 +1918,18 @@ def _write_factory_reset_num(
             )
         return
     assert value_text is not None
-    if not re.fullmatch(r"[0-9]{1,18}\r?\n?", value_text):
+    if not FACTORY_RESET_NUM_RE.fullmatch(value_text):
         raise SmokeError(f"refusing invalid factoryResetNum.txt value: {value_text!r}")
     q_val = shlex.quote(value_text)
     tmp_path = f"{FACTORY_RESET_NUM_PATH}.oc-smoke-tmp"
     script = (
         f"{REMOTE_ENV}set -eu; "
-        f"printf '%s' {q_val} > {tmp_path}; "
-        f"chmod 644 {tmp_path}; "
-        f"mv -f {tmp_path} {FACTORY_RESET_NUM_PATH}; "
+        f"tmp={shlex.quote(tmp_path)}; "
+        "trap 'rm -f \"$tmp\"' EXIT; "
+        "trap 'exit 1' HUP INT TERM; "
+        f"printf '%s' {q_val} > \"$tmp\"; "
+        'chmod 644 "$tmp"; '
+        f'mv -f "$tmp" {FACTORY_RESET_NUM_PATH}; '
         "sync"
     )
     rc, out, err = run_ssh(host, ssh_config, script, timeout=10.0)
@@ -1751,9 +2144,49 @@ def _run_factory_reset_stage(
     orig_config: dict[str, str],
     orig_state: dict[str, str],
     set_acc_state,
+    get_acc_state=None,
+    status_out: dict[str, Any] | None = None,
+    artifacts: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute optional #56 factoryResetNum.txt reconciliation test and restore original state."""
-    orig_fr = _read_factory_reset_num(host, ssh_config)
+    result = status_out if status_out is not None else {}
+
+    # B4 pre-flight guard: refuse --factory-reset if Developer Access is active or unreadable.
+    orig_access_raw = orig_state.get("SNAP_ACCESS", "").strip()
+    orig_acc_fields = orig_access_raw.split("|") if orig_access_raw else []
+    if len(orig_acc_fields) < 3 or orig_acc_fields[:3] != ["0", "0", "-"]:
+        msg = (
+            "refusing --factory-reset: Open Connect Developer Access must be disabled "
+            f"(expected '0|0|-|...', got SNAP_ACCESS={orig_access_raw!r}); "
+            "factory reset clears uart/ssh and permanently prunes imported keys"
+        )
+        result.clear()
+        result.update(
+            {
+                "ok": False,
+                "status": "fail",
+                "dirty": False,
+                "mutated_factory_reset_num": False,
+                "reason": msg,
+            }
+        )
+        raise SmokeError(msg)
+
+    try:
+        orig_fr = _read_factory_reset_num(host, ssh_config)
+    except (Exception, KeyboardInterrupt) as exc:
+        result.clear()
+        result.update(
+            {
+                "ok": False,
+                "status": "fail",
+                "dirty": False,
+                "mutated_factory_reset_num": False,
+                "reason": f"pre-flight factoryResetNum read failed ({type(exc).__name__}): {exc}",
+            }
+        )
+        raise
+
     snap_rc_raw = orig_state.get("SNAP_RESET_COUNT", "").strip()
     snap_rc = int(snap_rc_raw) if snap_rc_raw.isdigit() else 0
     target_rc = max(orig_fr["value"], snap_rc) + 1
@@ -1766,11 +2199,12 @@ def _run_factory_reset_stage(
         "orig_snap_reset_count": snap_rc,
         "orig_factory_reset_num": orig_fr,
         "incremented_factory_reset_num": target_rc,
-        "orig_access": orig_state.get("SNAP_ACCESS", "") or None,
+        "orig_access": orig_access_raw or None,
     }
-    (bundle_dir / "factory-reset-backup.json").write_text(
-        json.dumps(backup, indent=2) + "\n", encoding="utf-8"
-    )
+    backup_path = bundle_dir / "factory-reset-backup.json"
+    backup_path.write_text(json.dumps(backup, indent=2) + "\n", encoding="utf-8")
+    if artifacts is not None:
+        artifacts["factory_reset_backup"] = str(backup_path)
 
     reconciled_reasons: list[str] = []
     restore_steps: list[dict[str, Any]] = []
@@ -1780,11 +2214,14 @@ def _run_factory_reset_stage(
     reconciled_config: dict[str, str] | None = None
     reconciled_record: dict[str, Any] | None = None
     restored_config: dict[str, str] | None = None
+    post_rc_raw = ""
+    post_restore_rc_raw = ""
     mutated_fr_num = False
+    caught_exc: BaseException | None = None
 
     try:
-        _write_factory_reset_num(host, ssh_config, exists=True, value_text=f"{target_rc}\n")
         mutated_fr_num = True
+        _write_factory_reset_num(host, ssh_config, exists=True, value_text=f"{target_rc}\n")
 
         fr_boot = _perform_cold_acc_boot(
             acc_port=acc_port,
@@ -1797,6 +2234,16 @@ def _run_factory_reset_stage(
             owner=owner,
             set_acc_state=set_acc_state,
         )
+        if not fr_boot["listener"].get("ready"):
+            reconciled_reasons.append(
+                "post-factory-reset listener not ready: "
+                f"{fr_boot['listener'].get('reason') or 'unknown'}"
+            )
+        if not fr_boot["sleep_current_check"].get("ok"):
+            reconciled_reasons.append(
+                "factory-reset ACC-OFF sleep current check failed: "
+                f"{fr_boot['sleep_current_check'].get('reason') or 'unknown'}"
+            )
 
         post_state = _fetch_core_state(host, ssh_config)
         mounts_chk = parse_rootfs_mounts(post_state.get("MOUNTS", ""))
@@ -1832,13 +2279,25 @@ def _run_factory_reset_stage(
                 reconciled_reasons.append(
                     f"factory reset did not clear all optional toggles: {', '.join(non_zero)}"
                 )
+            non_default_svcs = [
+                f"{k}={v}"
+                for k, v in sorted(reconciled_config.items())
+                if k.startswith("service.") and v != "1"
+            ]
+            if non_default_svcs:
+                reconciled_reasons.append(
+                    f"factory reset did not restore stock service defaults: {', '.join(non_default_svcs)}"
+                )
         post_acc = post_state.get("SNAP_ACCESS", "").strip()
-        if post_acc:
-            acc_fields = post_acc.split("|")
-            if len(acc_fields) < 3 or acc_fields[:3] != ["0", "0", "-"]:
-                reconciled_reasons.append(f"factory reset did not reset access: {post_acc!r}")
+        post_acc_fields = post_acc.split("|") if post_acc else []
+        if len(post_acc_fields) < 3 or post_acc_fields[:3] != ["0", "0", "-"]:
+            reconciled_reasons.append(f"factory reset did not reset access: {post_acc!r}")
+    except BaseException as exc:
+        caught_exc = exc
+        raise
     finally:
         # Always attempt clean restore of factoryResetNum.txt and original OC2 settings!
+        phase1_connected = False
         if mutated_fr_num:
             try:
                 _write_factory_reset_num(
@@ -1848,22 +2307,65 @@ def _run_factory_reset_stage(
                     value_text=orig_fr["raw"],
                 )
                 verify_fr = _read_factory_reset_num(host, ssh_config)
+                phase1_connected = True
                 fr_num_restored = (
                     verify_fr["exists"] == orig_fr["exists"]
                     and verify_fr["value"] == orig_fr["value"]
+                    and verify_fr["raw"] == orig_fr["raw"]
                 )
-            except Exception as exc:
-                reconciled_reasons.append(f"factoryResetNum restore failed: {exc}")
+                if not fr_num_restored:
+                    reconciled_reasons.append(
+                        f"factoryResetNum verification mismatch after restore: got {verify_fr!r}, "
+                        f"expected {orig_fr!r}"
+                    )
+            except (Exception, KeyboardInterrupt) as exc:
+                reconciled_reasons.append(
+                    f"factoryResetNum restore failed ({type(exc).__name__}): {exc}"
+                )
+
+        if mutated_fr_num and (reconciled_record is None or reconciled_config is None):
+            acc_now = get_acc_state() if get_acc_state is not None else "unknown"
+            if phase1_connected or acc_now != "off":
+                try:
+                    probe_state = _fetch_core_state(host, ssh_config)
+                    probe_rec = parse_oc_record(probe_state.get("RECORD", ""))
+                    probe_cfg = parse_oc2_config(probe_state.get("SNAP_CONFIG", ""))
+                    reconciled_record = probe_rec
+                    reconciled_config = probe_cfg
+                    probe_rc = probe_state.get("SNAP_RESET_COUNT", "").strip()
+                    if probe_rc:
+                        post_rc_raw = probe_rc
+                except (Exception, KeyboardInterrupt) as exc:
+                    reconciled_reasons.append(
+                        f"post-interrupt core state probe failed ({type(exc).__name__}): {exc}"
+                    )
+            else:
+                reconciled_reasons.append(
+                    "skipped config restore probe because ACC is off (CMU unreachable)"
+                )
 
         if reconciled_record is not None and reconciled_config is not None:
+            mutating_set_in_flight = False
             try:
                 plan = factory_reset_restore_plan(orig_config, reconciled_config)
                 cur_rev = reconciled_record["current"]
                 for api_key, cur_val, want_val in plan:
+                    mutating_set_in_flight = True
                     rc_s, out_s, err_s = _post_control_over_ssh(
-                        host, ssh_config, f"{cur_rev}|set|{api_key}|{cur_val}|{want_val}"
+                        host,
+                        ssh_config,
+                        f"{cur_rev}|set|{api_key}|{cur_val}|{want_val}",
+                        timeout=FACTORY_RESET_CONTROL_TIMEOUT,
                     )
+                    mutating_set_in_flight = False
                     if rc_s != 0:
+                        if rc_s in (124, 143, 28):
+                            try:
+                                _wait_for_oc_lock_clear(
+                                    host, ssh_config, timeout=LOCK_CLEAR_WAIT_SECONDS
+                                )
+                            except (Exception, KeyboardInterrupt):
+                                pass
                         raise SmokeError(
                             f"POST /control set {api_key} failed (rc={rc_s}): {(err_s or out_s).strip()[:200]}"
                         )
@@ -1888,39 +2390,82 @@ def _run_factory_reset_stage(
                     )
 
                 after_restore = _fetch_core_state(host, ssh_config)
+                restored_rc_raw = after_restore.get("SNAP_RESET_COUNT", "").strip()
+                if restored_rc_raw:
+                    post_restore_rc_raw = restored_rc_raw
                 restored_config = parse_oc2_config(after_restore.get("SNAP_CONFIG", ""))
                 mismatches = []
                 for k in sorted(set(orig_config) | set(restored_config)):
-                    if k in ("metadata", "nvram", "package", "service-ids"):
+                    if k in ("metadata", "package", "service-ids"):
                         continue
-                    if orig_config.get(k, "0") != restored_config.get(k, "0"):
+                    default_v = "0" if k in OC2_TOGGLE_KEYS else None
+                    if orig_config.get(k, default_v) != restored_config.get(k, default_v):
                         mismatches.append(
-                            f"{k}:{restored_config.get(k, '0')}!={orig_config.get(k, '0')}"
+                            f"{k}:{restored_config.get(k, default_v)}!={orig_config.get(k, default_v)}"
                         )
                 if mismatches:
                     reconciled_reasons.append(f"restored config mismatch: {', '.join(mismatches)}")
                 else:
                     restore_ok = True
-            except Exception as exc:
-                reconciled_reasons.append(f"config restore failed: {exc}")
+            except (Exception, KeyboardInterrupt) as exc:
+                if mutating_set_in_flight:
+                    try:
+                        _wait_for_oc_lock_clear(host, ssh_config, timeout=LOCK_CLEAR_WAIT_SECONDS)
+                    except (Exception, KeyboardInterrupt):
+                        pass
+                reconciled_reasons.append(f"config restore failed ({type(exc).__name__}): {exc}")
+        elif mutated_fr_num:
+            reconciled_reasons.append(
+                "config restore did not run: reconciled record/config unavailable"
+            )
 
-    ok = not reconciled_reasons and fr_num_restored and restore_ok
-    return {
-        "ok": ok,
-        "status": "pass" if ok else "fail",
-        "orig_factory_reset_num": orig_fr["value"],
-        "orig_factory_reset_existed": orig_fr["exists"],
-        "incremented_to": target_rc,
-        "boot_id": fr_boot["boot_id"] if fr_boot else None,
-        "reconciled_snapshot": reconciled_record["current"] if reconciled_record else None,
-        "factory_reset_num_restored": fr_num_restored,
-        "config_restored": restore_ok,
-        "restore_step_count": len(restore_steps),
-        "restore_steps": restore_steps,
-        "next_boot_applies_restored_config": restore_ok,
-        "dps_samples": fr_boot["dps_samples"] if fr_boot else [],
-        **({"reason": "; ".join(reconciled_reasons)} if reconciled_reasons else {}),
-    }
+        dirty = mutated_fr_num and (not fr_num_restored or not restore_ok)
+        all_reasons = list(reconciled_reasons)
+        if caught_exc is not None:
+            all_reasons.insert(0, f"stage aborted ({type(caught_exc).__name__}): {caught_exc}")
+        ok = caught_exc is None and not all_reasons and fr_num_restored and restore_ok
+        rc_text = post_restore_rc_raw or post_rc_raw
+        snap_rc_after: int | str | None
+        if rc_text and rc_text.isdigit():
+            snap_rc_after = int(rc_text)
+        elif rc_text:
+            snap_rc_after = rc_text
+        else:
+            snap_rc_after = None
+
+        result.clear()
+        result.update(
+            {
+                "ok": ok,
+                "status": "pass" if ok else "fail",
+                "dirty": dirty,
+                "mutated_factory_reset_num": mutated_fr_num,
+                "backup_path": str(backup_path),
+                "orig_factory_reset_num": orig_fr["value"],
+                "orig_factory_reset_existed": orig_fr["exists"],
+                "incremented_to": target_rc,
+                "snapshot_reset_count_before": snap_rc,
+                "snapshot_reset_count_after": snap_rc_after,
+                "snapshot_reset_count_note": (
+                    f"factoryResetNum.txt restored to {orig_fr['value']} "
+                    f"(existed={orig_fr['exists']}); active snapshot reset-count remains at "
+                    f"{snap_rc_after if snap_rc_after is not None else target_rc} until reinstall"
+                ),
+                "boot_id": fr_boot["boot_id"] if fr_boot else None,
+                "listener": fr_boot["listener"] if fr_boot else None,
+                "sleep_current_check": fr_boot["sleep_current_check"] if fr_boot else None,
+                "reconciled_snapshot": reconciled_record["current"] if reconciled_record else None,
+                "factory_reset_num_restored": fr_num_restored,
+                "config_restored": restore_ok,
+                "restore_step_count": len(restore_steps),
+                "restore_steps": restore_steps,
+                "next_boot_applies_restored_config": restore_ok,
+                "dps_samples": fr_boot["dps_samples"] if fr_boot else [],
+                **({"reason": "; ".join(all_reasons)} if all_reasons else {}),
+            }
+        )
+
+    return result
 
 
 def _resolve_ssh_config(explicit: Path | None) -> Path | None:
@@ -1969,14 +2514,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
         parents=[common],
     )
-    parser.add_argument(
+    src_group = parser.add_mutually_exclusive_group()
+    src_group.add_argument(
         "--zip",
         dest="zip_path",
         type=Path,
         default=None,
-        help="path to release USB zip (required unless --skip-install is passed)",
+        help="path to release USB zip (mutually exclusive with --skip-install)",
     )
-    parser.add_argument(
+    src_group.add_argument(
         "--skip-install",
         action="store_true",
         help="skip staging/installing a release zip and verify the already-installed CMU",
@@ -2151,6 +2697,8 @@ def smoke_main(argv: list[str] | None = None) -> int:
 
     if args.bundle is None:
         parser.error("--live requires --bundle")
+    if args.bundle.is_symlink():
+        parser.error(f"bundle path must not be a symlink: {args.bundle}")
     if args.bundle.exists():
         if not args.bundle.is_dir():
             parser.error(f"bundle path exists and is not a directory: {args.bundle}")
@@ -2226,14 +2774,24 @@ def smoke_main(argv: list[str] | None = None) -> int:
             owner=args.owner,
             set_acc_state=_set_acc_state,
         )
+        listener_ready = bool(boot_info["listener"].get("ready"))
+        cold_boot_reason = (
+            None
+            if listener_ready
+            else (
+                boot_info["listener"].get("reason")
+                or "Open Connect listener not ready after cold boot"
+            )
+        )
         checks["cold_boot"] = {
-            "ok": True,
-            "status": "pass",
+            "ok": listener_ready,
+            "status": "pass" if listener_ready else "fail",
             "prev_boot_id": boot_info["prev_boot_id"],
             "boot_id": boot_info["boot_id"],
             "ssh_wait_s": boot_info["ssh_wait_s"],
             "clock_sync": boot_info["clock_sync"],
             "listener": boot_info["listener"],
+            **({"reason": cold_boot_reason} if cold_boot_reason else {}),
         }
         checks["sleep_current"] = boot_info["sleep_current_check"]
         power_telemetry["cold_boot_off_samples"] = boot_info["dps_samples"]
@@ -2258,25 +2816,25 @@ def smoke_main(argv: list[str] | None = None) -> int:
             required=wireless_tuning_expected(active_config),
         )
 
-        maps_raw = _fetch_mapped_sos_raw(host, ssh_cfg)
-        checks["mapped_sos"] = parse_mapped_sos(maps_raw, config=active_config)
+        checks["mapped_sos"] = _poll_mapped_sos(
+            host, ssh_cfg, config=active_config, timeout=DEFAULT_MAPS_WAIT_SECONDS
+        )
 
         ignition_raw = _fetch_ignition_raw(host, ssh_cfg)
         checks["ignition"] = parse_ignition_status(ignition_raw)
 
-        aa_wl_on = core_state.get("AA_WIRELESS_ON", "").strip() == "1"
-        rc_ctl, out_ctl, err_ctl = _post_control_over_ssh(host, ssh_cfg, "-|aa|transport|-|-")
-        if rc_ctl != 0:
-            checks["control_aa_transport"] = {
-                "ok": False,
-                "status": "fail",
-                "aa_wireless_enabled": aa_wl_on,
-                "rc": rc_ctl,
-                "reason": f"POST /control failed (rc={rc_ctl}): {(err_ctl or out_ctl).strip()[:300]}",
-            }
+        if active_config is None:
+            checks["control_aa_transport"] = evaluate_control_aa_transport(
+                None, core_state.get("AA_WIRELESS_ON", ""), 0, "", ""
+            )
         else:
-            checks["control_aa_transport"] = parse_control_response(
-                out_ctl, aa_wireless_enabled=aa_wl_on
+            rc_ctl, out_ctl, err_ctl = _post_control_over_ssh(host, ssh_cfg, "-|aa|transport|-|-")
+            checks["control_aa_transport"] = evaluate_control_aa_transport(
+                active_config,
+                core_state.get("AA_WIRELESS_ON", ""),
+                rc_ctl,
+                out_ctl,
+                err_ctl,
             )
 
         # Stage 4: session.sh --diag-body (diag_rc=0, err_bytes=0).
@@ -2307,8 +2865,17 @@ def smoke_main(argv: list[str] | None = None) -> int:
 
         # Stage 5: Optional --check-wcp L_jciCARPLAY wakeup-rate check.
         if args.check_wcp:
+            ctl_resp = checks.get("control_aa_transport", {}).get("response")
+            aa_wl_active = bool(
+                isinstance(ctl_resp, dict)
+                and ctl_resp.get("ok") is True
+                and ctl_resp.get("active") is True
+                and ctl_resp.get("transport") == "wireless"
+            )
             wcp_raw = _fetch_wcp_wakeup_raw(host, ssh_cfg, window_s=args.wcp_seconds)
-            checks["wcp_wakeup_rate"] = parse_wcp_wakeup_sample(wcp_raw, max_hz=args.wcp_max_hz)
+            checks["wcp_wakeup_rate"] = parse_wcp_wakeup_sample(
+                wcp_raw, max_hz=args.wcp_max_hz, aa_wireless_active=aa_wl_active
+            )
 
         # Stage 6: Optional --snap-cam serialized webcam snapshot.
         if args.snap_cam:
@@ -2331,10 +2898,14 @@ def smoke_main(argv: list[str] | None = None) -> int:
                 checks["factory_reset"] = {
                     "ok": False,
                     "status": "fail",
+                    "dirty": False,
+                    "mutated_factory_reset_num": False,
                     "reason": "cannot run --factory-reset without valid initial record/config",
                 }
             else:
-                checks["factory_reset"] = _run_factory_reset_stage(
+                fr_status: dict[str, Any] = {}
+                checks["factory_reset"] = fr_status
+                _run_factory_reset_stage(
                     host=host,
                     ssh_config=ssh_cfg,
                     acc_port=acc_port,
@@ -2348,12 +2919,10 @@ def smoke_main(argv: list[str] | None = None) -> int:
                     orig_config=active_config,
                     orig_state=core_state,
                     set_acc_state=_set_acc_state,
+                    get_acc_state=lambda: acc_state,
+                    status_out=fr_status,
+                    artifacts=artifacts,
                 )
-                if checks["factory_reset"].get("dps_samples"):
-                    power_telemetry["factory_reset_off_samples"] = checks["factory_reset"].pop(
-                        "dps_samples"
-                    )
-                artifacts["factory_reset_backup"] = str(bundle_dir / "factory-reset-backup.json")
 
         all_passed = all(bool(c.get("ok")) for c in checks.values())
         outcome = "passed" if all_passed else "failed"
@@ -2367,12 +2936,23 @@ def smoke_main(argv: list[str] | None = None) -> int:
         error_msg = f"{type(exc).__name__}: {exc}"
         exit_code = 1
     finally:
+        fr_entry = checks.get("factory_reset")
+        if isinstance(fr_entry, dict):
+            fr_dps = fr_entry.pop("dps_samples", None)
+            if fr_dps:
+                power_telemetry["factory_reset_off_samples"] = fr_dps
+        factory_reset_dirty = bool(isinstance(fr_entry, dict) and fr_entry.get("dirty"))
+        if factory_reset_dirty:
+            outcome = "unknown"
+            exit_code = 2
+
         try:
             if not args.keep_acc_on and acc_port is not None:
                 if acc_state == "off":
                     acc_restored_off = True
                     acc_left_on = False
                 else:
+                    cleanup_prev_sigterm = signal.signal(signal.SIGTERM, signal.SIG_IGN)
                     try:
                         send_relay_state(acc_port, False)
                         acc_state = "off"
@@ -2384,6 +2964,8 @@ def smoke_main(argv: list[str] | None = None) -> int:
                         acc_cleanup_error = f"{type(exc).__name__}: {exc}"
                         outcome = "unknown"
                         exit_code = 2
+                    finally:
+                        signal.signal(signal.SIGTERM, cleanup_prev_sigterm)
             elif args.keep_acc_on:
                 acc_left_on = acc_state != "off"
         finally:
@@ -2412,6 +2994,7 @@ def smoke_main(argv: list[str] | None = None) -> int:
             "acc_restored_off": acc_restored_off,
             "acc_left_on": acc_left_on,
             "acc_cleanup_error": acc_cleanup_error,
+            "factory_reset_dirty": factory_reset_dirty,
             "error": error_msg,
             "failed_checks": [k for k, v in checks.items() if not v.get("ok")],
             "skipped_checks": [k for k, v in checks.items() if v.get("status") == "skipped"],

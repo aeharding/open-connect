@@ -1,6 +1,6 @@
 # Android Auto
 
-Control Mazda’s built-in Android Auto support, plus wireless connection, touchscreen input, and HUD directions.
+Control Mazda’s built-in Android Auto support, plus wireless connection, touchscreen input, display density, and HUD directions.
 
 <dl class="oc-spec">
   <div>
@@ -61,6 +61,16 @@ Bench-verified on **74.00.324A NA** (with Wireless CarPlay both on and off) for 
 Default **On**. Mazda normally limits Android Auto to the Commander Dial; turning this on enables tap, drag, and pinch-to-zoom whenever Android Auto is on screen.
 
 It follows your [Touchscreen](touchscreen.md) setting (**Factory behavior** locks touch while moving, **Always enabled** and **Always enabled (menus & nav)** keep touch active while driving, and **Always disabled** turns touch off). Turning it off restores Commander-only control after restart.
+
+## Display density
+
+Default **Factory (141 DPI)**. Adjusts the logical display density reported to your Android phone while keeping Mazda’s native `800×480` video stream and physical touch coordinates unchanged:
+
+- **Factory (141 DPI)** (`Factory`) — stock Mazda scaling.
+- **Compact (120 DPI)** (`120 DPI`) — fits more map, sidebar, and Coolwalk layout content on screen with slightly smaller controls.
+- **Extra compact (110 DPI)** (`110 DPI`) — tightest UI layout for maximum map area.
+
+Disabled while **Android Auto** is off. Applies after [Apply changes](apply-changes.md) or on the next full startup. Stock `aap_service` `<density>` parsing was verified on **74.00.324A NA** and XML splicing is offline/host-verified; live phone projection and real-car testing remain pending.
 
 ## HUD navigation
 

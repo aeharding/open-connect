@@ -71,6 +71,7 @@ class NativePreferences(unittest.TestCase):
             if line and not line.startswith("#")
         ]
         entries = {
+            "aa-density": "0",
             "aa-touch": "0",
             "aa-wireless": "0",
             "base": "0",
@@ -117,12 +118,13 @@ class NativePreferences(unittest.TestCase):
         self.assertEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=2")), 0)
         self.assertEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=3")), 0)
         self.assertNotEqual(self.decode(self.fresh().replace(b"touch=1", b"touch=4")), 0)
-        for index in range(12):
+        for index in range(10):
             self.catalog += (
                 f"z{index:02d}-long-service-name|Service|1|leaf{index}|Load.|Stop.\n".encode()
             )
         config = self.fresh()
         self.assertGreater(len(config), 256)
+        self.assertLess(len(config), 1024)
         self.assertEqual(self.decode(config), 0)
         self.assertNotEqual(
             self.decode(config.replace(b"service.z00-long-service-name=1\n", b"")), 0
@@ -131,6 +133,7 @@ class NativePreferences(unittest.TestCase):
     def test_malformed_config_refuses_before_selection(self):
         config = self.fresh()
         for opt_k in (
+            b"aa-density",
             b"aa-touch",
             b"aa-wireless",
             b"carplay-autoshow",
@@ -139,7 +142,13 @@ class NativePreferences(unittest.TestCase):
         ):
             self.assertEqual(self.decode(config.replace(opt_k + b"=0", opt_k + b"=1")), 0)
             self.assertEqual(self.decode(config.replace(opt_k + b"=0\n", b"")), 0)
+        self.assertEqual(self.decode(config.replace(b"aa-density=0", b"aa-density=2")), 0)
         for changed in (
+            config.replace(b"aa-density=0", b"aa-density=3"),
+            config.replace(b"aa-density=0", b"aa-density=120"),
+            config.replace(b"aa-density=0", b"aa-density=01"),
+            config.replace(b"aa-density=0", b"aa-density=0\naa-density=1"),
+            config.replace(b"aa-density=0\naa-touch=0\n", b"aa-touch=0\naa-density=0\n"),
             config.replace(b"aa-touch=0", b"aa-touch=2"),
             config.replace(b"aa-touch=0", b"aa-touch=01"),
             config.replace(b"aa-touch=0", b"aa-touch=0\naa-touch=1"),

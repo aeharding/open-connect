@@ -100,6 +100,7 @@ OC2_OPTIONAL_BIT_KEYS = frozenset(
 )
 OC2_RESERVED_SERVICE_IDS = frozenset(
     {
+        "aa-density",
         "aa-touch",
         "aa-wireless",
         "hud-nav",
@@ -148,6 +149,7 @@ OC2_TOGGLE_KEYS: tuple[str, ...] = (
     "touch",
     "warning",
     "wireless",
+    "aa-density",
     "aa-touch",
     "aa-wireless",
     "carplay-autoshow",
@@ -696,6 +698,9 @@ def parse_oc2_config(text: str) -> dict[str, str]:
         elif key == "prefer-wireless":
             if val not in ("0", "1", "2"):
                 raise SmokeError(f"invalid OC2 prefer-wireless value: {val!r}")
+        elif key == "aa-density":
+            if val not in ("0", "1", "2"):
+                raise SmokeError(f"invalid OC2 aa-density value: {val!r}")
         elif key == "nvram":
             if val not in ("absent", "enable", "disable"):
                 raise SmokeError(f"invalid OC2 nvram value: {val!r}")
@@ -743,13 +748,14 @@ def expected_so_requirements(config: dict[str, str] | None) -> dict[str, bool]:
     aa_svc = config.get("service.android-auto", "1") != "0"
     aa_t = config.get("aa-touch") == "1" and aa_svc
     aa_w = config.get("aa-wireless") == "1" and aa_svc
+    aa_d = config.get("aa-density", "0") in ("1", "2") and aa_svc
     aa_h = hud and aa_svc
     aa_dlg = warn and aa_svc
     pw = config.get("prefer-wireless", "0")
 
     return {
         "carplay_dialog": bool(warn or hud or t3 or cp_w),
-        "aa": bool(aa_t or aa_w or aa_h or aa_dlg),
+        "aa": bool(aa_t or aa_w or aa_d or aa_h or aa_dlg),
         "usbmgr": bool((pw == "1" and (cp_w or aa_w)) or pw == "2"),
     }
 

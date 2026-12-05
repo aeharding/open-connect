@@ -33,7 +33,7 @@ typedef struct { char *key, *path, *digest; OcMeta meta; int absent, used; } OcI
 #define OC_DATA "tmp/mnt/data_persist/open-connect"
 #define OC_RAM "tmp/open-connect"
 enum { OC_SLOW=95, OC_STOCK=2, OC_REFUSE=1, OC_MEMBERS=128 };
-enum { OC_GC_MAX=4 };
+enum { OC_GC_MAX=4, OC_CONFIG_FLAGS=20, OC_PRESET_SVC_CHANGED=(1u<<30) };
 
 typedef struct { char *name, *digest; } OcMember;
 typedef struct { OcMember rows[OC_MEMBERS]; unsigned count; } OcManifest;
@@ -52,7 +52,7 @@ typedef struct {
     char current_manifest[4096], base_manifest[4096], package_manifest[8192], composed_manifest[4096], composed_digest[65];
     char dependencies[24576], plan_text[OC_PLAN_LIMIT+1], scratch[32768];
     char *plugins; /* Reuse parsed dependency storage after coverage checks. */
-    char *record_fields[13], *flags[19], *access_fields[6], *base_flags[19], *base_access_fields[6];
+    char *record_fields[13], *flags[OC_CONFIG_FLAGS], *access_fields[6], *base_flags[OC_CONFIG_FLAGS], *base_access_fields[6];
     OcManifest current, base, pkg, composition;
     OcInput inputs[OC_PLAN_ROWS];
     unsigned input_count;
@@ -214,6 +214,7 @@ typedef struct {
 } OcCatalog;
 typedef struct {
     int is_oc2;
+    int has_aa_density;
     int has_aa_touch;
     int has_aa_wireless;
     int has_autoshow;
@@ -224,7 +225,7 @@ typedef struct {
     int has_hold_scroll;
     int has_hud_nav;
     int has_prefer_wireless;
-    char *package, *touch, *warning, *nvram, *metadata, *base, *wireless, *aa_touch, *aa_wireless, *aa_svc, *autoshow, *carplay_enhanced, *carplay_hd, *source_order, *menu_loop, *hold_scroll, *hud_nav, *prefer_wireless, *pandora;
+    char *package, *touch, *warning, *nvram, *metadata, *base, *wireless, *aa_density, *aa_touch, *aa_wireless, *aa_svc, *autoshow, *carplay_enhanced, *carplay_hd, *source_order, *menu_loop, *hold_scroll, *hud_nav, *prefer_wireless, *pandora;
     char *svc_ids[16];
     char *svc_vals[16];
     unsigned svc_count;
@@ -232,6 +233,7 @@ typedef struct {
 int oc_bit(const char *p);
 int oc_touch_mode(const char *p);
 int oc_usb_policy(const char *p);
+int oc_aa_density_mode(const char *p);
 int oc_touch_unlocks_lvds(const char *p);
 int oc_nvram_value(const char *p);
 int oc_metadata_mode(const char *text, unsigned *mode, unsigned *uid, unsigned *gid);

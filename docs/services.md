@@ -23,7 +23,7 @@ Open **<span class="oc-nav-path" data-walkthrough="phone-connections">Mazda Sett
 
 ### Android Auto
 
-[Android Auto](android-auto.md) (default **On**) manages built-in Android Auto, Wireless Android Auto, USB phone projection, Touchscreen, and HUD navigation.
+[Android Auto](android-auto.md) (default **On**) manages built-in Android Auto, Wireless Android Auto, USB phone projection, Touchscreen, Display density, and HUD navigation.
 
 ## Audio sources
 

@@ -52,6 +52,7 @@ Open Connect sits just above **About** in Mazda’s System menu:
     - [Wireless Android Auto](android-auto.md#wireless-android-auto) — <span class="oc-default oc-default--off">Off</span>; connects over Mazda’s built-in Bluetooth and Wi-Fi.
     - [USB phone projection](prefer-wireless.md) — <span class="oc-default oc-default--off">Wired</span> (**Wired priority**, shared with **Apple CarPlay**).
     - [Touchscreen](android-auto.md#android-auto-touchscreen) — <span class="oc-default oc-default--on">On</span>; enables multi-touch inside Android Auto.
+    - [Display density](android-auto.md#display-density) — <span class="oc-default oc-default--off">Factory</span> (**Factory (141 DPI)**); choose **Compact (120 DPI)** (`120 DPI`) or **Extra compact (110 DPI)** (`110 DPI`) to fit more UI on screen at native `800×480`.
     - [HUD navigation](hud-navigation.md) — <span class="oc-default oc-default--off">Off</span> (shared with **Apple CarPlay**).
 6. **Audio sources**:
     - [Source order](source-order.md) — <span class="oc-default oc-default--off">Factory</span> (**Factory order**); choose **Phone & media first** (**Phone first**).

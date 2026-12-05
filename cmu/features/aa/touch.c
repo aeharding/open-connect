@@ -17,11 +17,13 @@
  *    aap_stop_session, aap_destroy_session).
  *
  * 1. aap_create_session:
- *    Splices <touch_screen> (use_internally=FALSE, CAPACITIVE) into a private
- *    RAM copy of /etc/aap_system_attributes*.xml so aap_service advertises
- *    capacitive touch to the phone without spawning an unfocused reader thread.
+ *    Splices <touch_screen> (use_internally=FALSE, CAPACITIVE), optional HUD
+ *    <navigation> subscription, and optional <resolution><density> override
+ *    (120/110 DPI via /tmp/open-connect/feature/aa-density) into a private RAM
+ *    copy of /etc/aap_system_attributes*.xml so aap_service advertises them to
+ *    the phone without /etc bind mounts or spawning an unfocused reader thread.
  *    Starts our dedicated evdev Type-B multi-touch reader thread on
- *    /dev/input/filtered-touchscreen0.
+ *    /dev/input/filtered-touchscreen0 when aa-touch.on is staged.
  *
  * 2. aap_send_stream_focus_state / aap_stop_session:
  *    Tracks AAP_STREAM_VIDEO (0x0a00) focus transitions (0x907 projected vs
@@ -285,6 +287,7 @@ static oc_mutex_t g_diag_lock;
 static oc_mutex_t g_lock;
 static int g_sync_state; /* 0 = uninit, 1 = initing, 2 = ready */
 static int g_touch_enabled; /* 0 = unchecked, 1 = disabled, 2 = enabled */
+static int g_density_mode; /* 0 = unchecked, 1 = disabled, 2 = 120, 3 = 110 */
 
 static void *g_session;
 static int g_video_focus;
@@ -435,15 +438,20 @@ int oc_aa_write_atomic_file(const char *tmp_path, const char *dst_path,
 #define str_len  oc_aa_strlen
 #define str_eq   oc_aa_streq
 
+#ifdef OC_AA_TOUCH_HOST_TEST
+#ifdef OC_AA_HUD_HOST_TEST
+extern int mock_touch_enabled(void);
+#else
+__attribute__((weak)) int mock_touch_enabled(void) { return 1; }
+#endif
+__attribute__((weak)) const char *mock_aa_density_dpi(void) { return NULL; }
+__attribute__((weak)) const char *mock_aa_density_flag_path(void) { return NULL; }
+#endif
+
 static int touch_enabled(void) {
 #ifdef OC_AA_TOUCH_HOST_TEST
     (void)g_touch_enabled;
-#ifdef OC_AA_HUD_HOST_TEST
-    extern int mock_touch_enabled(void);
     return mock_touch_enabled();
-#else
-    return 1;
-#endif
 #else
     int s = __atomic_load_n(&g_touch_enabled, __ATOMIC_ACQUIRE);
     if (s != 0) return s == 2;
@@ -456,6 +464,58 @@ static int touch_enabled(void) {
     }
     __atomic_store_n(&g_touch_enabled, 1, __ATOMIC_RELEASE);
     return 0;
+#endif
+}
+
+static int parse_aa_density_dpi(const char *s, size_t n) {
+    if (n == 4u && s[3] == '\n') n = 3u;
+    if (n != 3u) return 0;
+    if (s[0] == '1' && s[1] == '2' && s[2] == '0') return 120;
+    if (s[0] == '1' && s[1] == '1' && s[2] == '0') return 110;
+    return 0;
+}
+
+static int read_aa_density_file(const char *path) {
+    int fd = open(path, OC_O_RDONLY | OC_O_NOFOLLOW | OC_O_NONBLOCK | OC_O_CLOEXEC, 0);
+    if (fd < 0) return 0;
+    char buf[16];
+    zero_mem(buf, sizeof(buf));
+    size_t total = 0;
+    int ok = 1;
+    for (;;) {
+        if (total >= sizeof(buf)) {
+            ok = 0;
+            break;
+        }
+        oc_ssize_t r = read(fd, buf + total, sizeof(buf) - total);
+        if (r < 0) {
+            if (OC_ERRNO == OC_EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (r == 0) break;
+        total += (size_t)r;
+    }
+    if (close(fd) < 0) ok = 0;
+    return ok ? parse_aa_density_dpi(buf, total) : 0;
+}
+
+static int aa_density_dpi(void) {
+#ifdef OC_AA_TOUCH_HOST_TEST
+    (void)g_density_mode;
+    const char *flag_path = mock_aa_density_flag_path();
+    if (flag_path) return read_aa_density_file(flag_path);
+    const char *s = mock_aa_density_dpi();
+    if (!s) return 0;
+    return parse_aa_density_dpi(s, str_len(s));
+#else
+    int s = __atomic_load_n(&g_density_mode, __ATOMIC_ACQUIRE);
+    if (s != 0) return s == 2 ? 120 : (s == 3 ? 110 : 0);
+    static const char kFlag[] = "/tmp/open-connect/feature/aa-density";
+    int dpi = read_aa_density_file(kFlag);
+    int mode = (dpi == 120) ? 2 : ((dpi == 110) ? 3 : 1);
+    __atomic_store_n(&g_density_mode, mode, __ATOMIC_RELEASE);
+    return dpi;
 #endif
 }
 
@@ -784,7 +844,8 @@ static int write_all_fd(int fd, const char *buf, size_t len) {
  * aap_create_session (stock WCP/UCP XML files are ~3.6 KiB).
  */
 __attribute__((noinline))
-static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_hud) {
+static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_hud,
+                                  int density_dpi) {
     static const char kStockWcp[] = "/etc/aap_system_attributes.xml";
     static const char kStockUcp[] = "/etc/aap_system_attributes_UCP.xml";
     static const char kAnchor[] = "<input_devices>";
@@ -803,8 +864,14 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
         "                <cluster_type>ENUM</cluster_type>\n"
         "                <min_interval>500</min_interval>\n"
         "            </navigation>";
+    static const char kResOpen[] = "<resolution>";
+    static const char kResClose[] = "</resolution>";
+    static const char kDensOpen[] = "<density>";
+    static const char kDensClose[] = "</density>";
+    static const char kDens120[] = "<density>120</density>";
+    static const char kDens110[] = "<density>110</density>";
 
-    if (!orig_path || (!add_touch && !add_hud)) return orig_path;
+    if (!orig_path || (!add_touch && !add_hud && !density_dpi)) return orig_path;
 #ifdef OC_AA_TOUCH_HOST_TEST
     if (!mock_xml_in_allowed(orig_path)) return orig_path;
     const char *dst_path = mock_xml_out_path();
@@ -844,10 +911,10 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
         return orig_path;
     }
 
-    size_t s_start[2] = {0, 0};
-    size_t s_end[2] = {0, 0};
-    const char *s_rep[2] = {NULL, NULL};
-    size_t s_rlen[2] = {0, 0};
+    size_t s_start[4] = {0, 0, 0, 0};
+    size_t s_end[4] = {0, 0, 0, 0};
+    const char *s_rep[4] = {NULL, NULL, NULL, NULL};
+    size_t s_rlen[4] = {0, 0, 0, 0};
     int n_edits = 0;
 
     if (add_touch && !find_xml_sub(buf, total, kTouchTag)) {
@@ -875,19 +942,55 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
             }
         }
     }
+    if (density_dpi == 120 || density_dpi == 110) {
+        const char *rs = find_xml_sub(buf, total, kResOpen);
+        if (rs) {
+            size_t roff = (size_t)(rs - buf) + str_len(kResOpen);
+            const char *re = find_xml_sub(buf + roff, total - roff, kResClose);
+            if (re) {
+                size_t rlen = (size_t)(re - (buf + roff));
+                const char *ds = find_xml_sub(buf + roff, rlen, kDensOpen);
+                if (ds) {
+                    size_t doff = (size_t)(ds - buf);
+                    size_t drem = (size_t)(re - ds);
+                    const char *de = find_xml_sub(ds, drem, kDensClose);
+                    if (de) {
+                        const char *rep = (density_dpi == 120) ? kDens120 : kDens110;
+                        s_start[n_edits] = doff;
+                        s_end[n_edits] = (size_t)(de - buf) + str_len(kDensClose);
+                        s_rep[n_edits] = rep;
+                        s_rlen[n_edits] = str_len(rep);
+                        ++n_edits;
+                    }
+                }
+            }
+        }
+    }
 
     if (n_edits == 0) {
         return orig_path;
     }
-    /* Order edits ascending and reject any overlap. */
-    if (n_edits == 2 && s_start[1] < s_start[0]) {
-        size_t ts = s_start[0], te = s_end[0], tl = s_rlen[0];
-        const char *tr = s_rep[0];
-        s_start[0] = s_start[1]; s_end[0] = s_end[1]; s_rep[0] = s_rep[1]; s_rlen[0] = s_rlen[1];
-        s_start[1] = ts; s_end[1] = te; s_rep[1] = tr; s_rlen[1] = tl;
+    /* Order edits ascending by start offset and reject any overlap. */
+    for (int i = 1; i < n_edits; ++i) {
+        size_t ks = s_start[i], ke = s_end[i], kl = s_rlen[i];
+        const char *kr = s_rep[i];
+        int j = i - 1;
+        while (j >= 0 && s_start[j] > ks) {
+            s_start[j + 1] = s_start[j];
+            s_end[j + 1] = s_end[j];
+            s_rep[j + 1] = s_rep[j];
+            s_rlen[j + 1] = s_rlen[j];
+            --j;
+        }
+        s_start[j + 1] = ks;
+        s_end[j + 1] = ke;
+        s_rep[j + 1] = kr;
+        s_rlen[j + 1] = kl;
     }
-    if (n_edits == 2 && s_end[0] > s_start[1]) {
-        return orig_path;
+    for (int i = 0; i + 1 < n_edits; ++i) {
+        if (s_end[i] > s_start[i + 1]) {
+            return orig_path;
+        }
     }
 
     pthread_mutex_lock(&g_xml_lock);
@@ -1857,6 +1960,7 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
 
     int t_on = touch_enabled();
     int h_on = oc_aa_hud_enabled();
+    int d_dpi = aa_density_dpi();
 
     /* If caller is re-creating into the same handle slot without destroy, stop
      * any active threads first so OEM create cannot race on *handle_out. */
@@ -1876,7 +1980,9 @@ int aap_create_session(const char *xml_path, void *arg1, void *cbs, void *handle
         pthread_mutex_unlock(&g_lock);
     }
 
-    const char *use_xml = (t_on || h_on) ? prepare_aa_xml(xml_path, t_on, h_on) : xml_path;
+    const char *use_xml = (t_on || h_on || d_dpi)
+                              ? prepare_aa_xml(xml_path, t_on, h_on, d_dpi)
+                              : xml_path;
     void *cbs_buf[OC_AAP_CBS_WORDS];
     void *prev_wcb = NULL;
     void *prev_ncb = NULL;

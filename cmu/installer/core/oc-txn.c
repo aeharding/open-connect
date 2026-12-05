@@ -1167,6 +1167,7 @@ int oc_factory_reset_reconcile(int root, const char *root_path, int data_fd, cha
     p.is_oc2=1;
     p.package=pkg_id; p.metadata=meta; p.nvram=base_nv;
     p.touch="0"; p.warning="0"; p.base="0"; p.wireless="0";
+    p.aa_density="0"; p.has_aa_density=1;
     p.aa_touch="0"; p.has_aa_touch=1;
     p.aa_wireless="0"; p.has_aa_wireless=1;
     p.autoshow="0"; p.has_autoshow=1;

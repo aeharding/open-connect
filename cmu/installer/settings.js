@@ -13,11 +13,12 @@ var OpenConnectSettings = (function () {
     {key: "warning", title: "Startup disclaimer", choices: ["Show", "Skip"]},
     {key: "carplayAutoshow", title: "Show CarPlay on connection", choices: ["Factory behavior", "Automatically show"]},
     {key: "sourceOrder", title: "Source order", choices: ["Factory order", "Phone & media first"]},
-    {key: "preferWireless", title: "USB phone projection", choices: ["Wired priority", "Prefer wireless", "Wireless only"]}
+    {key: "preferWireless", title: "USB phone projection", choices: ["Wired priority", "Prefer wireless", "Wireless only"]},
+    {key: "aaDensity", title: "Display density", choices: ["Factory (141 DPI)", "Compact (120 DPI)", "Extra compact (110 DPI)"]}
   ];
 
   var own = Object.prototype.hasOwnProperty;
-  var optKeys = ["aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll", "hudNav", "preferWireless"];
+  var optKeys = ["aaDensity", "aaTouch", "aaWireless", "carplayAutoshow", "carplayEnhanced", "carplayHd", "sourceOrder", "menuLoop", "holdScroll", "hudNav", "preferWireless"];
   var verRE = /^[0-9]+(?:\.[0-9]+){1,3}(?:[-.][a-zA-Z0-9.-]+)?$/;
 
   function isBit(value) {
@@ -25,6 +26,10 @@ var OpenConnectSettings = (function () {
   }
 
   function isUsbPolicy(value) {
+    return isBit(value) || value === 2;
+  }
+
+  function isAaDensity(value) {
     return isBit(value) || value === 2;
   }
 
@@ -53,7 +58,7 @@ var OpenConnectSettings = (function () {
         !row ||
         !/^[a-z][a-z0-9-]{0,31}$/.test(row.id) ||
         row.id <= prev ||
-        /^(aa-(?:touch|wireless)|hud-nav|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
+        /^(aa-(?:density|touch|wireless)|hud-nav|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-(?:autoshow|enhanced|hd)|source-order|menu-loop|hold-scroll)$/.test(row.id) ||
         !isBit(row.saved) ||
         (row.current !== null && !isBit(row.current))
       ) {
@@ -79,6 +84,10 @@ var OpenConnectSettings = (function () {
     return !has(status, key) || (isUsbPolicy(status[key]) && isUsbPolicy(status[key + "Current"]));
   }
 
+  function aaDensityPair(status, key) {
+    return !has(status, key) || (isAaDensity(status[key]) && isAaDensity(status[key + "Current"]));
+  }
+
   function valid(values) {
     return (
       values &&
@@ -88,7 +97,11 @@ var OpenConnectSettings = (function () {
       optBit(values.pandora) &&
       optBit(values.base) &&
       optKeys.every(function (key) {
-        return key === "preferWireless" ? usbPolicyPair(values, key) : bitPair(values, key);
+        return key === "preferWireless"
+          ? usbPolicyPair(values, key)
+          : key === "aaDensity"
+            ? aaDensityPair(values, key)
+            : bitPair(values, key);
       }) &&
       optBit(values.wireless) &&
       (!has(values, "wirelessFactory") || typeof values.wirelessFactory === "boolean")
@@ -631,7 +644,9 @@ var OpenConnectSettings = (function () {
                   ? ["Factory", "Phone first"][values.sourceOrder]
                   : entryIndex === 4
                     ? ["Wired", "Wireless", "Wireless only"][values.preferWireless]
-                    : entry.choices[values[entry.key]];
+                    : entryIndex === 5
+                      ? ["Factory", "120 DPI", "110 DPI"][values.aaDensity]
+                      : entry.choices[values[entry.key]];
           var itemRow = {
             text1: entry.title,
             label1: summary,
@@ -683,6 +698,7 @@ var OpenConnectSettings = (function () {
           findService(values, "android-auto") ||
           has(values, "aaWireless") ||
           has(values, "aaTouch") ||
+          has(values, "aaDensity") ||
           has(values, "hudNav") ||
           has(values, "preferWireless")
         ) {
@@ -728,6 +744,7 @@ var OpenConnectSettings = (function () {
         addToggle("Wireless Android Auto", "aaWireless", aaOff);
         addEntry(4, aaOff);
         addToggle("Touchscreen", "aaTouch", aaOff);
+        addEntry(5, aaOff);
         addToggle("HUD navigation", "hudNav", aaOff);
       } else if (index === "unknown") {
         title = prefs.failure === "restart" ? "Restart Mazda Connect" : "Change could not be confirmed";
@@ -965,12 +982,12 @@ var OpenConnectSettings = (function () {
       }
       if (
         (choice === "carplay" && (item === 2 || item === 4)) ||
-        (choice === "androidAuto" && item === 4) ||
+        (choice === "androidAuto" && (item === 4 || item === 5)) ||
         (choice === "sources" && item === 3)
       ) {
         values = prefs.values();
         if (values) {
-          if (choice === "androidAuto" && item === 4) {
+          if (choice === "androidAuto" && (item === 4 || item === 5)) {
             row = findService(values, "android-auto");
             if (row && !row.saved) {
               return;
@@ -1370,7 +1387,15 @@ var OpenConnectSettings = (function () {
             dismiss("cancel");
           } else if (choice !== null && choice !== "unknown") {
             render(
-              choice === 2 ? "carplay" : choice === 3 ? "sources" : choice === 4 ? entryParent || "carplay" : null,
+              choice === 2
+                ? "carplay"
+                : choice === 3
+                  ? "sources"
+                  : choice === 4
+                    ? entryParent || "carplay"
+                    : choice === 5
+                      ? "androidAuto"
+                      : null,
               choice,
               true
             );

@@ -85,6 +85,7 @@ nav = [
       { "Wireless CarPlay" = "cmu/wireless-carplay.md" },
       { "Wireless Android Auto" = "cmu/wireless-android-auto.md" },
       { "Wireless RE & diagnostics" = "cmu/wireless-diagnostics.md" },
+      { "Network exposure" = "cmu/network-exposure.md" },
       { "Factory Reset" = "cmu/factory-reset.md" }
     ] }
   ] }

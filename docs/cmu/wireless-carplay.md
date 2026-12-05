@@ -173,7 +173,11 @@ reconnection. Menu code alone does not prove either.
 
 [The measurement plan](../carplay-testing.md) targets the cold-start black screen
 and delayed inputs. Work is tracked in [#8](https://github.com/aeharding/open-connect/issues/8)
-and [#54](https://github.com/aeharding/open-connect/issues/54).
+and [#54](https://github.com/aeharding/open-connect/issues/54). Baseline live
+socket, firewall, IPv6, and TLS qualification (AP/`eth1` measurements and
+remaining hotspot-client gates) is recorded in
+[CMU network exposure](network-exposure.md)
+([#58](https://github.com/aeharding/open-connect/issues/58)).
 
 ## Wireless latency and stability tuning
 

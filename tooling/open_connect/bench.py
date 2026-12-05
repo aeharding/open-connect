@@ -461,10 +461,30 @@ def main(argv=None):
         from open_connect.mux import mux_main
 
         return mux_main(argv[1:])
+    if argv and argv[0] == "power":
+        from open_connect.power import power_main
+
+        return power_main(argv[1:])
+    if argv and argv[0] == "cam":
+        from open_connect.capture import cam_main
+
+        return cam_main(argv[1:])
+    if argv and argv[0] == "phones":
+        from open_connect.phones import phones_main
+
+        return phones_main(argv[1:])
+    if argv and argv[0] == "doctor":
+        from open_connect.doctor import doctor_main
+
+        return doctor_main(argv[1:])
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Additional bench commands: oc bench sample --help (SSH resource traces), "
+            "Additional bench commands: oc bench doctor --help (full pre-flight check), "
+            "oc bench power --help (FNIRSI DPS-150 12V B+ telemetry/output), "
+            "oc bench cam --help (serialized webcam snap & mic audio RMS), "
+            "oc bench phones --help (Android adb & iOS status/logs), "
+            "oc bench sample --help (SSH resource traces), "
             "oc bench acc --help (LCUS-1 ACC relay), oc bench mux --help (USB matrix & ACC board), "
             "oc bench sync-time --help (RAM UTC sync), "
             "oc bench watch --help (continuous running_log & watchdog forensic recorder)."

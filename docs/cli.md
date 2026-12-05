@@ -246,6 +246,28 @@ CMU
 The PNG captures Mazda’s Wayland surface. CarPlay can use a separate projection
 plane, so use a hardware camera to establish what that screen actually shows.
 
+## Bench pre-flight, DPS-150 power, webcam/mic & phone logs
+
+All commands below default to a dry run unless `--live` is passed:
+
+~~~sh
+# 1. Read-only pre-flight health check across DPS-150, ACC relay, UART, CMU SSH, webcam & phones
+.venv/bin/oc bench doctor --live
+
+# 2. FNIRSI DPS-150 12 V B+ telemetry & safe output control (never modifies voltage/current setpoints)
+.venv/bin/oc bench power status --live
+.venv/bin/oc bench power sample --duration 10 --interval 0.5 --output runs/power.csv --live
+.venv/bin/oc bench power cycle --off-seconds 5 --live
+
+# 3. Serialized bench webcam snapshot & microphone audio RMS/peak check
+.venv/bin/oc bench cam snap --output runs/display.jpg --live
+.venv/bin/oc bench cam audio --output runs/bench-audio.wav --duration 3 --live
+
+# 4. Attached Android (adb) & iOS (libimobiledevice) status + synchronized log capture
+.venv/bin/oc bench phones status --live
+.venv/bin/oc bench phones logs --bundle runs/phone-logs --duration 10 --live
+~~~
+
 This uses the system SSH client, as does resource sampling above. General SSH
 support for the other bench operations remains tracked in
 [issue #15](https://github.com/aeharding/open-connect/issues/15).

@@ -138,7 +138,7 @@ static void fuzz_manifest_mode(const uint8_t *data, size_t size) {
 
 static void fuzz_config_active_mode(const uint8_t *data, size_t size) {
     char *b0 = dup_cstr(data, size);
-    char *f[19];
+    char *f[OC_CONFIG_FLAGS];
     char svc_digest[65];
     (void)oc_config(b0, f, 1, svc_digest);
     free(b0);
@@ -169,7 +169,7 @@ static void fuzz_config_active_mode(const uint8_t *data, size_t size) {
 
 static void fuzz_config_baseline_access_mode(const uint8_t *data, size_t size) {
     char *b0 = dup_cstr(data, size);
-    char *f[19];
+    char *f[OC_CONFIG_FLAGS];
     (void)oc_config(b0, f, 0, NULL);
     free(b0);
 
@@ -228,6 +228,7 @@ static void fuzz_preset_mode(const uint8_t *data, size_t size) {
     prefs.metadata = "0755:0:0";
     prefs.base = "0";
     prefs.wireless = "0";
+    prefs.aa_density = "0";
     prefs.aa_touch = "0";
     prefs.aa_wireless = "0";
     prefs.aa_svc = "1";

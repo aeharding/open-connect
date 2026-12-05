@@ -53,6 +53,7 @@ class InstallerPreferences(unittest.TestCase):
             if line and not line.startswith("#")
         ]
         entries = {
+            "aa-density": "0",
             "aa-touch": "0",
             "aa-wireless": "0",
             "base": "0",
@@ -144,6 +145,7 @@ class InstallerPreferences(unittest.TestCase):
     def test_optional_keys_and_malformed_values_validated_in_compose(self):
         current = self.fresh()
         for key in (
+            "aa-density",
             "aa-touch",
             "aa-wireless",
             "carplay-autoshow",
@@ -160,13 +162,13 @@ class InstallerPreferences(unittest.TestCase):
             self.assertEqual(
                 self.run_preferences("compose", self.fresh(**{key: "1"})).returncode, 0
             )
-            if key == "prefer-wireless":
+            if key in ("prefer-wireless", "aa-density"):
                 self.assertEqual(
                     self.run_preferences("compose", self.fresh(**{key: "2"})).returncode, 0
                 )
             bad_vals = (
-                (b"3", b"01", b"1\0", f"1\n{key}=1".encode())
-                if key == "prefer-wireless"
+                (b"3", b"120", b"01", b"1\0", f"1\n{key}=1".encode())
+                if key in ("prefer-wireless", "aa-density")
                 else (b"2", b"01", b"1\0", f"1\n{key}=1".encode())
             )
             for bad in bad_vals:
@@ -209,6 +211,7 @@ class InstallerPreferences(unittest.TestCase):
             catalog.replace("|1|blm_ira_pandora", "|2|blm_ira_pandora"),
             catalog.replace("aap_service jciAAPA", "aap_service aap_service"),
             catalog.replace("android-auto|", "touch|"),
+            catalog.replace("android-auto|", "aa-density|"),
         )
         for data in malformed:
             with self.subTest(catalog=data):
@@ -1141,6 +1144,36 @@ class InstallerPreferences(unittest.TestCase):
                 jobs = {n.get("name"): n for n in ET.fromstring(res.stdout)}
                 self.assertEqual(jobs["jciAAPA"].get("path"), expected_aa)
                 self.assertEqual(jobs["jciCARPLAY"].get("path"), expected_cp)
+
+    def test_aa_density_sm_profile_wraps_aapa(self):
+        aa_stock = "/jci/aapa/blmjciaapa.so"
+        aa_shim = "/tmp/open-connect/feature/aa.so"
+        for density, aa_svc, expected_aa in (
+            ("0", "1", aa_stock),
+            ("0", "0", aa_stock),
+            ("1", "0", aa_stock),
+            ("2", "0", aa_stock),
+            ("1", "1", aa_shim),
+            ("2", "1", aa_shim),
+        ):
+            with self.subTest(density=density, aa_svc=aa_svc):
+                cfg = self.fresh(
+                    **{"aa-density": density, "service.android-auto": aa_svc, "warning": "0"}
+                )
+                res = self.compose(self.profile(False), cfg)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                jobs = {n.get("name"): n for n in ET.fromstring(res.stdout)}
+                self.assertEqual(jobs["jciAAPA"].get("path"), expected_aa)
+        # Fail closed when stock jciAAPA path is unexpected or aa-density is out of range.
+        cfg_on = self.fresh(**{"aa-density": "1", "service.android-auto": "1", "warning": "0"})
+        self.assertNotEqual(
+            self.compose(
+                self.profile(False).replace(aa_stock, "/wrong/aapa.so"), cfg_on
+            ).returncode,
+            0,
+        )
+        cfg_bad = self.fresh(**{"aa-density": "3", "service.android-auto": "1", "warning": "0"})
+        self.assertNotEqual(self.compose(self.profile(False), cfg_bad).returncode, 0)
 
     def test_touch_3_carplay_limited_ui_sm_profile_matrix(self):
         cp_stock = "/jci/carplay/blmjcicarplay.so"

@@ -199,6 +199,7 @@ static int oc_stage(OcBoot *b) {
     if (t3 && !oc_package_copy(b,"nng-speed.sh",b->stage,"nng-speed.sh",0600)) return 0;
     int warn=oc_equal(b->flags[2],"1");
     int aa_svc=oc_equal(b->flags[15],"1");
+    int aa_d=!oc_equal(b->flags[19],"0") && aa_svc;
     int aa_t=oc_equal(b->flags[14],"1") && aa_svc;
     int aa_w=oc_equal(b->flags[16],"1") && aa_svc;
     int hud_on=oc_equal(b->flags[18],"1");
@@ -210,8 +211,12 @@ static int oc_stage(OcBoot *b) {
         if (hud_on && !oc_new_text(b->stage,"hud-nav.on","1\n",0600)) return 0;
         if (t3 && !oc_new_text(b->stage,"cp-unlimited-ui.on","1\n",0600)) return 0;
     }
-    if (aa_t||aa_w||aa_h||(warn&&aa_svc)) {
+    if (aa_d||aa_t||aa_w||aa_h||(warn&&aa_svc)) {
         if (!oc_package_copy(b,"aa.so",b->stage,"aa.so",0755)) return 0;
+        if (aa_d) {
+            const char *dpi=oc_equal(b->flags[19],"1")?"120\n":oc_equal(b->flags[19],"2")?"110\n":0;
+            if (!dpi || !oc_new_text(b->stage,"aa-density",dpi,0600)) return 0;
+        }
         if (aa_t && !oc_new_text(b->stage,"aa-touch.on","1\n",0600)) return 0;
         if (aa_w && (!oc_new_text(b->stage,"aa-wireless.on","1\n",0600)||
                      !oc_package_copy(b,"aa-tcp.so",b->stage,"aa-tcp.so",0755)||

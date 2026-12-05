@@ -1434,6 +1434,7 @@ def part_b_full_lifecycle(
         assert (ram / "feature/aa.so").is_file()
         assert ((ram / "feature/aa.so").stat().st_mode & 0o777) == 0o755
         assert (ram / "feature/aa-touch.on").is_file()
+        assert not (ram / "feature/aa-density").exists()
         assert not (ram / "feature/aa-wireless.on").exists()
         assert not (ram / "feature/hud-nav.on").exists()
         assert not (ram / "feature/cp-unlimited-ui.on").exists()
@@ -4667,6 +4668,7 @@ def part_d_armv7_so_shims(work: Path, release_dir: Path, qemu: Path) -> None:
         "wireless.on",
         "cp-unlimited-ui.on",
         "hud-nav.on",
+        "aa-density",
         "aa-touch.on",
         "aa-wireless.on",
         "prefer-wireless-cp.on",

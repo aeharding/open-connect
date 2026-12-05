@@ -1682,3 +1682,458 @@ int main(int argc, char **argv) {
         )
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertEqual(res.stdout.strip(), "AA_TOUCH_DIAG_OK")
+
+    @unittest.skipUnless(shutil.which("clang"), "clang required")
+    def test_host_behavioral_aa_density_xml_splicing_and_invariants(self):
+        harness = self.folder / "density_harness.c"
+        harness.write_text(
+            r"""
+#include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef struct {
+    uint32_t tv_sec;
+    uint32_t tv_usec;
+    uint16_t type;
+    uint16_t code;
+    int32_t value;
+} test_ev_t;
+
+typedef struct oc_aap_touch_event {
+    uint32_t device_type;
+    uint32_t finger_count;
+    uint32_t x[10];
+    uint32_t y[10];
+    uint32_t pointer_id[10];
+    uint32_t action;
+    uint32_t action_index;
+} test_aap_touch_t;
+
+extern int aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out);
+extern int aap_stop_session(void *handle);
+extern int aap_destroy_session(void *handle);
+extern int aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u);
+
+static char g_xml_in[256];
+static char g_xml_out[256];
+static char g_xml_tmp[256];
+static char g_seen_xml[256];
+static int g_touch_on = 0;
+static int g_hud_on = 0;
+static const char *g_density_str = NULL;
+static const char *g_density_path = NULL;
+static int g_touch_open_calls = 0;
+
+static pthread_mutex_t g_dev_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_next_read_fd = -1;
+
+static pthread_mutex_t g_ev_mu = PTHREAD_MUTEX_INITIALIZER;
+static test_aap_touch_t g_events[32];
+static int g_ev_count = 0;
+
+int mock_touch_enabled(void) { return g_touch_on; }
+const char *mock_aa_density_dpi(void) { return g_density_str; }
+const char *mock_aa_density_flag_path(void) { return g_density_path; }
+
+int oc_aa_hud_enabled(void) { return g_hud_on; }
+void *oc_aa_hud_wrap_cbs(void *cbs, void *buf[19], void **prev_cb_out) {
+    (void)buf;
+    if (prev_cb_out) *prev_cb_out = NULL;
+    return cbs;
+}
+void oc_aa_hud_restore_cb(void *prev_cb) { (void)prev_cb; }
+void oc_aa_hud_after_create(void *handle) { (void)handle; }
+void oc_aa_hud_on_stop(void *handle) { (void)handle; }
+void oc_aa_hud_before_destroy(void *handle) { (void)handle; }
+
+int mock_ioctl(int fd, unsigned long req, void *arg) {
+    (void)fd;
+    (void)req;
+    (void)arg;
+    return -1;
+}
+int mock_open_touch_dev(void) {
+    pthread_mutex_lock(&g_dev_mu);
+    ++g_touch_open_calls;
+    int fd = g_next_read_fd;
+    g_next_read_fd = -1;
+    pthread_mutex_unlock(&g_dev_mu);
+    return fd;
+}
+const char *mock_xml_out_path(void) { return g_xml_out; }
+const char *mock_xml_tmp_path(void) { return g_xml_tmp; }
+int mock_xml_in_allowed(const char *path) { return path && strcmp(path, g_xml_in) == 0; }
+
+int mock_aap_create_session(const char *xml, void *a1, void *cbs, void *handle_out) {
+    (void)a1;
+    (void)cbs;
+    snprintf(g_seen_xml, sizeof(g_seen_xml), "%s", xml ? xml : "");
+    if (handle_out) *(uintptr_t *)handle_out = 0x5555u;
+    return 0;
+}
+int mock_aap_stop_session(void *handle) { (void)handle; return 0; }
+int mock_aap_destroy_session(void *handle) { (void)handle; return 0; }
+int mock_aap_send_stream_focus_state(void *handle, uint32_t stype, uint32_t sstate, uint8_t u) {
+    (void)handle;
+    (void)stype;
+    (void)sstate;
+    (void)u;
+    return 0;
+}
+int mock_aap_send_touch_input(void *handle, const test_aap_touch_t *evt) {
+    assert(handle != NULL);
+    pthread_mutex_lock(&g_ev_mu);
+    assert(g_ev_count < 32);
+    g_events[g_ev_count++] = *evt;
+    pthread_mutex_unlock(&g_ev_mu);
+    return 0;
+}
+
+static void write_file_bytes(const char *path, const void *data, size_t len) {
+    FILE *f = fopen(path, "wb");
+    assert(f != NULL);
+    if (len > 0) assert(fwrite(data, 1, len, f) == len);
+    assert(fclose(f) == 0);
+}
+
+static void write_file_str(const char *path, const char *s) {
+    write_file_bytes(path, s, strlen(s));
+}
+
+static void read_file_str(const char *path, char *buf, size_t cap) {
+    FILE *f = fopen(path, "rb");
+    assert(f != NULL);
+    size_t n = fread(buf, 1, cap - 1u, f);
+    fclose(f);
+    buf[n] = '\0';
+}
+
+static int make_touch_pipe(void) {
+    int fds[2];
+    assert(pipe(fds) == 0);
+    assert(fcntl(fds[0], F_SETFL, O_NONBLOCK) == 0);
+    pthread_mutex_lock(&g_dev_mu);
+    if (g_next_read_fd >= 0) close(g_next_read_fd);
+    g_next_read_fd = fds[0];
+    pthread_mutex_unlock(&g_dev_mu);
+    return fds[1];
+}
+
+static void emit(int fd, uint16_t type, uint16_t code, int32_t val) {
+    test_ev_t e = {0, 0, type, code, val};
+    assert(write(fd, &e, sizeof(e)) == (ssize_t)sizeof(e));
+}
+
+static void wait_events(int want) {
+    for (int i = 0; i < 200; ++i) {
+        pthread_mutex_lock(&g_ev_mu);
+        int cur = g_ev_count;
+        pthread_mutex_unlock(&g_ev_mu);
+        if (cur >= want) return;
+        usleep(10000);
+    }
+    assert(0);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    snprintf(g_xml_in, sizeof(g_xml_in), "%s/stock.xml", argv[1]);
+    snprintf(g_xml_out, sizeof(g_xml_out), "%s/aa.xml", argv[1]);
+    snprintf(g_xml_tmp, sizeof(g_xml_tmp), "%s/aa.xml.tmp", argv[1]);
+
+    char flag_file[256], flag_link[256], flag_dir[256], xmlbuf[4096];
+    snprintf(flag_file, sizeof(flag_file), "%s/aa-density", argv[1]);
+    snprintf(flag_link, sizeof(flag_link), "%s/aa-density-link", argv[1]);
+    snprintf(flag_dir, sizeof(flag_dir), "%s/aa-density-dir", argv[1]);
+    assert(mkdir(flag_dir, 0700) == 0);
+
+    static const char kStockWcp[] =
+        "<aap_attributes>\n"
+        "  <!-- <resolution><value>800x480</value><density>999</density></resolution> -->\n"
+        "  <head_unit>\n"
+        "    <video_config>\n"
+        "      <resolution>\n"
+        "        <!-- <density>888</density> -->\n"
+        "        <value>800x480</value>\n"
+        "        <density>141</density>\n"
+        "      </resolution>\n"
+        "    </video_config>\n"
+        "    <input_devices>\n"
+        "      <key_codes/>\n"
+        "    </input_devices>\n"
+        "    <subscription_list>\n"
+        "      <navigation><subscribe>FALSE</subscribe></navigation>\n"
+        "    </subscription_list>\n"
+        "  </head_unit>\n"
+        "</aap_attributes>\n";
+
+    static const char kStockUcp[] =
+        "<aap_attributes>\n"
+        "  <head_unit>\n"
+        "    <subscription_list>\n"
+        "      <navigation><subscribe>FALSE</subscribe></navigation>\n"
+        "    </subscription_list>\n"
+        "    <input_devices>\n"
+        "      <key_codes/>\n"
+        "    </input_devices>\n"
+        "    <video_config>\n"
+        "      <resolution>\n"
+        "        <value>800x480</value>\n"
+        "        <density>141</density>\n"
+        "      </resolution>\n"
+        "    </video_config>\n"
+        "  </head_unit>\n"
+        "</aap_attributes>\n";
+
+    uintptr_t handle = 0;
+
+    /* 1. All disabled: orig_path passed straight through, aa.xml not created, no touch reader. */
+    write_file_str(g_xml_in, kStockWcp);
+    (void)unlink(g_xml_out);
+    g_touch_on = 0;
+    g_hud_on = 0;
+    g_density_str = NULL;
+    g_density_path = NULL;
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(access(g_xml_out, F_OK) != 0);
+    assert(g_touch_open_calls == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* 2. aa-density alone (120 and 110, with/without trailing LF): splices complete
+     *    <resolution> child set (<density>, <real_density>, <fps>, <par>,
+     *    <decoder_additional_depth>), skips XML comments, keeps <value>800x480</value>,
+     *    does NOT add <touch_screen> or <navigation>, and does NOT spawn touch reader. */
+    const char *valid_inputs[4] = {"120", "120\n", "110", "110\n"};
+    const char *want_tags[4] = {
+        "<density>120</density>",
+        "<density>120</density>",
+        "<density>110</density>",
+        "<density>110</density>",
+    };
+    const char *want_real_tags[4] = {
+        "<real_density>120</real_density>",
+        "<real_density>120</real_density>",
+        "<real_density>110</real_density>",
+        "<real_density>110</real_density>",
+    };
+    for (int i = 0; i < 4; ++i) {
+        (void)unlink(g_xml_out);
+        g_density_str = valid_inputs[i];
+        assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+        assert(strcmp(g_seen_xml, g_xml_out) == 0);
+        read_file_str(g_xml_out, xmlbuf, sizeof(xmlbuf));
+        assert(strstr(xmlbuf, want_tags[i]) != NULL);
+        assert(strstr(xmlbuf, want_real_tags[i]) != NULL);
+        assert(strstr(xmlbuf, "<fps>60</fps>") != NULL);
+        assert(strstr(xmlbuf, "<par>10000</par>") != NULL);
+        assert(strstr(xmlbuf, "<decoder_additional_depth>3</decoder_additional_depth>") != NULL);
+        assert(strstr(xmlbuf, "<density>141</density>") == NULL);
+        assert(strstr(xmlbuf, "<!-- <density>888</density> -->") != NULL);
+        assert(strstr(xmlbuf, "<!-- <resolution><value>800x480</value><density>999</density></resolution> -->") != NULL);
+        assert(strstr(xmlbuf, "<value>800x480</value>") != NULL);
+        assert(strstr(xmlbuf, "<touch_screen>") == NULL);
+        assert(strstr(xmlbuf, "<subscribe>TRUE</subscribe>") == NULL);
+        assert(g_touch_open_calls == 0);
+        assert(aap_destroy_session(&handle) == 0);
+    }
+
+    /* 3. Malformed/disallowed mock_aa_density_dpi() strings fail closed to disabled. */
+    const char *bad_strs[] = {
+        "", "141", "141\n", "100", "160", "120\n\n", "120\r\n",
+        " 120", "120 ", "0120", "120</density><x>", "abc", "12"
+    };
+    for (size_t i = 0; i < sizeof(bad_strs) / sizeof(bad_strs[0]); ++i) {
+        (void)unlink(g_xml_out);
+        g_density_str = bad_strs[i];
+        assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+        assert(strcmp(g_seen_xml, g_xml_in) == 0);
+        assert(access(g_xml_out, F_OK) != 0);
+        assert(aap_destroy_session(&handle) == 0);
+    }
+    g_density_str = NULL;
+
+    /* 4. Real file reader (read_aa_density_file) validation: valid files, invalid bytes,
+     *    embedded NUL, oversized file, directory, missing file, and O_NOFOLLOW symlink refusal. */
+    g_density_path = flag_file;
+    (void)unlink(flag_file);
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    write_file_str(flag_file, "120\n");
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_out) == 0);
+    read_file_str(g_xml_out, xmlbuf, sizeof(xmlbuf));
+    assert(strstr(xmlbuf, "<density>120</density>") != NULL);
+    assert(aap_destroy_session(&handle) == 0);
+
+    write_file_str(flag_file, "110\n");
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_out) == 0);
+    read_file_str(g_xml_out, xmlbuf, sizeof(xmlbuf));
+    assert(strstr(xmlbuf, "<density>110</density>") != NULL);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* Embedded NUL after "120" -> 6 bytes total -> fail closed. */
+    write_file_bytes(flag_file, "120\0x\n", 6u);
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* Oversized (> 16 bytes) -> fail closed. */
+    write_file_str(flag_file, "12000000000000000000\n");
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* Directory -> fail closed. */
+    g_density_path = flag_dir;
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* Symlink to valid "120\n" file -> O_NOFOLLOW fails closed! */
+    write_file_str(flag_file, "120\n");
+    (void)unlink(flag_link);
+    assert(symlink(flag_file, flag_link) == 0);
+    g_density_path = flag_link;
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+    g_density_path = NULL;
+
+    /* 5. <density> outside <resolution> or unclosed <density> inside <resolution> fails closed. */
+    write_file_str(
+        g_xml_in,
+        "<aap_attributes><other><density>141</density></other>"
+        "<resolution><value>800x480</value></resolution></aap_attributes>\n");
+    g_density_str = "120";
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    write_file_str(
+        g_xml_in,
+        "<aap_attributes><resolution><value>800x480</value><density>141</resolution>"
+        "<other></density></other></aap_attributes>\n");
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(aap_destroy_session(&handle) == 0);
+
+    /* 5b. Malformed overlapping <navigation> and <resolution>/<density> ranges fail closed. */
+    (void)unlink(g_xml_out);
+    write_file_str(
+        g_xml_in,
+        "<aap_attributes><navigation><resolution><value>800x480</value>"
+        "<density>141</density></resolution></navigation></aap_attributes>\n");
+    g_touch_on = 0;
+    g_hud_on = 1;
+    g_density_str = "120";
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(access(g_xml_out, F_OK) != 0);
+    assert(aap_destroy_session(&handle) == 0);
+    g_hud_on = 0;
+
+    /* 6. Combined 3-edit splice (aa-touch + hud-nav + aa-density) in BOTH WCP order
+     *    (resolution -> input_devices -> navigation) AND UCP reverse order
+     *    (navigation -> input_devices -> resolution), PLUS touch coordinate invariance
+     *    (physical 800x480 pixels unchanged at 110 DPI). */
+    const char *xmls[2] = {kStockWcp, kStockUcp};
+    const char *dpis[2] = {"120", "110"};
+    const char *expect_d[2] = {"<density>120</density>", "<density>110</density>"};
+    const char *expect_rd[2] = {"<real_density>120</real_density>", "<real_density>110</real_density>"};
+    for (int i = 0; i < 2; ++i) {
+        write_file_str(g_xml_in, xmls[i]);
+        g_touch_on = 1;
+        g_hud_on = 1;
+        g_density_str = dpis[i];
+        int fifo_fd = make_touch_pipe();
+        assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+        assert(strcmp(g_seen_xml, g_xml_out) == 0);
+        read_file_str(g_xml_out, xmlbuf, sizeof(xmlbuf));
+        assert(strstr(xmlbuf, expect_d[i]) != NULL);
+        assert(strstr(xmlbuf, expect_rd[i]) != NULL);
+        assert(strstr(xmlbuf, "<fps>60</fps>") != NULL);
+        assert(strstr(xmlbuf, "<par>10000</par>") != NULL);
+        assert(strstr(xmlbuf, "<decoder_additional_depth>3</decoder_additional_depth>") != NULL);
+        assert(strstr(xmlbuf, "<density>141</density>") == NULL);
+        assert(strstr(xmlbuf, "<touch_screen>") != NULL);
+        assert(strstr(xmlbuf, "<use_internally>FALSE</use_internally>") != NULL);
+        assert(strstr(xmlbuf, "<subscribe>TRUE</subscribe>") != NULL);
+        assert(strstr(xmlbuf, "<cluster_type>ENUM</cluster_type>") != NULL);
+
+        /* Verify touch coordinates stay in physical 800x480 px at non-141 DPI! */
+        pthread_mutex_lock(&g_ev_mu);
+        g_ev_count = 0;
+        pthread_mutex_unlock(&g_ev_mu);
+        assert(aap_send_stream_focus_state(&handle, 0x0a00u, 0x0907u, 0) == 0);
+        emit(fifo_fd, 3, 0x2f, 0);
+        emit(fifo_fd, 3, 0x39, 10 + i);
+        emit(fifo_fd, 3, 0x35, 0);
+        emit(fifo_fd, 3, 0x36, 0);
+        emit(fifo_fd, 0, 0, 0);
+        wait_events(1);
+        assert(g_events[0].x[0] == 0 && g_events[0].y[0] == 0);
+
+        emit(fifo_fd, 3, 0x35, 2049);
+        emit(fifo_fd, 3, 0x36, 2049);
+        emit(fifo_fd, 0, 0, 0);
+        wait_events(2);
+        assert(g_events[1].x[0] == 399 && g_events[1].y[0] == 239);
+
+        emit(fifo_fd, 3, 0x35, 4099);
+        emit(fifo_fd, 3, 0x36, 4099);
+        emit(fifo_fd, 0, 0, 0);
+        wait_events(3);
+        assert(g_events[2].x[0] == 799 && g_events[2].y[0] == 479);
+
+        emit(fifo_fd, 3, 0x39, -1);
+        emit(fifo_fd, 0, 0, 0);
+        wait_events(4);
+        assert(aap_stop_session(&handle) == 0);
+        assert(aap_destroy_session(&handle) == 0);
+        close(fifo_fd);
+    }
+
+    puts("AA_DENSITY_OK");
+    return 0;
+}
+"""
+        )
+        exe = self.folder / "aa_density_host"
+        cmd = [
+            "clang",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DOC_AA_TOUCH_HOST_TEST",
+            "-DOC_AA_HUD_HOST_TEST",
+            "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all",
+            str(ROOT / "cmu/features/aa/touch.c"),
+            str(harness),
+            "-pthread",
+            "-o",
+            str(exe),
+        ]
+        if sys.platform == "darwin":
+            cmd.append("-fno-omit-frame-pointer")
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)
+        res = subprocess.run(
+            [str(exe), str(self.folder)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(res.stdout.strip(), "AA_DENSITY_OK")

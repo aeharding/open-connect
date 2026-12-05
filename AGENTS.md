@@ -90,7 +90,13 @@ alias/config, serial ports, power supply, and attached test phones.
   software `reboot`s for multi-boot testing — 3 software reboots without ACC OFF trip
   3-strike stock fallback.
 - **12 V power supply (FNIRSI DPS-150):** Supplies constant B+ (leave its verified voltage
-  setting unchanged; use the ACC relay for normal power cycles).
+  setting unchanged; use the ACC relay for normal power cycles). Use `oc bench power status --live`
+  for live V/A/W & sleep-current telemetry (`< 0.15 A` = sleep), `oc bench power sample --live`
+  for power traces, or `oc bench power cycle --live` for hard B+ recovery when ACC OFF is insufficient.
+- **Pre-flight check, webcam/mic & phone logs:** Use `oc bench doctor --live` for a single read-only
+  health check across DPS-150, ACC relay, UART, CMU SSH, webcam, and test phones; `oc bench cam snap`
+  / `oc bench cam audio` (serialized lock) for display frames and bench audio RMS verification; and
+  `oc bench phones status` / `oc bench phones logs` for synchronized `adb logcat` + `idevicesyslog`.
 - **Ethernet SSH & RAM clock sync:** Bench USB Ethernet is powered by the ACC rail (drops
   immediately on ACC OFF, returns ~32–36 s after ACC ON). Cold ACC boots reset the bench
   CMU clock to `1970-01-01` (no GPS antenna); use `oc bench sync-time --live` (zero flash

@@ -1,9 +1,15 @@
 # Use the host CLI
 
 For wiring, start with [bench setup](bench-setup.md).
-The CLI runs on your computer. Profile commands use UART; resource sampling, RAM clock sync,
-and watchdog flight recording use an existing trusted SSH connection; ACC relay control uses
-the LCUS-1 USB serial relay. It does not install a daemon or package on the CMU.
+The CLI runs on your computer and does not install a daemon or package on the CMU.
+`oc uart` and profile commands (`setup`/`status`/`teardown`) use UART;
+`sample`, `sync-time`, `watch`, `doctor`, and `smoke` use an existing trusted SSH
+connection (defaulting to `--host cmu-bench` and auto-discovering
+`.bench-state/replacement-ssh.conf` when present); `acc` controls the LCUS-1 USB
+serial relay; `power` reads/toggles the FNIRSI DPS-150 12 V B+ supply; `cam`
+captures serialized webcam frames and mic audio; `phones` inspects and logs
+attached Android (`adb`) and iOS (`libimobiledevice`) devices; and `mux` controls
+the bench USB 2.0 matrix and isolated ACC board.
 
 ## Install and preview
 
@@ -69,12 +75,13 @@ Use an already authenticated UID-0 SSH alias for exact **74.00.324A NA**.
 Preview the request, then choose a fresh private output directory:
 
 ~~~sh
-oc bench sample --seconds 180 --interval 1
-oc bench sample --live --host my-cmu --seconds 180 --interval 1 \
+.venv/bin/oc bench sample --seconds 180 --interval 1
+.venv/bin/oc bench sample --live --seconds 180 --interval 1 \
   --bundle runs/my-resources
 ~~~
 
-Pass `--ssh-config /path/to/config` if the alias uses a separate OpenSSH config.
+Defaults to `--host cmu-bench` and auto-discovers `.bench-state/replacement-ssh.conf`
+when present; pass `--host <alias>` and `--ssh-config /path/to/config` to override.
 The host key must already be trusted; the tool does not provision access or accept
 unknown host keys. It uses the system SSH client and opens no UART or camera.
 
@@ -151,9 +158,18 @@ saved bundle:
 - `oc bench sync-time` reports `synced` (exit 0) or `failed` (exit 1).
 - `oc bench watch` reports `recorded` (exit 0) when at least one boot or UART byte
   is captured, or `no_boot_observed` (exit 1) when no boot or UART data is observed.
+- `oc bench doctor` reports `ok` (exit 0) when all probed subsystems pass, or
+  `degraded` (exit 1) with `degraded_subsystems` listing failed checks.
+- `oc bench power` reports `ok` (exit 0), `error` (exit 1), or `unknown` (exit 2)
+  with `bplus_left_off: true` if `power cycle` fails or is interrupted while 12 V B+
+  output is off.
+- `oc bench cam` reports `ok` (exit 0) or `error` (exit 1).
+- `oc bench phones` reports `ok` (exit 0) or `error` (exit 1).
+- `oc bench mux` reports `ok` (exit 0) or `failed` (exit 1).
 - `oc bench smoke` reports `passed` (exit 0), `failed`/`error`/`interrupted` (exit 1)
-  after restoring ACC OFF, or `unknown` (exit 2) with `acc_left_on: true` if ACC OFF
-  cleanup fails in its `finally` block.
+  after restoring ACC OFF, or `unknown` (exit 2) if ACC OFF cleanup fails in its
+  `finally` block (`acc_left_on: true`) or if `--factory-reset` leaves flash/config
+  restoration incomplete (`factory_reset_dirty: true`).
 
 Never infer “nothing changed” from an error or blindly retry.
 
@@ -186,28 +202,30 @@ when multiple `1A86:7523` adapters are connected.
 
 Cold bench boots without a GPS antenna start at `1970-01-01`, which causes Android Auto
 TLS certificate checks to fail. Sync the RAM clock from host UTC over a trusted SSH alias
-(zero flash writes; verifies `/dev/ffx01p1` stays read-only):
+(zero flash writes; verifies `/dev/ffx01p1` stays read-only; defaults to `--host cmu-bench`
+and auto-discovers `.bench-state/replacement-ssh.conf` when present):
 
 ~~~sh
-oc bench sync-time --host my-cmu --ssh-config /path/to/config
-oc bench sync-time --host my-cmu --ssh-config /path/to/config --live
+.venv/bin/oc bench sync-time
+.venv/bin/oc bench sync-time --live
 ~~~
 
 ## Record continuous logs and watchdog forensics
 
 `/var/log/running_log/log` lives on tmpfs and is lost on reboot, while Service Manager's
 watchdog gives an unresponsive service only 5 seconds between `SIGTERM` and `SIGKILL`.
-Run `oc bench watch` during live bench work to keep full forensic evidence across reboots:
+Run `oc bench watch` during live bench work to keep full forensic evidence across reboots
+(defaults to `--host cmu-bench` and auto-discovers `.bench-state/replacement-ssh.conf`
+when present):
 
 ~~~sh
-oc bench watch --host my-cmu --ssh-config /path/to/config \
-  --bundle runs/bench-logs/session1 --sync-time --live
+.venv/bin/oc bench watch --bundle runs/bench-logs/session1 --sync-time --live
 ~~~
 
 Useful optional flags on `oc bench watch`:
 
 - `--seconds N`: stop automatically after `N` seconds instead of running until `Ctrl-C`.
-- `--process NAME` (repeatable): override the default watched process list (`L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`) for early-boot and watchdog forensic snapshots.
+- `--process NAME` (repeatable): override the default watched process list (`L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`, `L_jciCARPLAY`, `carplayd`) for early-boot and watchdog forensic snapshots.
 - `--uart-port PORT` and `--owner NAME`: attach the optional read-only UART logger (`115200 8N1`, exclusive `AdapterLock`, RTS/DTR inactive before open) under an explicit lock-owner label.
 
 At the bundle root (`<bundle>/`), `oc bench watch` saves `events.jsonl`, `summary.json`,
@@ -220,7 +238,7 @@ Per boot (`boot-NNN-<boot_id[:8]>/`), `oc bench watch` saves:
   open file descriptor rather than filename if `/var/log/running_log/log` rotates mid-boot).
 - `tail_ssh.stderr`: SSH stderr diagnostics from the log stream.
 - `early_snap0.txt` and `early_snap1.txt`: boot-connect and `+10 s` snapshots of watched
-  processes (default `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`) with every thread's `comm`,
+  processes (default `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`, `L_jciCARPLAY`, `carplayd`) with every thread's `comm`,
   `wchan`, `stat` (user PC/SP), `status`, `stack`, `fd/*`, `maps`, `ipcs -q`, and feature MD5s.
 - `watchdog_snap_NN.txt`: immediate forensic dump triggered in real time when Service Manager
   logs a heartbeat timeout, `SM_StopServiceWithKillTimeout`, `reset_board="yes"`, or signal kill,
@@ -253,7 +271,7 @@ This uses the system SSH client, as does resource sampling above. General SSH
 support for the other bench operations remains tracked in
 [issue #15](https://github.com/aeharding/open-connect/issues/15).
 
-## Bench pre-flight, DPS-150 power, webcam/mic & phone logs
+## Bench pre-flight, DPS-150 power, webcam/mic, phone logs & USB matrix
 
 All commands below default to a dry run unless `--live` is passed:
 
@@ -264,16 +282,31 @@ All commands below default to a dry run unless `--live` is passed:
 # 2. FNIRSI DPS-150 12 V B+ telemetry & safe output control (never modifies voltage/current setpoints)
 .venv/bin/oc bench power status --live
 .venv/bin/oc bench power sample --duration 10 --interval 0.5 --output runs/power.csv --live
+.venv/bin/oc bench power on --live
+.venv/bin/oc bench power off --live
 .venv/bin/oc bench power cycle --off-seconds 5 --live
 
 # 3. Serialized bench webcam snapshot & microphone audio RMS/peak check
+.venv/bin/oc bench cam list --live
 .venv/bin/oc bench cam snap --output runs/display.jpg --live
 .venv/bin/oc bench cam audio --output runs/bench-audio.wav --duration 3 --live
 
 # 4. Attached Android (adb) & iOS (libimobiledevice) status + synchronized log capture
 .venv/bin/oc bench phones status --live
 .venv/bin/oc bench phones logs --bundle runs/phone-logs --duration 10 --live
+
+# 5. Open Connect Bench USB 2.0 matrix & isolated ACC controller (when installed)
+.venv/bin/oc bench mux ping --live
+.venv/bin/oc bench mux status --live
+.venv/bin/oc bench mux usb dev0 --wait --live
 ~~~
+
+Note on CH340 coexistence: both the standalone LCUS-1 ACC relay and the
+[bench USB matrix controller](https://github.com/aeharding/open-connect/blob/main/hardware/bench-usb-mux/README.md)
+use CH340 USB-serial bridges (`VID:PID 1A86:7523`). `oc bench mux` safely
+auto-probes CH340 ports with `PING`, while standalone `oc bench acc` expects a
+unique `1A86:7523` port unless `--port` or `OC_ACC_RELAY_PORT` is set when both
+devices are attached.
 
 ## Pre-release hardware smoke suite
 

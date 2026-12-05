@@ -22,7 +22,17 @@ RELAY_OFF = b"\xa0\x01\x00\xa1"
 RELAY_VID = 0x1A86
 RELAY_PID = 0x7523
 
-DEFAULT_SERVICES = ("L_jciAAPA", "aap_service", "BdsMainThread", "L_jciBCA")
+DEFAULT_SSH_HOST = "cmu-bench"
+DEFAULT_SSH_CONFIG_REL = Path(".bench-state/replacement-ssh.conf")
+
+DEFAULT_SERVICES = (
+    "L_jciAAPA",
+    "aap_service",
+    "BdsMainThread",
+    "L_jciBCA",
+    "L_jciCARPLAY",
+    "carplayd",
+)
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 PROC_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$")
 UUID_RE = re.compile(r"^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$")
@@ -51,6 +61,14 @@ RO_CHECK = (
 
 def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def resolve_default_ssh_config(explicit: Path | None) -> Path | None:
+    """Return explicit SSH config if given, else .bench-state/replacement-ssh.conf if present."""
+    if explicit is not None:
+        return explicit
+    candidate = Path.cwd() / DEFAULT_SSH_CONFIG_REL
+    return candidate if candidate.is_file() else None
 
 
 def validate_host(host: str) -> str:
@@ -343,8 +361,17 @@ def sync_time_main(argv: list[str]) -> int:
         prog="oc bench sync-time",
         description="Sync CMU RAM clock from host UTC over SSH (zero flash writes; keeps AA TLS valid).",
     )
-    parser.add_argument("--host", default="cmu-bench", help="trusted SSH host alias")
-    parser.add_argument("--ssh-config", type=Path, default=None)
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_SSH_HOST,
+        help=f"trusted SSH host alias (default: {DEFAULT_SSH_HOST})",
+    )
+    parser.add_argument(
+        "--ssh-config",
+        type=Path,
+        default=None,
+        help=f"SSH config path (defaults to {DEFAULT_SSH_CONFIG_REL} if present)",
+    )
     parser.add_argument("--live", action="store_true")
     args = parser.parse_args(argv)
 
@@ -354,6 +381,7 @@ def sync_time_main(argv: list[str]) -> int:
         parser.error(str(exc))
     if args.ssh_config is not None and not args.ssh_config.is_file():
         parser.error(f"ssh config does not exist: {args.ssh_config}")
+    ssh_cfg = resolve_default_ssh_config(args.ssh_config)
 
     if not args.live:
         print(
@@ -362,7 +390,7 @@ def sync_time_main(argv: list[str]) -> int:
                     "outcome": "dry_run_not_executed",
                     "opens_ssh": False,
                     "host": args.host,
-                    "ssh_config": str(args.ssh_config) if args.ssh_config else None,
+                    "ssh_config": str(ssh_cfg) if ssh_cfg else None,
                     "modifies_flash": False,
                 }
             )
@@ -370,7 +398,7 @@ def sync_time_main(argv: list[str]) -> int:
         return 0
 
     try:
-        res = sync_time_once(args.host, args.ssh_config)
+        res = sync_time_once(args.host, ssh_cfg)
     except Exception as exc:
         print(
             json.dumps(
@@ -1295,8 +1323,17 @@ def watch_main(argv: list[str]) -> int:
             "and pre-SIGKILL watchdog thread/PC/FD/IPC snapshots, and archives post-reboot saved_logs."
         ),
     )
-    parser.add_argument("--host", default="cmu-bench", help="trusted SSH host alias")
-    parser.add_argument("--ssh-config", type=Path, default=None)
+    parser.add_argument(
+        "--host",
+        default=DEFAULT_SSH_HOST,
+        help=f"trusted SSH host alias (default: {DEFAULT_SSH_HOST})",
+    )
+    parser.add_argument(
+        "--ssh-config",
+        type=Path,
+        default=None,
+        help=f"SSH config path (defaults to {DEFAULT_SSH_CONFIG_REL} if present)",
+    )
     parser.add_argument(
         "--bundle", type=Path, default=None, help="output directory for logs and forensics"
     )
@@ -1304,7 +1341,7 @@ def watch_main(argv: list[str]) -> int:
         "--process",
         action="append",
         default=None,
-        help="exact process name to snapshot (repeatable; default: L_jciAAPA, aap_service, BdsMainThread, L_jciBCA)",
+        help=f"exact process name to snapshot (repeatable; default: {', '.join(DEFAULT_SERVICES)})",
     )
     parser.add_argument(
         "--seconds", type=float, default=None, help="optional finite run duration in seconds"
@@ -1332,6 +1369,7 @@ def watch_main(argv: list[str]) -> int:
         parser.error("--seconds must be between 1 and 86400")
     if args.ssh_config is not None and not args.ssh_config.is_file():
         parser.error(f"ssh config does not exist: {args.ssh_config}")
+    ssh_cfg = resolve_default_ssh_config(args.ssh_config)
 
     if not args.live:
         print(
@@ -1341,6 +1379,7 @@ def watch_main(argv: list[str]) -> int:
                     "opens_ssh": False,
                     "opens_uart": False,
                     "host": args.host,
+                    "ssh_config": str(ssh_cfg) if ssh_cfg else None,
                     "services": services,
                     "sync_time": args.sync_time,
                     "uart_port": args.uart_port,
@@ -1360,7 +1399,7 @@ def watch_main(argv: list[str]) -> int:
 
     watcher = BenchWatcher(
         host=args.host,
-        ssh_config=args.ssh_config,
+        ssh_config=ssh_cfg,
         bundle=args.bundle,
         services=services,
         do_sync_time=args.sync_time,

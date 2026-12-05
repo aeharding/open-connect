@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from open_connect import bench, ops
+from open_connect import bench, cli, ops, uart
 
 BOOT1 = "11111111-1111-1111-1111-111111111111"
 BOOT2 = "22222222-2222-2222-2222-222222222222"
@@ -749,6 +749,186 @@ class BenchOpsTests(unittest.TestCase):
             self.assertEqual(summary["outcome"], "no_boot_observed")
             self.assertEqual(summary["boots_observed"], 0)
             self.assertIn("ssh_probe_error", (bundle / "events.jsonl").read_text())
+
+    def test_default_services_include_carplay_processes(self) -> None:
+        self.assertIn("L_jciCARPLAY", ops.DEFAULT_SERVICES)
+        self.assertIn("carplayd", ops.DEFAULT_SERVICES)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = bench.main(["watch", "--seconds", "5"])
+        self.assertEqual(rc, 0)
+        doc = json.loads(buf.getvalue())
+        self.assertIn("L_jciCARPLAY", doc["services"])
+        self.assertIn("carplayd", doc["services"])
+
+    def test_ssh_config_auto_discovery_override_and_absence_across_all_ssh_commands(self) -> None:
+        commands = (
+            ("sync-time", ["sync-time"]),
+            ("watch", ["watch", "--seconds", "5"]),
+            ("sample", ["sample", "--seconds", "5"]),
+            ("doctor", ["doctor"]),
+            ("smoke", ["smoke", "--skip-install"]),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            empty_cwd = root / "empty"
+            empty_cwd.mkdir()
+            populated_cwd = root / "populated"
+            auto_cfg = populated_cwd / ".bench-state" / "replacement-ssh.conf"
+            auto_cfg.parent.mkdir(parents=True)
+            auto_cfg.write_text("Host cmu-bench\n", encoding="utf-8")
+            explicit_cfg = root / "explicit-ssh.conf"
+            explicit_cfg.write_text("Host cmu-bench\n", encoding="utf-8")
+
+            old_cwd = os.getcwd()
+            try:
+                # 1. Absence returns None and defaults host to cmu-bench
+                os.chdir(empty_cwd)
+                self.assertIsNone(ops.resolve_default_ssh_config(None))
+                for name, argv in commands:
+                    with self.subTest(case="absent", cmd=name):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = bench.main(argv)
+                        self.assertEqual(rc, 0)
+                        doc = json.loads(buf.getvalue())
+                        self.assertEqual(doc["host"], "cmu-bench")
+                        self.assertIsNone(doc["ssh_config"])
+
+                # 2. Presence auto-discovers .bench-state/replacement-ssh.conf
+                os.chdir(populated_cwd)
+                resolved = ops.resolve_default_ssh_config(None)
+                self.assertIsNotNone(resolved)
+                assert resolved is not None
+                self.assertEqual(resolved.resolve(), auto_cfg.resolve())
+                for name, argv in commands:
+                    with self.subTest(case="auto", cmd=name):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = bench.main(argv)
+                        self.assertEqual(rc, 0)
+                        doc = json.loads(buf.getvalue())
+                        self.assertEqual(doc["host"], "cmu-bench")
+                        self.assertEqual(Path(doc["ssh_config"]).resolve(), auto_cfg.resolve())
+
+                # 3. Explicit --ssh-config overrides auto-discovered default
+                self.assertEqual(ops.resolve_default_ssh_config(explicit_cfg), explicit_cfg)
+                for name, argv in commands:
+                    with self.subTest(case="explicit", cmd=name):
+                        buf = io.StringIO()
+                        with contextlib.redirect_stdout(buf):
+                            rc = bench.main([*argv, "--ssh-config", str(explicit_cfg)])
+                        self.assertEqual(rc, 0)
+                        doc = json.loads(buf.getvalue())
+                        self.assertEqual(Path(doc["ssh_config"]).resolve(), explicit_cfg.resolve())
+
+                # 4. Live sync-time and watch forward auto-discovered ssh_config to SSH calls
+                seen_cfgs: list[Path | None] = []
+
+                def capture_sync_ssh(_host: str, cfg: Path | None, _cmd: str, **_kw: object):
+                    seen_cfgs.append(cfg)
+                    return 0, "BEFORE=1970-01-01T00:00:40Z\nAFTER=2026-12-04T20:00:00Z\n", ""
+
+                with (
+                    patch.object(ops, "run_ssh", side_effect=capture_sync_ssh),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(bench.main(["sync-time", "--live"]), 0)
+                self.assertEqual(len(seen_cfgs), 1)
+                assert seen_cfgs[0] is not None
+                self.assertEqual(seen_cfgs[0].resolve(), auto_cfg.resolve())
+
+                watch_cfgs: list[Path | None] = []
+
+                class StubWatcher:
+                    def __init__(self, **kwargs: object) -> None:
+                        watch_cfgs.append(kwargs["ssh_config"])  # type: ignore[arg-type]
+                        self.stop_event = threading.Event()
+
+                    def run(self) -> dict[str, object]:
+                        return {"outcome": "recorded", "boots_observed": 1}
+
+                with (
+                    patch.object(ops, "BenchWatcher", StubWatcher),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    self.assertEqual(
+                        bench.main(
+                            [
+                                "watch",
+                                "--live",
+                                "--bundle",
+                                str(root / "watch-auto"),
+                                "--seconds",
+                                "1",
+                            ]
+                        ),
+                        0,
+                    )
+                self.assertEqual(len(watch_cfgs), 1)
+                assert watch_cfgs[0] is not None
+                self.assertEqual(watch_cfgs[0].resolve(), auto_cfg.resolve())
+            finally:
+                os.chdir(old_cwd)
+
+    def test_cli_help_lists_all_bench_subcommands_and_sets_accurate_prog(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = cli.main(["--help"])
+        self.assertEqual(rc, 0)
+        top_help = buf.getvalue()
+        for token in (
+            "doctor",
+            "smoke",
+            "power",
+            "acc",
+            "mux",
+            "cam",
+            "phones",
+            "sync-time",
+            "watch",
+            "sample",
+            "setup/status/teardown",
+        ):
+            self.assertIn(token, top_help)
+
+        for help_argv in ([], ["--help"], ["-h"]):
+            with self.subTest(help_argv=help_argv):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = bench.main(help_argv)
+                self.assertEqual(rc, 0)
+                bench_help = buf.getvalue()
+                self.assertIn("usage: oc bench COMMAND [options]", bench_help)
+                for name, _desc in bench.BENCH_COMMANDS:
+                    self.assertIn(f"  {name}", bench_help)
+
+        # Unknown bench subcommand exits 2 and reports all valid commands
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = bench.main(["bogus-cmd"])
+        self.assertEqual(rc, 2)
+        self.assertIn("unknown command 'bogus-cmd'", err.getvalue())
+        self.assertIn("doctor", err.getvalue())
+        self.assertIn("smoke", err.getvalue())
+
+        # Subcommand --help invocations report exact prog names (never wrong "usage: oc ...")
+        sub_helps = (
+            (lambda: bench.main(["setup", "--help"]), "usage: oc bench "),
+            (lambda: bench.main(["sample", "--help"]), "usage: oc bench sample "),
+            (lambda: bench.main(["doctor", "--help"]), "usage: oc bench doctor "),
+            (lambda: bench.main(["smoke", "--help"]), "usage: oc bench smoke "),
+            (lambda: bench.main(["sync-time", "--help"]), "usage: oc bench sync-time "),
+            (lambda: bench.main(["watch", "--help"]), "usage: oc bench watch "),
+            (lambda: uart.main(["--help"]), "usage: oc uart "),
+        )
+        for fn, expected in sub_helps:
+            with self.subTest(expected=expected):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+                    fn()
+                self.assertEqual(cm.exception.code, 0)
+                self.assertIn(expected, buf.getvalue())
 
 
 if __name__ == "__main__":

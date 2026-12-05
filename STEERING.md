@@ -1,6 +1,6 @@
 # Open Connect — living steering agreement
 
-Last updated: 2026-11-28. User direction and implementation choices are
+Last updated: 2026-12-04. User direction and implementation choices are
 identified separately.
 
 Read this first when starting or resuming work. It records product intent and how
@@ -187,9 +187,12 @@ This is permission for live qualification after source review, not final merge
 acceptance or a Base-off RAM waiver. Confirm actual per-configuration costs and
 the final owner disposition before merge.
 
-Specific owner authorization (2026-11-23T23:48): dev.16 may merge overnight
-only after independent Astra approval, green CI and no performance or functional
-regressions, with allocated own-tmpfs growth **at most +152 KiB with Base on**
+Specific owner authorization (2026-11-23T23:48, historical dev.16 record): dev.16
+was authorized to merge overnight only after independent Astra approval (note: Astra
+is no longer used and is forbidden for current reviews; use Gemini 4 Neon per
+[AGENTS.md](AGENTS.md) and [CONTRIBUTING.md](CONTRIBUTING.md)), green CI and no
+performance or functional regressions, with allocated own-tmpfs growth **at most
++152 KiB with Base on**
 and **at most 0 B with Base off**. The owner explicitly authorized the measured
 **+104/+108/+152 KiB Base-on** configurations and **−4 KiB Base-off** result
 under that guardrail. This supersedes the earlier approximate +100/+144 KiB
@@ -333,30 +336,33 @@ renewal policy as part of that same delivery. Do not ship the bench's limited
 trial-boot policy as the installer outcome. Label remaining qualification limits
 plainly without making persistence a separate later milestone.
 
-## One required firmware baseline
+## Exact pinned v74 firmware baselines
 
-User decision: support **one exact firmware baseline at a time**. Current required
-source baseline: **74.00.324A, North America (cmu150_NA)**, with exact source/API
-guards. Other builds are unsupported. Keep maintained documentation on this
-baseline; Git history preserves retired firmware guidance and experiments.
+User decision: support a narrow set of **exact pinned v74 firmware baselines** rather
+than a broad multi-version matrix. Current supported exact source baselines:
+**74.00.324A NA (`cmu150_NA`)**, **74.00.324A EU (`cmu150_EU`)**, and
+**74.00.333A ADR (`cmu150_ADR`)**, with exact source/API guards. Other builds remain
+unsupported. Keep maintained documentation on these baselines; Git history preserves
+retired firmware guidance and experiments.
 
 The Mazda-hosted **74.00.324A NA** package is hash-verified, and owner-key
-development access has been demonstrated on that exact baseline. The maintained
-port and reviewed CI bundle have install/update/startup/Settings/uninstall
-evidence, including removable USB launch. Physical-input, broader recovery and
-matching-car qualification remain. A general documented
-upgrade route is unresolved; this is not an upgrade instruction. The owner has
-confirmed the real car matches **74.00.324A NA**, the bench baseline. Carry that
+development access has been demonstrated on that exact baseline; EU (`74.00.324A EU`)
+and ADR (`74.00.333A ADR`) share exact hash-verified firmware pins and CI simulator E2E
+coverage alongside NA. The maintained port and reviewed CI bundle have
+install/update/startup/Settings/uninstall evidence on NA, including removable USB launch.
+Physical-input, broader recovery and matching-car qualification remain. A general
+documented upgrade route is unresolved; this is not an upgrade instruction. The owner has
+confirmed the real car matches **74.00.324A NA**, the physical bench baseline. Carry that
 confirmation forward; retain exact firmware/source guards before any writes. See the
 [v74 access evidence](docs/reverse-engineering.md#owner-key-access-after-the-replacements-v74-upgrade).
-The user wants modern firmware as the eventual requirement, not a growing
-multi-firmware support matrix. Historical experiments remain evidence after the move.
+The user wants modern v74 firmware as the requirement, not an unbounded multi-version
+firmware matrix. Historical experiments remain evidence after the move.
 Reject unsupported version/region/base before writes; do not auto-port offsets.
-Owner direction (2026-11-28): additional regions, hardware generations and
-legacy release support remain unshipped until verified, but proactively
-structure new code (symbol-interposing `.so` helpers where clean, data-driven
-firmware/region profiles over hardcoded constants) so adding other regions later
-is straightforward; this guides code structure without expanding shipped scope.
+Owner direction (2026-11-28): hardware generations and legacy release support remain
+unshipped until verified, and new code should proactively use clean dynamic boundaries
+(symbol-interposing `.so` helpers where clean, data-driven firmware/region profiles over
+hardcoded constants) so maintaining the supported v74 regions (NA, EU, ADR) and any
+future verified region stays straightforward.
 
 ## Working style: deliver the product
 
@@ -432,9 +438,10 @@ moving without repeated confirmation.
 - One primary owns the complete outcome. Use ephemeral Herdr peers for focused
   reviews of major plans and final PRs, without a standing specialist team.
   Teammates are equals: trust their judgment. Keep bench ownership serialized.
-  Create fresh agents for this work; do not reuse or notify the owner's
-  previously open sessions. Disable inherited Herdr parent notifications.
-  Put each new reviewer in a visible Herdr tab immediately.
+  Create fresh ephemeral agents for this work (`hc run --bg --name <name> ...`,
+  nested under the current session so `hc wait` tracks them—do not pass `--no-parent`
+  unless intentionally detaching); do not reuse or notify the owner's previously
+  open sessions, and keep each new reviewer visible in Herdr until cleaned up.
 - Decide routine implementation details and continue authorized work without
   repeated permission gates. Surface a concrete new risk or missing dependency
   when it changes the experiment; do not invent hypothetical approval chains.
@@ -538,10 +545,11 @@ published source.
 Document after useful results and batch updates. GitHub issues and pull requests are the progress record. Do not maintain a
 parallel dashboard or duplicate current-state indexes.
 
-Keep changing device state and the next concrete task in
-[the current handoff](docs/bench-state.txt), and operational instructions
-in [AGENTS.md](AGENTS.md). Product intent belongs in this agreement; open implementation questions belong
-in GitHub issues. Git preserves superseded plans.
+Keep live bench hardware/SSH state in the local gitignored `.bench-state/hardware.md`
+([docs/bench-state.txt](docs/bench-state.txt) is a frozen historical handoff, not live
+lab state), and operational instructions in [AGENTS.md](AGENTS.md). Product intent
+belongs in this agreement; open implementation questions and tasks belong in GitHub
+issues. Git preserves superseded plans.
 
 Maintain this document when goals or working agreements change, not after every
 command. Keep it short enough to read at the start of a session.

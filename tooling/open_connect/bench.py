@@ -439,61 +439,96 @@ def transition(action, audio, store, bundle):
     return result
 
 
+BENCH_COMMANDS = (
+    (
+        "doctor",
+        "read-only pre-flight check across DPS-150, ACC relay, UART, SSH, camera, and phones",
+    ),
+    ("smoke", "repeatable 1-command pre-release hardware smoke suite (auto ACC OFF cleanup)"),
+    ("power", "FNIRSI DPS-150 12 V B+ telemetry and output control (setpoints read-only)"),
+    ("acc", "LCUS-1 USB-C 12 V ACC relay (on/off/cycle; >=15 s cold shutdown guard)"),
+    ("mux", "Open Connect Bench USB 2.0 matrix and isolated 12 V ACC controller"),
+    ("cam", "serialized bench webcam snapshot and USB microphone audio RMS capture"),
+    ("phones", "attached Android (adb) and iOS (libimobiledevice) status and log capture"),
+    ("sync-time", "sync CMU RAM UTC clock over SSH (zero flash writes; keeps AA TLS valid)"),
+    ("watch", "continuous running_log stream, watchdog forensics, and saved_logs harvester"),
+    ("sample", "finite read-only CMU RAM, CPU, and I/O resource trace over SSH"),
+    ("setup", "enable the runtime UART bench profile (silent UI)"),
+    ("status", "read UART bench profile state and ownership"),
+    ("teardown", "disable a UART bench profile change owned by setup"),
+)
+
+
+def _bench_help() -> str:
+    width = max(len(name) for name, _ in BENCH_COMMANDS)
+    lines = [
+        "usage: oc bench COMMAND [options]",
+        "",
+        "Host-side Mazda CMU bench instrumentation. All device operations default to a dry run.",
+        "",
+        "commands:",
+        *(f"  {name:<{width}}  {desc}" for name, desc in BENCH_COMMANDS),
+        "",
+        "Use `oc bench COMMAND --help` for subcommand options.",
+    ]
+    return "\n".join(lines)
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
-    if argv and argv[0] == "sample":
+    if not argv or argv[0] in ("-h", "--help"):
+        print(_bench_help())
+        return 0
+    if argv[0] == "sample":
         from open_connect.metrics import main as sample
 
         return sample(argv[1:])
-    if argv and argv[0] == "acc":
+    if argv[0] == "acc":
         from open_connect.ops import acc_main
 
         return acc_main(argv[1:])
-    if argv and argv[0] == "sync-time":
+    if argv[0] == "sync-time":
         from open_connect.ops import sync_time_main
 
         return sync_time_main(argv[1:])
-    if argv and argv[0] == "watch":
+    if argv[0] == "watch":
         from open_connect.ops import watch_main
 
         return watch_main(argv[1:])
-    if argv and argv[0] == "mux":
+    if argv[0] == "mux":
         from open_connect.mux import mux_main
 
         return mux_main(argv[1:])
-    if argv and argv[0] == "power":
+    if argv[0] == "power":
         from open_connect.power import power_main
 
         return power_main(argv[1:])
-    if argv and argv[0] == "cam":
+    if argv[0] == "cam":
         from open_connect.capture import cam_main
 
         return cam_main(argv[1:])
-    if argv and argv[0] == "phones":
+    if argv[0] == "phones":
         from open_connect.phones import phones_main
 
         return phones_main(argv[1:])
-    if argv and argv[0] == "doctor":
+    if argv[0] == "doctor":
         from open_connect.doctor import doctor_main
 
         return doctor_main(argv[1:])
-    if argv and argv[0] == "smoke":
+    if argv[0] == "smoke":
         from open_connect.smoke import smoke_main
 
         return smoke_main(argv[1:])
+    if not argv[0].startswith("-") and argv[0] not in ("setup", "status", "teardown"):
+        valid = ", ".join(name for name, _ in BENCH_COMMANDS)
+        print(
+            f"oc bench: error: unknown command {argv[0]!r} (choose from {valid})",
+            file=sys.stderr,
+        )
+        return 2
     parser = argparse.ArgumentParser(
+        prog="oc bench",
         description=__doc__,
-        epilog=(
-            "Additional bench commands: oc bench smoke --help (pre-release hardware smoke suite), "
-            "oc bench doctor --help (full pre-flight check), "
-            "oc bench power --help (FNIRSI DPS-150 12V B+ telemetry/output), "
-            "oc bench cam --help (serialized webcam snap & mic audio RMS), "
-            "oc bench phones --help (Android adb & iOS status/logs), "
-            "oc bench sample --help (SSH resource traces), "
-            "oc bench acc --help (LCUS-1 ACC relay), oc bench mux --help (USB matrix & ACC board), "
-            "oc bench sync-time --help (RAM UTC sync), "
-            "oc bench watch --help (continuous running_log & watchdog forensic recorder)."
-        ),
     )
     parser.add_argument("action", choices=("setup", "status", "teardown"))
     parser.add_argument("--live", action="store_true")

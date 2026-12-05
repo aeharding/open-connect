@@ -49,21 +49,40 @@ ask the user to press buttons, dismiss dialogs or rewire things to complete agen
   Navigation and site settings are in zensical.toml. Use Git for historical records.
 - GitHub issues/PRs: work queue and review. No separate progress-dashboard requirement.
 
-The installed `oc` command (or `python -m open_connect`) is only for bench
-instrumentation: `oc uart` for low-level UART and `oc bench` for the bench profile
-(`setup`/`status`/`teardown`), ACC relay (`acc`), RAM clock sync (`sync-time`),
-watchdog flight recorder (`watch`), SSH resource sampling (`sample`), health/power/capture
-(`doctor`/`power`/`cam`/`phones`), and pre-release hardware smoke (`smoke`).
+The installed `.venv/bin/oc` command (or `.venv/bin/python -m open_connect`; `.venv/bin` is not
+on default `PATH`) is only for bench instrumentation: `oc uart` for low-level UART and `oc bench`
+for all 13 bench subcommands — pre-flight health (`doctor`), pre-release hardware smoke (`smoke`),
+DPS-150 12 V B+ power (`power`), LCUS-1 ACC relay (`acc`), USB 2.0 matrix & isolated ACC board
+(`mux`), webcam/mic capture (`cam`), attached Android/iOS phones (`phones`), RAM clock sync
+(`sync-time`), continuous `running_log` & watchdog flight recorder (`watch`), SSH resource sampling
+(`sample`), and the runtime UART bench profile (`setup`/`status`/`teardown`). All five SSH bench
+commands (`doctor`, `smoke`, `sync-time`, `watch`, `sample`) default to `--host cmu-bench` and
+auto-discover `.bench-state/replacement-ssh.conf` when present.
 Release builds use Make/shell and standard native compiler/linker tools directly.
 Keep installer logic in static files; generate compiled assets and data manifests
 only. Do not add Python packaging/code generation or custom ELF linking.
 Use one simple UI/backend command contract and one authoritative durable
 transaction record. See STEERING.md for the release implementation direction.
-See docs/cli.md for bench operations.
-Run `tests/run_offline.py` for host changes, `make check-ui` for CMU UI/JS edits,
-and `tests/run_arm_qemu.py` (ARMv7 userspace ELF/tmpfs) or `tests/run_cmu_sim.py`
-(`open-connect-sim` real-CMU E2E) when touching installer/target behavior, then
-only relevant hardware checks.
+See [docs/cli.md](docs/cli.md) for bench operations.
+
+### Turn-1 Quickstart & Verification Matrix
+
+Use `.venv/bin/oc`, `.venv/bin/python`, `.venv/bin/ruff`, and `.venv/bin/zensical` directly
+(none of `.venv/bin/*` are on default `PATH`; run `.venv/bin/oc bench --help` for the full command list).
+
+- **Local verification (macOS & Linux — run relevant checks before opening a PR):**
+  - Host Python lint/format: `.venv/bin/ruff check tooling tests` and `.venv/bin/ruff format --check tooling tests`
+  - CMU UI/JS ES5 & fixtures: `make check-ui`
+  - C static analysis (mandatory CI gate): `make -j$(sysctl -n hw.ncpu 2>/dev/null || nproc) check-static-analysis`
+  - Public USB release build: `make release OUT=runs/<name>`
+  - Offline host suite (includes ASan/UBSan C parser fuzz corpus): `.venv/bin/python tests/run_offline.py`
+  - Docs site strict link & anchor check: `.venv/bin/zensical build --clean --strict`
+  - Optional private OEM check (only when local private firmware trees exist): `.venv/bin/python tests/check_firmware.py`
+- **Linux-CI-only suites (do not run natively on macOS):**
+  - `tests/run_arm_qemu.py` — Linux + `root` + `qemu-user` (ARMv7 userspace ELF/tmpfs harness).
+  - `tests/run_cmu_sim.py` — Linux `bubblewrap` + `xvfb-run` + `open-connect-sim` + private firmware `.up` (CI matrix across NA/EU/ADR).
+
+Then run only relevant hardware checks on `cmu-bench`.
 Do not change historical manifests to claim old evidence used new code.
 
 ## Device work
@@ -84,34 +103,55 @@ alias/config, serial ports, power supply, and attached test phones.
   A shell can persist after port closure; establish its actual state before commands.
 - **ACC relay (LCUS-1 USB-C, CH340 VID:PID 1A86:7523):** Controls switched 12 V ACC
   while B+ stays powered (`9600 8N1` via `pyserial`, `ON=A0 01 01 A2`, `OFF=A0 01 00 A1`).
-  Use `oc bench acc {on,off,cycle} --live` (auto-discovers unique `1A86:7523` or uses
-  `OC_ACC_RELAY_PORT`/`--port`). Always hold ACC OFF at least **15 s** (default **40 s**)
+  Use `.venv/bin/oc bench acc {on,off,cycle} --live` (auto-discovers unique `1A86:7523` or uses
+  `OC_ACC_RELAY_PORT`/`--port`; check `.bench-state/hardware.md` for whether `oc bench mux` is
+  also installed on this bench). Always hold ACC OFF at least **15 s** (default **40 s**)
   so the CMU shuts down completely instead of QuickStart-resuming and so `ignition` observes
   `>= 3 s` ACC OFF to replenish `oc-boot`'s 3-boot trial budget. Do not rely on repeated
   software `reboot`s for multi-boot testing — 3 software reboots without ACC OFF trip
   3-strike stock fallback.
 - **12 V power supply (FNIRSI DPS-150):** Supplies constant B+ (leave its verified voltage
-  setting unchanged; use the ACC relay for normal power cycles). Use `oc bench power status --live`
-  for live V/A/W & sleep-current telemetry (`< 0.15 A` = sleep), `oc bench power sample --live`
-  for power traces, or `oc bench power cycle --live` for hard B+ recovery when ACC OFF is insufficient.
-- **Pre-flight check, smoke suite, webcam/mic & phone logs:** Use `oc bench doctor --live` for a single read-only
-  health check across DPS-150, ACC relay, UART, CMU SSH, webcam, and test phones; `oc bench smoke --zip <zip> --bundle <dir> --live`
+  setting unchanged; use the ACC relay for normal power cycles). Use `.venv/bin/oc bench power status --live`
+  for live V/A/W & sleep-current telemetry (`< 0.15 A` = sleep), `.venv/bin/oc bench power sample --live`
+  for power traces, or `.venv/bin/oc bench power cycle --live` for hard B+ recovery when ACC OFF is insufficient.
+- **Pre-flight check, smoke suite, webcam/mic & phone logs:** Use `.venv/bin/oc bench doctor --live` for a single read-only
+  health check across DPS-150, ACC relay, UART, CMU SSH, webcam, and test phones; `.venv/bin/oc bench smoke --zip <zip> --bundle <dir> --live`
   (or `--skip-install`, plus optional `--factory-reset`, `--check-wcp`, `--snap-cam`) for repeatable 1-command
   pre-release hardware verification with guaranteed `finally:` ACC OFF cleanup (dry-run by default);
-  `oc bench cam snap` / `oc bench cam audio` (serialized lock) for display frames and bench audio RMS verification;
-  and `oc bench phones status` / `oc bench phones logs` for synchronized `adb logcat` + `idevicesyslog`.
+  `.venv/bin/oc bench cam snap` / `.venv/bin/oc bench cam audio` (serialized lock) for display frames and bench audio RMS verification;
+  and `.venv/bin/oc bench phones status` / `.venv/bin/oc bench phones logs` for synchronized `adb logcat` + `idevicesyslog`.
 - **Ethernet SSH & RAM clock sync:** Bench USB Ethernet is powered by the ACC rail (drops
   immediately on ACC OFF, returns ~32–36 s after ACC ON). Cold ACC boots reset the bench
-  CMU clock to `1970-01-01` (no GPS antenna); use `oc bench sync-time --live` (zero flash
-  writes) when testing Android Auto TLS.
-- **Watchdog flight recorder (`oc bench watch --bundle runs/bench-logs/<name> --live`):**
+  CMU clock to `1970-01-01` (no GPS antenna); use `.venv/bin/oc bench sync-time --live` (zero flash
+  writes; auto-discovers `.bench-state/replacement-ssh.conf`) when testing Android Auto TLS.
+- **Watchdog flight recorder (`.venv/bin/oc bench watch --bundle runs/bench-logs/<name> --live`):**
   Run during live bench debugging and boot testing so tmpfs `/var/log/running_log/log` is
   streamed continuously into `<bundle>/boot-NNN-<boot_id[:8]>/`, early-boot and pre-`SIGKILL`
   watchdog thread/PC/FD/maps/`ipcs -q` forensics are captured automatically (defaulting to
-  `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`), and post-reboot
-  `/data_persist/log/saved_logs/*` tarballs + `error_logs/log` deltas are harvested automatically.
+  `L_jciAAPA`, `aap_service`, `BdsMainThread`, `L_jciBCA`, `L_jciCARPLAY`, `carplayd`), and
+  post-reboot `/data_persist/log/saved_logs/*` tarballs + `error_logs/log` deltas are harvested automatically.
 - **Test phones & display:** Check `.bench-state/hardware.md` for attached ADB/iOS test
-  devices and Wayland screenshot / camera options.
+  devices and bench hardware inventory, and [docs/cli.md](docs/cli.md) for Wayland screenshot / camera commands.
+
+### CarPlay / AA / Wireless Bench Playbook & Traps
+
+Start wireless CarPlay/AA investigations with [docs/cmu/wireless-diagnostics.md](docs/cmu/wireless-diagnostics.md)
+(live `/tmp/open-connect/touch-cp.diag`, `aa-wireless.diag`, `touch-aa.diag`, `wl12xx` debugfs quirks,
+and `AF_PACKET ETH_P_ALL` capture on Linux 3.0.35) and
+[docs/cmu/wireless-android-auto.md](docs/cmu/wireless-android-auto.md) (RF/BT coexistence and `composed/<pkg>/` architecture):
+
+- **Never kill `hostapd` manually on the CMU:** `L_NMS_svc` tears down `wlan0`'s `192.168.100.1/24`,
+  stops `udhcpd`, and marks Wi-Fi disabled until reboot (and caches `/jci/nms/ap_profiles.xml` once at boot).
+- **Never mount or bind-mount under `/tmp/open-connect/`:** `oc_mounts_mode()` (`oc-guard.c`) forbids
+  any mount at or beneath `/tmp/open-connect` and fails live reinstalls with `root_mount_changed`;
+  stock rootfs aliases must live under `/tmp/open-connect-orig/`.
+- **Keep test phones at `-30..-45 dBm` (`~0.3–1 m`):** Placing a phone directly on the bare bench CMU
+  (`-5..-6 dBm`) triggers deterministic near-field RF overload `onDebugErrorAlert 12` drops.
+- **Never send commands to an unauthenticated stock v74 UART login prompt:** Stock UART credentials
+  are unqualified; never guess logins or pass `--solicit-prompt` unless an authenticated root shell
+  or Developer Options UART is verified active (use read-only UART receive or SSH instead).
+- **Use `.venv/bin/oc bench cam snap --live` for projection planes:** Mazda's Wayland `/usr/bin/screenshot`
+  captures only Mazda's Wayland surface and misses CarPlay/AA video rendered on a separate hardware plane.
 
 Use finite operations, exact-base checks, preserved originals and independent undo.
 Uncertain transmission is not permission to resend. Preserve raw failures and

@@ -19,6 +19,7 @@ npm ci --ignore-scripts
 .venv/bin/ruff check tooling tests
 .venv/bin/ruff format --check tooling tests
 make check-ui
+make -j$(sysctl -n hw.ncpu 2>/dev/null || nproc) check-static-analysis
 .venv/bin/python tests/run_offline.py
 ~~~
 
@@ -52,10 +53,10 @@ is the source for required checks and review policy. The
 
 For device work, read [bench setup](bench-setup.md) and [CLI usage](cli.md).
 One operator owns the UART. Preserve originals, provide independent undo and
-verify what is on disk and what is loaded. Current state of the project's
-particular bench stays in the
-[repository handoff](https://github.com/aeharding/open-connect/blob/main/docs/bench-state.txt),
-not in a generic setup recipe.
+verify what is on disk and what is loaded. Live state for a particular bench
+stays in the local gitignored `.bench-state/hardware.md`, not in a generic setup
+recipe ([docs/bench-state.txt](https://github.com/aeharding/open-connect/blob/main/docs/bench-state.txt)
+is kept only as a frozen historical handoff).
 
 ## Measure optimizations
 

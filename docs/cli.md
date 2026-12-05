@@ -246,6 +246,10 @@ CMU
 The PNG captures Mazda’s Wayland surface. CarPlay can use a separate projection
 plane, so use a hardware camera to establish what that screen actually shows.
 
+This uses the system SSH client, as does resource sampling above. General SSH
+support for the other bench operations remains tracked in
+[issue #15](https://github.com/aeharding/open-connect/issues/15).
+
 ## Bench pre-flight, DPS-150 power, webcam/mic & phone logs
 
 All commands below default to a dry run unless `--live` is passed:
@@ -267,7 +271,3 @@ All commands below default to a dry run unless `--live` is passed:
 .venv/bin/oc bench phones status --live
 .venv/bin/oc bench phones logs --bundle runs/phone-logs --duration 10 --live
 ~~~
-
-This uses the system SSH client, as does resource sampling above. General SSH
-support for the other bench operations remains tracked in
-[issue #15](https://github.com/aeharding/open-connect/issues/15).

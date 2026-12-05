@@ -16,9 +16,23 @@ from pathlib import Path
 from typing import Any
 
 from open_connect.capture import CaptureError, list_avfoundation_devices
-from open_connect.ops import discover_relay_port, parse_boot_id, parse_uptime, run_ssh, utc_now
+from open_connect.ops import (
+    REMOTE_ENV,
+    discover_relay_port,
+    parse_boot_id,
+    parse_uptime,
+    run_ssh,
+    utc_now,
+    validate_host,
+)
 from open_connect.phones import probe_android_phones, probe_ios_phones
-from open_connect.power import Dps150Client, PowerError, ResourceLock, discover_dps150_port
+from open_connect.power import (
+    Dps150Client,
+    LockError,
+    PowerError,
+    ResourceLock,
+    discover_dps150_port,
+)
 from open_connect.session import IDENTITY
 
 DEFAULT_SSH_HOST = "cmu-bench"
@@ -26,14 +40,17 @@ DEFAULT_SSH_CONFIG_REL = Path(".bench-state/replacement-ssh.conf")
 
 
 def _probe_uart_port() -> dict[str, Any]:
-    from serial.tools import list_ports  # type: ignore[import-untyped]
+    try:
+        from serial.tools import list_ports  # type: ignore[import-untyped]
 
-    vid, pid, expected_serial = IDENTITY
-    matches = [
-        {"device": p.device, "serial": p.serial_number, "description": p.description}
-        for p in list_ports.comports()
-        if p.vid == vid and p.pid == pid
-    ]
+        vid, pid, expected_serial = IDENTITY
+        matches = [
+            {"device": p.device, "serial": p.serial_number, "description": p.description}
+            for p in list_ports.comports()
+            if p.vid == vid and p.pid == pid
+        ]
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     exact = [m for m in matches if m["serial"] == expected_serial]
     if exact:
         return {"ok": True, "port": exact[0]["device"], "serial": expected_serial}
@@ -47,6 +64,11 @@ def _probe_uart_port() -> dict[str, Any]:
 
 
 def _probe_acc_relay() -> dict[str, Any]:
+    env_port = os.environ.get("OC_ACC_RELAY_PORT")
+    if env_port:
+        if os.path.exists(env_port):
+            return {"ok": True, "port": env_port, "source": "OC_ACC_RELAY_PORT"}
+        return {"ok": False, "error": f"OC_ACC_RELAY_PORT does not exist: {env_port}"}
     try:
         port = discover_relay_port()
         return {"ok": True, "port": port}
@@ -61,22 +83,31 @@ def _probe_dps150() -> dict[str, Any]:
         with ResourceLock("dps150", owner=owner, purpose="bench doctor"):
             with Dps150Client(port) as psu:
                 st = psu.read_status()
-        return {"ok": True, "port": port, **st}
-    except (PowerError, OSError) as exc:
-        return {"ok": False, "error": str(exc)}
+        prot_ok = st.get("protection") == "NONE"
+        res: dict[str, Any] = {"ok": prot_ok, "port": port, **st}
+        if not prot_ok:
+            res["error"] = f"DPS-150 protection tripped: {st.get('protection')}"
+        return res
+    except (PowerError, LockError, ImportError, OSError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def _probe_cmu_ssh(host: str, ssh_config: Path | None) -> dict[str, Any]:
-    if ssh_config is not None and not ssh_config.exists():
+    try:
+        validate_host(host)
+    except ValueError as exc:
+        return {"ok": False, "host": host, "error": str(exc)}
+    if ssh_config is not None and not ssh_config.is_file():
         return {"ok": False, "host": host, "error": f"SSH config not found: {ssh_config}"}
     cmd = (
+        f"{REMOTE_ENV}"
         "cat /proc/uptime; echo '---'; cat /proc/sys/kernel/random/boot_id; echo '---'; "
         'awk \'$1=="/dev/ffx01p1"&&$2=="/"{print $3,$4}\' /proc/mounts'
     )
     try:
         rc, out, err = run_ssh(host, ssh_config, cmd, timeout=5.0)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "host": host, "error": str(exc)}
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return {"ok": False, "host": host, "error": f"{type(exc).__name__}: {exc}"}
     if rc != 0:
         return {"ok": False, "host": host, "rc": rc, "error": err.strip() or out.strip()}
     parts = [p.strip() for p in out.split("---")]
@@ -85,7 +116,7 @@ def _probe_cmu_ssh(host: str, ssh_config: Path | None) -> dict[str, Any]:
     mount_line = parts[2] if len(parts) > 2 else ""
     rootfs_ro = mount_line == "relfs ro,noatime"
     return {
-        "ok": rootfs_ro and uptime_s is not None,
+        "ok": rootfs_ro and uptime_s is not None and boot_id is not None,
         "host": host,
         "uptime_s": uptime_s,
         "boot_id": boot_id,
@@ -104,7 +135,7 @@ def _probe_camera() -> dict[str, Any]:
             "audio_devices": devs["audio"],
         }
     except (CaptureError, OSError, subprocess.TimeoutExpired) as exc:
-        return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
 
 def run_doctor(*, host: str = DEFAULT_SSH_HOST, ssh_config: Path | None = None) -> dict[str, Any]:
@@ -157,10 +188,15 @@ def doctor_main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(list(sys.argv[1:] if argv is None else argv))
 
+    try:
+        validate_host(args.host)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     ssh_cfg = args.ssh_config
     if ssh_cfg is None:
         candidate = Path.cwd() / DEFAULT_SSH_CONFIG_REL
-        if candidate.exists():
+        if candidate.is_file():
             ssh_cfg = candidate
 
     if not args.live:

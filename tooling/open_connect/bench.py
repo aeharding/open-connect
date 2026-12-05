@@ -477,10 +477,15 @@ def main(argv=None):
         from open_connect.doctor import doctor_main
 
         return doctor_main(argv[1:])
+    if argv and argv[0] == "smoke":
+        from open_connect.smoke import smoke_main
+
+        return smoke_main(argv[1:])
     parser = argparse.ArgumentParser(
         description=__doc__,
         epilog=(
-            "Additional bench commands: oc bench doctor --help (full pre-flight check), "
+            "Additional bench commands: oc bench smoke --help (pre-release hardware smoke suite), "
+            "oc bench doctor --help (full pre-flight check), "
             "oc bench power --help (FNIRSI DPS-150 12V B+ telemetry/output), "
             "oc bench cam --help (serialized webcam snap & mic audio RMS), "
             "oc bench phones --help (Android adb & iOS status/logs), "

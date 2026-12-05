@@ -14,7 +14,7 @@ var OpenConnectSettings = (function () {
     {key: "carplayAutoshow", title: "Show CarPlay on connection", choices: ["Factory behavior", "Automatically show"]},
     {key: "sourceOrder", title: "Source order", choices: ["Factory order", "Phone & media first"]},
     {key: "preferWireless", title: "USB phone projection", choices: ["Wired priority", "Prefer wireless", "Wireless only"]},
-    {key: "aaDensity", title: "Display density", choices: ["Factory (141 DPI)", "Compact (120 DPI)", "Extra compact (110 DPI)"]}
+    {key: "aaDensity", title: "Display density", choices: ["Factory (160 DPI)", "Compact (120 DPI)", "Extra compact (110 DPI)"]}
   ];
 
   var own = Object.prototype.hasOwnProperty;

@@ -868,8 +868,28 @@ static const char *prepare_aa_xml(const char *orig_path, int add_touch, int add_
     static const char kResClose[] = "</resolution>";
     static const char kDensOpen[] = "<density>";
     static const char kDensClose[] = "</density>";
-    static const char kDens120[] = "<density>120</density>";
-    static const char kDens110[] = "<density>110</density>";
+    /*
+     * Stock Mazda /etc/aap_system_attributes{,_UCP}.xml places <fps>, <par>,
+     * and <decoder_additional_depth> outside <resolution>, so stock aap_service
+     * never commits video_res_count++ (which fires only on
+     * /aap_attributes/application/video/resolution/decoder_additional_depth)
+     * and silently falls back to 480p RealDensity=160, Density=160, Fps=60,
+     * PAR=10000, DecAddDep=3. Emit the complete <resolution> child set so
+     * aap_service commits the requested density + real_density while preserving
+     * stock 60 fps, 10000 PAR, and decoder_additional_depth 3.
+     */
+    static const char kDens120[] =
+        "<density>120</density>\n"
+        "                <real_density>120</real_density>\n"
+        "                <fps>60</fps>\n"
+        "                <par>10000</par>\n"
+        "                <decoder_additional_depth>3</decoder_additional_depth>";
+    static const char kDens110[] =
+        "<density>110</density>\n"
+        "                <real_density>110</real_density>\n"
+        "                <fps>60</fps>\n"
+        "                <par>10000</par>\n"
+        "                <decoder_additional_depth>3</decoder_additional_depth>";
 
     if (!orig_path || (!add_touch && !add_hud && !density_dpi)) return orig_path;
 #ifdef OC_AA_TOUCH_HOST_TEST

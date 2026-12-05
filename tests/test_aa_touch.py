@@ -1907,15 +1907,22 @@ int main(int argc, char **argv) {
     assert(g_touch_open_calls == 0);
     assert(aap_destroy_session(&handle) == 0);
 
-    /* 2. aa-density alone (120 and 110, with/without trailing LF): splices ONLY <density>,
-     *    skips XML comments, keeps <value>800x480</value>, does NOT add <touch_screen> or
-     *    <navigation>, and does NOT spawn touch reader. */
+    /* 2. aa-density alone (120 and 110, with/without trailing LF): splices complete
+     *    <resolution> child set (<density>, <real_density>, <fps>, <par>,
+     *    <decoder_additional_depth>), skips XML comments, keeps <value>800x480</value>,
+     *    does NOT add <touch_screen> or <navigation>, and does NOT spawn touch reader. */
     const char *valid_inputs[4] = {"120", "120\n", "110", "110\n"};
     const char *want_tags[4] = {
         "<density>120</density>",
         "<density>120</density>",
         "<density>110</density>",
         "<density>110</density>",
+    };
+    const char *want_real_tags[4] = {
+        "<real_density>120</real_density>",
+        "<real_density>120</real_density>",
+        "<real_density>110</real_density>",
+        "<real_density>110</real_density>",
     };
     for (int i = 0; i < 4; ++i) {
         (void)unlink(g_xml_out);
@@ -1924,6 +1931,10 @@ int main(int argc, char **argv) {
         assert(strcmp(g_seen_xml, g_xml_out) == 0);
         read_file_str(g_xml_out, xmlbuf, sizeof(xmlbuf));
         assert(strstr(xmlbuf, want_tags[i]) != NULL);
+        assert(strstr(xmlbuf, want_real_tags[i]) != NULL);
+        assert(strstr(xmlbuf, "<fps>60</fps>") != NULL);
+        assert(strstr(xmlbuf, "<par>10000</par>") != NULL);
+        assert(strstr(xmlbuf, "<decoder_additional_depth>3</decoder_additional_depth>") != NULL);
         assert(strstr(xmlbuf, "<density>141</density>") == NULL);
         assert(strstr(xmlbuf, "<!-- <density>888</density> -->") != NULL);
         assert(strstr(xmlbuf, "<!-- <resolution><value>800x480</value><density>999</density></resolution> -->") != NULL);
@@ -2017,6 +2028,21 @@ int main(int argc, char **argv) {
     assert(strcmp(g_seen_xml, g_xml_in) == 0);
     assert(aap_destroy_session(&handle) == 0);
 
+    /* 5b. Malformed overlapping <navigation> and <resolution>/<density> ranges fail closed. */
+    (void)unlink(g_xml_out);
+    write_file_str(
+        g_xml_in,
+        "<aap_attributes><navigation><resolution><value>800x480</value>"
+        "<density>141</density></resolution></navigation></aap_attributes>\n");
+    g_touch_on = 0;
+    g_hud_on = 1;
+    g_density_str = "120";
+    assert(aap_create_session(g_xml_in, NULL, NULL, &handle) == 0);
+    assert(strcmp(g_seen_xml, g_xml_in) == 0);
+    assert(access(g_xml_out, F_OK) != 0);
+    assert(aap_destroy_session(&handle) == 0);
+    g_hud_on = 0;
+
     /* 6. Combined 3-edit splice (aa-touch + hud-nav + aa-density) in BOTH WCP order
      *    (resolution -> input_devices -> navigation) AND UCP reverse order
      *    (navigation -> input_devices -> resolution), PLUS touch coordinate invariance
@@ -2024,6 +2050,7 @@ int main(int argc, char **argv) {
     const char *xmls[2] = {kStockWcp, kStockUcp};
     const char *dpis[2] = {"120", "110"};
     const char *expect_d[2] = {"<density>120</density>", "<density>110</density>"};
+    const char *expect_rd[2] = {"<real_density>120</real_density>", "<real_density>110</real_density>"};
     for (int i = 0; i < 2; ++i) {
         write_file_str(g_xml_in, xmls[i]);
         g_touch_on = 1;
@@ -2034,6 +2061,10 @@ int main(int argc, char **argv) {
         assert(strcmp(g_seen_xml, g_xml_out) == 0);
         read_file_str(g_xml_out, xmlbuf, sizeof(xmlbuf));
         assert(strstr(xmlbuf, expect_d[i]) != NULL);
+        assert(strstr(xmlbuf, expect_rd[i]) != NULL);
+        assert(strstr(xmlbuf, "<fps>60</fps>") != NULL);
+        assert(strstr(xmlbuf, "<par>10000</par>") != NULL);
+        assert(strstr(xmlbuf, "<decoder_additional_depth>3</decoder_additional_depth>") != NULL);
         assert(strstr(xmlbuf, "<density>141</density>") == NULL);
         assert(strstr(xmlbuf, "<touch_screen>") != NULL);
         assert(strstr(xmlbuf, "<use_internally>FALSE</use_internally>") != NULL);

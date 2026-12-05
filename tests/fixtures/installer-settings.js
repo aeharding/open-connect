@@ -602,7 +602,7 @@ assert.equal(settings.validStatus({...values,ok:true,revision:"-",installed:true
 aaCtrl.selectCallback(aaCtrl,5);
 let adCtrl=pages.at(-1).ctrl;
 assert.equal(adCtrl.title.text1,"Display density");
-assert.deepEqual(Array.from(adCtrl.dataList.items,r=>r.text1),["Factory (141 DPI)","Compact (120 DPI)","Extra compact (110 DPI)"]);
+assert.deepEqual(Array.from(adCtrl.dataList.items,r=>r.text1),["Factory (160 DPI)","Compact (120 DPI)","Extra compact (110 DPI)"]);
 assert.deepEqual(Array.from(adCtrl.dataList.items,r=>r.checked),[true,false,false]);
 adCtrl.selectCallback(adCtrl,1); idle();
 assert.deepEqual(writes.at(-1),["aa-density",0,1]);

@@ -2509,6 +2509,48 @@ class BenchSmokeLiveOrchestrationTests(unittest.TestCase):
             self.assertEqual(report["checks"]["wcp_wakeup_rate"]["status"], "skipped")
             self.assertIn("Wireless Android Auto", report["checks"]["wcp_wakeup_rate"]["reason"])
 
+    def test_aa_density_oc2_parsing_so_requirements_and_restore_plan(self) -> None:
+        # Valid aa-density modes 0, 1, 2
+        for mode in ("0", "1", "2"):
+            raw = "OC2\naa-density=" + mode + "\n" + _sample_oc2_config().split("\n", 1)[1]
+            cfg = smoke.parse_oc2_config(raw)
+            self.assertEqual(cfg["aa-density"], mode)
+
+        # Reject invalid aa-density values and reserved service-id collision
+        for bad_val in ("3", "120", "01", "-1"):
+            bad = "OC2\naa-density=" + bad_val + "\n" + _sample_oc2_config().split("\n", 1)[1]
+            with self.assertRaises(smoke.SmokeError):
+                smoke.parse_oc2_config(bad)
+
+        bad_svc = _sample_oc2_config().replace(
+            "service-ids=android-auto,pandora\n",
+            "service-ids=aa-density,android-auto,pandora\nservice.aa-density=1\n",
+        )
+        with self.assertRaises(smoke.SmokeError):
+            smoke.parse_oc2_config(bad_svc)
+
+        # expected_so_requirements: aa-density alone requires aa.so iff service.android-auto=1
+        base_clean = _factory_clean_oc2_config().split("\n", 1)[1]
+        for mode in ("1", "2"):
+            cfg_on = smoke.parse_oc2_config(f"OC2\naa-density={mode}\n{base_clean}")
+            self.assertTrue(smoke.expected_so_requirements(cfg_on)["aa"])
+
+            cfg_aa_off = smoke.parse_oc2_config(
+                f"OC2\naa-density={mode}\n{base_clean}".replace(
+                    "service.android-auto=1", "service.android-auto=0"
+                )
+            )
+            self.assertFalse(smoke.expected_so_requirements(cfg_aa_off)["aa"])
+
+        cfg_zero = smoke.parse_oc2_config(f"OC2\naa-density=0\n{base_clean}")
+        self.assertFalse(smoke.expected_so_requirements(cfg_zero)["aa"])
+
+        # factory_reset_restore_plan restores non-zero aa-density
+        orig = smoke.parse_oc2_config(f"OC2\naa-density=2\n{base_clean}")
+        reconciled = smoke.parse_oc2_config(f"OC2\naa-density=0\n{base_clean}")
+        plan = smoke.factory_reset_restore_plan(orig, reconciled)
+        self.assertIn(("aa-density", "0", "2"), plan)
+
 
 if __name__ == "__main__":
     unittest.main()

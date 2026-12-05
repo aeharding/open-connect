@@ -52,7 +52,8 @@ ask the user to press buttons, dismiss dialogs or rewire things to complete agen
 The installed `oc` command (or `python -m open_connect`) is only for bench
 instrumentation: `oc uart` for low-level UART and `oc bench` for the bench profile
 (`setup`/`status`/`teardown`), ACC relay (`acc`), RAM clock sync (`sync-time`),
-watchdog flight recorder (`watch`), and SSH resource sampling (`sample`).
+watchdog flight recorder (`watch`), SSH resource sampling (`sample`), health/power/capture
+(`doctor`/`power`/`cam`/`phones`), and pre-release hardware smoke (`smoke`).
 Release builds use Make/shell and standard native compiler/linker tools directly.
 Keep installer logic in static files; generate compiled assets and data manifests
 only. Do not add Python packaging/code generation or custom ELF linking.
@@ -93,10 +94,12 @@ alias/config, serial ports, power supply, and attached test phones.
   setting unchanged; use the ACC relay for normal power cycles). Use `oc bench power status --live`
   for live V/A/W & sleep-current telemetry (`< 0.15 A` = sleep), `oc bench power sample --live`
   for power traces, or `oc bench power cycle --live` for hard B+ recovery when ACC OFF is insufficient.
-- **Pre-flight check, webcam/mic & phone logs:** Use `oc bench doctor --live` for a single read-only
-  health check across DPS-150, ACC relay, UART, CMU SSH, webcam, and test phones; `oc bench cam snap`
-  / `oc bench cam audio` (serialized lock) for display frames and bench audio RMS verification; and
-  `oc bench phones status` / `oc bench phones logs` for synchronized `adb logcat` + `idevicesyslog`.
+- **Pre-flight check, smoke suite, webcam/mic & phone logs:** Use `oc bench doctor --live` for a single read-only
+  health check across DPS-150, ACC relay, UART, CMU SSH, webcam, and test phones; `oc bench smoke --zip <zip> --bundle <dir> --live`
+  (or `--skip-install`, plus optional `--factory-reset`, `--check-wcp`, `--snap-cam`) for repeatable 1-command
+  pre-release hardware verification with guaranteed `finally:` ACC OFF cleanup (dry-run by default);
+  `oc bench cam snap` / `oc bench cam audio` (serialized lock) for display frames and bench audio RMS verification;
+  and `oc bench phones status` / `oc bench phones logs` for synchronized `adb logcat` + `idevicesyslog`.
 - **Ethernet SSH & RAM clock sync:** Bench USB Ethernet is powered by the ACC rail (drops
   immediately on ACC OFF, returns ~32–36 s after ACC ON). Cold ACC boots reset the bench
   CMU clock to `1970-01-01` (no GPS antenna); use `oc bench sync-time --live` (zero flash

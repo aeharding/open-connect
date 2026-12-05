@@ -10,23 +10,27 @@ shipping optional online updates in
 
 1. **IPv6 has no firewall on v74 (critical finding).** `/jci/scripts/jci-fw.sh`
    never loads `ip6_tables.ko` or `ip6table_filter.ko` (even though both
-   modules ship on the rootfs), while `net.ipv6.conf.all.disable_ipv6 = 0` and
-   `accept_ra = 1`. Live probing from an authorized bench peer over `eth1`
-   confirmed that **`dbus-daemon` (`:::3001`, HMI D-Bus) and `carplayd`
-   (`:::7000`) are directly reachable over IPv6**. `wlan0` is protected at boot
-   only because `/jci/scripts/start_wifi.sh` sets
-   `net.ipv6.conf.wlan0.disable_ipv6 = 1` outside TestMode — any hotspot/update
-   mode **must** explicitly assert `wlan0` IPv6 disabled rather than assuming
-   `ip6tables` is active.
+   modules ship on the rootfs), while `net.ipv6.conf.all.disable_ipv6 = 0`,
+   `net.ipv6.conf.default.disable_ipv6 = 0`, and `accept_ra = 1`. Live probing
+   from an authorized bench peer over `eth1` confirmed that **`dbus-daemon`
+   (`:::3001`, HMI D-Bus) and `carplayd` (`:::7000`) are directly reachable
+   over IPv6**. `wlan0` is protected at boot only because
+   `/jci/scripts/start_wifi.sh` sets `net.ipv6.conf.wlan0.disable_ipv6 = 1`
+   outside TestMode — any hotspot/update mode **must** set
+   `net.ipv6.conf.default.disable_ipv6 = 1` and
+   `net.ipv6.conf.wlan0.accept_ra = 0` before switching modes (closing the
+   interface-recreation race) and assert `wlan0` IPv6 disabled throughout,
+   rather than assuming `ip6tables` is active.
 2. **Stock `/usr/bin/curl` cannot speak HTTPS at all (critical finding).**
    Live execution of `curl --version` showed `curl 7.23.1` is compiled with
    **zero SSL/TLS support** (`Protocols: dict ftp gopher http imap pop3 rtsp
    smtp`). Stock `OpenSSL 1.0.1u` (2016) lacks TLS 1.3 and built-in hostname
-   verification, and `/etc/ssl/certs/cacert.pem` is a 2012 Mozilla bundle
-   (136 certs) that fails modern GitHub certificate chains. Online updates
-   **must** ship an Open Connect-owned statically linked modern TLS client with
-   a current CA bundle plus embedded-key signature verification — without
-   modifying Mazda's shared libraries or rootfs CA store.
+   verification, and `/etc/ssl/certs/cacert.pem` (136 certs observed live;
+   identified as a 2012 Mozilla bundle in prior offline header inspection)
+   fails modern GitHub certificate chains. Online updates **must** ship an Open
+   Connect-owned statically linked modern TLS client with a current CA bundle
+   plus embedded-key signature verification — without modifying Mazda's shared
+   libraries or rootfs CA store.
 3. **Hotspot-client firewall traps exist in `jci-fw.sh`.** `wcp_packets`
    matches `-i wlan0 -s 192.168.100.0/24` (and Open Connect's composed
    `jci-fw.sh` adds a direct `INPUT` rule for TCP `5277` from
@@ -34,8 +38,10 @@ shipping optional online updates in
    would expose CarPlay/AA ports unless those rules are removed during client
    mode. `jci-fw.sh` also leaves `wlan0` inbound DHCP (`68 -> 67`) and DNS
    (`53`) open unconditionally in `INPUT`, and Mazda's
-   `/data/integration/developer_mode_on_flag` skips `jci-fw.sh` completely
-   (`INPUT ACCEPT`) while launching `/usr/sbin/httpd -p 80 -h /jci/gui`.
+   `/data/integration/developer_mode_on_flag` skips `jci-fw.sh` completely —
+   leaving IPv4 netfilter modules unloaded (unfiltered, functionally equivalent
+   to `INPUT ACCEPT`, with no `filter` table registered) — while launching
+   `/usr/sbin/httpd -p 80 -h /jci/gui`.
 4. **Remaining live gate:** Direct `WIFI_SetMode(100, 1)` on `cmu-bench` kept
    `wlan0` in AP mode (`192.168.100.1/24`), so **live hotspot-client (`STA`)
    capture and peer probing remain pending** until Connected Services Wi-Fi
@@ -57,12 +63,23 @@ offline checks), and **Proposed** (update-mode requirements for `#54`).
   (`wireless=1`) and Wireless Android Auto (`aa-wireless=1`) enabled, an ASIX
   USB-to-Ethernet adapter attached as `eth1` on an isolated lab VLAN, and
   opt-in bench SSH public-key access active for read-only inspection. Where
-  Open Connect's install-composed `/jci/scripts/jci-fw.sh` differs from stock
-  OEM `jci-fw.sh`, both are noted explicitly.
-- **Peer-reachability probe:** TCP connect probes sent from an authorized bench
-  host on the same lab VLAN to the CMU's `eth1` DHCP IPv4 address and its
-  `eth1` SLAAC IPv6 ULA address (`fd00::/8`). No persistent modifications were
-  made to flash.
+  Open Connect's runtime services or install-composed `/jci/scripts/jci-fw.sh`
+  differ from stock OEM firmware, those deviations are noted explicitly.
+- **Peer-reachability probe:** TCP connect probes (`nc -4 -z -G 1` to `eth1`'s
+  DHCP IPv4 address and `nc -6 -z -G 1` to `eth1`'s SLAAC IPv6 ULA address in
+  `fd00::/8`) were sent from an authorized bench host on the same lab VLAN.
+  Over IPv4, `36000` succeeded (`OPEN`) while all other probed TCP ports
+  (`3000`, `3001`, `7000`, `3722`, `2011`, `6010`, `7035`, `2700`, `2800`,
+  `5277`) timed out (`Filtered` under `iptables` `INPUT DROP`; `2766` was
+  omitted from the probe loop, and `eth1:5277` is both `INPUT DROP`ped and not
+  bound on `eth1`). Over IPv6 ULA, `3001` and `7000` succeeded (`OPEN`),
+  whereas `36000` returned immediate connection refused (not listening on IPv6
+  because `sshd_config` sets `AddressFamily inet`). No persistent modifications
+  were made to flash.
+- **Live capture & probe provenance:** Private gitignored raw captures and
+  probe transcripts are archived under `runs/network-exposure-2026-12-04/`
+  (`cmu-net-exposure-carplay.txt`, `cmu-net-exposure-configs.txt`,
+  `cmu-net-exposure-client.txt`, and `peer-reachability-probe.txt`).
 - **Prior offline source provenance:** Private exact-source hashes and offline
   CA verification records referenced in
   [#58](https://github.com/aeharding/open-connect/issues/58) are
@@ -90,8 +107,8 @@ Relevant kernel `sysctl` values observed on `cmu-bench`:
 
 | Sysctl | Value | Security implication |
 | --- | --- | --- |
-| `net.ipv4.ip_forward`, `net.ipv4.conf.*.forwarding` | `0` | CMU does not route IPv4 between `wlan0` and `eth1`. |
-| `net.ipv6.conf.*.forwarding` | `0` | CMU does not route IPv6 between interfaces. |
+| `net.ipv4.ip_forward`, `net.ipv4.conf.{all,default,eth1,wlan0}.forwarding` | `0` | CMU does not route IPv4 between `wlan0` and `eth1`. |
+| `net.ipv6.conf.{all,default,eth1,wlan0}.forwarding` | `0` | CMU does not route IPv6 between interfaces. |
 | `net.ipv6.conf.all.disable_ipv6` | `0` | IPv6 stack is globally enabled. |
 | `net.ipv6.conf.default.disable_ipv6` | `0` | Any newly created or re-initialized interface inherits IPv6 enabled. |
 | `net.ipv6.conf.eth1.disable_ipv6` | `0` | `eth1` configures link-local + SLAAC IPv6 addresses with no firewall. |
@@ -112,31 +129,40 @@ Because `ip6_tables.ko` is never loaded, these sockets accept connections from
 
 | Proto | Local address | Process / service | Config / role | Live `eth1` IPv4 probe | Live `eth1` IPv6 probe |
 | --- | --- | --- | --- | --- | --- |
-| `tcp6` | `:::3001` | `dbus-daemon` | HMI D-Bus (`/etc/dbus-1/hmi.conf`: `<listen>tcp:port=3001,bind=*</listen>`) | Closed / filtered (`INPUT DROP`) | **OPEN (reachable)** |
-| `tcp6` | `:::7000` | `carplayd` | AirPlay / CarPlay RTSP & HTTP control server | Closed / filtered (`INPUT DROP`) | **OPEN (reachable)** |
-| `udp6` | `:::5353` | `mdnsd` | mDNS / Bonjour responder | Not probed (`INPUT DROP`) | Not probed (no IPv6 filter) |
-| `udp6` | `:::44644` | `mdnsd` | mDNS ephemeral UDP port (varies per boot) | Not probed (`INPUT DROP`) | Not probed (no IPv6 filter) |
+| `tcp6` | `:::3001` | `dbus-daemon` | HMI D-Bus (`/etc/dbus-1/hmi.conf`: `<listen>tcp:port=3001,bind=*</listen>`; `<auth>`/`<policy>` not captured) | Filtered (timeout; `INPUT DROP` — dual-stack unverified) | **OPEN (reachable)** |
+| `tcp6` | `:::7000` | `carplayd` | AirPlay / CarPlay RTSP & HTTP control server (IPv6-only socket) | N/A (IPv6-only; see `0.0.0.0:7000`) | **OPEN (reachable)** |
+| `udp6` | `:::5353` | `mdnsd` | mDNS / Bonjour responder (IPv6-only socket) | N/A (IPv6-only; see `0.0.0.0:5353`) | Not probed (no IPv6 filter) |
+| `udp6` | `:::44644` | `mdnsd` | mDNS ephemeral UDP port (varies per boot; IPv6-only socket) | N/A (IPv6-only) | Not probed (no IPv6 filter) |
 
-On Linux 3.0.35, `:::3001` and `:::7000` are dual-stack wildcard listeners.
-Inbound IPv4 traffic to them traverses IPv4 `iptables` (`INPUT DROP` on `eth1`,
-`wcp_packets` on `wlan0` for `7000`), whereas native IPv6 traffic bypasses
-`iptables` entirely.
+On Linux, binding wildcard `0.0.0.0` and wildcard `:::` on the same port
+succeeds only when the IPv6 socket has **`IPV6_V6ONLY = 1`** (otherwise
+`bind()` fails with `EADDRINUSE`). Because `carplayd` binds both
+`0.0.0.0:7000` and `:::7000` — and `mdnsd` binds separate IPv4
+(`0.0.0.0:5353`, `0.0.0.0:39030`) and IPv6 (`:::5353`, `:::44644`) sockets —
+`:::7000`, `:::5353`, and `:::44644` are **IPv6-only (`IPV6_V6ONLY = 1`)**
+listeners paired with separate IPv4 listeners; inbound IPv4 traffic to port
+`7000` is handled by `0.0.0.0:7000` under IPv4 `iptables`, while native IPv6
+traffic bypasses `iptables` entirely. By contrast, `dbus-daemon` (`:::3001`)
+has no separate IPv4 listener and defaults to dual-stack on Linux unless
+`net.ipv6.bindv6only = 1` or `IPV6_V6ONLY = 1` is set — neither was verified
+in this capture, and external `eth1` IPv4 probes hit `INPUT DROP` before
+reaching the socket layer.
 
 ### Wildcard & non-loopback IPv4 listeners — subject to `iptables` `INPUT`
 
 | Proto | Local address | Process / service | Role | `iptables` policy (`wlan0` AP / non-`wlan0`) | Live `eth1` IPv4 probe |
 | --- | --- | --- | --- | --- | --- |
-| `tcp` | `0.0.0.0:36000` | `/usr/sbin/sshd` | OpenSSH (`AddressFamily inet`, pubkey-only) | `DROP` on `wlan0` / `ACCEPT` on non-`wlan0` | **OPEN** |
-| `tcp` | `0.0.0.0:3000` | `dbus-daemon` | Service D-Bus (`/etc/dbus-1/service.conf`: `<listen>tcp:port=3000,bind=*</listen>`) | `DROP` / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:7000` | `carplayd` | CarPlay AirPlay server (IPv4) | `ACCEPT` (`wcp_packets`, `192.168.100.0/24`) / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:3722` | `carplayd` | CarPlay auxiliary control/event socket | `DROP` / `DROP` | Closed / filtered |
-| `tcp` | `192.168.100.1:5277` | `aap_service` | Google Wireless Android Auto TCP server | `ACCEPT` (`192.168.100.0/24`, Open Connect composed rule) / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:2011` | `/jci/natp/bin/natp` | Telematics / NATP daemon | `DROP` / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:6010` | `/jci/natp/bin/natp` | Telematics / NATP daemon | `DROP` / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:7035` | `/jci/vim/vim_app` | Vehicle Interface Manager | `DROP` / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:2700` | `L_jciMMUI` (`sm_svclauncher`) | MMUI service | `DROP` / `DROP` | Closed / filtered |
-| `tcp` | `0.0.0.0:2766` | `L_jciDbapi` (`sm_svclauncher`) | DBAPI service | `DROP` / `DROP` | Not probed (`INPUT DROP`) |
-| `tcp` | `0.0.0.0:2800` | `L_jciAppsdk` (`sm_svclauncher`) | AppSDK service | `DROP` / `DROP` | Closed / filtered |
+| `tcp` | `0.0.0.0:36000` | `/usr/sbin/sshd` | OpenSSH (`AddressFamily inet`, pubkey-only; IPv6 probe returned immediate connection refused) | `DROP` on `wlan0` / `ACCEPT` on all non-`wlan0` (`eth1`, `usb0`, `eth0` if enabled) | **OPEN** |
+| `tcp` | `0.0.0.0:3000` | `dbus-daemon` | Service D-Bus (`/etc/dbus-1/service.conf`: `<listen>tcp:port=3000,bind=*</listen>`; `<auth>`/`<policy>` not captured) | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:7000` | `carplayd` | CarPlay AirPlay server (IPv4) | `ACCEPT` (`wcp_packets`, `192.168.100.0/24`) / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:3722` | `carplayd` | CarPlay auxiliary control/event socket | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `192.168.100.1:5277` | `aap_service` | Google Wireless Android Auto TCP server | `ACCEPT` (`192.168.100.0/24`, Open Connect composed rule) / `DROP` | Filtered (timeout; `INPUT DROP` and not bound on `eth1`) |
+| `tcp` | `0.0.0.0:2011` | `/jci/natp/bin/natp` | Telematics / NATP daemon | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:6010` | `/jci/natp/bin/natp` | Telematics / NATP daemon | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:7035` | `/jci/vim/vim_app` | Vehicle Interface Manager | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:2700` | `L_jciMMUI` (`sm_svclauncher`) | MMUI service | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:2766` | `L_jciDbapi` (`sm_svclauncher`) | DBAPI service | `DROP` / `DROP` | Not probed (omitted from loop; `INPUT DROP`) |
+| `tcp` | `0.0.0.0:2800` | `L_jciAppsdk` (`sm_svclauncher`) | AppSDK service | `DROP` / `DROP` | Filtered (timeout; `INPUT DROP`) |
 | `udp` | `0.0.0.0:67` | `udhcpd` | SoftAP DHCP server (`/tmp/udhcpd-wlan0.conf`) | `ACCEPT` (`wlan0`, `sport 68 -> dport 67`) / `DROP` | Not probed (`INPUT DROP`) |
 | `udp` | `0.0.0.0:5353` (×3) | `mdnsd` | mDNS responder | `ACCEPT` (`wcp_packets`, `192.168.100.0/24`) / `DROP` | Not probed (`INPUT DROP`) |
 | `udp` | `0.0.0.0:39030` | `mdnsd` | mDNS ephemeral UDP port (varies per boot) | `ACCEPT` (`wcp_packets`, `32768:61000`) / `DROP` | Not probed (`INPUT DROP`) |
@@ -151,7 +177,7 @@ external interfaces:
 | `127.0.0.1:2904`, `127.0.0.1:9091` | `/jci/sm/sm` | Service Manager |
 | `127.0.0.1:5000` | `L_settings` (`svc-com-jci-cpp-settings.so`) | Settings service (`--uri=server:// --proxy=tcpip://`); loopback only despite `wcp_packets` opening TCP `5000` for AirPlay |
 | `127.0.0.1:5354` | `mdnsd` | Local mDNS control socket |
-| `127.0.0.1:15555` | `busybox` | Local loopback helper |
+| `127.0.0.1:15555` | `busybox` | Open Connect Settings API (`busybox tcpsvd`, per-boot token; absent on stock firmware) |
 | `127.0.0.1:39949`, `127.0.0.1:51628` | `L_jciDbapi` (`svcjcidbapi.so`) | Ephemeral loopback IPC sockets |
 | `127.0.0.1:34170`, `127.0.0.1:60181` | `L_jciAppsdk` (`svcjciappsdk.so`) | Ephemeral loopback IPC sockets |
 | `127.0.0.1:48158`, `127.0.0.1:54710` | `L_jciMMUI` (`mmui.so`) | Ephemeral loopback IPC sockets |
@@ -165,7 +191,7 @@ external interfaces:
 ```mermaid
 flowchart TD
     Boot["start_network.sh"] --> DevFlag{"/data/integration/developer_mode_on_flag exists?"}
-    DevFlag -->|"Yes"| DevBranch["Start /usr/sbin/httpd -p 80 -h /jci/gui; SKIP jci-fw.sh (INPUT ACCEPT)"]
+    DevFlag -->|"Yes"| DevBranch["Start /usr/sbin/httpd -p 80 -h /jci/gui; SKIP jci-fw.sh (no filter table / unfiltered)"]
     DevFlag -->|"No, arg == UCP"| UcpBranch["jci-fw.sh start (INPUT/FORWARD DROP, empty wcp_packets in composed script)"]
     DevFlag -->|"No, WCP / default"| WcpBranch["jci-fw.sh start WCP (INPUT/FORWARD DROP + populated wcp_packets)"]
     DevBranch --> Sshd["Start /usr/sbin/sshd (0.0.0.0:36000) and eth1 DHCP"]
@@ -220,12 +246,17 @@ Inspecting the live rules and script source revealed five operational hazards
 that [#54](https://github.com/aeharding/open-connect/issues/54) must handle
 explicitly:
 
-1. **`192.168.100.0/24` subnet collision with `wcp_packets`:** Because rule 3
-   matches `-i wlan0 -s 192.168.100.0/24`, joining a phone hotspot or home LAN
-   that uses `192.168.100.0/24` without running `jci-fw.sh wcpdelete` exposes
-   `5353/udp`, `5000/tcp`, `7000/tcp`, and `32768–61000/tcp+udp` to every peer
-   on that network — and subjects inbound TCP replies from that subnet to the
-   `wcp_packets` hashlimit/REJECT rule ahead of generic `ESTABLISHED,RELATED`.
+1. **`192.168.100.0/24` subnet collision and non-idempotent `wcpset`/`wcpdelete`:**
+   Because rule 3 matches `-i wlan0 -s 192.168.100.0/24`, joining a phone
+   hotspot or home LAN that uses `192.168.100.0/24` while a `wcp_packets` jump
+   remains active exposes `5353/udp`, `5000/tcp`, `7000/tcp`, and
+   `32768–61000/tcp+udp` to every peer on that network — and subjects inbound
+   TCP replies from that subnet to the `wcp_packets` hashlimit/REJECT rule
+   ahead of generic `ESTABLISHED,RELATED`. Moreover, `jci-fw.sh wcpset`
+   unconditionally inserts `-I INPUT 3` without deduplicating, while
+   `jci-fw.sh wcpdelete` runs `-D INPUT` only **once** (leaving duplicate jump
+   rules if `wcpset` ran twice, and failing non-zero if `NMS_svc` already
+   removed it or `wireless=0` never added it).
 2. **Open Connect's TCP `5277` rule sits outside `wcp_packets`:** In Open
    Connect's install-composed `jci-fw.sh` (`cmu/installer/core/oc-compose.c`),
    the Wireless Android Auto rule (`-i wlan0 -s 192.168.100.0/24 --dport 5277`)
@@ -233,20 +264,28 @@ explicitly:
    remove it. While `aap_service` binds specifically to `192.168.100.1:5277`
    (which is typically the router/gateway address rather than a DHCP client
    lease), update mode should still gate or remove the `5277` rule in client
-   mode rather than relying on address non-overlap.
+   mode rather than relying on address non-overlap (or move TCP `5277` inside
+   `wcp_packets` in `oc-compose.c`, where `wcp_packets` already exists in both
+   `WCP` and `UCP` branches, to unify gating cleanly).
 3. **Unconditional `wlan0` DHCP (`68 -> 67`) and DNS (`53`) rules:** Rules 7–8
    remain active in `INPUT` regardless of Wi-Fi mode. In hotspot client mode,
-   `udhcpd` must be stopped so nothing listens on UDP `67` (avoiding both
-   rogue-DHCP LAN disruption and attack surface), and update mode should verify
-   zero processes listen on `67` or `53`.
-4. **Mazda `developer_mode_on_flag` disables the entire IPv4 firewall:** If
-   `/data/integration/developer_mode_on_flag` exists, `start_network.sh` skips
-   `jci-fw.sh` completely (leaving `INPUT ACCEPT`) and starts
-   `/usr/sbin/httpd -p 80 -h /jci/gui`, exposing every wildcard listener
-   (`3000`, `3001`, `36000`, `2011`, `6010`, `7035`, `2700`, `2766`, `2800`,
-   `7000`, `3722`, `80`) on every interface including `wlan0`. Note that Open
-   Connect's own **Developer options** (UART/SSH) **never** create
-   `developer_mode_on_flag` and leave `jci-fw.sh` intact.
+   `udhcpd` (which binds wildcard `0.0.0.0:67`) must be stopped so nothing
+   listens on UDP `67` (avoiding both rogue-DHCP LAN disruption and attack
+   surface), and update mode should verify zero processes listen on port `67`
+   or `53` bound to `0.0.0.0` or `wlan0`.
+4. **Mazda `developer_mode_on_flag` skips the entire IPv4 firewall:** If
+   `/data/integration/developer_mode_on_flag` exists, `start_network.sh` never
+   runs `jci-fw.sh`, leaving IPv4 netfilter modules (`x_tables.ko`,
+   `ip_tables.ko`, `iptable_filter.ko`) unloaded and no IPv4 `filter` table
+   registered (completely unfiltered, functionally equivalent to `INPUT ACCEPT`,
+   though `iptables -L INPUT` fails or returns empty output rather than
+   printing `policy ACCEPT`). It also starts `/usr/sbin/httpd -p 80 -h
+   /jci/gui`, exposing every wildcard IPv4 listener (`80`, `36000`, `3000`,
+   `7000`, `3722`, `2011`, `6010`, `7035`, `2700`, `2766`, `2800`, plus `3001`
+   if dual-stack under Linux's default `bindv6only = 0`) on every interface
+   including `wlan0`. Note that Open Connect's own **Developer options**
+   (UART/SSH) **never** create `developer_mode_on_flag` and leave `jci-fw.sh`
+   intact.
 5. **Never call `jci-fw.sh stop` or `jci-fw.sh restart`:** `do_stop` flushes
    all rules and sets `INPUT ACCEPT` / `FORWARD ACCEPT`, and `restart` invokes
    `do_stop` followed by `do_start` **without** the `WCP` argument (leaving a
@@ -259,8 +298,8 @@ explicitly:
   `ip6table_filter.ko`, `ip6table_mangle.ko`, `ip6table_raw.ko`,
   `ip6_queue.ko`, `nf_conntrack_ipv6.ko`, `nf_defrag_ipv6.ko`, and `ip6t_*`),
   **but neither `start_network.sh` nor `jci-fw.sh` ever loads them**.
-- `ip6tables -L -n -v` returned empty output because the IPv6 filter table is
-  not registered in the kernel.
+- `ip6tables -L -n -v` produced no table output (empty stdout; the IPv6
+  `filter` table is not registered in the kernel).
 - As a result, **IPv6 has zero packet filtering on the CMU**. Any interface
   without `disable_ipv6 = 1` auto-configures `fe80::/64` and SLAAC prefixes
   (`accept_ra = 1`) and directly exposes `:::3001` (`dbus-daemon` HMI bus),
@@ -270,21 +309,24 @@ explicitly:
 
 | Mode / interface | Evidence basis | Reachable IPv4 services | Reachable IPv6 services | Notes |
 | --- | --- | --- | --- | --- |
-| **`eth1` (USB-Ethernet, normal WCP mode)** | **Observed** (live probe from bench peer) | `36000/tcp` (`sshd`, pubkey-only) **OPEN**; `3000`, `3001`, `7000`, `3722`, `2011`, `6010`, `7035`, `2700`, `2800`, `5277` **closed/filtered** | **`3001/tcp` (`dbus-daemon` HMI) and `7000/tcp` (`carplayd`) DIRECTLY OPEN**; `5353/udp` + ephemeral `mdnsd` unfiltered | `eth1` has `disable_ipv6 = 0` and no `ip6tables`. Bench SSH is opt-in dev access, not a production dependency. |
+| **`eth1` (USB-Ethernet, normal WCP mode)** | **Observed** (live probe from bench peer; `runs/network-exposure-2026-12-04/peer-reachability-probe.txt`) | `36000/tcp` (`sshd`, pubkey-only) **OPEN**; `3000`, `3001`, `7000`, `3722`, `2011`, `6010`, `7035`, `2700`, `2800` **filtered** (timeout; `INPUT DROP`); `5277` **filtered** (timeout; `INPUT DROP` and not bound on `eth1`); `2766` not probed (`INPUT DROP`) | **`3001/tcp` (`dbus-daemon` HMI) and `7000/tcp` (`carplayd`) DIRECTLY OPEN**; `36000/tcp` **closed** (immediate connection refused; `AddressFamily inet`); `5353/udp` + ephemeral `mdnsd` unfiltered | `eth1` has `disable_ipv6 = 0` and no `ip6tables`. Bench SSH is opt-in dev access, not a production dependency. |
 | **`wlan0` CarPlay / AA AP mode (`192.168.100.1/24`)** | **Observed** (live rules, sysctls & socket table) | `67/udp` (`udhcpd`, `sport 68`), `5353/udp`, `7000/tcp`, `32768–61000/tcp+udp` (`mdnsd` ephemeral + AirPlay dynamic ports), `5277/tcp` (`aap_service`, composed rule). `36000/tcp` explicitly `DROP`ped. | **None** while `wlan0.disable_ipv6 = 1` holds | `5000/tcp` and `53/tcp+udp` are permitted by `iptables`, but no wildcard daemon listened on them at capture (`L_settings` bound `127.0.0.1:5000` only). |
-| **Mazda `developer_mode_on_flag` branch** | **Source-backed** (`start_network.sh`; not triggered live) | **All** wildcard listeners (`80/tcp` `httpd`, `36000/tcp` `sshd` even on `wlan0`, `3000`, `3001`, `7000`, `3722`, `2011`, `6010`, `7035`, `2700`, `2766`, `2800`, `67/udp`, `5353/udp`) | Same as above (`disable_ipv6` governed separately by `start_wifi.sh` / interface default) | `start_network.sh` skips `jci-fw.sh` entirely (`INPUT ACCEPT`). Updater must refuse to run if this flag or `INPUT ACCEPT` is detected. |
-| **`wlan0` hotspot client (`STA`) mode** | **Source-backed + partial live attempt** (`WIFI_SetMode(100, 1)` stayed in AP mode) | **Pending live check.** With `wcpdelete` + `5277` gated + `udhcpd` stopped: **0** inbound listeners expected. Without `wcpdelete` on a `192.168.100.0/24` hotspot: CarPlay/AA ports exposed. | **None if `wlan0.disable_ipv6 = 1` persists** across AP→STA switch; **critical exposure (`3001`, `7000`)** if `wlan0` is recreated or IPv6 re-enabled | Must be measured live with peer probing across AP → STA → AP and reboot once `#54` wires Connected Services Wi-Fi client mode. |
+| **Mazda `developer_mode_on_flag` branch** | **Source-backed** (`start_network.sh`; not triggered live) | **All** wildcard IPv4 listeners (`80/tcp` `httpd`, `36000/tcp` `sshd` even on `wlan0`, `3000`, `7000`, `3722`, `2011`, `6010`, `7035`, `2700`, `2766`, `2800`, `67/udp`, `5353/udp`, plus `3001/tcp` if dual-stack under default `bindv6only = 0`) | Same as above (`disable_ipv6` governed separately by `start_wifi.sh` / interface default) | `start_network.sh` skips `jci-fw.sh` entirely, leaving IPv4 netfilter modules unloaded (unfiltered, functionally equivalent to `INPUT ACCEPT`, with no `filter` table registered). Updater must fail closed unless it positively verifies `Chain INPUT (policy DROP`, `Chain FORWARD (policy DROP`, and `wlan0` TCP `36000` `DROP` ahead of wildcard `36000` `ACCEPT` (and refuse if `developer_mode_on_flag` exists or `iptables` fails/returns empty output). |
+| **`wlan0` hotspot client (`STA`) mode** | **Source-backed + partial live attempt** (`WIFI_SetMode(100, 1)` stayed in AP mode) | **Pending live check.** With all `wcp_packets` jumps drained + `5277` gated + `udhcpd` stopped + AP bring-up quiesced: **0** inbound listeners expected. Without removing `wcp_packets` on a `192.168.100.0/24` hotspot: CarPlay/AA ports exposed. | **None if `default.disable_ipv6 = 1`, `wlan0.accept_ra = 0`, and `wlan0.disable_ipv6 = 1` hold** across AP→STA switch; **critical exposure (`3001`, `7000`)** if `wlan0` is recreated while `default.disable_ipv6 = 0` or IPv6 is re-enabled | Must be measured live with peer probing across AP → STA → AP and reboot once `#54` wires Connected Services Wi-Fi client mode. |
 
 ### Note on live `WIFI_SetMode(100, 1)` attempt
 
 Invoking `WIFI_SetMode(100, 1)` on `cmu-bench` (`74.00.324A NA`, where Mazda's
 Connected Services UI variant is not yet wired and Wireless CarPlay/AA AP mode
-was active) restarted `udhcpd`/`hostapd` but left `wlan0` in `type AP` on
-`192.168.100.1/24` with `wcp_packets` active and `wlan0.disable_ipv6 = 1`.
-Consequently, live STA (`managed`) mode behavior — `wpa_supplicant`, DHCP
-client (`udhcpc`), `/etc/resolv.conf`, `wlan0` `disable_ipv6` persistence
-across interface mode switches, and hotspot peer reachability — remains
-unmeasured and is a mandatory follow-up gate before `#54` ships.
+was active) restarted `udhcpd`/`hostapd` (new PIDs) but left `wlan0` in
+`type AP` on `192.168.100.1/24` with `wcp_packets` active and
+`wlan0.disable_ipv6 = 1` — and Open Connect's Wireless AA supervisor
+(`cmu/features/aa/wireless.c`) also actively calls `WIFI_SetMode(100, 2)` when
+a paired phone connects. Consequently, live STA (`managed`) mode behavior —
+`wpa_supplicant`, DHCP client (`udhcpc`), `/etc/resolv.conf`, `wlan0`
+`disable_ipv6` persistence across interface mode switches, AP-bring-up
+quiescing, and hotspot peer reachability — remains unmeasured and is a
+mandatory follow-up gate before `#54` ships.
 
 ---
 
@@ -297,7 +339,7 @@ HTTP/TLS tooling **cannot** be reused for GitHub Releases downloads:
 | --- | --- | --- |
 | `/usr/bin/curl` | `curl 7.23.1 (arm-oe-linux-gnueabi) libcurl/7.23.1 zlib/1.2.5` | **Compiled WITHOUT SSL/TLS/HTTPS support:** `Protocols: dict ftp gopher http imap pop3 rtsp smtp`; `Features: Largefile libz`. Stock `curl` cannot initiate HTTPS at all. |
 | `/usr/bin/openssl` | `OpenSSL 1.0.1u  22 Sep 2016` (built `Fri Feb 14 18:03:59 2020`, `linux-armv4`, `OPENSSLDIR: "/usr/lib/ssl"`) | Upstream EOL since December 2016; **TLS 1.2 maximum** (no TLS 1.3), obsolete cipher/curve defaults, and lacks built-in hostname verification (`X509_VERIFY_PARAM_set1_host` arrived in OpenSSL 1.0.2). |
-| `/etc/ssl/certs/cacert.pem` | `214,312` bytes, `136` certificates (`Feb 14 2020` build timestamp; sole file in `/etc/ssl/certs/`) | **2012 Mozilla CA bundle.** Prior offline host-controlled testing (`old-ca-github-check.json`, [#58](https://github.com/aeharding/open-connect/issues/58)) confirmed it fails certificate verification for GitHub, the GitHub API, and GitHub release-asset endpoints; a current trust store passed. |
+| `/etc/ssl/certs/cacert.pem` | `214,312` bytes, `136` certificates (`Feb 14 2020` build mtime; sole file in `/etc/ssl/certs/`) | Observed live: `214,312` bytes and `136` certificates. Prior offline header inspection (`https-inventory.json`, [#58](https://github.com/aeharding/open-connect/issues/58)) identified it as a **2012 Mozilla CA bundle**, and offline host-controlled testing (`old-ca-github-check.json`, [#58](https://github.com/aeharding/open-connect/issues/58)) confirmed it fails certificate verification for GitHub, the GitHub API, and GitHub release-asset endpoints; a current trust store passed. |
 
 This supersedes the earlier offline assumption in
 [#54](https://github.com/aeharding/open-connect/issues/54) that swapping
@@ -318,12 +360,12 @@ actual reachability and concrete mitigations:
 
 | Component | Actual reachability | Risk summary | Required mitigation |
 | --- | --- | --- | --- |
-| **IPv6 stack + absent `ip6tables`** (`dbus-daemon` `:::3001`, `carplayd` `:::7000`, `mdnsd` `:::5353`) | **Live-confirmed reachable** over `eth1` IPv6; blocked on `wlan0` only by `wlan0.disable_ipv6 = 1` | Any link-local or SLAAC peer on an IPv6-enabled interface bypasses `iptables` and talks directly to the HMI D-Bus daemon and `carplayd`. | Assert `wlan0.disable_ipv6 = 1` and verify zero non-loopback IPv6 addresses on `wlan0` before/during update mode; never assume `ip6tables` is active. On bench/LANs, avoid attaching `eth1` to untrusted IPv6 networks. |
-| **`carplayd` (`7000`, `32768–61000`), `mdnsd` (`5353`), `aap_service` (`5277`)** | Reachable on `wlan0` from `192.168.100.0/24` while AP rules are active | Safe on the CMU's own WPA2-PSK AP (paired phones only), but exposed to arbitrary LAN/hotspot peers if an external hotspot uses `192.168.100.0/24`. | Remove `wcp_packets` jump (`jci-fw.sh wcpdelete`) and remove/gate TCP `5277` during hotspot client mode; restore cleanly when returning to CarPlay/AA AP mode. |
-| **`udhcpd` (`67/udp`) & unconditional `wlan0` `67`/`53` rules** | `jci-fw.sh` permits inbound `wlan0` `68->67` and `53` in all modes | Leaving `udhcpd` active in client mode would both serve rogue DHCP on the hotspot/LAN and expose BusyBox `udhcpd` to peers. | Stop `udhcpd` in client mode and verify no process binds port `67` or `53` on `wlan0`. |
-| **`/usr/sbin/sshd` (`36000/tcp`, `AddressFamily inet`)** | Started unconditionally at boot by `start_network.sh`; `DROP`ped on `wlan0`, `ACCEPT`ed on non-`wlan0` (`eth1`) | `sshd_config` authorizes `/config-mfg/authorized_keys` (plus any opt-in owner/bench key path when enabled) and sets `PermitRootLogin yes`, `PubkeyAuthentication yes`, `PasswordAuthentication no`, `ChallengeResponseAuthentication no`, `PermitEmptyPasswords yes`, `UsePrivilegeSeparation no`, `StrictModes no`, `AllowTcpForwarding yes`. Do **not** infer unauthenticated root login (`PasswordAuthentication` and `ChallengeResponseAuthentication` are both `no`, so pubkey auth is required), though lack of privilege separation increases pre-auth bug impact on wired interfaces. | Keep `wlan0` TCP `36000` `DROP`; never depend on SSH for updates; keep Developer SSH opt-in (`Off` by default) and wired-only. Record exact `sshd -V` string during follow-up advisory triage. |
-| **Mazda `developer_mode_on_flag` (`/usr/sbin/httpd :80`)** | Inactive on stock & Open Connect installs | Skips `jci-fw.sh` (`INPUT ACCEPT`) and exposes every wildcard service + plaintext HTTP `/jci/gui` on all interfaces. | Updater refuses to run if `/data/integration/developer_mode_on_flag` exists or `iptables` `INPUT` policy is not `DROP`. |
-| **Stock `curl 7.23.1` / `OpenSSL 1.0.1u` / 2012 `cacert.pem`** | Outbound only (if invoked) | `curl` has no HTTPS support; `OpenSSL 1.0.1u` is EOL with no TLS 1.3 or 1.0.2+ hostname verification; 2012 CA store rejects GitHub. | Never call stock `curl` or link OEM `libssl` for online updates; use an Open Connect-owned modern static TLS client + current CA bundle + embedded-key signing. |
+| **IPv6 stack + absent `ip6tables`** (`dbus-daemon` `:::3001`, `carplayd` `:::7000`, `mdnsd` `:::5353`) | **Live-confirmed reachable** over `eth1` IPv6; blocked on `wlan0` only by `wlan0.disable_ipv6 = 1` | Any link-local or SLAAC peer on an IPv6-enabled interface bypasses `iptables` and establishes TCP connections directly to the HMI D-Bus daemon (`:::3001`) and `carplayd` (`:::7000`). (Only the `<listen>` lines of `/etc/dbus-1/{hmi,service}.conf` were captured; D-Bus `<auth>`/`<policy>` rules — e.g., whether `ANONYMOUS` TCP auth is enabled — were not inspected, so unauthenticated bus invocation remains unverified beyond confirmed TCP reachability.) | Set `net.ipv6.conf.default.disable_ipv6 = 1` and `net.ipv6.conf.wlan0.accept_ra = 0` before switching modes, assert `wlan0.disable_ipv6 = 1` and zero non-loopback IPv6 addresses on `wlan0` before/after the switch (optionally loading `ip6_tables` + `ip6table_filter` with `INPUT`/`FORWARD` `DROP` as defense-in-depth); never assume `ip6tables` is active. On bench/LANs, avoid attaching `eth1` to untrusted IPv6 networks. |
+| **`carplayd` (`7000`, `32768–61000`), `mdnsd` (`5353`), `aap_service` (`5277`)** | Reachable on `wlan0` from `192.168.100.0/24` while AP rules are active | Safe on the CMU's own WPA2-PSK AP (paired phones only), but exposed to arbitrary LAN/hotspot peers if an external hotspot uses `192.168.100.0/24`. | Quiesce CarPlay / Wireless AA AP bring-up for update mode, drain **all** `wcp_packets` jump rules in `INPUT` (verifying zero remain; `wcpdelete` removes only one rule and is non-idempotent), and remove/gate TCP `5277` during hotspot client mode (or move `5277` inside `wcp_packets` in `oc-compose.c`); check presence before restoring AP rules to avoid duplicates with `NMS_svc`. |
+| **`udhcpd` (`67/udp`) & unconditional `wlan0` `67`/`53` rules** | `jci-fw.sh` permits inbound `wlan0` `68->67` and `53` in all modes | Leaving `udhcpd` active in client mode would both serve rogue DHCP on the hotspot/LAN and expose BusyBox `udhcpd` to peers. | Stop `udhcpd` in client mode and verify no process binds port `67` or `53` on `0.0.0.0` or `wlan0`. |
+| **`/usr/sbin/sshd` (`36000/tcp`, `AddressFamily inet`)** | Started unconditionally at boot by `start_network.sh`; `DROP`ped on `wlan0`, `ACCEPT`ed on all non-`wlan0` interfaces (`eth1`, `usb0`, and `eth0` if enabled) | `sshd_config` authorizes `/config-mfg/authorized_keys` (plus any opt-in owner/bench key path when enabled) and sets `PermitRootLogin yes`, `PubkeyAuthentication yes`, `PasswordAuthentication no`, `ChallengeResponseAuthentication no`, `PermitEmptyPasswords yes`, `UsePrivilegeSeparation no`, `StrictModes no`, `AllowAgentForwarding yes`, `AllowTcpForwarding yes`, and `Banner /config-mfg/fgsn.dat` (pre-auth disclosure of the factory serial number on wired interfaces). Do **not** infer unauthenticated root login (`PasswordAuthentication` and `ChallengeResponseAuthentication` are both `no`, so pubkey auth is required), though lack of privilege separation increases pre-auth bug impact on wired interfaces. | Keep `wlan0` TCP `36000` `DROP` ahead of wildcard `36000` `ACCEPT`; never depend on SSH for updates; keep Developer SSH opt-in (`Off` by default) and wired-only. Record exact `sshd -V` string during follow-up advisory triage. |
+| **Mazda `developer_mode_on_flag` (`/usr/sbin/httpd :80`)** | Inactive on stock & Open Connect installs | Skips `jci-fw.sh`, leaving IPv4 netfilter modules unloaded (unfiltered, functionally equivalent to `INPUT ACCEPT`, with no `filter` table registered) and exposing every wildcard service + plaintext HTTP `/jci/gui` on all interfaces. | Updater fails closed if `/data/integration/developer_mode_on_flag` exists, if `iptables` fails or returns empty output, or unless it positively verifies `Chain INPUT (policy DROP`, `Chain FORWARD (policy DROP`, and `wlan0` TCP `36000` `DROP` ahead of wildcard `36000` `ACCEPT`. |
+| **Stock `curl 7.23.1` / `OpenSSL 1.0.1u` / `cacert.pem` (2012 Mozilla bundle per `https-inventory.json`)** | Outbound only (if invoked) | `curl` has no HTTPS support; `OpenSSL 1.0.1u` is EOL with no TLS 1.3 or 1.0.2+ hostname verification; the 2012 CA store rejects GitHub. | Never call stock `curl` or link OEM `libssl` for online updates; use an Open Connect-owned modern static TLS client + current CA bundle + embedded-key signing. |
 | **`Linux 3.0.35` IPv4/802.11 (`wl12xx`), `wpa_supplicant`, DHCP client, DNS** | Directly exposed to hotspot AP / gateway in client mode even with `INPUT DROP` | Old kernel and wireless client daemons cannot be wholesale upgraded without OEM firmware changes; L2 Wi-Fi, ARP, DHCP, DNS, and `ESTABLISHED` TCP traffic still reach kernel/client parsers. | Keep client mode strictly **explicit, user-initiated, and parked-only** (minimal exposure window); prefer owner-controlled personal hotspot or trusted home Wi-Fi (noting hotspot/NAT is useful separation, not the security boundary); record exact `wpa_supplicant` / DHCP client versions for advisory review once live client mode runs. |
 
 ---
@@ -338,34 +380,67 @@ the following requirements before qualification:
 
 - Require **no** externally reachable SSH, HTTP, or control daemon on the CMU;
   bench/Developer SSH remains strictly opt-in and non-required.
-- Refuse to enter update mode (fail closed) if:
-  - `/data/integration/developer_mode_on_flag` exists,
-  - `iptables` `INPUT` policy is not `DROP` or `FORWARD` policy is not `DROP`, or
-  - `net.ipv6.conf.wlan0.disable_ipv6` is not `1` or `wlan0` holds any
-    non-loopback IPv6 address.
+- Refuse to enter update mode (fail closed) unless all of the following are
+  **positively verified** (treating any command error, unloaded table, or empty
+  `iptables` output as unsafe):
+  - `/data/integration/developer_mode_on_flag` does **not** exist;
+  - `iptables -L -n` succeeds and explicitly reports both
+    `Chain INPUT (policy DROP` and `Chain FORWARD (policy DROP` (never check
+    negatively for `policy ACCEPT`, which fails open when `iptable_filter.ko`
+    is unloaded);
+  - the `INPUT` chain contains the `-i wlan0` TCP `36000` `DROP` rule **ahead
+    of** the wildcard TCP `36000` `ACCEPT` rule; and
+  - `net.ipv6.conf.wlan0.disable_ipv6` is `1` and `wlan0` holds zero
+    non-loopback IPv6 addresses.
 
 ### 2. Mode-transition firewall & IPv6 discipline (preserving projection)
 
 - **Entering hotspot update mode (`wlan0` STA):**
-  1. Assert `net.ipv6.conf.wlan0.disable_ipv6 = 1` before and after switching
-     `wlan0` to client mode (never rely on `ip6tables` being loaded).
-  2. Call `jci-fw.sh wcpdelete` so `wcp_packets` cannot match a
-     `192.168.100.0/24` hotspot.
-  3. Remove or gate Open Connect's `INPUT` TCP `5277` rule while in client mode.
-  4. Verify `udhcpd` is stopped and no process listens on `67` or `53` on
-     `wlan0`.
-  5. Never invoke `jci-fw.sh stop` or `jci-fw.sh restart`.
+  1. **Quiesce CarPlay / Wireless Android Auto AP bring-up** (including Open
+     Connect's Wireless AA supervisor in `cmu/features/aa/wireless.c`, which
+     actively calls `WIFI_SetMode(100, 2)` when a paired phone connects) for
+     the full duration of update mode so a paired phone cannot flip `wlan0`
+     back into AP mode mid-update.
+  2. **Close the IPv6 TOCTOU race before switching modes:** set
+     `net.ipv6.conf.default.disable_ipv6 = 1` (so a recreated `wlan0` inherits
+     IPv6 disabled without disturbing existing `eth1`/`lo`) and
+     `net.ipv6.conf.wlan0.accept_ra = 0` **before** switching `wlan0` to client
+     mode, then positively verify `net.ipv6.conf.wlan0.disable_ipv6 = 1` and
+     zero non-loopback IPv6 addresses on `wlan0` after the transition. Never
+     assume `ip6tables` is loaded; optionally load the shipped `ip6_tables.ko`
+     and `ip6table_filter.ko` with `INPUT DROP` and `FORWARD DROP` as
+     defense-in-depth.
+  3. **Drain all `wcp_packets` jumps (handling non-idempotency):** because
+     `jci-fw.sh wcpset` inserts unconditionally and `wcpdelete` removes only
+     one rule (and exits non-zero if none exists), delete **all** matching
+     `-i wlan0 -s 192.168.100.0/24 -j wcp_packets` jump rules in `INPUT` and
+     positively verify zero remain so a `192.168.100.0/24` hotspot cannot hit
+     `wcp_packets`.
+  4. **Gate Open Connect's TCP `5277` rule:** remove or gate the `INPUT`
+     `-i wlan0 -s 192.168.100.0/24 --dport 5277` rule while in client mode
+     (or move TCP `5277` inside `wcp_packets` in `oc-compose.c` to unify gating
+     across both `WCP` and `UCP` modes).
+  5. **Verify DHCP/DNS sockets are absent:** stop `udhcpd` and verify no
+     process listens on port `67` or `53` **bound to `0.0.0.0` or `wlan0`**
+     (`udhcpd` binds wildcard `0.0.0.0:67`).
+  6. Never invoke `jci-fw.sh stop` or `jci-fw.sh restart`.
 - **Returning to CarPlay / Wireless Android Auto mode (`wlan0` AP):**
-  - Cleanly restore `jci-fw.sh wcpset` (when Wireless CarPlay is enabled) and
-    the `wlan0` `192.168.100.0/24` TCP `5277` rule (when Wireless Android Auto
-    is enabled). Do not apply blind port closures that break OEM projection.
+  - Check whether the `wcp_packets` jump rule is already present (avoiding
+    duplicates with `NMS_svc`) before calling `jci-fw.sh wcpset` (when Wireless
+    CarPlay — or Wireless Android Auto if TCP `5277` is moved into
+    `wcp_packets` — is enabled), check before restoring the `wlan0`
+    `192.168.100.0/24` TCP `5277` rule (when Wireless Android Auto is enabled
+    and kept directly in `INPUT`), and re-enable CarPlay / Wireless AA AP
+    supervision. Do not apply blind port closures that break OEM projection.
 
 ### 3. Open Connect-owned unprivileged TLS downloader & current CA bundle
 
 - Ship a **maintained, statically linked ARMv7 HTTPS client** (e.g., backed by
-  mbedTLS, BearSSL, or rustls) with an **Open Connect-scoped current root CA
-  bundle** inside Open Connect's own storage — leaving `/etc/ssl/certs/cacert.pem`
-  and all OEM shared libraries untouched.
+  **mbedTLS 3.6 LTS** or **rustls**) with an **Open Connect-scoped current root
+  CA bundle** inside Open Connect's own storage — leaving
+  `/etc/ssl/certs/cacert.pem` and all OEM shared libraries untouched. Because
+  the CMU runs `Linux 3.0.35` and `getrandom(2)` was added in Linux 3.17, the
+  client's CSPRNG must fall back cleanly to `/dev/urandom` on `ENOSYS`.
 - Enforce **TLS 1.2+ / TLS 1.3**, strict certificate chain validation, SNI +
   SAN hostname matching, and **certificate time validity** (fail closed if the
   CMU wall clock is unset/implausible, such as `1970-01-01` after a cold boot
@@ -393,9 +468,11 @@ the following requirements before qualification:
   2. Exact SHA-256 digest of the downloaded release package against the signed
      manifest.
   3. Exact firmware/region compatibility (`74.00.324A NA`, `74.00.324A EU`,
-     `74.00.333A ADR`), version/anti-rollback policy, archive size limits, and
-     safe relative paths (rejecting symlinks, `..` traversal, and unexpected
-     members).
+     `74.00.333A ADR`), version/anti-rollback policy, compressed and
+     **uncompressed** extraction size limits (zip-bomb defense), and strict
+     archive member validation (safe relative paths only; rejecting symlinks,
+     hardlinks, device nodes, `..` traversal, duplicate archive members, and
+     unexpected entries).
 - **Never** execute downloaded scripts directly and **never** expose a
   TLS-verification bypass flag.
 - Feed the verified package into the **same staging and parked-only activation
@@ -413,6 +490,9 @@ remain unchanged** after each failure:
 - Invalid/expired/self-signed TLS certificates and unset CMU clock (`1970-01-01`)
 - Unexpected redirect hostnames, redirect loops, and HTTPS→HTTP downgrades
 - Offline network, captive portal responses, and DNS resolution failures
+- ACC OFF / sudden power loss mid-download and mid-Wi-Fi-mode-switch
+  (confirming clean recovery to CarPlay/AA AP mode with firewall and IPv6
+  invariants intact on the next cold boot)
 
 ---
 
@@ -428,18 +508,20 @@ remain unchanged** after each failure:
   1. **Live `wlan0` hotspot-client (`STA`) qualification** once
      [#54](https://github.com/aeharding/open-connect/issues/54) wires Connected
      Services Wi-Fi client mode: actual `wpa_supplicant` / DHCP client
-     processes and sockets, `/etc/resolv.conf`, `wlan0.disable_ipv6`
-     persistence across AP → STA → AP and reboot, `jci-fw.sh wcpdelete` /
-     `5277` gating, and live peer-reachability probing over the hotspot subnet
+     processes and sockets, `/etc/resolv.conf`, `default.disable_ipv6 = 1` and
+     `wlan0.disable_ipv6 = 1` persistence across AP → STA → AP and reboot,
+     CarPlay / Wireless AA AP quiescing, draining `wcp_packets` / `5277`
+     gating, and live peer-reachability probing over the hotspot subnet
      (including a `192.168.100.0/24` hotspot subnet collision test).
   2. **Live verification of Mazda's `developer_mode_on_flag` branch** (currently
      source-backed from `start_network.sh`).
   3. **Live on-CMU HTTPS fetch & fault-injection suite** using the future
      statically linked Open Connect TLS downloader against GitHub Releases and
      CDN redirects.
-  4. **Targeted advisory check** against exact live binary versions of `sshd`,
-     `dbus-daemon`, `wpa_supplicant`, and the DHCP client once client mode is
-     captured.
+  4. **Targeted advisory & config check** against exact live binary versions of
+     `sshd`, `dbus-daemon` (including full `/etc/dbus-1/{hmi,service}.conf`
+     `<auth>`/`<policy>` rules), `wpa_supplicant`, and the DHCP client once
+     client mode is captured.
   5. **EU `74.00.324A` and ADR `74.00.333A` script parity** (live bench capture
      covers NA `74.00.324A` only; real-car validation remains pending).
 - **Security boundary honesty:** A phone hotspot or home NAT provides useful

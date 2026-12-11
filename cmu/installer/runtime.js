@@ -896,8 +896,19 @@ var OpenConnect = (function () {
     }
     window.__ocToastTransport = true;
 
-    var ICON_USB = "apps/carplay/images/IcnSbnUSB.png";
-    var ICON_WIFI = "common/images/icons/IcnListWifi_04.png";
+    var ICON_CP = "common/images/icons/CarPlay.png";
+    var ICON_AA = "common/images/icons/Android.png";
+    var WIFI_MOD_CLASS = "oc-sbn-wifi-mod";
+    /* 24x24 transparent 2-arc + dot 45-deg wireless modifier with #11151d halo (411 B). */
+    var WIFI_MOD_PNG =
+      "data:image/png;base64," +
+      "iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAMAAADXqc3KAAAARVBMVEUAAAARFR0RFR0RFR0RFR0RFR0R" +
+      "FR0RFR0RFR0RFR0RFR0RFR0nKjI8QEZSVVtoam99f4STlZioqq2+v8HU1Nbp6ur///8LaXrzAAAAC3RS" +
+      "TlMAFy5GXXSLornR6P4zYhMAAAD6SURBVHjafZLbkoQgDES5DpCOiIr+/6duwuiuM2VtXrRsm5x0MOa/" +
+      "svEV3MN3R5Ci5L+FzP3o6wyUL6nUQ2tfGMnehYS1v6UGuveyBeC6qrTxh2J8TARWqd8VXwQphIK6D+Xq" +
+      "4zC1yqAQIXjHhnQKL8iPxzoheWJ5bTipI95MTeaAkO9cTijwvAwTUoQQLJfFZclkGZ5QWCy/XQQsYxZl" +
+      "oqCWmU6Hd4qw6GGBqj50Fpsl2mxNVjhOSc7qCJot2taQjVdLpcGIl47XRltnaB4zSJOOKG2xaXhCKGvZ" +
+      "p2IkmZHKn8PpHr2xqeSR49VjrP5jGyfV02XwD1fkB4jNEZ2C7dggAAAAAElFTkSuQmCC";
     var token = attr("token");
     var hasToken = TOK.test(token);
 
@@ -921,51 +932,98 @@ var OpenConnect = (function () {
       return out;
     }
 
-    function isEnglishLocale() {
-      var loc = fw.localize;
-      var lang = "";
-      if (!loc) {
-        return true;
-      }
-      try {
-        lang = typeof loc.getCurrentLanguage === "function" ? loc.getCurrentLanguage() : loc._currentLang;
-      } catch (ignore) {
-        return true;
-      }
-      return !lang || /^en(?:[_-]|$)/i.test(lang);
-    }
-
-    function transportSuffix(transport) {
-      if (isEnglishLocale()) {
-        return transport === "wireless" ? " (Wireless)" : " (Wired)";
-      }
-      return transport === "wireless" ? " (Wi-Fi)" : " (USB)";
-    }
-
-    function formatProps(uiaId, props, transport, withIcon) {
+    function formatProps(uiaId, props, transport) {
       if (!props || (transport !== "wired" && transport !== "wireless")) {
         return props;
       }
       var out = cloneProps(props);
-      var base = "";
-      if (props.text1Id && fw.localize && typeof fw.localize.getLocStr === "function") {
-        try {
-          base = fw.localize.getLocStr(uiaId, props.text1Id, props.text1SubMap);
-        } catch (ignore) {
-          base = "";
-        }
-        if (typeof base === "string" && base.length > 0 && base !== props.text1Id) {
-          /* Empty string (not delete) overwrites cached text1Id during live setSbnConfig updates. */
-          out.text1Id = "";
-          out.text1 = base + transportSuffix(transport);
-        }
-      } else if (!props.text1Id && typeof props.text1 === "string" && props.text1.length > 0) {
-        out.text1 = props.text1 + transportSuffix(transport);
-      }
-      if (withIcon) {
-        out.imagePath1 = transport === "wireless" ? ICON_WIFI : ICON_USB;
-      }
+      out.imagePath1 = uiaId === "androidauto" ? ICON_AA : ICON_CP;
+      out.ocTransport = transport;
       return out;
+    }
+
+    function updateWifiBadge(ctrl) {
+      var el = ctrl && ctrl.imagePath1;
+      if (!el || !el.style) {
+        return;
+      }
+      var props = ctrl.properties;
+      var isWireless = !!(props && props.ocTransport === "wireless" && props.imagePath1);
+      var mod = ctrl._ocWifiMod || null;
+      if (isWireless) {
+        if (props.imagePath1 === ICON_AA) {
+          /* Android.png is 74x74 with a 42x42 centered glyph; match CarPlay's 35px visual nudge. */
+          el.style.backgroundPosition = "-9px 0px";
+          el.style.backgroundSize = "64px 64px";
+        } else {
+          el.style.backgroundPosition = "5px 14px";
+          el.style.backgroundSize = "35px 35px";
+        }
+        if (!mod && typeof document !== "undefined" && document && typeof document.createElement === "function") {
+          mod = document.createElement("img");
+          mod.className = WIFI_MOD_CLASS;
+          mod.src = WIFI_MOD_PNG;
+          mod.alt = "";
+          if (mod.style) {
+            mod.style.position = "absolute";
+            mod.style.top = "1px";
+            mod.style.right = "1px";
+            mod.style.width = "24px";
+            mod.style.height = "24px";
+            mod.style.pointerEvents = "none";
+          }
+          ctrl._ocWifiMod = mod;
+        }
+        if (mod) {
+          if (mod.parentNode !== el && typeof el.appendChild === "function") {
+            el.appendChild(mod);
+          }
+          if (mod.style) {
+            mod.style.display = "block";
+          }
+        }
+      } else {
+        el.style.backgroundPosition = "";
+        el.style.backgroundSize = "";
+        if (mod) {
+          if (mod.parentNode && typeof mod.parentNode.removeChild === "function") {
+            mod.parentNode.removeChild(mod);
+          } else if (mod.style) {
+            mod.style.display = "none";
+          }
+          ctrl._ocWifiMod = null;
+        }
+      }
+    }
+
+    function patchSbnCtrl() {
+      var Ctor = typeof window.SbnCtrl === "function" ? window.SbnCtrl : null;
+      if (
+        !Ctor &&
+        fw.common &&
+        fw.common._displayedSbn &&
+        typeof fw.common._displayedSbn.constructor === "function" &&
+        fw.common._displayedSbn.constructor !== Object
+      ) {
+        Ctor = fw.common._displayedSbn.constructor;
+      }
+      var proto = Ctor && Ctor.prototype;
+      if (!proto || proto._ocToastPatched || typeof proto._setImage1 !== "function") {
+        return;
+      }
+      proto._ocToastPatched = true;
+      wrapAfter(proto, "_setImage1", function () {
+        updateWifiBadge(this);
+      });
+      if (typeof proto.setSbnConfig === "function") {
+        var origSetConfig = proto.setSbnConfig;
+        proto.setSbnConfig = function (cfg) {
+          if (this.properties && (!cfg || cfg.ocTransport == null)) {
+            this.properties.ocTransport = "";
+          }
+          return origSetConfig.apply(this, arguments);
+        };
+      }
     }
 
     function parseCpType(msg) {
@@ -1006,12 +1064,13 @@ var OpenConnect = (function () {
         var stillLive = cpSbnStillLive(fw.common);
         liveCpSbn = null;
         if (stillLive) {
+          patchSbnCtrl();
           rawStartSbn.call(
             fw.common,
             "carplay",
             "CarPlay_ConnectionStatus_Sbn",
             saved.type,
-            formatProps("carplay", saved.props, tr, true)
+            formatProps("carplay", saved.props, tr)
           );
         }
       }
@@ -1080,6 +1139,7 @@ var OpenConnect = (function () {
             setCpTransport("wireless");
           } else if (cpTransport === "wireless") {
             cpTransport = null;
+            lastCpDisconnectedAt = Date.now();
           }
         });
         wrapAfter(table, "StatusMenuVisibleCarPlay", function (msg) {
@@ -1091,6 +1151,7 @@ var OpenConnect = (function () {
             setCpTransport("wired");
           } else if (cpTransport === "wired") {
             cpTransport = null;
+            lastCpDisconnectedAt = Date.now();
           }
         });
         wrapAfter(table, "StatusUpdateAudioSource", function (msg) {
@@ -1120,6 +1181,7 @@ var OpenConnect = (function () {
     }
 
     function patchCommon(common) {
+      patchSbnCtrl();
       if (!common || common._ocToastPatched || typeof common.startTimedSbn !== "function") {
         return;
       }
@@ -1129,11 +1191,13 @@ var OpenConnect = (function () {
       rawStartSbn = origStart;
 
       common.startTimedSbn = function (uiaId, sbnId, sbnType, props) {
+        patchSbnCtrl();
+
         if (uiaId === "carplay" && sbnId === "CarPlay_ConnectionStatus_Sbn") {
           var cpTr = pendingCpType || cpTransport;
           if (cpTr) {
             liveCpSbn = null;
-            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, cpTr, true));
+            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, cpTr));
           }
           liveCpSbn = props ? {type: sbnType, props: cloneProps(props), at: Date.now()} : null;
           return origStart.apply(this, arguments);
@@ -1147,17 +1211,17 @@ var OpenConnect = (function () {
               : null;
           var lostTr = cpTransport || recentLost;
           if (lostTr) {
-            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, lostTr, false));
+            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, lostTr));
           }
           return origStart.apply(this, arguments);
         }
 
         if (uiaId === "androidauto" && (sbnId === "AndroidAutoConnected" || sbnId === "NotResponding")) {
-          var withIcon = sbnId === "AndroidAutoConnected";
+          var isNotResponding = sbnId === "NotResponding";
           cancelAaQuery(null);
           if (fw._ocAaWireless !== 1) {
             lastAaTransport = "wired";
-            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, "wired", withIcon));
+            return origStart.call(this, uiaId, sbnId, sbnType, formatProps(uiaId, props, "wired"));
           }
           if (!hasToken) {
             return origStart.apply(this, arguments);
@@ -1181,15 +1245,16 @@ var OpenConnect = (function () {
                 } else {
                   lastAaTransport = null;
                 }
-              } else if (!withIcon && lastAaTransport) {
+              } else if (isNotResponding && lastAaTransport) {
                 tr = lastAaTransport;
               }
+              patchSbnCtrl();
               origStart.call(
                 self,
                 uiaId,
                 sbnId,
                 sbnType,
-                tr ? formatProps(uiaId, savedProps, tr, withIcon) : savedProps
+                tr ? formatProps(uiaId, savedProps, tr) : savedProps
               );
             },
             250
@@ -1217,6 +1282,13 @@ var OpenConnect = (function () {
         };
       }
     }
+
+    patchSbnCtrl();
+    wrapAfter(fw, "registerCtrlLoaded", function (name) {
+      if (name === "SbnCtrl") {
+        patchSbnCtrl();
+      }
+    });
 
     if (fw.common) {
       patchCommon(fw.common);

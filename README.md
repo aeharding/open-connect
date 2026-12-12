@@ -5,6 +5,9 @@
 </picture>
 </h1>
 
+> [!WARNING]
+> **Open Connect is archived.** Follow [Greenlight](https://github.com/aeharding/greenlight) and [mzd-kit](https://github.com/aeharding/mzd-kit) for ongoing work. Neither project is ready for public testing yet; please give them a few weeks.
+
 Make your Mazda Connect infotainment screen faster, more capable, and customizable. Plug-and-play USB install.
 
 Supports Mazda Connect **74.00.324 NA N** (`74.00.324A NA`), **74.00.324 EU N** (`74.00.324A EU`), and **74.00.333 4A N** (`74.00.333A ADR`) — see [Releases](https://github.com/aeharding/open-connect/releases) for the latest development prerelease (bench-verified on NA; offline/QEMU-verified on EU & ADR; real-car qualification pending).

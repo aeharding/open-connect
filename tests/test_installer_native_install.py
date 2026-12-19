@@ -594,8 +594,15 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_hs["carplayEnhancedCurrent"], 1)
             self.assertEqual(r_hs["carplayHd"], 0)
             self.assertEqual(r_hs["carplayHdCurrent"], 0)
+            self.assertEqual(r_hs["aaDensity"], 0)
+            self.assertEqual(r_hs["aaDensityCurrent"], 0)
             self.assertEqual(r_hs["aaTouch"], 1)
             self.assertEqual(r_hs["aaTouchCurrent"], 1)
+            self.assertTrue(
+                (data / "snapshots" / snap1 / "config")
+                .read_text()
+                .startswith("OC2\naa-density=0\n")
+            )
             comp_dir = data / "composed" / pkg1
             self.assertIn('lowFidelity="FALSE"', (comp_dir / "carplay-e.xml").read_text())
             self.assertIn('multiTouch="TRUE"', (comp_dir / "carplay-e.xml").read_text())
@@ -805,6 +812,79 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_hn_off["hudNav"], 0)
             snap_mod = r_hn_off["revision"]
             self.assertIn("hud-nav=0\n", (data / "snapshots" / snap_mod / "config").read_text())
+
+            # With warning=0 and all other AA features off (aa-touch=0, aa-wireless=0, hud-nav=0),
+            # toggling aa-density 0 -> 1 -> 2 -> 2 (no-op) -> 0 MUST flip aa_any in both
+            # sm-normal.conf and sm-wcp.conf (need_sm + oc_seal_publish same_aa lockstep),
+            # and reject invalid values 3 and 120.
+            p_w_off, r_w_off = self._call_api(
+                api_bin, set_sess, snap_mod, "set", "warning", "1", "0", env=env
+            )
+            self.assertEqual(p_w_off.returncode, 0, (r_w_off, p_w_off.stderr))
+            snap_aad0 = r_w_off["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    'path="/jci/aapa/blmjciaapa.so"',
+                    (data / "snapshots" / snap_aad0 / prof).read_text(),
+                )
+            p_aad1, r_aad1 = self._call_api(
+                api_bin, set_sess, snap_aad0, "set", "aa-density", "0", "1", env=env
+            )
+            self.assertEqual(p_aad1.returncode, 0, (r_aad1, p_aad1.stderr))
+            self.assertEqual(r_aad1["aaDensity"], 1)
+            self.assertEqual(r_aad1["aaDensityCurrent"], 0)
+            self.assertTrue(r_aad1["restart"])
+            snap_aad1 = r_aad1["revision"]
+            self.assertTrue(
+                (data / "snapshots" / snap_aad1 / "config")
+                .read_text()
+                .startswith("OC2\naa-density=1\n")
+            )
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    'path="/tmp/open-connect/feature/aa.so"',
+                    (data / "snapshots" / snap_aad1 / prof).read_text(),
+                )
+            p_aad2, r_aad2 = self._call_api(
+                api_bin, set_sess, snap_aad1, "set", "aa-density", "1", "2", env=env
+            )
+            self.assertEqual(p_aad2.returncode, 0, (r_aad2, p_aad2.stderr))
+            self.assertEqual(r_aad2["aaDensity"], 2)
+            self.assertEqual(r_aad2["aaDensityCurrent"], 0)
+            snap_aad2 = r_aad2["revision"]
+            self.assertTrue(
+                (data / "snapshots" / snap_aad2 / "config")
+                .read_text()
+                .startswith("OC2\naa-density=2\n")
+            )
+            p_aad2_noop, r_aad2_noop = self._call_api(
+                api_bin, set_sess, snap_aad2, "set", "aa-density", "2", "2", env=env
+            )
+            self.assertEqual(p_aad2_noop.returncode, 0, (r_aad2_noop, p_aad2_noop.stderr))
+            self.assertEqual(r_aad2_noop["aaDensity"], 2)
+            self.assertEqual(r_aad2_noop["revision"], snap_aad2)
+            for bad_val in ("3", "120"):
+                p_aad_bad, _ = self._call_api(
+                    api_bin, set_sess, snap_aad2, "set", "aa-density", "2", bad_val, env=env
+                )
+                self.assertNotEqual(p_aad_bad.returncode, 0)
+            p_aad_off, r_aad_off = self._call_api(
+                api_bin, set_sess, snap_aad2, "set", "aa-density", "2", "0", env=env
+            )
+            self.assertEqual(p_aad_off.returncode, 0, (r_aad_off, p_aad_off.stderr))
+            self.assertEqual(r_aad_off["aaDensity"], 0)
+            self.assertEqual(r_aad_off["aaDensityCurrent"], 0)
+            snap_aad_back = r_aad_off["revision"]
+            for prof in ("sm-normal.conf", "sm-wcp.conf"):
+                self.assertIn(
+                    'path="/jci/aapa/blmjciaapa.so"',
+                    (data / "snapshots" / snap_aad_back / prof).read_text(),
+                )
+            p_w_on, r_w_on = self._call_api(
+                api_bin, set_sess, snap_aad_back, "set", "warning", "0", "1", env=env
+            )
+            self.assertEqual(p_w_on.returncode, 0, (r_w_on, p_w_on.stderr))
+            snap_mod = r_w_on["revision"]
             if shutil.which("node"):
                 for html in (snap_idx, idx_waa_on, idx_waa_off):
                     script = html.split("<script>", 1)[1].split("</script>", 1)[0]
@@ -2814,6 +2894,7 @@ class NativeInstall(unittest.TestCase):
             snap1 = rec[5]
             cfg1 = (data / "snapshots" / snap1 / "config").read_text()
             for expected_line in (
+                "aa-density=0",
                 "aa-touch=0",
                 "aa-wireless=1",
                 "base=1",
@@ -2881,6 +2962,7 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(
                 exported,
                 "OCPREFS1\n"
+                "aa-density=0\n"
                 "aa-touch=0\n"
                 "aa-wireless=1\n"
                 "base=1\n"
@@ -3197,6 +3279,55 @@ class NativeInstall(unittest.TestCase):
                 )
             r_pw_im1 = r_sw
             snap4 = r_pw_im1["revision"]
+
+            # Settings import|prefs changing ONLY aa-density (0 -> 1 -> 2 -> 0) must pass
+            # oc_seal_publish & boot-select audit, export aa-density first after OCPREFS1,
+            # reject out-of-range values (3, 120), and leave mmui.xml & vui-plugins.list untouched.
+            mmui_before = (data / "snapshots" / snap4 / "mmui.xml").read_bytes()
+            vui_before = (data / "snapshots" / snap4 / "vui-plugins.list").read_bytes()
+            for aad_val in (1, 2):
+                (vol / "open-connect.prefs").write_text(f"OCPREFS1\naa-density={aad_val}\n")
+                p_ad, r_ad = self._call_api(api_bin, set_sess, snap4, "import", "prefs", env=env_wl)
+                self.assertEqual(p_ad.returncode, 0, (aad_val, r_ad, p_ad.stderr))
+                self.assertEqual(r_ad["aaDensity"], aad_val)
+                self.assertNotEqual(r_ad["revision"], snap4)
+                snap4 = r_ad["revision"]
+                self.assertEqual(
+                    (data / "snapshots" / snap4 / "mmui.xml").read_bytes(), mmui_before
+                )
+                self.assertEqual(
+                    (data / "snapshots" / snap4 / "vui-plugins.list").read_bytes(), vui_before
+                )
+                self.assertEqual(
+                    subprocess.run(
+                        [str(bs_bin), "audit", str(root), snap4],
+                        env=env_wl,
+                        capture_output=True,
+                    ).returncode,
+                    0,
+                )
+            p_exp_ad, r_exp_ad = self._call_api(
+                api_bin, set_sess, snap4, "export", "prefs", env=env_wl
+            )
+            self.assertEqual(p_exp_ad.returncode, 0, (r_exp_ad, p_exp_ad.stderr))
+            self.assertTrue(
+                (vol / "open-connect.prefs").read_text().startswith("OCPREFS1\naa-density=2\n")
+            )
+            for bad_ad in ("3", "120"):
+                (vol / "open-connect.prefs").write_text(f"OCPREFS1\naa-density={bad_ad}\n")
+                p_bad_ad, r_bad_ad = self._call_api(
+                    api_bin, set_sess, snap4, "import", "prefs", env=env_wl
+                )
+                self.assertNotEqual(p_bad_ad.returncode, 0, (bad_ad, r_bad_ad, p_bad_ad.stderr))
+            (vol / "open-connect.prefs").write_text("OCPREFS1\naa-density=0\n")
+            p_ad0, r_ad0 = self._call_api(api_bin, set_sess, snap4, "import", "prefs", env=env_wl)
+            self.assertEqual(p_ad0.returncode, 0, (r_ad0, p_ad0.stderr))
+            self.assertEqual(r_ad0["aaDensity"], 0)
+            snap4 = r_ad0["revision"]
+            self.assertEqual((data / "snapshots" / snap4 / "mmui.xml").read_bytes(), mmui_before)
+            self.assertEqual(
+                (data / "snapshots" / snap4 / "vui-plugins.list").read_bytes(), vui_before
+            )
             self.assertIn(
                 "/tmp/open-connect/feature/usbmgr.so",
                 (data / "snapshots" / snap4 / "sm-wcp.conf").read_text(),
@@ -4890,15 +5021,17 @@ class NativeInstall(unittest.TestCase):
                 (data / "snapshots" / snap_off / "sm-normal.conf").read_text(),
             )
 
-            # Strip aa-touch=0\n and prefer-wireless=0\n from snap_off to form an authentic
-            # legacy pre-aa-touch / pre-prefer-wireless OC2 snapshot.
+            # Strip aa-density=0\n, aa-touch=0\n, and prefer-wireless=0\n from snap_off to form an authentic
+            # legacy pre-aa-density / pre-aa-touch / pre-prefer-wireless OC2 snapshot.
             old_dir = data / "snapshots" / snap_off
             legacy_cfg = (
                 (old_dir / "config")
                 .read_text()
+                .replace("aa-density=0\n", "")
                 .replace("aa-touch=0\n", "")
                 .replace("prefer-wireless=0\n", "")
             )
+            self.assertNotIn("aa-density=", legacy_cfg)
             self.assertNotIn("aa-touch=", legacy_cfg)
             self.assertNotIn("prefer-wireless=", legacy_cfg)
             (old_dir / "config").write_text(legacy_cfg)
@@ -4935,6 +5068,8 @@ class NativeInstall(unittest.TestCase):
             p_up, r_up = self._call_api(usb2 / "api", usb2, legacy_id, "install", env=env)
             self.assertEqual(p_up.returncode, 0, (r_up, p_up.stderr))
             self.assertTrue(r_up["ok"], r_up)
+            self.assertEqual(r_up["aaDensity"], 0)
+            self.assertEqual(r_up["aaDensityCurrent"], 0)
             self.assertEqual(r_up["aaTouch"], 1)
             self.assertEqual(r_up["aaTouchCurrent"], 0)
             self.assertEqual(r_up["aaWireless"], 0)
@@ -4943,6 +5078,7 @@ class NativeInstall(unittest.TestCase):
             self.assertEqual(r_up["preferWirelessCurrent"], 0)
             self.assertTrue(r_up["restart"])
             new_snap = r_up["revision"]
+            self.assertIn("aa-density=0\n", (data / "snapshots" / new_snap / "config").read_text())
             self.assertIn("aa-touch=1\n", (data / "snapshots" / new_snap / "config").read_text())
             self.assertIn("aa-wireless=0\n", (data / "snapshots" / new_snap / "config").read_text())
             self.assertIn(
@@ -5132,6 +5268,7 @@ class NativeInstall(unittest.TestCase):
                 "warning=0",
                 "base=0",
                 "wireless=0",
+                "aa-density=0",
                 "aa-touch=0",
                 "aa-wireless=0",
                 "carplay-autoshow=0",

@@ -1383,6 +1383,7 @@ class RegionalEndToEndMatrixTest(unittest.TestCase):
             td = Path(td_s)
             cfg = td / "config"
             fields = {
+                "aa-density": "0",
                 "aa-touch": "1",
                 "aa-wireless": "0",
                 "base": "1",

@@ -65,6 +65,7 @@ Open Connect validates the file before changing system storage. Updates and rein
 ```ini
 OCPREFS1
 # Optional comments start with #
+aa-density=0
 aa-touch=1
 aa-wireless=0
 base=0
@@ -86,6 +87,7 @@ wireless=0
 
 | Key | Values | Setting |
 | --- | --- | --- |
+| `aa-density` | `0`–`2` | [Android Auto display density](android-auto.md#display-density) (`0` Factory 160 DPI, `1` Compact 120 DPI, `2` Extra compact 110 DPI) |
 | `aa-touch` | `0`, `1` | [Android Auto touchscreen](android-auto.md#android-auto-touchscreen) (`0` Off, `1` On) |
 | `aa-wireless` | `0`, `1` | [Wireless Android Auto](android-auto.md#wireless-android-auto) (`0` Off, `1` On) |
 | `base` | `0`, `1` | [Startup optimizations](startup-optimizations.md) (`0` Off, `1` On) |

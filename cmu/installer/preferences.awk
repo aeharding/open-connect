@@ -5,9 +5,10 @@ function refuse() { invalid=1; print "invalid_preferences" > "/dev/stderr"; exit
 function bit(v) { return v=="0" || v=="1" }
 function touch_mode(v) { return bit(v) || v=="2" || v=="3" }
 function usb_policy(v) { return bit(v) || v=="2" }
+function aa_density_mode(v) { return bit(v) || v=="2" }
 function service_id(v) {
   return length(v)<=32 && v~/^[a-z][a-z0-9-]*$/ &&
-    v!~/^(aa-touch|aa-wireless|hud-nav|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/
+    v!~/^(aa-density|aa-touch|aa-wireless|hud-nav|prefer-wireless|touch|warning|base|wireless|uart|ssh|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/
 }
 function load_catalog(path, ln, c, nf, id, mem, n, i, m, j, bytes) {
   while ((cr=getline ln < path)>0) {
@@ -41,7 +42,7 @@ function metadata(v, f, n, i) {
   return 1
 }
 function known_key(k, id) {
-  if(k~/^(aa-touch|aa-wireless|hud-nav|package|prefer-wireless|touch|warning|nvram|metadata|base|wireless|service-ids|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/) return 1
+  if(k~/^(aa-density|aa-touch|aa-wireless|hud-nav|package|prefer-wireless|touch|warning|nvram|metadata|base|wireless|service-ids|carplay-autoshow|carplay-enhanced|carplay-hd|source-order|menu-loop|hold-scroll)$/) return 1
   if(index(k,"service.")!=1) return 0
   id=substr(k,9); return id in service_default
 }
@@ -73,12 +74,12 @@ function validate_preferences(k, v) {
   if(length(v)!=64 || v~/[^a-f0-9]/ || !metadata(prefs["metadata"]) ||
     prefs["nvram"]!~/^(absent|enable|disable)$/) refuse()
   for(k in prefs)
-    if(k!~/^(package|metadata|nvram|service-ids)$/ && !(k=="touch" ? touch_mode(prefs[k]) : k=="prefer-wireless" ? usb_policy(prefs[k]) : bit(prefs[k]))) refuse()
+    if(k!~/^(package|metadata|nvram|service-ids)$/ && !(k=="touch" ? touch_mode(prefs[k]) : k=="prefer-wireless" ? usb_policy(prefs[k]) : k=="aa-density" ? aa_density_mode(prefs[k]) : bit(prefs[k]))) refuse()
 }
 BEGIN {
   if(legacy!="" || operation!="compose" || input=="") refuse()
   load_catalog(catalog)
-  prefs["aa-touch"]="0"; prefs["aa-wireless"]="0"; prefs["hud-nav"]="0"; prefs["prefer-wireless"]="0"
+  prefs["aa-density"]="0"; prefs["aa-touch"]="0"; prefs["aa-wireless"]="0"; prefs["hud-nav"]="0"; prefs["prefer-wireless"]="0"
   prefs["carplay-autoshow"]="0"; prefs["carplay-enhanced"]="0"; prefs["carplay-hd"]="0"
   prefs["source-order"]="0"; prefs["menu-loop"]="0"; prefs["hold-scroll"]="0"
   load_preferences(input)

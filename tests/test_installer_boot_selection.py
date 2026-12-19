@@ -3641,6 +3641,44 @@ class NativeBootSelection(unittest.TestCase):
                 else:
                     self.assertFalse(aa_so.exists())
 
+    def test_aa_density_stages_aapa_shim_and_dpi_file(self):
+        for density, aa_svc, want_bytes in (
+            (0, 1, None),
+            (0, 0, None),
+            (1, 0, None),
+            (2, 0, None),
+            (1, 1, b"120\n"),
+            (2, 1, b"110\n"),
+        ):
+            with self.subTest(density=density, aa_svc=aa_svc):
+                self.setUp()
+                cfg = (
+                    (self.snapshot / "config")
+                    .read_text()
+                    .replace("OC2\n", f"OC2\naa-density={density}\n", 1)
+                    .replace("aa-touch=1\n", "aa-touch=0\n", 1)
+                    .replace("service.android-auto=1\n", f"service.android-auto={aa_svc}\n", 1)
+                    .replace("\nwarning=1\n", "\nwarning=0\n", 1)
+                    .replace("\nwireless=1\n", "\nwireless=0\n", 1)
+                )
+                self.change_current("config", cfg)
+                res = self.invoke()
+                self.assertEqual(res.returncode, 0, res.stderr)
+                aa_so = self.ram / "feature/aa.so"
+                aa_dens = self.ram / "feature/aa-density"
+                aa_touch = self.ram / "feature/aa-touch.on"
+                self.assertFalse(aa_touch.exists())
+                if want_bytes is not None:
+                    self.assertTrue(aa_so.is_file())
+                    self.assertEqual(aa_so.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual(aa_so.read_bytes(), (self.package / "aa.so").read_bytes())
+                    self.assertTrue(aa_dens.is_file())
+                    self.assertEqual(aa_dens.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(aa_dens.read_bytes(), want_bytes)
+                else:
+                    self.assertFalse(aa_so.exists())
+                    self.assertFalse(aa_dens.exists())
+
     def test_carplay_dialog_and_flag_staging_matrix_across_touch_warning_hud_enhanced(self):
         import itertools
 

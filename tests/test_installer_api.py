@@ -172,6 +172,10 @@ class InstallerApi(unittest.TestCase):
             ),
             self.request((TOKEN + "|-|set|touch|2|4").encode()),
             self.request((TOKEN + "|-|set|touch|4|1").encode()),
+            self.request((TOKEN + "|-|set|aa-density|0|3").encode()),
+            self.request((TOKEN + "|-|set|aa-density|3|0").encode()),
+            self.request((TOKEN + "|-|set|aa-density|0|120").encode()),
+            self.request((TOKEN + "|-|set|prefer-wireless|0|3").encode()),
             self.request((TOKEN + "|-|restart|settings|-|-").encode()),
             self.request((TOKEN + "|-|status|settings|0|-").encode()),
             self.request((TOKEN + "|-|status|unknown|-|-").encode()),
@@ -233,6 +237,13 @@ class InstallerApi(unittest.TestCase):
         result = self.invoke(self.request((TOKEN + "|-|export|diag|-|-").encode()))
         self.assertIn(b"200 OK", result.stdout)
         self.assertNotIn(b"bad_request", result.stdout)
+
+    def test_aa_density_set_passes_http_framing(self):
+        for pair in ("0|1", "1|2", "2|0"):
+            with self.subTest(pair=pair):
+                result = self.invoke(self.request((TOKEN + "|-|set|aa-density|" + pair).encode()))
+                self.assertIn(b"200 OK", result.stdout)
+                self.assertNotIn(b"bad_request", result.stdout)
 
 
 @unittest.skipUnless(shutil.which("clang"), "Clang required")

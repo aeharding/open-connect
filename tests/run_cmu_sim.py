@@ -1534,6 +1534,7 @@ def _run_features_suite(
             )
             init_lines = set(init_cfg.splitlines())
             assert {
+                "aa-density=0",
                 "carplay-autoshow=0",
                 "carplay-enhanced=1",
                 "aa-touch=1",
@@ -1671,7 +1672,18 @@ def _run_features_suite(
             rec_t, _ = _wait_snapshot_config(cmu, ("aa-touch=1",), prev_snap=cur_snap, timeout=20.0)
             cur_snap = rec_t[5]
             cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
-            # Row 4: HUD navigation (defaults to 0; cw x1 from row 3 -> enable)
+            # Row 4: Display density (#212; defaults to 0; cw x1 from row 3 -> Compact 120 DPI)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            _open_submenu(cmu, poll_frame)
+            _step_keys(cmu, "cw", 1, delay=0.25)
+            cmu.key("select")
+            rec_t, _ = _wait_snapshot_config(
+                cmu, ("aa-density=1",), prev_snap=cur_snap, timeout=20.0
+            )
+            cur_snap = rec_t[5]
+            cmu.wait_for_screen_settle(quiet_sec=0.4, timeout=5.0)
+            _leave_submenu(cmu, poll_frame)
+            # Row 5: HUD navigation (defaults to 0; cw x1 from row 4 -> enable)
             _step_keys(cmu, "cw", 1, delay=0.25)
             _confirm_dialog_button2(cmu, poll_frame, trigger=True)
             rec_t, _ = _wait_snapshot_config(cmu, ("hud-nav=1",), prev_snap=cur_snap, timeout=20.0)
@@ -1788,6 +1800,7 @@ def _run_features_suite(
                     "carplay-autoshow=1",
                     "carplay-enhanced=1",
                     "carplay-hd=1",
+                    "aa-density=1",
                     "aa-touch=1",
                     "aa-wireless=1",
                     "hud-nav=1",
@@ -1827,6 +1840,7 @@ def _run_features_suite(
                         "carplay-autoshow=1",
                         "carplay-enhanced=1",
                         "carplay-hd=1",
+                        "aa-density=1",
                         "aa-touch=1",
                         "aa-wireless=1",
                         "hud-nav=1",
@@ -1991,6 +2005,10 @@ def _run_features_suite(
                 ),
                 ("stock NNG ini present", "test -f /jci/nng/NNG_debugging_OFF.ini"),
                 ("aa.so staged", "test -f /tmp/open-connect/feature/aa.so"),
+                (
+                    "aa-density staged (120)",
+                    'test -f /tmp/open-connect/feature/aa-density && test "$(cat /tmp/open-connect/feature/aa-density)" = "120"',
+                ),
                 ("aa-touch.on staged", "test -f /tmp/open-connect/feature/aa-touch.on"),
                 ("aa-wireless.on staged", "test -f /tmp/open-connect/feature/aa-wireless.on"),
                 ("hud-nav.on staged", "test -f /tmp/open-connect/feature/hud-nav.on"),
@@ -2723,6 +2741,7 @@ def _run_screenshots_suite(
                 "carplay-autoshow=0",
                 "carplay-enhanced=1",
                 "carplay-hd=0",
+                "aa-density=0",
                 "aa-touch=1",
                 "aa-wireless=0",
                 "source-order=0",
@@ -2870,7 +2889,7 @@ def _run_screenshots_suite(
                     "wireless_android_auto",
                     "usb_phone_projection",
                     "touchscreen",
-                    "hud_navigation",
+                    "display_density",
                 ),
             )
             _leave_submenu(cmu, poll_frame)
